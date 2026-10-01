@@ -141,7 +141,7 @@ public class Http2ClientConnection {
         this.ctx = connection.helidonSocket();
         this.dataWriter = connection.writer();
         this.reader = connection.reader();
-        this.writer = new Http2ConnectionWriter(connection.helidonSocket(), connection.writer(), List.of());
+        this.writer = new Http2ConnectionWriter(connection.helidonSocket(), new ConnectionDataWriter(), List.of());
     }
 
     /**
@@ -436,6 +436,30 @@ public class Http2ClientConnection {
         return value;
     }
 
+    private void closeNow() {
+        initialSettingsLatch.countDown();
+        if (state.getAndSet(State.CLOSED) == State.CLOSED) {
+            return;
+        }
+        try {
+            if (handleTask != null) {
+                handleTask.cancel(true);
+            }
+            ctx.log(LOGGER, TRACE, "Closing connection");
+            connection.closeResource();
+        } catch (Throwable e) {
+            ctx.log(LOGGER, TRACE, "Failed to close HTTP/2 connection.", e);
+        } finally {
+            // A failed write closes its transport under the writer lock. In 4.x, stream failure takes the
+            // inbound-state lock, which a concurrent reset can hold while waiting for that writer lock.
+            Http2Exception failure = new Http2Exception(Http2ErrorCode.INTERNAL, "HTTP/2 connection writer failed");
+            Thread.ofVirtual()
+                    .name("helidon-http2-writer-failure-" + ctx.socketId())
+                    .inheritInheritableThreadLocals(false)
+                    .start(() -> failActiveStreams(failure, null));
+        }
+    }
+
     private void sendPreface(Http2ClientProtocolConfig config, boolean sendSettings) {
         BufferData prefaceData = Http2Util.prefaceData();
         sendListener.frame(ctx, 0, prefaceData);
@@ -547,6 +571,9 @@ public class Http2ClientConnection {
     }
 
     private void writeWindowsUpdate(int streamId, Http2WindowUpdate windowUpdateFrame) {
+        if (state.get() == State.CLOSED) {
+            return;
+        }
         if (streamId == 0) {
             writer.write(windowUpdateFrame.toFrameData(serverSettings, streamId, Http2Flag.NoFlags.create()));
             return;
@@ -1007,40 +1034,35 @@ public class Http2ClientConnection {
                 }
                 for (Http2ClientStream stream : activeStreams) {
                     if (stream != failedStream) {
-                        stream.failInbound(failure);
+                        stream.connectionClosed(failure);
                     }
                 }
             }
         };
 
-        AtomicReference<Thread> closeWatchdog = new AtomicReference<>();
-        Runnable startCloseWatchdog = () -> {
-            Thread watchdog = Thread.ofVirtual()
-                    .name("helidon-http2-go-away-close-" + ctx.socketId())
-                    .inheritInheritableThreadLocals(false)
-                    .unstarted(() -> {
-                        try {
-                            TimeUnit.MILLISECONDS.sleep(GO_AWAY_WRITE_TIMEOUT_MILLIS);
-                            teardown.run();
-                        } catch (InterruptedException e) {
-                            // GOAWAY completed before the deadline.
-                        }
-                    });
-            closeWatchdog.set(watchdog);
-            watchdog.start();
-        };
+        Thread closeWatchdog = null;
         try {
             if (sendGoAway) {
+                // Give a concurrent frame write time to finish, but bound both lock acquisition and the GOAWAY write.
+                closeWatchdog = Thread.ofVirtual()
+                        .name("helidon-http2-go-away-close-" + ctx.socketId())
+                        .inheritInheritableThreadLocals(false)
+                        .start(() -> {
+                            try {
+                                TimeUnit.MILLISECONDS.sleep(GO_AWAY_WRITE_TIMEOUT_MILLIS);
+                                teardown.run();
+                            } catch (InterruptedException e) {
+                                // GOAWAY completed before the deadline.
+                            }
+                        });
                 Http2GoAway frame = new Http2GoAway(0, failure.code(), "");
-                writer.tryWrite(frame.toFrameData(Http2Settings.create(), 0, Http2Flag.NoFlags.create()),
-                                startCloseWatchdog);
+                writer.write(frame.toFrameData(Http2Settings.create(), 0, Http2Flag.NoFlags.create()));
             }
         } catch (Throwable e) {
             ctx.log(LOGGER, TRACE, "Failed to send HTTP/2 GOAWAY before closing connection.", e);
         } finally {
-            Thread watchdog = closeWatchdog.get();
-            if (watchdog != null) {
-                watchdog.interrupt();
+            if (closeWatchdog != null) {
+                closeWatchdog.interrupt();
             }
             teardown.run();
         }
@@ -1256,6 +1278,38 @@ public class Http2ClientConnection {
         @Override
         public StreamFlowControl flowControl() {
             return null;
+        }
+    }
+
+    private final class ConnectionDataWriter implements DataWriter {
+        @Override
+        public void write(BufferData... buffers) {
+            dataWriter.write(buffers);
+        }
+
+        @Override
+        public void write(BufferData buffer) {
+            dataWriter.write(buffer);
+        }
+
+        @Override
+        public void writeNow(BufferData... buffers) {
+            dataWriter.writeNow(buffers);
+        }
+
+        @Override
+        public void writeNow(BufferData buffer) {
+            dataWriter.writeNow(buffer);
+        }
+
+        @Override
+        public void flush() {
+            dataWriter.flush();
+        }
+
+        @Override
+        public void close() {
+            closeNow();
         }
     }
 }

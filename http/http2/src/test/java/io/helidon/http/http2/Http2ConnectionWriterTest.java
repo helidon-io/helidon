@@ -20,8 +20,12 @@ import java.io.IOException;
 import java.io.UncheckedIOException;
 import java.time.Duration;
 import java.util.List;
+import java.util.Queue;
+import java.util.concurrent.ConcurrentLinkedQueue;
 import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.Semaphore;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.TimeoutException;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
@@ -34,101 +38,631 @@ import io.helidon.http.HeaderNames;
 import io.helidon.http.Method;
 import io.helidon.http.WritableHeaders;
 
+import org.junit.jupiter.api.RepeatedTest;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.CsvSource;
+import org.junit.jupiter.params.provider.ValueSource;
 import org.mockito.ArgumentCaptor;
 
 import static org.hamcrest.MatcherAssert.assertThat;
+import static org.hamcrest.Matchers.arrayWithSize;
+import static org.hamcrest.Matchers.instanceOf;
 import static org.hamcrest.Matchers.is;
+import static org.hamcrest.Matchers.not;
 import static org.hamcrest.Matchers.nullValue;
+import static org.hamcrest.Matchers.sameInstance;
+import static org.junit.jupiter.api.Assertions.assertAll;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.mockito.AdditionalAnswers.delegatesTo;
 import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.anyLong;
 import static org.mockito.Mockito.clearInvocations;
 import static org.mockito.Mockito.doAnswer;
 import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.spy;
+import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
+import static org.mockito.Mockito.when;
 
 class Http2ConnectionWriterTest {
 
     @Test
     void concurrentWritersDoNotReuseConnectionWindowCredit() throws InterruptedException {
-        // Rule 0.1 exception to Rule 1.5: the Helidon 4 Java 21 build does not enable unnamed variables.
-        ConnectionFlowControl connection = ConnectionFlowControl.clientBuilder((streamId, windowUpdate) -> { })
+        ConnectionFlowControl connection = ConnectionFlowControl.clientBuilder((streamId, update) -> { })
                 .blockTimeout(Duration.ofSeconds(5))
                 .build();
-        connection.outbound().decrementWindowSize(connection.outbound().getRemainingWindowSize());
+        int connectionWindow = connection.outbound().getRemainingWindowSize();
+        connection.outbound().decrementWindowSize(connectionWindow - 1024);
 
-        AtomicInteger cuts = new AtomicInteger();
-        CountDownLatch fourthCut = new CountDownLatch(1);
-        CountDownLatch initialWait = new CountDownLatch(2);
-        CountDownLatch resumedWait = new CountDownLatch(2);
-        CountDownLatch thirdWait = new CountDownLatch(1);
-        FlowControl.Outbound firstFlowControl = trackingFlowControl(connection.createStreamFlowControl(1, 1024, 16384)
-                                                                           .outbound(),
-                                                                   cuts,
-                                                                   fourthCut,
-                                                                   initialWait,
-                                                                   resumedWait,
-                                                                   thirdWait);
-        FlowControl.Outbound secondFlowControl = trackingFlowControl(connection.createStreamFlowControl(3, 1024, 16384)
-                                                                            .outbound(),
-                                                                    cuts,
-                                                                    fourthCut,
-                                                                    initialWait,
-                                                                    resumedWait,
-                                                                    thirdWait);
+        FlowControl.Outbound firstDelegate = connection.createStreamFlowControl(1, 1024, 16384).outbound();
+        FlowControl.Outbound firstFlowControl = mock(FlowControl.Outbound.class, delegatesTo(firstDelegate));
+        FlowControl.Outbound secondDelegate = connection.createStreamFlowControl(3, 1024, 16384).outbound();
+        FlowControl.Outbound secondFlowControl = mock(FlowControl.Outbound.class, delegatesTo(secondDelegate));
+        AtomicInteger writes = new AtomicInteger();
+        AtomicInteger writtenBytes = new AtomicInteger();
+        DataWriter dataWriter = mock(DataWriter.class);
+        doAnswer(invocation -> {
+            BufferData frame = ((BufferData) invocation.getArgument(0)).copy();
+            Http2FrameHeader header = Http2FrameHeader.create(frame);
+            assertThat(header.type(), is(Http2FrameType.DATA));
+            assertThat(header.length(), is(1024));
+            assertThat(frame.available(), is(header.length()));
+            writtenBytes.addAndGet(header.length());
+            writes.incrementAndGet();
+            return null;
+        }).when(dataWriter).writeNow(any(BufferData.class));
+
+        Http2ConnectionWriter writer = new Http2ConnectionWriter(mock(SocketContext.class), dataWriter, List.of());
+        CountDownLatch firstSelected = new CountDownLatch(1);
+        CountDownLatch releaseFirstSelection = new CountDownLatch(1);
+        doAnswer(invocation -> {
+            Http2FrameData[] selected = firstDelegate.cut(invocation.getArgument(0));
+            assertThat("the first writer must select all available connection credit", selected, arrayWithSize(1));
+            firstSelected.countDown();
+            assertThat("the first credit selection must be released",
+                       releaseFirstSelection.await(5, TimeUnit.SECONDS), is(true));
+            return selected;
+        }).when(firstFlowControl).cut(any(Http2FrameData.class));
+        AtomicInteger secondSelections = new AtomicInteger();
+        doAnswer(invocation -> {
+            secondSelections.incrementAndGet();
+            return secondDelegate.cut(invocation.getArgument(0));
+        }).when(secondFlowControl).cut(any(Http2FrameData.class));
+
+        AtomicReference<Throwable> firstFailure = new AtomicReference<>();
+        AtomicReference<Throwable> secondFailure = new AtomicReference<>();
+        Thread firstWriter = Thread.ofPlatform()
+                .unstarted(() -> writeData(writer, dataFrame(1, 1024), firstFlowControl, firstFailure));
+        Thread secondWriter = Thread.ofPlatform()
+                .unstarted(() -> writeData(writer, dataFrame(3, 1024), secondFlowControl, secondFailure));
+        try {
+            firstWriter.start();
+            assertThat("the first writer must select credit before the second starts",
+                       firstSelected.await(2, TimeUnit.SECONDS), is(true));
+            secondWriter.start();
+            long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(2);
+            while (secondWriter.isAlive()
+                    && secondWriter.getState() != Thread.State.WAITING
+                    && secondSelections.get() == 0
+                    && System.nanoTime() < deadline) {
+                Thread.yield();
+            }
+            assertAll(
+                    () -> assertThat("another writer must not select connection credit already selected by the first",
+                                     secondSelections.get(), is(0)),
+                    () -> assertThat("the second writer must wait for frame serialization",
+                                     secondWriter.getState(), is(Thread.State.WAITING))
+            );
+
+            releaseFirstSelection.countDown();
+            firstWriter.join(2000);
+            assertThat("the first writer must complete", firstWriter.isAlive(), is(false));
+            awaitWindowWaiter(secondWriter);
+            assertAll(
+                    () -> assertThat(firstFailure.get(), is(nullValue())),
+                    () -> assertThat("only the first frame may use the original credit", writes.get(), is(1)),
+                    () -> assertThat(connection.outbound().getRemainingWindowSize(), is(0))
+            );
+
+            connection.incrementOutboundConnectionWindowSize(1024);
+            secondWriter.join(2000);
+            assertAll(
+                    () -> assertThat("new connection credit must release the second writer", secondWriter.isAlive(), is(false)),
+                    () -> assertThat(secondFailure.get(), is(nullValue())),
+                    () -> assertThat(writes.get(), is(2)),
+                    () -> assertThat("written bytes must equal the total granted connection credit", writtenBytes.get(), is(2048)),
+                    () -> assertThat(connection.outbound().getRemainingWindowSize(), is(0))
+            );
+        } finally {
+            releaseFirstSelection.countDown();
+            firstWriter.interrupt();
+            secondWriter.interrupt();
+            firstWriter.join(2000);
+            secondWriter.join(2000);
+            assertAll(
+                    () -> assertThat("the first writer must terminate", firstWriter.isAlive(), is(false)),
+                    () -> assertThat("the second writer must terminate", secondWriter.isAlive(), is(false))
+            );
+        }
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void cancelledWriterHandsConnectionCreditToNextWaiter(boolean virtualThreads) throws InterruptedException {
+        QueuedOutboundWindow connectionWindow = new QueuedOutboundWindow();
+        ConnectionFlowControl connection = mock(ConnectionFlowControl.class);
+        when(connection.initialWindowSize()).thenReturn(1024);
+        when(connection.maxFrameSize()).thenReturn(16384);
+        when(connection.timeout()).thenReturn(Duration.ofSeconds(5));
+        when(connection.outbound()).thenReturn(connectionWindow);
+        doAnswer(invocation -> {
+            connectionWindow.blockTillUpdate();
+            return null;
+        }).when(connection).blockTillOutboundUpdate(anyLong(), any(FlowControlImpl.Outbound.class));
+        doAnswer(invocation -> {
+            connectionWindow.triggerUpdate();
+            return null;
+        }).when(connection).signalOutboundWaiterIfWindowAvailable();
+
+        CountDownLatch firstResumed = new CountDownLatch(1);
+        CountDownLatch secondResumed = new CountDownLatch(1);
+        FlowControl.Outbound firstFlowControl = new ObservedOutbound(connection,
+                                                                     1,
+                                                                     firstResumed);
+        FlowControl.Outbound secondFlowControl = new ObservedOutbound(connection,
+                                                                      3,
+                                                                      secondResumed);
 
         AtomicInteger writes = new AtomicInteger();
-        AtomicReference<Thread> firstWritingThread = new AtomicReference<>();
-        CountDownLatch firstWriteStarted = new CountDownLatch(1);
-        CountDownLatch releaseFirstWrite = new CountDownLatch(1);
+        CountDownLatch blockerWriteStarted = new CountDownLatch(1);
+        CountDownLatch releaseBlockerWrite = new CountDownLatch(1);
         DataWriter dataWriter = mock(DataWriter.class);
-        doAnswer(ignored -> {
+        doAnswer(invocation -> {
             if (writes.incrementAndGet() == 1) {
-                firstWritingThread.set(Thread.currentThread());
-                firstWriteStarted.countDown();
-                releaseFirstWrite.await();
+                blockerWriteStarted.countDown();
+                releaseBlockerWrite.await();
             }
             return null;
         }).when(dataWriter).writeNow(any(BufferData.class));
 
         Http2ConnectionWriter writer = new Http2ConnectionWriter(mock(SocketContext.class), dataWriter, List.of());
-        Http2FrameData firstFrame = dataFrame(1, 1024);
-        Http2FrameData secondFrame = dataFrame(3, 1024);
-        AtomicReference<Throwable> failure = new AtomicReference<>();
-        Thread firstWriter = Thread.ofVirtual().start(() -> writeData(writer, firstFrame, firstFlowControl, failure));
-        Thread secondWriter = Thread.ofVirtual().start(() -> writeData(writer, secondFrame, secondFlowControl, failure));
+        AtomicReference<Throwable> cancelledFailure = new AtomicReference<>();
+        AtomicReference<Throwable> unexpectedFailure = new AtomicReference<>();
+        Thread.Builder threads = virtualThreads ? Thread.ofVirtual() : Thread.ofPlatform();
+        Thread firstWriter = threads
+                .start(() -> writeData(writer, dataFrame(1, 1024), firstFlowControl, cancelledFailure));
+        Thread secondWriter = null;
+        Thread blocker = null;
         try {
-            boolean bothWaiting = initialWait.await(1, TimeUnit.SECONDS);
-            assertThat("both writers must wait for connection credit",
-                       bothWaiting,
+            assertThat(connectionWindow.awaitRegistration(), is(true));
+
+            secondWriter = threads
+                    .start(() -> writeData(writer, dataFrame(3, 1024), secondFlowControl, unexpectedFailure));
+            assertThat(connectionWindow.awaitRegistration(), is(true));
+
+            blocker = threads.start(() -> {
+                try {
+                    writer.write(settingsAckFrame());
+                } catch (Throwable t) {
+                    unexpectedFailure.compareAndSet(null, t);
+                }
+            });
+            assertThat(blockerWriteStarted.await(1, TimeUnit.SECONDS), is(true));
+
+            connectionWindow.incrementWindowSize(1024);
+            assertThat(firstResumed.await(1, TimeUnit.SECONDS), is(true));
+            firstWriter.interrupt();
+            firstWriter.join(2000);
+            assertThat(firstWriter.isAlive(), is(false));
+            assertThat("available connection credit must be handed to the next waiter",
+                       secondResumed.await(1, TimeUnit.SECONDS),
                        is(true));
 
-            connection.incrementOutboundConnectionWindowSize(1024);
-            assertThat("first DATA write must start", firstWriteStarted.await(1, TimeUnit.SECONDS), is(true));
-            assertThat("both connection-window waits must resume", resumedWait.await(1, TimeUnit.SECONDS), is(true));
-            Thread contender = firstWritingThread.get() == firstWriter ? secondWriter : firstWriter;
-            long contenderDeadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(1);
-            while (contender.getState() != Thread.State.WAITING && System.nanoTime() < contenderDeadline) {
-                Thread.onSpinWait();
-            }
-            assertThat("second writer must wait for the writer lock", contender.getState(), is(Thread.State.WAITING));
-            assertThat("second writer must not cut with stale connection credit", fourthCut.getCount(), is(1L));
-            releaseFirstWrite.countDown();
-
-            assertThat("second writer must wait for more connection credit",
-                       thirdWait.await(1, TimeUnit.SECONDS),
-                       is(true));
-            assertThat("one connection-window update must fund one DATA frame", writes.get(), is(1));
+            releaseBlockerWrite.countDown();
+            blocker.join(2000);
+            secondWriter.join(2000);
         } finally {
-            releaseFirstWrite.countDown();
-            connection.incrementOutboundConnectionWindowSize(1024);
-            firstWriter.join();
-            secondWriter.join();
+            releaseBlockerWrite.countDown();
+            connectionWindow.incrementWindowSize(1024);
+            firstWriter.interrupt();
+            firstWriter.join(2000);
+            if (secondWriter != null) {
+                secondWriter.interrupt();
+                secondWriter.join(2000);
+            }
+            if (blocker != null) {
+                blocker.interrupt();
+                blocker.join(2000);
+            }
         }
 
-        assertThat(writes.get(), is(2));
-        assertThat(failure.get(), is(nullValue()));
+        assertThat(secondWriter.isAlive(), is(false));
+        assertThat(blocker.isAlive(), is(false));
+        assertThat(cancelledFailure.get(), instanceOf(IllegalStateException.class));
+        assertAll(
+                () -> assertThat(cancelledFailure.get().getCause(), instanceOf(InterruptedException.class)),
+                () -> assertThat(unexpectedFailure.get(), is(nullValue())),
+                () -> assertThat(writes.get(), is(2))
+        );
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {true, false})
+    void singleWindowUpdateReleasesMultipleWriters(boolean server) throws InterruptedException {
+        var builder = server ? ConnectionFlowControl.serverBuilder((streamId, update) -> { })
+                : ConnectionFlowControl.clientBuilder((streamId, update) -> { });
+        ConnectionFlowControl connection = builder.blockTimeout(Duration.ofSeconds(5)).build();
+        connection.outbound().decrementWindowSize(connection.outbound().getRemainingWindowSize());
+        FlowControl.Outbound firstFlowControl = connection.createStreamFlowControl(1, 1024, 16384).outbound();
+        FlowControl.Outbound secondFlowControl = connection.createStreamFlowControl(3, 1024, 16384).outbound();
+        DataWriter dataWriter = mock(DataWriter.class);
+        Http2ConnectionWriter writer = new Http2ConnectionWriter(mock(SocketContext.class), dataWriter, List.of());
+        AtomicReference<Throwable> failure = new AtomicReference<>();
+        Thread firstWriter = Thread.ofPlatform().start(() -> writeData(writer, dataFrame(1, 1), firstFlowControl, failure));
+        Thread secondWriter = Thread.ofPlatform().start(() -> writeData(writer, dataFrame(3, 1), secondFlowControl, failure));
+        try {
+            awaitWindowWaiter(firstWriter);
+            awaitWindowWaiter(secondWriter);
+
+            connection.incrementOutboundConnectionWindowSize(2);
+
+            firstWriter.join(2000);
+            secondWriter.join(2000);
+            assertAll(
+                    () -> assertThat(firstWriter.isAlive(), is(false)),
+                    () -> assertThat(secondWriter.isAlive(), is(false)),
+                    () -> assertThat(failure.get(), is(nullValue())),
+                    () -> assertThat(connection.outbound().getRemainingWindowSize(), is(0))
+            );
+            verify(dataWriter, times(2)).writeNow(any(BufferData.class));
+        } finally {
+            firstWriter.interrupt();
+            secondWriter.interrupt();
+            firstWriter.join(2000);
+            secondWriter.join(2000);
+        }
+    }
+
+    @ParameterizedTest(name = "server={0}, streamFlowControl={1}, streamCredit={2}")
+    @CsvSource({"false, false, false", "false, true, false", "false, true, true",
+                "true, false, false", "true, true, false", "true, true, true"})
+    void standaloneWaitersObserveAvailableCredit(boolean server,
+                                                 boolean streamFlowControl,
+                                                 boolean streamCredit) throws InterruptedException {
+        var builder = server ? ConnectionFlowControl.serverBuilder((streamId, update) -> { })
+                : ConnectionFlowControl.clientBuilder((streamId, update) -> { });
+        ConnectionFlowControl connection = builder.blockTimeout(Duration.ofSeconds(5)).build();
+        FlowControl.Outbound firstFlowControl = connection.createStreamFlowControl(1, 1024, 16384).outbound();
+        FlowControl.Outbound secondFlowControl = streamCredit ? firstFlowControl
+                : connection.createStreamFlowControl(3, 1024, 16384).outbound();
+        if (streamCredit) {
+            int initialCredit = firstFlowControl.getRemainingWindowSize();
+            firstFlowControl.decrementWindowSize(initialCredit);
+            connection.incrementOutboundConnectionWindowSize(initialCredit);
+        } else {
+            connection.outbound().decrementWindowSize(connection.outbound().getRemainingWindowSize());
+        }
+        int expectedConnectionCredit = streamCredit ? connection.outbound().getRemainingWindowSize() : 1;
+        Runnable firstWait = streamFlowControl
+                ? firstFlowControl::blockTillUpdate
+                : connection.outbound()::blockTillUpdate;
+        Runnable secondWait = streamFlowControl
+                ? secondFlowControl::blockTillUpdate
+                : connection.outbound()::blockTillUpdate;
+        AtomicReference<Throwable> failure = new AtomicReference<>();
+        CountDownLatch completed = new CountDownLatch(2);
+        Thread first = Thread.ofPlatform().unstarted(() -> awaitCredit(firstWait, failure, completed));
+        Thread second = Thread.ofPlatform().unstarted(() -> awaitCredit(secondWait, failure, completed));
+        try {
+            first.start();
+            awaitWindowWaiter(first);
+            second.start();
+            awaitWindowWaiter(second);
+
+            if (streamCredit) {
+                firstFlowControl.incrementStreamWindowSize(1);
+            } else {
+                connection.incrementOutboundConnectionWindowSize(1);
+            }
+
+            assertThat("both standalone waiters must observe available credit without consuming it",
+                       completed.await(2, TimeUnit.SECONDS), is(true));
+            assertAll(
+                    () -> assertThat(failure.get(), is(nullValue())),
+                    () -> assertThat("waiting must not consume available credit",
+                                     firstFlowControl.getRemainingWindowSize(), is(1)),
+                    () -> assertThat("waiting must not consume connection credit",
+                                     connection.outbound().getRemainingWindowSize(), is(expectedConnectionCredit))
+            );
+        } finally {
+            first.interrupt();
+            second.interrupt();
+            first.join(2000);
+            second.join(2000);
+            assertAll(
+                    () -> assertThat(first.isAlive(), is(false)),
+                    () -> assertThat(second.isAlive(), is(false))
+            );
+        }
+    }
+
+    @ParameterizedTest(name = "server={0}, nativeWriter={1}")
+    @CsvSource({"false, false", "false, true", "true, false", "true, true"})
+    void interruptedWaiterHandsStreamCreditToNextWaiter(boolean server, boolean nativeWriter) throws InterruptedException {
+        var builder = server ? ConnectionFlowControl.serverBuilder((streamId, update) -> { })
+                : ConnectionFlowControl.clientBuilder((streamId, update) -> { });
+        ConnectionFlowControl connection = spy(builder.blockTimeout(Duration.ofSeconds(5)).build());
+        FlowControl.Outbound flowControl = connection.createStreamFlowControl(1, 1024, 16384).outbound();
+        flowControl.decrementWindowSize(flowControl.getRemainingWindowSize());
+        DataWriter dataWriter = mock(DataWriter.class);
+        Http2ConnectionWriter writer = new Http2ConnectionWriter(mock(SocketContext.class), dataWriter, List.of());
+        Runnable wait = nativeWriter
+                ? () -> writer.writeData(dataFrame(1, 1), flowControl)
+                : flowControl::blockTillUpdate;
+        AtomicReference<Throwable> firstFailure = new AtomicReference<>();
+        AtomicReference<Throwable> secondFailure = new AtomicReference<>();
+        AtomicBoolean interrupted = new AtomicBoolean();
+        CountDownLatch completed = new CountDownLatch(1);
+        Thread first = Thread.ofPlatform().unstarted(() -> {
+            try {
+                wait.run();
+            } catch (Throwable t) {
+                firstFailure.set(t);
+                interrupted.set(Thread.currentThread().isInterrupted());
+            }
+        });
+        Thread second = Thread.ofPlatform().unstarted(() -> awaitCredit(wait, secondFailure, completed));
+        CountDownLatch connectionWaitEntered = new CountDownLatch(1);
+        doAnswer(invocation -> {
+            if (Thread.currentThread() == first) {
+                connectionWaitEntered.countDown();
+            }
+            return invocation.callRealMethod();
+        }).when(connection).blockTillOutboundUpdate(anyLong(), any(FlowControlImpl.Outbound.class));
+
+        try {
+            first.start();
+            awaitWindowWaiter(first);
+            second.start();
+            awaitWindowWaiter(second);
+
+            flowControl.incrementStreamWindowSize(1);
+            assertThat("the first waiter must move from the stream window to the connection window",
+                       connectionWaitEntered.await(2, TimeUnit.SECONDS), is(true));
+            awaitWindowWaiter(first);
+            first.interrupt();
+            first.join(2000);
+            assertThat("the interrupted waiter must terminate", first.isAlive(), is(false));
+            assertThat(firstFailure.get(), instanceOf(Http2Exception.class));
+            assertAll(
+                    () -> assertThat(((Http2Exception) firstFailure.get()).code(), is(Http2ErrorCode.FLOW_CONTROL)),
+                    () -> assertThat("the interrupted status must be preserved", interrupted.get(), is(true))
+            );
+
+            connection.incrementOutboundConnectionWindowSize(1);
+            assertThat("the surviving waiter must receive the available stream credit",
+                       completed.await(2, TimeUnit.SECONDS), is(true));
+            int remainingCredit = nativeWriter ? 0 : 1;
+            assertAll(
+                    () -> assertThat(secondFailure.get(), is(nullValue())),
+                    () -> assertThat(flowControl.getRemainingWindowSize(), is(remainingCredit)),
+                    () -> assertThat(connection.outbound().getRemainingWindowSize(), is(remainingCredit))
+            );
+            verify(dataWriter, times(nativeWriter ? 1 : 0)).writeNow(any(BufferData.class));
+        } finally {
+            first.interrupt();
+            second.interrupt();
+            first.join(2000);
+            second.join(2000);
+            assertAll(
+                    () -> assertThat(first.isAlive(), is(false)),
+                    () -> assertThat(second.isAlive(), is(false))
+            );
+        }
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void interruptedWriterHandsStreamCreditToNextWaiter(boolean server) throws InterruptedException {
+        var builder = server ? ConnectionFlowControl.serverBuilder((streamId, update) -> { })
+                : ConnectionFlowControl.clientBuilder((streamId, update) -> { });
+        ConnectionFlowControl connection = builder.blockTimeout(Duration.ofSeconds(30)).build();
+        int initialConnectionCredit = connection.outbound().getRemainingWindowSize();
+        CountDownLatch firstResumed = new CountDownLatch(1);
+        AtomicReference<Thread> firstThread = new AtomicReference<>();
+        ConnectionFlowControl.Type type = server ? ConnectionFlowControl.Type.SERVER : ConnectionFlowControl.Type.CLIENT;
+        FlowControl.Outbound flowControl = new FlowControlImpl.Outbound(type, 1, connection) {
+            @Override
+            void blockTillUpdate(long waitStartedNanos) {
+                super.blockTillUpdate(waitStartedNanos);
+                if (Thread.currentThread() == firstThread.get()) {
+                    firstResumed.countDown();
+                }
+            }
+        };
+        flowControl.resetStreamWindowSize(0);
+        CountDownLatch controlWriteStarted = new CountDownLatch(1);
+        CountDownLatch releaseControlWrite = new CountDownLatch(1);
+        AtomicInteger dataWrites = new AtomicInteger();
+        DataWriter dataWriter = mock(DataWriter.class);
+        doAnswer(invocation -> {
+            BufferData frame = invocation.<BufferData>getArgument(0).copy();
+            Http2FrameHeader header = Http2FrameHeader.create(frame);
+            if (header.type() == Http2FrameType.SETTINGS) {
+                controlWriteStarted.countDown();
+                assertThat("the control write must be released", releaseControlWrite.await(5, TimeUnit.SECONDS), is(true));
+            } else {
+                assertThat(header.type(), is(Http2FrameType.DATA));
+                assertThat(header.streamId(), is(1));
+                assertThat(header.length(), is(1));
+                assertThat(frame.available(), is(1));
+                dataWrites.incrementAndGet();
+            }
+            return null;
+        }).when(dataWriter).writeNow(any(BufferData.class));
+        Http2ConnectionWriter writer = new Http2ConnectionWriter(mock(SocketContext.class), dataWriter, List.of());
+        AtomicReference<Throwable> firstFailure = new AtomicReference<>();
+        AtomicReference<Throwable> secondFailure = new AtomicReference<>();
+        AtomicReference<Throwable> controlFailure = new AtomicReference<>();
+        AtomicBoolean firstInterrupted = new AtomicBoolean();
+        Thread first = Thread.ofPlatform().unstarted(() -> {
+            writeData(writer, dataFrame(1, 1), flowControl, firstFailure);
+            firstInterrupted.set(Thread.currentThread().isInterrupted());
+        });
+        firstThread.set(first);
+        Thread second = Thread.ofPlatform().unstarted(() -> writeData(writer, dataFrame(1, 1), flowControl, secondFailure));
+        Thread control = Thread.ofPlatform().unstarted(() -> {
+            try {
+                writer.write(settingsAckFrame());
+            } catch (Throwable t) {
+                controlFailure.set(t);
+            }
+        });
+        try {
+            first.start();
+            awaitWindowWaiter(first);
+            second.start();
+            awaitWindowWaiter(second);
+            control.start();
+            assertThat(controlWriteStarted.await(2, TimeUnit.SECONDS), is(true));
+
+            flowControl.incrementStreamWindowSize(1);
+            assertThat("both native credit waits must return before interruption",
+                       firstResumed.await(2, TimeUnit.SECONDS), is(true));
+            long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(2);
+            while (first.isAlive() && first.getState() != Thread.State.WAITING && System.nanoTime() < deadline) {
+                Thread.yield();
+            }
+            assertThat("the selected writer must wait for serialization", first.getState(), is(Thread.State.WAITING));
+            first.interrupt();
+            first.join(2000);
+            assertThat(first.isAlive(), is(false));
+            assertThat(firstFailure.get(), instanceOf(IllegalStateException.class));
+            assertAll(
+                    () -> assertThat(firstFailure.get().getCause(), instanceOf(InterruptedException.class)),
+                    () -> assertThat(firstInterrupted.get(), is(true)),
+                    () -> assertThat("interruption must not consume stream credit", flowControl.getRemainingWindowSize(), is(1))
+            );
+
+            releaseControlWrite.countDown();
+            control.join(2000);
+            second.join(2000);
+            assertAll(
+                    () -> assertThat(control.isAlive(), is(false)),
+                    () -> assertThat(controlFailure.get(), nullValue()),
+                    () -> assertThat("the surviving writer must receive the stream credit", second.isAlive(), is(false)),
+                    () -> assertThat(secondFailure.get(), nullValue()),
+                    () -> assertThat(dataWrites.get(), is(1)),
+                    () -> assertThat(flowControl.getRemainingWindowSize(), is(0)),
+                    () -> assertThat(connection.outbound().getRemainingWindowSize(), is(initialConnectionCredit - 1))
+            );
+        } finally {
+            releaseControlWrite.countDown();
+            first.interrupt();
+            second.interrupt();
+            control.interrupt();
+            first.join(2000);
+            second.join(2000);
+            control.join(2000);
+            assertAll(
+                    () -> assertThat(first.isAlive(), is(false)),
+                    () -> assertThat(second.isAlive(), is(false)),
+                    () -> assertThat(control.isAlive(), is(false))
+            );
+        }
+    }
+
+    @RepeatedTest(20)
+    void windowUpdateRacingWithWaiterRegistrationIsNotLost() throws InterruptedException {
+        ConnectionFlowControl connection = ConnectionFlowControl.serverBuilder((streamId, update) -> { })
+                .blockTimeout(Duration.ofSeconds(5))
+                .build();
+        connection.outbound().decrementWindowSize(connection.outbound().getRemainingWindowSize());
+        FlowControl.Outbound flowControl = connection.createStreamFlowControl(1, 1024, 16384).outbound();
+        Http2ConnectionWriter writer = new Http2ConnectionWriter(mock(SocketContext.class), mock(DataWriter.class), List.of());
+        AtomicReference<Throwable> failure = new AtomicReference<>();
+        CountDownLatch started = new CountDownLatch(1);
+        Thread writerThread = Thread.ofPlatform().start(() -> {
+            started.countDown();
+            writeData(writer, dataFrame(1, 1), flowControl, failure);
+        });
+        try {
+            assertThat(started.await(2, TimeUnit.SECONDS), is(true));
+            connection.incrementOutboundConnectionWindowSize(1);
+            writerThread.join(2000);
+
+            assertThat(writerThread.isAlive(), is(false));
+            assertThat(failure.get(), is(nullValue()));
+            assertThat(connection.outbound().getRemainingWindowSize(), is(0));
+        } finally {
+            writerThread.interrupt();
+            writerThread.join(2000);
+        }
+    }
+
+    @Test
+    void writerCutCopiesOnlySentDataAndKeepsAdvancedRemainderBuffer() {
+        byte[] payload = new byte[] {1, 2, 3, 4};
+        BufferData source = mock(BufferData.class, delegatesTo(BufferData.create(payload)));
+        Http2FrameData frame = new Http2FrameData(Http2FrameHeader.create(payload.length,
+                                                                          Http2FrameTypes.DATA,
+                                                                          Http2Flag.DataFlags.create(
+                                                                                  Http2Flag.END_OF_STREAM),
+                                                                          1),
+                                                  source);
+
+        Http2FrameData[] frames = frame.cutRetainingRemainder(1);
+
+        verify(source, times(1)).read(any(byte[].class));
+        assertThat(frames, arrayWithSize(2));
+        assertAll(
+                () -> assertThat(frames[0].header().length(), is(1)),
+                () -> assertThat(frames[0].header().flags(Http2FrameTypes.DATA).endOfStream(), is(false)),
+                () -> assertThat(frames[0].data().readBytes(), is(new byte[] {1})),
+                () -> assertThat(frames[1].header().length(), is(3)),
+                () -> assertThat(frames[1].header().flags(Http2FrameTypes.DATA).endOfStream(), is(true)),
+                () -> assertThat(frames[1].data(), sameInstance(source)),
+                () -> assertThat(frames[1].data().readBytes(), is(new byte[] {2, 3, 4}))
+        );
+    }
+
+    @Test
+    void publicCutConsumesSourceAndReturnsIndependentRemainder() {
+        byte[] payload = new byte[] {1, 2, 3, 4};
+        BufferData source = BufferData.create(payload);
+        Http2FrameData frame = new Http2FrameData(Http2FrameHeader.create(payload.length,
+                                                                          Http2FrameTypes.DATA,
+                                                                          Http2Flag.DataFlags.create(
+                                                                                  Http2Flag.END_OF_STREAM),
+                                                                          1),
+                                                  source);
+
+        Http2FrameData[] frames = frame.cut(1);
+
+        assertThat(frames, arrayWithSize(2));
+        assertThat(source.available(), is(0));
+        assertThat(frames[1].data(), not(sameInstance(source)));
+        source.rewind();
+        source.read();
+        assertAll(
+                () -> assertThat(frames[0].data().readBytes(), is(new byte[] {1})),
+                () -> assertThat(frames[1].data().readBytes(), is(new byte[] {2, 3, 4}))
+        );
+    }
+
+    @Test
+    void serverBlockTimeoutDoesNotAffectClient() {
+        Duration timeout = Duration.ofMillis(100);
+        ConnectionFlowControl serverConnection = ConnectionFlowControl.serverBuilder((streamId, update) -> { })
+                .blockTimeout(timeout)
+                .build();
+        serverConnection.resetInitialWindowSize(1);
+        FlowControl.Outbound serverFlowControl = serverConnection
+                .createStreamFlowControl(1, WindowSize.DEFAULT_WIN_SIZE, WindowSize.DEFAULT_MAX_FRAME_SIZE)
+                .outbound();
+        Http2FrameData[] fragments = serverFlowControl.cut(dataFrame(1, 2));
+        assertThat(fragments, arrayWithSize(2));
+        serverFlowControl.decrementWindowSize(fragments[0].header().length());
+
+        ConnectionFlowControl clientConnection = ConnectionFlowControl.clientBuilder((streamId, update) -> { })
+                .blockTimeout(timeout)
+                .build();
+        clientConnection.resetInitialWindowSize(0);
+        FlowControl.Outbound clientFlowControl = clientConnection
+                .createStreamFlowControl(5, WindowSize.DEFAULT_WIN_SIZE, WindowSize.DEFAULT_MAX_FRAME_SIZE)
+                .outbound();
+        assertThat(clientFlowControl.cut(dataFrame(5, 1)), arrayWithSize(0));
+
+        clientFlowControl.incrementStreamWindowSize(1);
+        Http2Exception serverException = assertThrows(Http2Exception.class,
+                                                      serverFlowControl::blockTillUpdate);
+
+        assertAll(
+                () -> assertThat(serverException.code(), is(Http2ErrorCode.FLOW_CONTROL)),
+                () -> assertThat(serverException.getCause(), instanceOf(TimeoutException.class)),
+                () -> assertThat(clientFlowControl.cut(dataFrame(5, 1)), arrayWithSize(1))
+        );
     }
 
     @Test
@@ -205,72 +739,22 @@ class Http2ConnectionWriterTest {
         assertThat(secondHeaderBlock.read(), is(0x82));
     }
 
-    @Test
-    void tryWriteWritesFrameWhenWriterIsAvailable() {
-        DataWriter dataWriter = mock(DataWriter.class);
-        Http2ConnectionWriter writer = new Http2ConnectionWriter(mock(SocketContext.class), dataWriter, List.of());
-        Http2GoAway goAway = new Http2GoAway(0, Http2ErrorCode.PROTOCOL, "");
-        AtomicBoolean beforeWriteCalled = new AtomicBoolean();
-
-        assertThat(writer.tryWrite(goAway.toFrameData(Http2Settings.create(), 0, Http2Flag.NoFlags.create()),
-                                   () -> beforeWriteCalled.set(true)),
-                   is(true));
-        assertThat(beforeWriteCalled.get(), is(true));
-
-        ArgumentCaptor<BufferData> frameCaptor = ArgumentCaptor.forClass(BufferData.class);
-        verify(dataWriter).writeNow(frameCaptor.capture());
-        BufferData frameData = frameCaptor.getValue().copy();
-        Http2FrameHeader frameHeader = Http2FrameHeader.create(frameData);
-        assertThat(frameHeader.type(), is(Http2FrameType.GO_AWAY));
-        assertThat(frameHeader.streamId(), is(0));
-        assertThat(Http2GoAway.create(frameData).errorCode(), is(Http2ErrorCode.PROTOCOL));
+    private static void awaitCredit(Runnable wait, AtomicReference<Throwable> failure, CountDownLatch completed) {
+        try {
+            wait.run();
+        } catch (Throwable t) {
+            failure.compareAndSet(null, t);
+        } finally {
+            completed.countDown();
+        }
     }
 
-    @Test
-    void tryWriteDoesNotWaitForActiveWriter() throws InterruptedException {
-        CountDownLatch dataWriteStarted = new CountDownLatch(1);
-        CountDownLatch releaseDataWrite = new CountDownLatch(1);
-        AtomicReference<Throwable> failure = new AtomicReference<>();
-        DataWriter dataWriter = mock(DataWriter.class);
-        doAnswer(ignored -> {
-            dataWriteStarted.countDown();
-            releaseDataWrite.await();
-            return null;
-        }).when(dataWriter).writeNow(any(BufferData.class));
-        Http2ConnectionWriter writer = new Http2ConnectionWriter(mock(SocketContext.class), dataWriter, List.of());
-        Thread dataWriterThread = Thread.ofVirtual().start(() -> {
-            try {
-                writer.write(dataFrame(1, 1024));
-            } catch (Throwable t) {
-                failure.set(t);
-            }
-        });
-
-        assertThat("DATA write must start", dataWriteStarted.await(1, TimeUnit.SECONDS), is(true));
-        AtomicBoolean beforeWriteCalled = new AtomicBoolean();
-        AtomicReference<Boolean> tryWriteResult = new AtomicReference<>();
-        Thread tryWriteThread = Thread.ofVirtual().start(() -> {
-            Http2GoAway goAway = new Http2GoAway(0, Http2ErrorCode.PROTOCOL, "");
-            tryWriteResult.set(writer.tryWrite(goAway.toFrameData(Http2Settings.create(),
-                                                                 0,
-                                                                 Http2Flag.NoFlags.create()),
-                                                     () -> beforeWriteCalled.set(true)));
-        });
-        try {
-            tryWriteThread.join(TimeUnit.SECONDS.toMillis(1));
-            assertThat("GOAWAY attempt must terminate", tryWriteThread.isAlive(), is(false));
-            assertThat(tryWriteResult.get(), is(false));
-            assertThat(beforeWriteCalled.get(), is(false));
-            verify(dataWriter).writeNow(any(BufferData.class));
-        } finally {
-            releaseDataWrite.countDown();
+    private static void awaitWindowWaiter(Thread thread) {
+        long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(2);
+        while (thread.isAlive() && thread.getState() != Thread.State.TIMED_WAITING && System.nanoTime() < deadline) {
+            Thread.yield();
         }
-
-        dataWriterThread.join(TimeUnit.SECONDS.toMillis(2));
-        tryWriteThread.join(TimeUnit.SECONDS.toMillis(2));
-        assertThat("DATA writer must terminate", dataWriterThread.isAlive(), is(false));
-        assertThat("GOAWAY writer must terminate", tryWriteThread.isAlive(), is(false));
-        assertThat(failure.get(), is(nullValue()));
+        assertThat(thread.getState(), is(Thread.State.TIMED_WAITING));
     }
 
     private static BufferData capturedHeaderBlock(DataWriter dataWriter) {
@@ -311,36 +795,6 @@ class Http2ConnectionWriterTest {
         return new Http2FrameData(header, BufferData.empty());
     }
 
-    private static FlowControl.Outbound trackingFlowControl(FlowControl.Outbound delegate,
-                                                            AtomicInteger cuts,
-                                                            CountDownLatch fourthCut,
-                                                            CountDownLatch initialWait,
-                                                            CountDownLatch resumedWait,
-                                                            CountDownLatch thirdWait) {
-        FlowControl.Outbound flowControl = mock(FlowControl.Outbound.class, delegatesTo(delegate));
-        AtomicBoolean firstWait = new AtomicBoolean(true);
-        doAnswer(invocation -> {
-            if (cuts.incrementAndGet() == 4) {
-                fourthCut.countDown();
-            }
-            return delegate.cut(invocation.getArgument(0));
-        }).when(flowControl).cut(any(Http2FrameData.class));
-        doAnswer(ignored -> {
-            boolean initial = firstWait.getAndSet(false);
-            if (initial) {
-                initialWait.countDown();
-            } else {
-                thirdWait.countDown();
-            }
-            delegate.blockTillUpdate();
-            if (initial) {
-                resumedWait.countDown();
-            }
-            return null;
-        }).when(flowControl).blockTillUpdate();
-        return flowControl;
-    }
-
     private static Http2FrameData dataFrame(int streamId, int length) {
         return new Http2FrameData(Http2FrameHeader.create(length,
                                                            Http2FrameTypes.DATA,
@@ -357,6 +811,84 @@ class Http2ConnectionWriterTest {
             writer.writeData(frame, flowControl);
         } catch (Throwable t) {
             failure.compareAndSet(null, t);
+        }
+    }
+
+    private static final class ObservedOutbound extends FlowControlImpl.Outbound {
+        private final CountDownLatch resumed;
+
+        private ObservedOutbound(ConnectionFlowControl connection,
+                                 int streamId,
+                                 CountDownLatch resumed) {
+            super(ConnectionFlowControl.Type.CLIENT, streamId, connection);
+            this.resumed = resumed;
+        }
+
+        @Override
+        void blockTillUpdate(long waitStartedNanos) {
+            super.blockTillUpdate(waitStartedNanos);
+            resumed.countDown();
+        }
+    }
+
+    private static final class QueuedOutboundWindow implements WindowSize.Outbound {
+        private final Queue<CountDownLatch> waiters = new ConcurrentLinkedQueue<>();
+        private final Semaphore registrations = new Semaphore(0);
+        private final AtomicInteger remaining = new AtomicInteger();
+
+        @Override
+        public void resetWindowSize(int size) {
+            remaining.set(size);
+            triggerUpdate();
+        }
+
+        @Override
+        public long incrementWindowSize(int increment) {
+            long result = remaining.addAndGet(increment);
+            triggerUpdate();
+            return result;
+        }
+
+        @Override
+        public int decrementWindowSize(int decrement) {
+            return remaining.addAndGet(-decrement);
+        }
+
+        @Override
+        public int getRemainingWindowSize() {
+            return remaining.get();
+        }
+
+        @Override
+        public void triggerUpdate() {
+            if (remaining.get() > 0) {
+                CountDownLatch waiter = waiters.poll();
+                if (waiter != null) {
+                    waiter.countDown();
+                }
+            }
+        }
+
+        @Override
+        public void blockTillUpdate() {
+            if (remaining.get() > 0) {
+                return;
+            }
+            CountDownLatch waiter = new CountDownLatch(1);
+            waiters.add(waiter);
+            registrations.release();
+            try {
+                if (!waiter.await(5, TimeUnit.SECONDS)) {
+                    throw new IllegalStateException("Connection-window waiter was not released");
+                }
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+                throw new IllegalStateException("Connection-window waiter was interrupted", e);
+            }
+        }
+
+        private boolean awaitRegistration() throws InterruptedException {
+            return registrations.tryAcquire(1, 1, TimeUnit.SECONDS);
         }
     }
 }

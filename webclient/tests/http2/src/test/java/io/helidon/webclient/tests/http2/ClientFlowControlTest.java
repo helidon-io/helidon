@@ -1,5 +1,5 @@
 /*
- * Copyright (c) 2023 Oracle and/or its affiliates.
+ * Copyright (c) 2023, 2026 Oracle and/or its affiliates.
  *
  * Licensed under the Apache License, Version 2.0 (the "License");
  * you may not use this file except in compliance with the License.
@@ -81,7 +81,7 @@ class ClientFlowControlTest {
                                     .andThen(event -> LOGGER.log(DEBUG, "Vertx server sent " +
                                             inboundServerSentData.addAndGet(BYTES_10_K_UP_CASE.length)));
                         }
-                        req.end();
+                        req.response().end();
                     }
                     case "/out" -> {
                         req.pause();
@@ -161,7 +161,7 @@ class ClientFlowControlTest {
     }
 
     @Test
-    void clientInbound() throws InterruptedException {
+    void clientInbound() throws InterruptedException, ExecutionException, TimeoutException {
 
         AtomicLong receivedByteSize = new AtomicLong();
         try (Http2ClientResponse res = client
@@ -175,7 +175,7 @@ class ClientFlowControlTest {
 
             // Accept only 10k out of initial win size (64k)
             Semaphore semaphore = new Semaphore(10_000);
-            CompletableFuture.runAsync(() -> {
+            CompletableFuture<Void> bodyRead = CompletableFuture.runAsync(() -> {
                 try {
                     int b = -1;
                     for (int i = 0; i < bb.capacity(); i++) {
@@ -193,15 +193,20 @@ class ClientFlowControlTest {
                 }
             }, exec);
 
-            awaitSize("Server should have accepted 70k, one 10k chunk over 64k(initial win size)",
-                      inboundServerSentData, 70_000);
-            // Give it time to make a mistake and send more if FC doesn't work correctly
-            Thread.sleep(300);
-            assertThat("", inboundServerSentData.get(), is(70_000L));
-
-            // Unblock and accept the rest of the data
-            semaphore.release(Integer.MAX_VALUE);
-            awaitSize("Rest of the data 100k should have been received", receivedByteSize, EXPECTED.getBytes().length);
+            try {
+                awaitSize("Six complete 10k chunks fit before the client returns batched credit",
+                          inboundServerSentData, 60_000);
+                // The consumed 10k is below the update watermark; no extra window has been advertised.
+                Thread.sleep(300);
+                assertThat("completed writes must remain bounded by the initial window",
+                           inboundServerSentData.get(), is(60_000L));
+            } finally {
+                // Finish the reader even when an assertion fails, before closing its response.
+                semaphore.release(bb.capacity());
+                bodyRead.get(TIMEOUT.toMillis(), MILLISECONDS);
+            }
+            assertThat("all response bytes must have been consumed", receivedByteSize.get(),
+                       is((long) EXPECTED.getBytes(StandardCharsets.UTF_8).length));
 
             String result = new String(bb.array(), StandardCharsets.UTF_8);
             assertThat("Echo endpoint should have returned exactly same data", result, is(EXPECTED));

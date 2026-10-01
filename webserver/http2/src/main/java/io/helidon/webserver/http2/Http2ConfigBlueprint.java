@@ -31,7 +31,7 @@ import io.helidon.webserver.spi.ProtocolConfigProvider;
 @Prototype.Blueprint(decorator = Http2ConfigBlueprint.Http2ConfigDecorator.class)
 @Prototype.Configured(root = false, value = Http2ConnectionProvider.CONFIG_NAME)
 @Prototype.Provides(ProtocolConfigProvider.class)
-@Prototype.IncludeDefaultMethods({"maxBufferedEntitySize", "log"})
+@Prototype.IncludeDefaultMethods({"maxBufferedEntitySize", "log", "maxHeaderFieldCount"})
 interface Http2ConfigBlueprint extends ProtocolConfig, HttpConfig {
     /**
      * The size of the largest frame payload that the sender is willing to receive in bytes.
@@ -49,7 +49,8 @@ interface Http2ConfigBlueprint extends ProtocolConfig, HttpConfig {
      * {@code SETTINGS_MAX_HEADER_LIST_SIZE} setting.
      * <p>
      * This setting is sent to the peer as an HTTP/2 protocol hint. Helidon's local request header size
-     * enforcement is configured by {@link #maxHeadersSize()}.
+     * enforcement is configured by {@link #maxHeadersSize()}, and the local request header field count
+     * enforcement is configured by {@link #maxHeaderFieldCount()}.
      * <p>
      * See RFC 9113 section 6.5.2 for details.
      * Default is 8192.
@@ -59,6 +60,20 @@ interface Http2ConfigBlueprint extends ProtocolConfig, HttpConfig {
     @Option.Configured
     @Option.DefaultInt(8192)
     long maxHeaderListSize();
+
+    /**
+     * Maximum number of decoded request header fields, including pseudo-header fields and repeated fields;
+     * must be greater than zero. Zero and negative values are rejected when building the configuration.
+     * This limit is enforced independently of {@link #maxHeadersSize()}.
+     * Default is {@code 1024}.
+     *
+     * @return maximum number of decoded request header fields
+     */
+    @Option.Configured
+    @Option.DefaultInt(1024)
+    default int maxHeaderFieldCount() {
+        return 1024;
+    }
 
     /**
      * Maximum number of concurrent streams that the server will allow.
@@ -87,9 +102,10 @@ interface Http2ConfigBlueprint extends ProtocolConfig, HttpConfig {
     int initialWindowSize();
 
     /**
-     * Outbound flow control blocking timeout configured as {@link java.time.Duration}
-     * or text in ISO-8601 format.
-     * Blocking timeout defines an interval to wait for the outbound window size changes(incoming window updates).
+     * Outbound flow control blocking timeout configured as {@link java.time.Duration} or text in ISO-8601 format.
+     * The timeout starts when an outbound data fragment of at most 16,384 bytes first exhausts flow-control credit. Incoming
+     * window updates and partial writes do not restart it; completing the fragment clears it so that a later stalled fragment
+     * receives a new timeout. Expiration closes the stream and its connection without waiting for an outbound protocol write.
      * Default value is {@code PT15S}.
      *
      * <table>
@@ -130,9 +146,10 @@ interface Http2ConfigBlueprint extends ProtocolConfig, HttpConfig {
     Duration rapidResetCheckPeriod();
 
     /**
-     * Maximum number of rapid client resets within the check period and server-side resets over the connection lifetime
-     * before GOAWAY is sent, or {@code -1} to disable both checks.
+     * Maximum number of rapid client resets within the check period and server-side resets for rejected or invalid requests
+     * over the connection lifetime before GOAWAY is sent, or {@code -1} to disable both checks.
      * Rapid client resets are stream RST frames sent by the client before any data have been sent by the server.
+     * Unread request data after a normal completed response is drained without resetting the stream.
      * Default value is {@code 50}.
      *
      * @return maximum number of resets
@@ -179,6 +196,9 @@ interface Http2ConfigBlueprint extends ProtocolConfig, HttpConfig {
     class Http2ConfigDecorator implements Prototype.BuilderDecorator<Http2Config.BuilderBase<?, ?>> {
         @Override
         public void decorate(Http2Config.BuilderBase<?, ?> target) {
+            if (target.maxHeaderFieldCount() <= 0) {
+                throw new IllegalArgumentException("Max header field count must be greater than 0");
+            }
             if (target.name().isEmpty()) {
                 target.name("@default");
             }

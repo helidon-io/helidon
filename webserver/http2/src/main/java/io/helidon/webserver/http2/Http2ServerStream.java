@@ -16,6 +16,9 @@
 
 package io.helidon.webserver.http2;
 
+import java.io.IOException;
+import java.io.InputStream;
+import java.io.OutputStream;
 import java.io.UncheckedIOException;
 import java.util.List;
 import java.util.OptionalLong;
@@ -26,6 +29,7 @@ import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.concurrent.locks.Lock;
 import java.util.concurrent.locks.ReentrantLock;
+import java.util.function.IntConsumer;
 
 import io.helidon.common.buffers.BufferData;
 import io.helidon.common.concurrency.limits.FixedLimit;
@@ -54,7 +58,6 @@ import io.helidon.http.http2.Http2Flag;
 import io.helidon.http.http2.Http2FrameData;
 import io.helidon.http.http2.Http2FrameHeader;
 import io.helidon.http.http2.Http2FrameTypes;
-import io.helidon.http.http2.Http2GoAway;
 import io.helidon.http.http2.Http2Headers;
 import io.helidon.http.http2.Http2Priority;
 import io.helidon.http.http2.Http2RstStream;
@@ -101,7 +104,9 @@ class Http2ServerStream implements Runnable, Http2Stream {
     private final Router router;
     private final Http2ConnectionChecks connectionAttackVectorMetrics;
     private final LocallyResetStreamTracker locallyResetStreams;
+    private final IntConsumer streamFinished;
     private final ArrayBlockingQueue<DataFrame> inboundData = new ArrayBlockingQueue<>(32);
+    private final ConnectionFlowControl connectionFlowControl;
     private final StreamFlowControl flowControl;
     private final Http2ConcurrentConnectionStreams streams;
     private final HttpRouting routing;
@@ -110,9 +115,14 @@ class Http2ServerStream implements Runnable, Http2Stream {
     private final Lock inboundDataLock = new ReentrantLock();
     private boolean wasLastDataFrame = false;
     private boolean hasEntity = true;
+    private boolean terminated;
+    private boolean streamRemoved;
+    private boolean discardRequestData;
     private volatile Http2Headers headers;
     private volatile Http2Priority priority;
     private volatile Thread streamThread;
+    private volatile boolean locallyReset;
+    private volatile boolean peerReset;
     // used from this instance and from connection
     private volatile Http2StreamState state = Http2StreamState.IDLE;
     private volatile Http2SubProtocolSelector.SubProtocolHandler subProtocolHandler;
@@ -128,6 +138,7 @@ class Http2ServerStream implements Runnable, Http2Stream {
      * @param ctx                   connection context
      * @param streams               connection streams
      * @param locallyResetStreams   locally reset stream tracker
+     * @param streamFinished        stream finished listener
      * @param routing               HTTP routing
      * @param http2Config           HTTP/2 configuration
      * @param subProviders          HTTP/2 sub protocol selectors
@@ -140,6 +151,7 @@ class Http2ServerStream implements Runnable, Http2Stream {
     Http2ServerStream(ConnectionContext ctx,
                       Http2ConcurrentConnectionStreams streams,
                       LocallyResetStreamTracker locallyResetStreams,
+                      IntConsumer streamFinished,
                       HttpRouting routing,
                       Http2Config http2Config,
                       List<Http2SubProtocolSelector> subProviders,
@@ -161,6 +173,8 @@ class Http2ServerStream implements Runnable, Http2Stream {
         this.router = ctx.router();
         this.connectionAttackVectorMetrics = connectionAttackVectorMetrics;
         this.locallyResetStreams = locallyResetStreams;
+        this.streamFinished = streamFinished;
+        this.connectionFlowControl = connectionFlowControl;
         this.flowControl = connectionFlowControl.createStreamFlowControl(
                 streamId,
                 http2Config.initialWindowSize(),
@@ -175,9 +189,11 @@ class Http2ServerStream implements Runnable, Http2Stream {
      * @throws Http2Exception in case data cannot be received
      */
     public void checkDataReceivable() throws Http2Exception {
-        if (!DATA_RECEIVABLE_STATES.contains(state)) {
+        Http2StreamState currentState = state;
+        if (!DATA_RECEIVABLE_STATES.contains(currentState)
+                && !(currentState == Http2StreamState.CLOSED && locallyReset)) {
             throw new Http2Exception(Http2ErrorCode.PROTOCOL, "Received data for stream "
-                    + streamId + " in state " + state);
+                    + streamId + " in state " + currentState);
         }
     }
 
@@ -189,21 +205,27 @@ class Http2ServerStream implements Runnable, Http2Stream {
      * @throws Http2Exception in case headers cannot be received.
      */
     public boolean checkHeadersReceivable() throws Http2Exception {
-        switch (state) {
+        Http2StreamState currentState = state;
+        switch (currentState) {
         case IDLE:
             // headers
             return false;
         case OPEN:
+        case HALF_CLOSED_LOCAL:
             // trailers
             return true;
-        case HALF_CLOSED_LOCAL:
-        case HALF_CLOSED_REMOTE:
         case CLOSED:
+            if (locallyReset) {
+                return true;
+            }
             throw new Http2Exception(Http2ErrorCode.STREAM_CLOSED,
-                                     "Stream " + streamId + " received headers when stream is " + state);
+                                     "Stream " + streamId + " received headers when stream is " + currentState);
+        case HALF_CLOSED_REMOTE:
+            throw new Http2Exception(Http2ErrorCode.STREAM_CLOSED,
+                                     "Stream " + streamId + " received headers when stream is " + currentState);
         default:
             throw new Http2Exception(Http2ErrorCode.INTERNAL,
-                                     "Unknown stream state, streamId: " + streamId + ", state: " + state);
+                                     "Unknown stream state, streamId: " + streamId + ", state: " + currentState);
         }
     }
 
@@ -214,20 +236,20 @@ class Http2ServerStream implements Runnable, Http2Stream {
                                      "Received RST_STREAM for stream "
                                              + streamId + " in IDLE state");
         }
-        if (subProtocolHandler != null) {
-            subProtocolHandler.rstStream(rstStream);
-        }
         boolean rapidReset = writeState.get() == WriteState.INIT;
-        inboundDataLock.lock();
-        try {
-            this.state = Http2StreamState.CLOSED;
-            drainInboundData();
-        } finally {
-            inboundDataLock.unlock();
+        Http2SubProtocolSelector.SubProtocolHandler handler = subProtocolHandler;
+        int drainedLength = terminateStream(Termination.PEER_RESET);
+        if (drainedLength < 0) {
+            return rapidReset;
         }
-        boolean wakeupOffered = inboundData.offer(TERMINATING_FRAME);
-        if (!wakeupOffered && LOGGER.isLoggable(DEBUG)) {
-            ctx.log(LOGGER, DEBUG, "Reset stream %d already has pending data to wake up the stream handler.", streamId);
+        try {
+            if (handler != null) {
+                handler.rstStream(rstStream);
+            }
+        } finally {
+            if (drainedLength > 0) {
+                flowControl.inbound().incrementWindowSize(drainedLength);
+            }
         }
         return rapidReset;
     }
@@ -238,22 +260,21 @@ class Http2ServerStream implements Runnable, Http2Stream {
             //5.1/3
             if (state == Http2StreamState.IDLE) {
                 String msg = "Received WINDOW_UPDATE for stream " + streamId + " in state IDLE";
-                Http2GoAway frame = new Http2GoAway(0, Http2ErrorCode.PROTOCOL, msg);
-                writer.write(frame.toFrameData(clientSettings, 0, Http2Flag.NoFlags.create()));
                 throw new Http2Exception(Http2ErrorCode.PROTOCOL, msg);
             }
             //6.9/2
             if (windowUpdate.windowSizeIncrement() == 0) {
-                Http2RstStream frame = new Http2RstStream(Http2ErrorCode.PROTOCOL);
-                writer.write(frame.toFrameData(clientSettings, streamId, Http2Flag.NoFlags.create()));
-                connectionAttackVectorMetrics.madeYouResetCheck();
+                boolean remoteEndOfStream = state == Http2StreamState.HALF_CLOSED_REMOTE
+                        || state == Http2StreamState.CLOSED;
+                resetStreamFromServer(Http2ErrorCode.PROTOCOL, remoteEndOfStream, 0);
+                return;
             }
             //6.9.1/3
             long size = flowControl.outbound().incrementStreamWindowSize(windowUpdate.windowSizeIncrement());
-            if (size > WindowSize.MAX_WIN_SIZE || size < 0L) {
-                Http2RstStream frame = new Http2RstStream(Http2ErrorCode.FLOW_CONTROL);
-                writer.write(frame.toFrameData(clientSettings, streamId, Http2Flag.NoFlags.create()));
-                connectionAttackVectorMetrics.madeYouResetCheck();
+            if (size > WindowSize.MAX_WIN_SIZE) {
+                boolean remoteEndOfStream = state == Http2StreamState.HALF_CLOSED_REMOTE
+                        || state == Http2StreamState.CLOSED;
+                resetStreamFromServer(Http2ErrorCode.FLOW_CONTROL, remoteEndOfStream, 0);
             }
         } catch (SocketWriterException | UncheckedIOException e) {
             throw new ServerConnectionException("Failed to write window update", e);
@@ -287,7 +308,7 @@ class Http2ServerStream implements Runnable, Http2Stream {
             if (endOfStream) {
                 locallyResetStreams.remoteComplete(streamId);
             }
-            flowControl.inbound().incrementWindowSize(header.length());
+            incrementInboundWindowSize(header.length());
             return;
         }
         if (expectedLength != -1 && expectedLength < dataLength) {
@@ -302,7 +323,7 @@ class Http2ServerStream implements Runnable, Http2Stream {
             }
         }
         if (dataLength == 0) {
-            flowControl.inbound().incrementWindowSize(header.length());
+            incrementInboundWindowSize(header.length());
             if (endOfStream) {
                 closeFromRemote();
                 locallyResetStreams.remoteComplete(streamId);
@@ -316,12 +337,15 @@ class Http2ServerStream implements Runnable, Http2Stream {
             try {
                 if (state == Http2StreamState.CLOSED) {
                     if (inboundData.remove(frame)) {
-                        flowControl.inbound().incrementWindowSize(header.length());
+                        incrementInboundWindowSize(header.length());
                     }
                     if (endOfStream) {
                         locallyResetStreams.remoteComplete(streamId);
                     }
                     return;
+                }
+                if (discardRequestData && inboundData.remove(frame)) {
+                    incrementInboundWindowSize(header.length());
                 }
                 if (endOfStream) {
                     if (state == Http2StreamState.HALF_CLOSED_LOCAL) {
@@ -370,7 +394,12 @@ class Http2ServerStream implements Runnable, Http2Stream {
     @Override
     public void run() {
         Thread currentThread = Thread.currentThread();
-        streamThread = currentThread;
+        inboundDataLock.lock();
+        try {
+            streamThread = currentThread;
+        } finally {
+            inboundDataLock.unlock();
+        }
         currentThread.setName("[" + ctx.socketId() + " "
                                       + ctx.childSocketId() + " ] - " + streamId);
         try {
@@ -378,17 +407,30 @@ class Http2ServerStream implements Runnable, Http2Stream {
         } catch (SocketWriterException | UncheckedIOException e) {
             throw e;
         } catch (CloseConnectionException e) {
-            if (state == Http2StreamState.CLOSED && Thread.interrupted()) {
+            if (streamClosedByCancellation()) {
                 return;
             }
             Http2ErrorCode errorCode = e.getCause() instanceof Http2Exception h2Exception
                     ? h2Exception.code()
                     : Http2ErrorCode.STREAM_CLOSED;
-            Http2RstStream rst = new Http2RstStream(errorCode);
-            writer.write(rst.toFrameData(serverSettings, streamId, Http2Flag.NoFlags.create()));
+            boolean remoteEndOfStream = state == Http2StreamState.HALF_CLOSED_REMOTE || state == Http2StreamState.CLOSED;
+            Termination termination = remoteEndOfStream ? Termination.LOCAL : Termination.LOCAL_RESET;
+            int drainedLength = terminateStream(termination);
+            if (drainedLength >= 0) {
+                if (drainedLength > 0) {
+                    connectionFlowControl.incrementInboundConnectionWindowSize(drainedLength);
+                }
+                Http2RstStream rst = new Http2RstStream(errorCode);
+                writer.write(rst.toFrameData(serverSettings, streamId, Http2Flag.NoFlags.create()));
+            }
             // no sense in throwing an exception, as this is invoked from an executor service directly
         } catch (Http2Exception e) {
-            if (state == Http2StreamState.CLOSED && Thread.interrupted()) {
+            if (streamClosedByCancellation()) {
+                return;
+            }
+            throw e;
+        } catch (IllegalStateException e) {
+            if (streamClosedByCancellation()) {
                 return;
             }
             throw e;
@@ -401,10 +443,24 @@ class Http2ServerStream implements Runnable, Http2Stream {
                 return;
             }
         } finally {
-            closeSubProtocol();
-            streamThread = null;
-            headers = null;
-            subProtocolHandler = null;
+            try {
+                closeSubProtocol();
+                if (subProtocolHandler == null) {
+                    releaseRequestAfterResponse();
+                }
+            } finally {
+                streamFinished.accept(streamId);
+                inboundDataLock.lock();
+                try {
+                    if (streamThread == currentThread) {
+                        streamThread = null;
+                    }
+                } finally {
+                    inboundDataLock.unlock();
+                }
+                headers = null;
+                subProtocolHandler = null;
+            }
         }
     }
 
@@ -421,6 +477,12 @@ class Http2ServerStream implements Runnable, Http2Stream {
             this.state = state == Http2StreamState.HALF_CLOSED_LOCAL
                     ? Http2StreamState.CLOSED
                     : Http2StreamState.HALF_CLOSED_REMOTE;
+            if (state == Http2StreamState.CLOSED) {
+                removeStream();
+            }
+            if (discardRequestData) {
+                return;
+            }
         } finally {
             inboundDataLock.unlock();
         }
@@ -433,47 +495,38 @@ class Http2ServerStream implements Runnable, Http2Stream {
     }
 
     void closeFromConnection() {
-        inboundDataLock.lock();
-        try {
-            this.state = Http2StreamState.CLOSED;
-        } finally {
-            inboundDataLock.unlock();
+        state = Http2StreamState.CLOSED;
+        Thread requestThread = streamThread;
+        if (requestThread != null && requestThread != Thread.currentThread()) {
+            // A request writer can hold inboundDataLock, so interrupt before waiting for that lock.
+            requestThread.interrupt();
         }
         closeSubProtocol();
-        streams.remove(streamId);
-        inboundData.clear();
-        if (!inboundData.offer(TERMINATING_FRAME)) {
-            throw new Http2Exception(Http2ErrorCode.INTERNAL, "Failed to notify closed connection.");
-        }
-        Thread currentThread = streamThread;
-        if (currentThread != null) {
-            currentThread.interrupt();
-        }
+        terminateStream(Termination.LOCAL);
     }
 
     int writeHeaders(Http2Headers http2Headers, final boolean endOfStream) {
-        writeState.updateAndGet(s -> {
-            if (endOfStream) {
-                return s.checkAndMove(WriteState.HEADERS_SENT)
-                        .checkAndMove(WriteState.END);
-            }
-            return s.checkAndMove(WriteState.HEADERS_SENT);
-        });
+        writeState.updateAndGet(s -> s.checkAndMove(WriteState.HEADERS_SENT));
 
         Http2Flag.HeaderFlags flags;
 
         if (endOfStream) {
-            closeFromLocal();
             flags = Http2Flag.HeaderFlags.create(Http2Flag.END_OF_HEADERS | Http2Flag.END_OF_STREAM);
         } else {
             flags = Http2Flag.HeaderFlags.create(Http2Flag.END_OF_HEADERS);
         }
 
+        int written;
         try {
-            return writer.writeHeaders(http2Headers, streamId, flags, flowControl.outbound());
+            written = writer.writeHeaders(http2Headers, streamId, flags, flowControl.outbound());
         } catch (UncheckedIOException e) {
             throw new ServerConnectionException("Failed to write headers", e);
         }
+        if (endOfStream) {
+            writeState.updateAndGet(s -> s.checkAndMove(WriteState.END));
+            closeFromLocal();
+        }
+        return written;
     }
 
     int writeHeadersWithData(Http2Headers http2Headers, int contentLength, BufferData bufferData, boolean endOfStream) {
@@ -487,29 +540,24 @@ class Http2ServerStream implements Runnable, Http2Stream {
                                                            Http2Flag.DataFlags.create(endOfStream ? Http2Flag.END_OF_STREAM : 0),
                                                            streamId),
                                    bufferData);
+        int written;
         try {
-            return writer.writeHeaders(http2Headers, streamId,
-                                       Http2Flag.HeaderFlags.create(Http2Flag.END_OF_HEADERS),
-                                       frameData,
-                                       flowControl.outbound());
+            written = writer.writeHeaders(http2Headers, streamId,
+                                          Http2Flag.HeaderFlags.create(Http2Flag.END_OF_HEADERS),
+                                          frameData,
+                                          flowControl.outbound());
         } catch (UncheckedIOException e) {
             throw new ServerConnectionException("Failed to write headers", e);
-        } finally {
-            if (endOfStream) {
-                writeState.updateAndGet(s -> s.checkAndMove(WriteState.END));
-                closeFromLocal();
-            }
         }
+        if (endOfStream) {
+            writeState.updateAndGet(s -> s.checkAndMove(WriteState.END));
+            closeFromLocal();
+        }
+        return written;
     }
 
     int writeData(BufferData bufferData, final boolean endOfStream) {
-        writeState.updateAndGet(s -> {
-            if (endOfStream) {
-                return s.checkAndMove(WriteState.DATA_SENT)
-                        .checkAndMove(WriteState.END);
-            }
-            return s.checkAndMove(WriteState.DATA_SENT);
-        });
+        writeState.updateAndGet(s -> s.checkAndMove(WriteState.DATA_SENT));
 
         Http2FrameData frameData =
                 new Http2FrameData(Http2FrameHeader.create(bufferData.available(),
@@ -524,6 +572,7 @@ class Http2ServerStream implements Runnable, Http2Stream {
             throw new ServerConnectionException("Failed to write frame data", e);
         }
         if (endOfStream) {
+            writeState.updateAndGet(s -> s.checkAndMove(WriteState.END));
             closeFromLocal();
         }
         return frameData.header().length() + Http2FrameHeader.LENGTH;
@@ -531,16 +580,19 @@ class Http2ServerStream implements Runnable, Http2Stream {
 
     int writeTrailers(Http2Headers http2trailers) {
         writeState.updateAndGet(s -> s.checkAndMove(WriteState.TRAILERS_SENT));
-        closeFromLocal();
 
+        int written;
         try {
-            return writer.writeHeaders(http2trailers,
-                                       streamId,
-                                       Http2Flag.HeaderFlags.create(Http2Flag.END_OF_HEADERS | Http2Flag.END_OF_STREAM),
-                                       flowControl.outbound());
+            written = writer.writeHeaders(http2trailers,
+                                          streamId,
+                                          Http2Flag.HeaderFlags.create(Http2Flag.END_OF_HEADERS | Http2Flag.END_OF_STREAM),
+                                          flowControl.outbound());
         } catch (UncheckedIOException e) {
             throw new ServerConnectionException("Failed to write trailers", e);
         }
+        writeState.updateAndGet(s -> s.checkAndMove(WriteState.END));
+        closeFromLocal();
+        return written;
     }
 
     void write100Continue() {
@@ -568,41 +620,7 @@ class Http2ServerStream implements Runnable, Http2Stream {
     }
 
     void resetProtocolError(int currentFrameLength, boolean endOfStream) {
-        state = Http2StreamState.CLOSED;
-        writeState.updateAndGet(s -> s.checkAndMove(WriteState.END));
-        if (!endOfStream) {
-            locallyResetStreams.add(this.streamId);
-        } else {
-            locallyResetStreams.remoteComplete(this.streamId);
-        }
-        streams.remove(this.streamId);
-        Http2RstStream rst = new Http2RstStream(Http2ErrorCode.PROTOCOL);
-        try {
-            writer.write(rst.toFrameData(clientSettings, streamId, Http2Flag.NoFlags.create()));
-        } catch (SocketWriterException | UncheckedIOException e) {
-            throw new ServerConnectionException("Failed to write reset stream", e);
-        }
-        if (!endOfStream) {
-            locallyResetStreams.resetSent();
-        }
-        connectionAttackVectorMetrics.madeYouResetCheck();
-
-        if (currentFrameLength > 0) {
-            flowControl.inbound().incrementWindowSize(currentFrameLength);
-        }
-        drainInboundData();
-        if (!inboundData.offer(TERMINATING_FRAME)) {
-            throw new Http2Exception(Http2ErrorCode.INTERNAL, "Failed to notify reset stream.");
-        }
-    }
-
-    private void closeFromLocal() {
-        if (state == Http2StreamState.HALF_CLOSED_REMOTE || state == Http2StreamState.CLOSED) {
-            state = Http2StreamState.CLOSED;
-            streams.remove(this.streamId);
-        } else {
-            state = Http2StreamState.HALF_CLOSED_LOCAL;
-        }
+        resetStreamFromServer(Http2ErrorCode.PROTOCOL, endOfStream, currentFrameLength);
     }
 
     void prologue(HttpPrologue prologue) {
@@ -687,29 +705,129 @@ class Http2ServerStream implements Runnable, Http2Stream {
     }
 
     private void closeRejectedStream() {
+        int drainedLength;
         boolean resetRequestBody;
         inboundDataLock.lock();
         try {
-            resetRequestBody = state != Http2StreamState.HALF_CLOSED_REMOTE
-                    && state != Http2StreamState.CLOSED;
-            writeState.updateAndGet(s -> s.checkAndMove(WriteState.END));
-            if (resetRequestBody) {
-                locallyResetStreams.add(streamId);
+            if (terminated) {
+                return;
             }
-            state = Http2StreamState.CLOSED;
-            streams.remove(streamId);
-            drainInboundData();
+            // The consumer can observe the final DATA before the connection thread updates the stream state.
+            resetRequestBody = !wasLastDataFrame
+                    && state != Http2StreamState.HALF_CLOSED_REMOTE
+                    && state != Http2StreamState.CLOSED;
+            Termination termination = resetRequestBody ? Termination.LOCAL_RESET : Termination.LOCAL;
+            drainedLength = terminateStreamLocked(termination);
         } finally {
             inboundDataLock.unlock();
+        }
+        streamFinished.accept(streamId);
+        if (drainedLength > 0) {
+            connectionFlowControl.incrementInboundConnectionWindowSize(drainedLength);
         }
         if (resetRequestBody) {
             Http2RstStream rst = new Http2RstStream(Http2ErrorCode.NO_ERROR);
             writer.write(rst.toFrameData(clientSettings, streamId, Http2Flag.NoFlags.create()));
-            locallyResetStreams.resetSent();
             connectionAttackVectorMetrics.madeYouResetCheck();
         }
-        if (!inboundData.offer(TERMINATING_FRAME)) {
-            throw new Http2Exception(Http2ErrorCode.INTERNAL, "Failed to notify rejected stream.");
+    }
+
+    private boolean streamClosedByCancellation() {
+        if (state != Http2StreamState.CLOSED) {
+            return false;
+        }
+        boolean interrupted = Thread.interrupted();
+        return peerReset || interrupted;
+    }
+
+    private int terminateStream(Termination termination) {
+        int drainedLength;
+        inboundDataLock.lock();
+        try {
+            if (terminated) {
+                return -1;
+            }
+            drainedLength = terminateStreamLocked(termination);
+        } finally {
+            inboundDataLock.unlock();
+        }
+        streamFinished.accept(streamId);
+        return drainedLength;
+    }
+
+    private void resetStreamFromServer(Http2ErrorCode errorCode,
+                                       boolean remoteEndOfStream,
+                                       int currentFrameLength) {
+        Termination termination = remoteEndOfStream ? Termination.LOCAL : Termination.LOCAL_RESET;
+        int drainedLength = terminateStream(termination);
+        if (remoteEndOfStream) {
+            locallyResetStreams.remoteComplete(streamId);
+        }
+        if (drainedLength < 0) {
+            if (currentFrameLength > 0) {
+                connectionFlowControl.incrementInboundConnectionWindowSize(currentFrameLength);
+            }
+            return;
+        }
+
+        int returnedCredit = currentFrameLength + drainedLength;
+        if (returnedCredit > 0) {
+            connectionFlowControl.incrementInboundConnectionWindowSize(returnedCredit);
+        }
+
+        Http2RstStream rst = new Http2RstStream(errorCode);
+        try {
+            writer.write(rst.toFrameData(clientSettings, streamId, Http2Flag.NoFlags.create()));
+        } catch (SocketWriterException | UncheckedIOException e) {
+            throw new ServerConnectionException("Failed to write reset stream", e);
+        }
+        connectionAttackVectorMetrics.madeYouResetCheck();
+    }
+
+    private void releaseRequestAfterResponse() {
+        int drainedLength;
+        boolean requestComplete;
+        inboundDataLock.lock();
+        try {
+            if (terminated) {
+                return;
+            }
+            if (state == Http2StreamState.HALF_CLOSED_LOCAL) {
+                // Let queued client DATA finish without a reset whose PING ACK can overtake that DATA.
+                // The connection thread drains the body; the active-stream limit bounds unfinished uploads.
+                discardRequestData = true;
+                requestComplete = false;
+                drainedLength = drainInboundDataLength();
+            } else if (state == Http2StreamState.CLOSED) {
+                requestComplete = true;
+                drainedLength = terminateStreamLocked(Termination.LOCAL);
+            } else {
+                return;
+            }
+        } finally {
+            inboundDataLock.unlock();
+        }
+        streamFinished.accept(streamId);
+        if (drainedLength > 0) {
+            if (requestComplete) {
+                connectionFlowControl.incrementInboundConnectionWindowSize(drainedLength);
+            } else {
+                flowControl.inbound().incrementWindowSize(drainedLength);
+            }
+        }
+    }
+
+    private void closeFromLocal() {
+        inboundDataLock.lock();
+        try {
+            if (state == Http2StreamState.HALF_CLOSED_REMOTE || state == Http2StreamState.CLOSED) {
+                state = Http2StreamState.CLOSED;
+                removeStream();
+            } else {
+                state = Http2StreamState.HALF_CLOSED_LOCAL;
+            }
+        } finally {
+            inboundDataLock.unlock();
         }
     }
 
@@ -722,7 +840,12 @@ class Http2ServerStream implements Runnable, Http2Stream {
         DataFrame frame;
         try {
             frame = inboundData.take();
-            flowControl.inbound().incrementWindowSize(frame.header().length());
+            if (frame.header().flags(Http2FrameTypes.DATA).endOfStream()) {
+                // The peer cannot use further stream credit after its upload ends; shared credit is still required.
+                connectionFlowControl.incrementInboundConnectionWindowSize(frame.header().length());
+            } else {
+                incrementInboundWindowSize(frame.header().length());
+            }
         } catch (InterruptedException e) {
             Thread.currentThread().interrupt();
             throw new CloseConnectionException("Stream closed before request entity was fully read.", e);
@@ -730,7 +853,7 @@ class Http2ServerStream implements Runnable, Http2Stream {
 
         if (frame.header().flags(Http2FrameTypes.DATA).endOfStream()) {
             wasLastDataFrame = true;
-            if (state == Http2StreamState.CLOSED) {
+            if (state == Http2StreamState.CLOSED && terminated) {
                 throw RequestException.builder().message("Stream is closed.").build();
             }
         }
@@ -835,22 +958,7 @@ class Http2ServerStream implements Runnable, Http2Stream {
             } catch (HttpException e) {
                 handleHttpException(e);
             } finally {
-                try {
-                    if (this.state != Http2StreamState.CLOSED) {
-                        request.content().consume();
-                    }
-                } catch (RequestException e) {
-                    if (this.state != Http2StreamState.CLOSED) {
-                        throw e;
-                    }
-                }
-                if (this.state == Http2StreamState.CLOSED) {
-                    // already closed
-                } else if (this.state == Http2StreamState.HALF_CLOSED_REMOTE) {
-                    this.state = Http2StreamState.CLOSED;
-                } else {
-                    this.state = Http2StreamState.HALF_CLOSED_LOCAL;
-                }
+                finishHttpRequest(request);
             }
         } else {
             handleSubProtocol();
@@ -862,27 +970,20 @@ class Http2ServerStream implements Runnable, Http2Stream {
             return;
         }
         subProtocolHandler.init();
-        boolean closedAfterInit;
-        inboundDataLock.lock();
-        try {
-            if (this.state != Http2StreamState.CLOSED) {
-                this.state = subProtocolHandler.streamState();
-            }
-            closedAfterInit = this.state == Http2StreamState.CLOSED;
-            if (closedAfterInit) {
+        if (updateSubProtocolState(subProtocolHandler)) {
+            inboundDataLock.lock();
+            try {
                 drainInboundData();
+            } finally {
+                inboundDataLock.unlock();
             }
-        } finally {
-            inboundDataLock.unlock();
-        }
-        if (closedAfterInit) {
             return;
         }
         while (this.state != Http2StreamState.CLOSED) {
             DataFrame frame;
             try {
                 frame = inboundData.take();
-                flowControl.inbound().incrementWindowSize(frame.header().length());
+                incrementInboundWindowSize(frame.header().length());
             } catch (InterruptedException e) {
                 // this stream was interrupted, does not make sense to do anything else
                 String handlerName = subProtocolHandler.getClass().getSimpleName();
@@ -893,14 +994,7 @@ class Http2ServerStream implements Runnable, Http2Stream {
                 return;
             }
             subProtocolHandler.data(frame.header, frame.data);
-            inboundDataLock.lock();
-            try {
-                if (this.state != Http2StreamState.CLOSED) {
-                    this.state = subProtocolHandler.streamState();
-                }
-            } finally {
-                inboundDataLock.unlock();
-            }
+            updateSubProtocolState(subProtocolHandler);
         }
     }
 
@@ -915,15 +1009,140 @@ class Http2ServerStream implements Runnable, Http2Stream {
         }
     }
 
+    private boolean updateSubProtocolState(Http2SubProtocolSelector.SubProtocolHandler handler) {
+        Http2StreamState handlerState = handler.streamState();
+        inboundDataLock.lock();
+        try {
+            // A callback must not reopen a stream whose termination has published CLOSED.
+            if (state == Http2StreamState.CLOSED) {
+                return true;
+            }
+            state = handlerState;
+            return handlerState == Http2StreamState.CLOSED;
+        } finally {
+            inboundDataLock.unlock();
+        }
+    }
+
+    private void incrementInboundWindowSize(int increment) {
+        inboundDataLock.lock();
+        try {
+            // Serialize stream-credit production with termination, before the writer publishes the reset.
+            if (terminated || state == Http2StreamState.CLOSED || state == Http2StreamState.HALF_CLOSED_REMOTE) {
+                connectionFlowControl.incrementInboundConnectionWindowSize(increment);
+            } else {
+                flowControl.inbound().incrementWindowSize(increment);
+            }
+        } finally {
+            inboundDataLock.unlock();
+        }
+    }
+
+    private void consumeRequestAfterResponse(Http2ServerRequest request) {
+        try {
+            if (request.content() instanceof Http2ServerRequestEntity entity && !entity.consumed()) {
+                try (InputStream input = entity.inputStreamForConsumption()) {
+                    try {
+                        input.transferTo(OutputStream.nullOutputStream());
+                    } catch (IOException | RuntimeException e) {
+                        // Stop the upload before close can request another frame from the peer.
+                        closeRejectedStream();
+                        throw e;
+                    }
+                } catch (IOException e) {
+                    throw new UncheckedIOException(e);
+                }
+            }
+        } finally {
+            // A decoder or filter can reach EOF before the HTTP/2 request ends. Do not discard unlimited extra DATA.
+            closeRejectedStream();
+        }
+    }
+
+    private void finishHttpRequest(Http2ServerRequest request) {
+        if (state == Http2StreamState.CLOSED) {
+            return;
+        }
+        try {
+            if (this.state == Http2StreamState.HALF_CLOSED_LOCAL) {
+                if (hasEntity && ctx.listenerContext().config().maxPayloadSize() >= 0) {
+                    consumeRequestAfterResponse(request);
+                }
+            } else if (this.state != Http2StreamState.CLOSED) {
+                request.content().consume();
+            }
+        } catch (RequestException e) {
+            if (this.state != Http2StreamState.CLOSED) {
+                throw e;
+            }
+        }
+        inboundDataLock.lock();
+        try {
+            if (this.state == Http2StreamState.CLOSED) {
+                // already closed
+            } else if (this.state == Http2StreamState.HALF_CLOSED_REMOTE) {
+                this.state = Http2StreamState.CLOSED;
+            } else {
+                this.state = Http2StreamState.HALF_CLOSED_LOCAL;
+            }
+        } finally {
+            inboundDataLock.unlock();
+        }
+    }
+
     private void drainInboundData() {
+        int drainedLength = drainInboundDataLength();
+        if (drainedLength > 0) {
+            incrementInboundWindowSize(drainedLength);
+        }
+    }
+
+    private int drainInboundDataLength() {
+        int drainedLength = 0;
         DataFrame frame = inboundData.poll();
         while (frame != null) {
-            int frameLength = frame.header().length();
-            if (frameLength > 0) {
-                flowControl.inbound().incrementWindowSize(frameLength);
-            }
+            drainedLength += frame.header().length();
             frame = inboundData.poll();
         }
+        return drainedLength;
+    }
+
+    private int terminateStreamLocked(Termination termination) {
+        terminated = true;
+        if (termination == Termination.LOCAL_RESET) {
+            locallyReset = true;
+        }
+        state = Http2StreamState.CLOSED;
+        if (termination == Termination.LOCAL_RESET) {
+            locallyResetStreams.add(streamId);
+        }
+        peerReset |= termination == Termination.PEER_RESET;
+        writeState.set(WriteState.END);
+        removeStream();
+        int drainedLength = drainInboundDataLength();
+        boolean wakeupOffered = inboundData.offer(TERMINATING_FRAME);
+        if (!wakeupOffered && LOGGER.isLoggable(DEBUG)) {
+            ctx.log(LOGGER, DEBUG, "Reset stream %d already has pending data to wake up the stream handler.", streamId);
+        }
+        Thread currentThread = streamThread;
+        if (currentThread != null && currentThread != Thread.currentThread()) {
+            // Interrupting a response write can close the socket shared by every stream.
+            flowControl.cancelOutbound(new Http2Exception(Http2ErrorCode.STREAM_CLOSED, "Stream is closed."));
+        }
+        return drainedLength;
+    }
+
+    private void removeStream() {
+        if (!streamRemoved) {
+            streamRemoved = true;
+            streams.remove(streamId);
+        }
+    }
+
+    private enum Termination {
+        LOCAL,
+        LOCAL_RESET,
+        PEER_RESET
     }
 
     private enum WriteState {
@@ -959,8 +1178,6 @@ class Http2ServerStream implements Runnable, Http2Stream {
         void add(int streamId);
 
         void remoteComplete(int streamId);
-
-        void resetSent();
     }
 
     private record DataFrame(Http2FrameHeader header, BufferData data) { }

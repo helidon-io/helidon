@@ -1,5 +1,5 @@
 /*
- * Copyright (c) 2023 Oracle and/or its affiliates.
+ * Copyright (c) 2023, 2026 Oracle and/or its affiliates.
  *
  * Licensed under the Apache License, Version 2.0 (the "License");
  * you may not use this file except in compliance with the License.
@@ -15,7 +15,10 @@
  */
 package io.helidon.http.http2;
 
+import java.util.Objects;
 import java.util.function.BiConsumer;
+
+import io.helidon.common.Api;
 
 /**
  * Stream specific HTTP/2 flow control.
@@ -31,7 +34,7 @@ import java.util.function.BiConsumer;
  * and stream window.
  */
 public class StreamFlowControl {
-    private final FlowControl.Outbound outboundFlowControl;
+    private final FlowControlImpl.Outbound outboundFlowControl;
     private final FlowControl.Inbound inboundFlowControl;
 
     StreamFlowControl(ConnectionFlowControl.Type type,
@@ -73,5 +76,18 @@ public class StreamFlowControl {
      */
     public FlowControl.Inbound inbound() {
         return inboundFlowControl;
+    }
+
+    /**
+     * Cancels outbound DATA flow control and wakes writers waiting for stream or connection credit.
+     * Subsequent credit checks and waits throw the supplied failure. A frame already selected for
+     * output may still finish, but cancellation neither interrupts the writing thread nor closes
+     * the shared connection. Inbound flow control is unaffected.
+     *
+     * @param failure failure reported to outbound writers
+     */
+    @Api.Internal
+    public void cancelOutbound(Http2Exception failure) {
+        outboundFlowControl.cancel(Objects.requireNonNull(failure));
     }
 }

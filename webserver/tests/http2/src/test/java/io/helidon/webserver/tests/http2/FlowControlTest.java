@@ -1,5 +1,5 @@
 /*
- * Copyright (c) 2023 Oracle and/or its affiliates.
+ * Copyright (c) 2023, 2026 Oracle and/or its affiliates.
  *
  * Licensed under the Apache License, Version 2.0 (the "License");
  * you may not use this file except in compliance with the License.
@@ -164,14 +164,17 @@ class FlowControlTest {
             }
         });
 
-        flowControlClientLatch.get(TIMEOUT_SEC, TimeUnit.SECONDS);
-        // Now client can't send more, because server didn't ask for it (Window update)
-        // Wait a bit if more than allowed is sent
-        Thread.sleep(300);
-        // Depends on the win update strategy, can't be full 100k
-        assertThat(sentData.get(), is(70_000L));
-        // Let server ask for the rest of the data
-        flowControlServerLatch.complete(null);
+        try {
+            flowControlClientLatch.get(TIMEOUT_SEC, TimeUnit.SECONDS);
+            // The consumed bytes are below the update watermark, so only the initial window is available.
+            // Wait a bit to detect writes beyond that window; only six complete 10 KB writes fit.
+            Thread.sleep(300);
+            assertThat("completed writes must fit in the initial window before batched credit is returned",
+                       sentData.get(), is(60_000L));
+        } finally {
+            // Let the server continue even when an assertion fails.
+            flowControlServerLatch.complete(null);
+        }
         String response = responded.get(TIMEOUT_SEC, TimeUnit.SECONDS);
         assertThat(sentData.get(), is(100_000L));
         assertThat(response, is(EXPECTED));

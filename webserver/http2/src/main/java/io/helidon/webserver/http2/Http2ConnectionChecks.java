@@ -75,12 +75,8 @@ class Http2ConnectionChecks {
             LOGGER.log(System.Logger.Level.DEBUG, msg + " Closing connection " + connection + " with GOAWAY");
         }
         Http2GoAway frame = new Http2GoAway(0, Http2ErrorCode.ENHANCE_YOUR_CALM, msg);
-        try {
-            connection.writeConnectionFrame(frame.toFrameData(clientSettings, 0, Http2Flag.NoFlags.create()));
-        } finally {
-            // Finish to avoid implicit GOAWAY after close, even if the peer is already gone.
-            connection.finish();
-        }
+        connection.finish();
+        connection.writeConnectionFrame(frame.toFrameData(clientSettings, 0, Http2Flag.NoFlags.create()));
         // Avoid further processing changing the connection state
         throw new CloseConnectionException("Enhance your calm.");
     }

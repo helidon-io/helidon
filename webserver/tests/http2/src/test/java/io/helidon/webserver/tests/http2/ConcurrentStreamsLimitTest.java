@@ -395,6 +395,11 @@ class ConcurrentStreamsLimitTest {
             if (frame.header().streamId() == 0) {
                 continue;
             }
+            if (frame.header().type() == Http2FrameType.RST_STREAM
+                    && frame.header().streamId() < streamId) {
+                assertThat(Http2RstStream.create(frame.data()).errorCode(), is(Http2ErrorCode.NO_ERROR));
+                continue;
+            }
             assertThat("Unexpected response stream", frame.header().streamId(), is(streamId));
 
             if (frame.header().type() == Http2FrameType.HEADERS) {

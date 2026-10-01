@@ -141,7 +141,9 @@ class HeadersImpl<T extends WritableHeaders<T>> implements WritableHeaders<T> {
             for (String value : header.allValues()) {
                 writable.addValue(value);
             }
-            set(writable);
+            if (writable != headerValue) {
+                set(writable);
+            }
         }
         return (T) this;
     }

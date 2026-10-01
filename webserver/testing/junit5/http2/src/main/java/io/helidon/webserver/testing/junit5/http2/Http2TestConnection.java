@@ -20,6 +20,7 @@ import java.io.UncheckedIOException;
 import java.net.URI;
 import java.time.Duration;
 import java.util.List;
+import java.util.Objects;
 import java.util.concurrent.ArrayBlockingQueue;
 import java.util.concurrent.TimeUnit;
 
@@ -190,6 +191,22 @@ public class Http2TestConnection implements AutoCloseable {
             return readQueue.poll(timeout.toMillis(), TimeUnit.MILLISECONDS);
         } catch (InterruptedException e) {
             throw new RuntimeException(e);
+        }
+    }
+
+    /**
+     * Await closure of the underlying connection reader.
+     *
+     * @param timeout maximum time to wait
+     * @return {@code true} if the reader closed within the timeout
+     */
+    public boolean awaitClosed(Duration timeout) {
+        Objects.requireNonNull(timeout, "timeout");
+        try {
+            return readThread.join(timeout);
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            throw new IllegalStateException("Interrupted while waiting for HTTP/2 connection closure", e);
         }
     }
 

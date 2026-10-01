@@ -24,6 +24,8 @@ import org.junit.jupiter.api.Test;
 
 import static org.hamcrest.CoreMatchers.is;
 import static org.hamcrest.MatcherAssert.assertThat;
+import static org.hamcrest.Matchers.contains;
+import static org.hamcrest.Matchers.sameInstance;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 
 class HeaderValuesTest {
@@ -62,5 +64,35 @@ class HeaderValuesTest {
         assertThrows(IllegalArgumentException.class, () -> HeaderValues.createCached("Name", value));
         assertThrows(IllegalArgumentException.class,
                      () -> HeaderValues.createCached(HeaderNames.create("Name"), true, true, value));
+    }
+
+    @Test
+    void repeatedAddsReuseOwnedWritableHeader() {
+        HeaderName name = HeaderNames.COOKIE;
+        Header initial = HeaderValues.create(name, "one");
+        WritableHeaders<?> headers = WritableHeaders.create()
+                .add(initial)
+                .add(name, "two");
+        Header owned = headers.get(name);
+
+        headers.add(name, "three");
+        headers.add(name, "four");
+
+        assertThat(headers.get(name), sameInstance(owned));
+        assertThat(owned.allValues(), contains("one", "two", "three", "four"));
+        assertThat(initial.allValues(), contains("one"));
+    }
+
+    @Test
+    void repeatedAddsDoNotMutateSuppliedWritableHeader() {
+        HeaderName name = HeaderNames.COOKIE;
+        HeaderWriteable supplied = HeaderWriteable.create(HeaderValues.create(name, "one"));
+        WritableHeaders<?> headers = WritableHeaders.create()
+                .set(supplied)
+                .add(name, "two")
+                .add(name, "three");
+
+        assertThat(supplied.allValues(), contains("one"));
+        assertThat(headers.get(name).allValues(), contains("one", "two", "three"));
     }
 }

@@ -47,6 +47,20 @@ class ConnectionConfigTest {
                      () -> Http2Config.builder().maxHeadersSize(-1).build());
     }
 
+    @Test
+    void rejectsNonPositiveMaxHeaderFieldCount() {
+        assertThrows(IllegalArgumentException.class,
+                     () -> Http2Config.builder().maxHeaderFieldCount(0).build());
+        assertThrows(IllegalArgumentException.class,
+                     () -> Http2Config.builder().maxHeaderFieldCount(-1).build());
+    }
+
+    @Test
+    void maxHeaderFieldCountIsBinaryCompatibleDefaultMethod() throws NoSuchMethodException {
+        assertThat(Http2Config.class.getMethod("maxHeaderFieldCount").isDefault(), is(true));
+        assertThat(Http2Config.create().maxHeaderFieldCount(), is(1024));
+    }
+
     // Verify that HTTP/2 connection provider is properly configured from config file
     @Test
     void testConnectionConfig() {
@@ -63,6 +77,7 @@ class ConnectionConfigTest {
                 () -> assertThat("maxFrameSize", http2Config.maxFrameSize(), is(8192)),
                 () -> assertThat("maxHeadersSize", http2Config.maxHeadersSize(), is(6144)),
                 () -> assertThat("maxHeaderListSize", http2Config.maxHeaderListSize(), is(4096L)),
+                () -> assertThat("maxHeaderFieldCount", http2Config.maxHeaderFieldCount(), is(768)),
                 () -> assertThat("maxConcurrentStreams", http2Config.maxConcurrentStreams(), is(16384L)),
                 () -> assertThat("validatePath", http2Config.validatePath(), is(false)),
                 () -> assertThat("initialWindowSize", http2Config.initialWindowSize(), is(8192)),
@@ -81,6 +96,7 @@ class ConnectionConfigTest {
                                      .maxFrameSize(4096)
                                      .maxHeadersSize(3072)
                                      .maxHeaderListSize(2048L)
+                                     .maxHeaderFieldCount(384)
                                      .log(it -> it.unsafeRawData(true))
                                      .build())
                 .build();
@@ -90,6 +106,7 @@ class ConnectionConfigTest {
         assertThat(conn.config().maxFrameSize(), is(4096));
         assertThat(conn.config().maxHeadersSize(), is(3072));
         assertThat(conn.config().maxHeaderListSize(), is(2048L));
+        assertThat(conn.config().maxHeaderFieldCount(), is(384));
         assertThat(conn.config().log().unsafeRawData(), is(true));
         // Verify Http2Settings values to be updated from configuration file
         assertThat(conn.serverSettings().value(Http2Setting.MAX_FRAME_SIZE), is(4096L));

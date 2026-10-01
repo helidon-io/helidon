@@ -1,5 +1,5 @@
 /*
- * Copyright (c) 2022, 2023 Oracle and/or its affiliates.
+ * Copyright (c) 2022, 2026 Oracle and/or its affiliates.
  *
  * Licensed under the Apache License, Version 2.0 (the "License");
  * you may not use this file except in compliance with the License.
@@ -66,7 +66,7 @@ abstract class FlowControlImpl implements FlowControl {
     static class Inbound extends FlowControlImpl implements FlowControl.Inbound {
 
         private final WindowSize.Inbound connectionWindowSize;
-        private final WindowSize.Inbound streamWindowSize;
+        private final WindowSizeImpl.Inbound streamWindowSize;
         private final ConnectionFlowControl.Type type;
 
         Inbound(ConnectionFlowControl.Type type,
@@ -83,7 +83,7 @@ abstract class FlowControlImpl implements FlowControl {
             Objects.requireNonNull(connectionWindowSize, "Window size in bytes for connection-level flow control was not set.");
             Objects.requireNonNull(windowUpdateStreamWriter, "Stream-level window update writer was not set.");
             this.connectionWindowSize = connectionWindowSize;
-            this.streamWindowSize = WindowSize.createInbound(type,
+            this.streamWindowSize = new WindowSizeImpl.Inbound(type,
                                                              streamId,
                                                              streamInitialWindowSize,
                                                              streamMaxFrameSize,
@@ -114,13 +114,23 @@ abstract class FlowControlImpl implements FlowControl {
 
         @Override
         public void incrementWindowSize(int increment) {
-            long strRemaining = streamWindowSize.incrementWindowSize(increment);
-            if (LOGGER_OUTBOUND.isLoggable(DEBUG)) {
-                LOGGER_INBOUND.log(DEBUG, String.format("%s IFC STR %d: +%d(%d)", type, streamId(), increment, strRemaining));
+            if (streamWindowSize.windowUpdateWriter() instanceof ConnectionFlowControl.WindowUpdateWriter batchWriter
+                    && connectionWindowSize instanceof WindowSizeImpl.Inbound connectionWindow) {
+                int connectionIncrement = connectionWindow.incrementAndClaimUpdate(increment);
+                int streamIncrement = streamWindowSize.incrementAndClaimUpdate(increment);
+                if (connectionIncrement > 0 || streamIncrement > 0) {
+                    batchWriter.write(streamId(), connectionIncrement, streamIncrement);
+                }
+                return;
             }
+            // Return shared credit before a stream-specific update can block progress on other streams.
             long conRemaining = connectionWindowSize.incrementWindowSize(increment);
             if (LOGGER_OUTBOUND.isLoggable(DEBUG)) {
                 LOGGER_INBOUND.log(DEBUG, String.format("%s IFC STR 0: +%d(%d)", type, increment, conRemaining));
+            }
+            long strRemaining = streamWindowSize.incrementWindowSize(increment);
+            if (LOGGER_OUTBOUND.isLoggable(DEBUG)) {
+                LOGGER_INBOUND.log(DEBUG, String.format("%s IFC STR %d: +%d(%d)", type, streamId(), increment, strRemaining));
             }
         }
 
@@ -130,7 +140,9 @@ abstract class FlowControlImpl implements FlowControl {
 
         private final ConnectionFlowControl.Type type;
         private final ConnectionFlowControl connectionFlowControl;
-        private final WindowSize.Outbound streamWindowSize;
+        private final WindowSizeImpl.Outbound streamWindowSize;
+        private final long timeoutNanos;
+        private volatile Http2Exception failure;
 
         Outbound(ConnectionFlowControl.Type type,
                  int streamId,
@@ -138,7 +150,8 @@ abstract class FlowControlImpl implements FlowControl {
             super(streamId);
             this.type = type;
             this.connectionFlowControl = connectionFlowControl;
-            this.streamWindowSize = WindowSize.createOutbound(type, streamId, connectionFlowControl);
+            this.streamWindowSize = new WindowSizeImpl.Outbound(type, streamId, connectionFlowControl);
+            this.timeoutNanos = connectionFlowControl.timeout().toNanos();
         }
 
         @Override
@@ -171,7 +184,6 @@ abstract class FlowControlImpl implements FlowControl {
             if (LOGGER_OUTBOUND.isLoggable(DEBUG)) {
                 LOGGER_OUTBOUND.log(DEBUG, String.format("%s OFC STR %d: +%d(%d)", type, streamId(), increment, remaining));
             }
-            connectionFlowControl.outbound().triggerUpdate();
             return remaining;
         }
 
@@ -182,14 +194,81 @@ abstract class FlowControlImpl implements FlowControl {
 
         @Override
         public void blockTillUpdate() {
-            connectionFlowControl.outbound().blockTillUpdate();
-            streamWindowSize.blockTillUpdate();
+            // A standalone caller may have returned from an earlier wait without consuming connection credit.
+            signalConnectionWaiterIfWindowAvailable();
+            blockTillUpdate(type == ConnectionFlowControl.Type.SERVER ? System.nanoTime() : 0);
+            // Standalone waiters observe both windows without consuming either.
+            streamWindowSize.signalWaiterIfWindowAvailable();
+            signalConnectionWaiterIfWindowAvailable();
         }
 
         @Override
         public int maxFrameSize() {
             return connectionFlowControl.maxFrameSize();
         }
+
+        @Override
+        public int getRemainingWindowSize() {
+            checkFailure();
+            return super.getRemainingWindowSize();
+        }
+
+        void cancel(Http2Exception failure) {
+            this.failure = failure;
+            streamWindowSize.signalAllWaiters();
+            connectionFlowControl.signalAllOutboundWaiters();
+        }
+
+        void checkFailure() {
+            Http2Exception failure = this.failure;
+            if (failure != null) {
+                throw failure;
+            }
+        }
+
+        void blockTillUpdate(long waitStartedNanos) {
+            boolean connectionWakeupPending = false;
+            try {
+                while (true) {
+                    if (type == ConnectionFlowControl.Type.CLIENT) {
+                        streamWindowSize.blockTillUpdate(System.nanoTime(), this);
+                        connectionFlowControl.blockTillOutboundUpdate(System.nanoTime(), this);
+                    } else {
+                        streamWindowSize.blockTillUpdate(waitStartedNanos, this);
+                        connectionFlowControl.blockTillOutboundUpdate(waitStartedNanos, this);
+                    }
+                    connectionWakeupPending = true;
+                    if (streamWindowSize.getRemainingWindowSize() > 0) {
+                        return;
+                    }
+                    signalConnectionWaiterIfWindowAvailable();
+                    connectionWakeupPending = false;
+                }
+            } catch (RuntimeException | Error e) {
+                // A failed connection wait must not strand other waiters on available stream credit.
+                streamWindowSize.signalWaiterIfWindowAvailable();
+                if (connectionWakeupPending) {
+                    signalConnectionWaiterIfWindowAvailable();
+                }
+                throw e;
+            }
+        }
+
+        void signalStreamWaiterIfWindowAvailable() {
+            streamWindowSize.signalWaiterIfWindowAvailable();
+        }
+
+        void signalConnectionWaiterIfWindowAvailable() {
+            connectionFlowControl.signalOutboundWaiterIfWindowAvailable();
+        }
+
+        void checkServerStallTimeout(long startedNanos) {
+            checkFailure();
+            if (type == ConnectionFlowControl.Type.SERVER && System.nanoTime() - startedNanos >= timeoutNanos) {
+                throw new FlowControlTimeoutException();
+            }
+        }
+
     }
 
 }

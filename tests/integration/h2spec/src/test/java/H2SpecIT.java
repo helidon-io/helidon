@@ -38,6 +38,7 @@ import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.testcontainers.containers.GenericContainer;
 import org.testcontainers.containers.output.Slf4jLogConsumer;
+import org.testcontainers.containers.startupcheck.OneShotStartupCheckStrategy;
 import org.testcontainers.containers.wait.strategy.Wait;
 import org.testcontainers.images.PullPolicy;
 import org.testcontainers.images.builder.ImageFromDockerfile;
@@ -99,6 +100,8 @@ class H2SpecIT {
                 .withAccessToHost(true)
                 .withLogConsumer(new Slf4jLogConsumer(LoggerFactory.getLogger("h2spec")))
                 .withImagePullPolicy(PullPolicy.ageBased(Duration.ofDays(365)))
+                // h2spec prints its summary before writing the XML report; wait for both to be complete.
+                .withStartupCheckStrategy(new OneShotStartupCheckStrategy().withTimeout(Duration.ofMinutes(1)))
                 .waitingFor(Wait.forLogMessage(".*Finished in.*", 1))) {
 
             org.testcontainers.Testcontainers.exposeHostPorts(port);

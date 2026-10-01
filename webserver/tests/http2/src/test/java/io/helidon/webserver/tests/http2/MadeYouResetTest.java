@@ -97,7 +97,10 @@ class MadeYouResetTest {
     @SetUpRoute
     static void router(HttpRouting.Builder router) {
         router.route(Http2Route.route(GET, "/", (req, res) -> res.send("pong")))
-                .route(Http2Route.route(POST, "/", (req, res) -> res.send("pong")));
+                .route(Http2Route.route(POST, "/", (req, res) -> {
+                    req.content().as(String.class);
+                    res.send("pong");
+                }));
     }
 
     @SetUpServer
@@ -191,7 +194,8 @@ class MadeYouResetTest {
                 try {
                     WritableHeaders<?> headers = WritableHeaders.create();
                     if (windowSizeIncrement == INVALID_CONTENT_LENGTH_DATA) {
-                        headers.add(HeaderNames.CONTENT_LENGTH, 0);
+                        // Keep the handler waiting for content, so an early response cannot reset the upload first.
+                        headers.add(HeaderNames.CONTENT_LENGTH, 1);
                     }
                     Http2Headers h2Headers = Http2Headers.create(headers);
                     if (windowSizeIncrement == INVALID_CONTENT_LENGTH_DATA) {
@@ -209,7 +213,7 @@ class MadeYouResetTest {
                                             FlowControl.Outbound.NOOP);
 
                     if (windowSizeIncrement == INVALID_CONTENT_LENGTH_DATA) {
-                        BufferData data = BufferData.create("x");
+                        BufferData data = BufferData.create("xx");
                         Http2FrameHeader header = Http2FrameHeader.create(data.available(),
                                                                           Http2FrameTypes.DATA,
                                                                           Http2Flag.DataFlags.create(Http2Flag.END_OF_STREAM),

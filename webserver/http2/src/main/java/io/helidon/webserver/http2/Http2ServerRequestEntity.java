@@ -43,6 +43,8 @@ public final class Http2ServerRequestEntity extends ReadableEntityBase implement
     private final UnaryOperator<InputStream> streamFilter;
     private final long maxPayloadSize;
 
+    private InputStream decodedInputStream;
+
     @SuppressWarnings("checkstyle:ParameterNumber")
     private Http2ServerRequestEntity(UnaryOperator<InputStream> streamFilter,
                                      UnaryOperator<InputStream> decoder,
@@ -155,7 +157,12 @@ public final class Http2ServerRequestEntity extends ReadableEntityBase implement
             }
         };
         var decoded = decoder.apply(transportStream);
-        return streamFilter.apply(DecodedLimiter.limit(decoded, maxPayloadSize));
+        decodedInputStream = streamFilter.apply(DecodedLimiter.limit(decoded, maxPayloadSize));
+        return decodedInputStream;
+    }
+
+    InputStream inputStreamForConsumption() {
+        return decodedInputStream == null ? inputStream() : decodedInputStream;
     }
 
     @Override

@@ -15,9 +15,10 @@
  */
 package io.helidon.http.http2;
 
-import java.util.concurrent.Semaphore;
-import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicIntegerFieldUpdater;
+import java.util.concurrent.locks.Condition;
+import java.util.concurrent.locks.ReentrantLock;
 import java.util.function.BiConsumer;
 
 import static java.lang.System.Logger.Level.DEBUG;
@@ -69,7 +70,7 @@ abstract class WindowSizeImpl implements WindowSize {
                         ? increment + r
                         : MAX_WIN_SIZE);
 
-        return remaining + increment;
+        return (long) remaining + increment;
     }
 
     @Override
@@ -115,10 +116,25 @@ abstract class WindowSizeImpl implements WindowSize {
             // with a flow-control window increment of 0 as a stream error
             if (increment > 0) {
                 long result = super.incrementWindowSize(increment);
-                strategy.windowUpdate(this.type, this.streamId, increment);
+                int update = strategy.claimUpdate(this.type, this.streamId, increment);
+                if (update > 0) {
+                    strategy.windowUpdateWriter().accept(streamId, new Http2WindowUpdate(update));
+                }
                 return result;
             }
             return super.getRemainingWindowSize();
+        }
+
+        int incrementAndClaimUpdate(int increment) {
+            if (increment <= 0) {
+                return 0;
+            }
+            super.incrementWindowSize(increment);
+            return strategy.claimUpdate(type, streamId, increment);
+        }
+
+        BiConsumer<Integer, Http2WindowUpdate> windowUpdateWriter() {
+            return strategy.windowUpdateWriter();
         }
 
     }
@@ -128,68 +144,134 @@ abstract class WindowSizeImpl implements WindowSize {
      */
     static final class Outbound extends WindowSizeImpl implements WindowSize.Outbound {
 
-        private static final int BACKOFF_MIN = 50;
-        private static final int BACKOFF_MAX = 5000;
-        private final Semaphore updatedSemaphore = new Semaphore(1);
+        private final ReentrantLock updateLock = new ReentrantLock(true);
+        private final Condition updated = updateLock.newCondition();
         private final ConnectionFlowControl.Type type;
         private final int streamId;
-        private final long timeoutMillis;
+        private final long timeoutNanos;
+        private int waiters;
+        private volatile boolean hasWaiters;
 
         Outbound(ConnectionFlowControl.Type type, int streamId, ConnectionFlowControl connectionFlowControl) {
             super(type, streamId, connectionFlowControl.initialWindowSize());
             this.type = type;
             this.streamId = streamId;
-            this.timeoutMillis = connectionFlowControl.timeout().toMillis();
+            this.timeoutNanos = connectionFlowControl.timeout().toNanos();
         }
 
         @Override
         public long incrementWindowSize(int increment) {
             long remaining = super.incrementWindowSize(increment);
+            if (remaining > 0) {
+                signalWaiterIfWindowAvailable();
+            }
             if (LOGGER_OUTBOUND.isLoggable(DEBUG)) {
                 LOGGER_OUTBOUND.log(DEBUG, String.format("%s OFC STR %d: +%d(%d)", type, streamId, increment, remaining));
             }
-            triggerUpdate();
             return remaining;
         }
 
         @Override
         public void resetWindowSize(int size) {
-            super.resetWindowSize(size);
-            triggerUpdate();
+            updateLock.lock();
+            try {
+                super.resetWindowSize(size);
+                if (getRemainingWindowSize() > 0) {
+                    updated.signal();
+                }
+            } finally {
+                updateLock.unlock();
+            }
         }
 
         @Override
         public int decrementWindowSize(int decrement) {
-            int n = super.decrementWindowSize(decrement);
-            triggerUpdate();
-            return n;
+            int remaining = super.decrementWindowSize(decrement);
+            if (remaining > 0) {
+                signalWaiterIfWindowAvailable();
+            }
+            return remaining;
         }
 
         @Override
         public void triggerUpdate() {
-            updatedSemaphore.release();
+            updateLock.lock();
+            try {
+                updated.signal();
+            } finally {
+                updateLock.unlock();
+            }
         }
 
         @Override
         public void blockTillUpdate() {
-            var startTime = System.currentTimeMillis();
-            int backoff = BACKOFF_MIN;
-            while (getRemainingWindowSize() < 1) {
-                try {
-                    updatedSemaphore.drainPermits();
-                    var ignored = updatedSemaphore.tryAcquire(backoff, TimeUnit.MILLISECONDS);
-                    // linear deterministic backoff
-                    backoff = Math.min(backoff * 2, BACKOFF_MAX);
-                } catch (InterruptedException e) {
-                    debugLog("%s OFC STR %d: Window depleted, waiting for update interrupted.", e);
-                    Thread.currentThread().interrupt();
-                    throw new Http2Exception(Http2ErrorCode.FLOW_CONTROL, "Flow control update wait interrupted.");
+            blockTillUpdate(System.nanoTime());
+            // Standalone waiters observe available credit without consuming it.
+            signalWaiterIfWindowAvailable();
+        }
+
+        void blockTillUpdate(long waitStartedNanos) {
+            blockTillUpdate(waitStartedNanos, null);
+        }
+
+        void blockTillUpdate(long waitStartedNanos, FlowControlImpl.Outbound streamFlowControl) {
+            try {
+                while (true) {
+                    updateLock.lock();
+                    // Register before checking credit so an update cannot be missed before awaiting the condition.
+                    waiters++;
+                    hasWaiters = true;
+                    try {
+                        if (streamFlowControl != null) {
+                            streamFlowControl.checkFailure();
+                        }
+                        long remainingNanos = timeoutNanos - (System.nanoTime() - waitStartedNanos);
+                        if (remainingNanos <= 0) {
+                            debugLog("%s OFC STR %d: Window depleted, waiting for update time-out.", null);
+                            throw new FlowControlTimeoutException();
+                        }
+                        if (getRemainingWindowSize() > 0) {
+                            return;
+                        }
+                        updated.awaitNanos(remainingNanos);
+                    } finally {
+                        waiters--;
+                        hasWaiters = waiters != 0;
+                        updateLock.unlock();
+                    }
+                    debugLog("%s OFC STR %d: Window depleted, waiting for update.", null);
                 }
-                if (System.currentTimeMillis() - startTime > timeoutMillis) {
-                    debugLog("%s OFC STR %d: Window depleted, waiting for update time-out.", null);
-                    throw new Http2Exception(Http2ErrorCode.FLOW_CONTROL, "Flow control update wait time-out.");
+            } catch (RuntimeException e) {
+                signalWaiterIfWindowAvailable();
+                throw e;
+            } catch (InterruptedException e) {
+                signalWaiterIfWindowAvailable();
+                debugLog("%s OFC STR %d: Window depleted, waiting for update interrupted.", e);
+                Thread.currentThread().interrupt();
+                throw new Http2Exception(Http2ErrorCode.FLOW_CONTROL, "Flow control update wait interrupted.");
+            }
+        }
+
+        void signalAllWaiters() {
+            updateLock.lock();
+            try {
+                updated.signalAll();
+            } finally {
+                updateLock.unlock();
+            }
+        }
+
+        void signalWaiterIfWindowAvailable() {
+            if (!hasWaiters) {
+                return;
+            }
+            updateLock.lock();
+            try {
+                if (getRemainingWindowSize() > 0) {
+                    updated.signal();
                 }
-                debugLog("%s OFC STR %d: Window depleted, waiting for update.", null);
+            } finally {
+                updateLock.unlock();
             }
         }
 
@@ -257,33 +339,21 @@ abstract class WindowSizeImpl implements WindowSize {
         // Strategy Type to instance mapping array
         private static final StrategyConstructor[] CREATORS = new StrategyConstructor[] {
                 Simple::new,
-                Bisection::new
+                Batching::new
         };
-        private final Context context;
-        private final int streamId;
         private final BiConsumer<Integer, Http2WindowUpdate> windowUpdateWriter;
 
-        private Strategy(Context context, int streamId, BiConsumer<Integer, Http2WindowUpdate> windowUpdateWriter) {
-            this.context = context;
-            this.streamId = streamId;
+        private Strategy(BiConsumer<Integer, Http2WindowUpdate> windowUpdateWriter) {
             this.windowUpdateWriter = windowUpdateWriter;
         }
 
         // Strategy implementation factory
         private static Strategy create(Context context, int streamId, BiConsumer<Integer, Http2WindowUpdate> windowUpdateWriter) {
-            return CREATORS[Type.select(context).ordinal()]
+            return CREATORS[Type.select(context, streamId).ordinal()]
                     .create(context, streamId, windowUpdateWriter);
         }
 
-        abstract void windowUpdate(ConnectionFlowControl.Type type, int increment, int i);
-
-        Context context() {
-            return context;
-        }
-
-        int streamId() {
-            return this.streamId;
-        }
+        abstract int claimUpdate(ConnectionFlowControl.Type type, int streamId, int increment);
 
         BiConsumer<Integer, Http2WindowUpdate> windowUpdateWriter() {
             return windowUpdateWriter;
@@ -296,14 +366,16 @@ abstract class WindowSizeImpl implements WindowSize {
              */
             SIMPLE,
             /**
-             * Buffer space bisection strategy.
-             * Sends update frames when at least half of the buffer space is consumed.
+             * Batched buffer space strategy.
+             * Returns credit in full-frame or half-window batches, depending on the window size.
              */
-            BISECTION;
+            BATCHED;
 
-            private static Type select(Context context) {
-                // Bisection strategy requires at least 4 frames to be placed inside window
-                return context.maxFrameSize * 4 <= context.initialWindowSize ? BISECTION : SIMPLE;
+            private static Type select(Context context, int streamId) {
+                // Batch shared connection credit even at the default 65,535-byte window, but keep smaller
+                // stream windows responsive so the peer need not wait for both updates at the same boundary.
+                int minimumFrames = streamId == 0 ? 2 : 4;
+                return context.maxFrameSize * minimumFrames <= context.initialWindowSize ? BATCHED : SIMPLE;
             }
 
         }
@@ -324,49 +396,59 @@ abstract class WindowSizeImpl implements WindowSize {
         private static final class Simple extends Strategy {
 
             private Simple(Context context, int streamId, BiConsumer<Integer, Http2WindowUpdate> windowUpdateWriter) {
-                super(context, streamId, windowUpdateWriter);
+                super(windowUpdateWriter);
             }
 
             @Override
-            void windowUpdate(ConnectionFlowControl.Type type, int streamId, int increment) {
+            int claimUpdate(ConnectionFlowControl.Type type, int streamId, int increment) {
                 if (LOGGER_INBOUND.isLoggable(DEBUG)) {
                     LOGGER_INBOUND.log(DEBUG, String.format("%s IFC STR %d: Send WINDOW_UPDATE %s", type, streamId, increment));
                 }
-                windowUpdateWriter().accept(streamId(), new Http2WindowUpdate(increment));
+                return increment;
             }
 
         }
 
         /**
-         * Buffer space bisection strategy.
-         * Sends update frames when at least half of the buffer space is consumed.
+         * Batched buffer space strategy.
+         * Returns credit in full-frame or half-window batches, depending on the window size.
          */
-        private static final class Bisection extends Strategy {
+        private static final class Batching extends Strategy {
+
+            private static final AtomicIntegerFieldUpdater<Batching> DELAYED_INCREMENT =
+                    AtomicIntegerFieldUpdater.newUpdater(Batching.class, "delayedIncrement");
 
             private final int watermark;
-            private int delayedIncrement;
+            private volatile int delayedIncrement;
 
-            private Bisection(Context context, int streamId, BiConsumer<Integer, Http2WindowUpdate> windowUpdateWriter) {
-                super(context, streamId, windowUpdateWriter);
+            private Batching(Context context, int streamId, BiConsumer<Integer, Http2WindowUpdate> windowUpdateWriter) {
+                super(windowUpdateWriter);
                 this.delayedIncrement = 0;
-                this.watermark = context().initialWindowSize() / 2;
+                // Return a complete frame promptly when connection credit is scarce, without advertising tiny fragments.
+                this.watermark = streamId == 0 && context.initialWindowSize() < context.maxFrameSize() * 4
+                        ? context.maxFrameSize() - 1
+                        : context.initialWindowSize() / 2;
             }
 
             @Override
-            void windowUpdate(ConnectionFlowControl.Type type, int streamId, int increment) {
+            int claimUpdate(ConnectionFlowControl.Type type, int streamId, int increment) {
+                int pendingIncrement = DELAYED_INCREMENT.addAndGet(this, increment);
                 if (LOGGER_INBOUND.isLoggable(DEBUG)) {
                     LOGGER_INBOUND.log(DEBUG, String.format("%s IFC STR %d: Deferred WINDOW_UPDATE %d, total %d, watermark %d",
-                                                            type, streamId, increment, delayedIncrement, watermark));
+                                                            type, streamId, increment, pendingIncrement, watermark));
                 }
-                delayedIncrement += increment;
-                if (delayedIncrement > watermark) {
-                    if (LOGGER_INBOUND.isLoggable(DEBUG)) {
-                        LOGGER_INBOUND.log(DEBUG, String.format("%s IFC STR %d: Send WINDOW_UPDATE %d, watermark %d",
-                                                                type, streamId, delayedIncrement, watermark));
+                while (pendingIncrement > watermark) {
+                    // Claim the batch before writing so concurrent consumers cannot return the same credit twice.
+                    if (DELAYED_INCREMENT.compareAndSet(this, pendingIncrement, 0)) {
+                        if (LOGGER_INBOUND.isLoggable(DEBUG)) {
+                            LOGGER_INBOUND.log(DEBUG, String.format("%s IFC STR %d: Send WINDOW_UPDATE %d, watermark %d",
+                                                                    type, streamId, pendingIncrement, watermark));
+                        }
+                        return pendingIncrement;
                     }
-                    windowUpdateWriter().accept(streamId(), new Http2WindowUpdate(delayedIncrement));
-                    delayedIncrement = 0;
+                    pendingIncrement = delayedIncrement;
                 }
+                return 0;
             }
 
         }

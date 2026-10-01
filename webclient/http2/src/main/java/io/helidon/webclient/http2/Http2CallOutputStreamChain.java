@@ -98,6 +98,8 @@ class Http2CallOutputStreamChain extends Http2CallChainBase {
             throw new UncheckedIOException(e);
         } catch (OutputStreamInterruptedException e) {
             interrupted = true;
+        } catch (Http2UploadResetException e) {
+            // The output stream is closed, and the peer's completed response is available below.
         }
 
         if (interrupted || outputStream.interrupted()) {
@@ -453,7 +455,12 @@ class Http2CallOutputStreamChain extends Http2CallChainBase {
                                               + ", but you are writing additional " + (bytesWritten - contentLength) + " "
                                               + "bytes");
             }
-            stream.writeData(buffer, false);
+            try {
+                stream.writeData(buffer, false);
+            } catch (Http2UploadResetException e) {
+                closed = true;
+                throw e;
+            }
         }
 
         private void sendHeader() {
