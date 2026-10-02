@@ -11,10 +11,12 @@ these structures using a system property or an environment variable.
 
 ## Profile Options
 
-To choose a configuration profile to use at runtime, you can use:
+To choose a configuration profile to use at runtime, use one of the following,
+listed in order of precedence:
 
-1.  A system property `config.profile`
-2.  An environment variable `HELIDON_CONFIG_PROFILE`
+1.  An environment variable `HELIDON_CONFIG_PROFILE`
+2.  A system property `helidon.config.profile`
+3.  A system property `config.profile`
 
 There are two ways to define a profile configuration:
 

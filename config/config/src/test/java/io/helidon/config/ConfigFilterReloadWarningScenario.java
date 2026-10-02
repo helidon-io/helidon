@@ -63,7 +63,7 @@ public final class ConfigFilterReloadWarningScenario {
 
     public static void main(String[] args) throws Exception {
         var warnings = new WarningHandler();
-        Logger logger = Logger.getLogger(ConfigFactory.class.getName());
+        Logger logger = Logger.getLogger(ProviderImpl.class.getName());
         logger.setLevel(Level.WARNING);
         logger.setUseParentHandlers(false);
         logger.addHandler(warnings);

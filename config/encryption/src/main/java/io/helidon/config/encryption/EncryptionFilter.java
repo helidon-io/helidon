@@ -37,12 +37,12 @@ import io.helidon.config.spi.ConfigFilter;
  * <p>
  * Password in properties must be stored as follows:
  * <ul>
- * <li>${ENC=base64} - encrypted password using a master password and versioned envelope (must be provided to prime
- * through configuration, system property or environment variable)</li>
- * <li>${GCM=base64} - encrypted password using a master password (must be provided to prime through configuration, system
- * property or environment variable)</li>
- * <li>${RSA=base64} - encrypted password using a public key (private key must be available to Prime instance,
- * its location must be provided to prime through configuration, system property or environment variable)</li>
+ * <li>${ENC=base64} - encrypted password using a master password and a versioned envelope. Supply the master password
+ * through configuration, a system property, or an environment variable.</li>
+ * <li>${GCM=base64} - encrypted password using a master password supplied through configuration, a system property,
+ * or an environment variable.</li>
+ * <li>${RSA-P=base64} - encrypted password using a public key. The corresponding private key must be available to the
+ * application. Specify its location through configuration, a system property, or an environment variable.</li>
  * <li>${ALIAS=alias_name} - no longer needed, please use {@code ${alias_name}}</li>
  * <li>${CLEAR=text} - clear-text password. Intentionally denoting this value as a protectable one, so we can enforce encryption
  * (e.g. in prod)</li>
@@ -51,7 +51,7 @@ import io.helidon.config.spi.ConfigFilter;
  * <pre>
  * new_google_client_secret=${ENC=mYRkg+4Q4hua1kvpCCI2hg==}
  * google_client_secret=${GCM=mYRkg+4Q4hua1kvpCCI2hg==}
- * service_password=${RSA=mYRkg+4Q4hua1kvpCCI2hg==}
+ * service_password=${RSA-P=mYRkg+4Q4hua1kvpCCI2hg==}
  * another_password=${service_password}
  * cleartext_password=${CLEAR=known_password}
  * </pre>
@@ -199,7 +199,7 @@ public final class EncryptionFilter implements ConfigFilter {
     }
 
     private String decryptRsa(PrivateKey privateKey, String value) {
-        // service_password=${RSA=mYRkg+4Q4hua1kvpCCI2hg==}
+        // service_password=${RSA-P=mYRkg+4Q4hua1kvpCCI2hg==}
         if (value.startsWith(PREFIX_RSA)) {
             String b64Value = removePlaceholder(PREFIX_RSA, value);
             try {

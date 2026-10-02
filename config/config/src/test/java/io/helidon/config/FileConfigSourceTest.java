@@ -20,6 +20,7 @@ import java.io.IOException;
 import java.io.InputStream;
 import java.io.InputStreamReader;
 import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.Paths;
 import java.security.Provider;
@@ -53,6 +54,26 @@ public class FileConfigSourceTest {
 
     private static final MediaType TEST_MEDIA_TYPE = MediaTypes.create("my/media/type");
     private static final String RELATIVE_PATH_TO_RESOURCE = "/src/test/resources/";
+
+    @Test
+    void testBareRelativePathResolvesSibling() throws IOException {
+        FileConfigSource source = ConfigSources.file("application.conf").build();
+
+        try (var stream = source.relativeResolver().apply("pom.xml").orElseThrow()) {
+            assertThat(new String(stream.readAllBytes(), StandardCharsets.UTF_8), is(Files.readString(Path.of("pom.xml"))));
+        }
+        assertThat(source.relativeResolver().apply("missing-configuration-include.conf"), is(Optional.empty()));
+    }
+
+    @Test
+    void testRootPathResolvesInclude() throws IOException {
+        Path include = Path.of("pom.xml").toAbsolutePath();
+        FileConfigSource source = ConfigSources.file(include.getRoot()).build();
+
+        try (var stream = source.relativeResolver().apply(include.toString()).orElseThrow()) {
+            assertThat(new String(stream.readAllBytes(), StandardCharsets.UTF_8), is(Files.readString(include)));
+        }
+    }
 
     @Test
     public void testDescriptionMandatory() {

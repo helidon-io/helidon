@@ -20,13 +20,13 @@ import java.lang.System.Logger.Level;
 import java.time.Instant;
 import java.util.ArrayList;
 import java.util.Arrays;
-import java.util.LinkedList;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Optional;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ConcurrentMap;
+import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.Executor;
 import java.util.concurrent.ForkJoinPool;
 import java.util.concurrent.atomic.AtomicBoolean;
@@ -48,10 +48,10 @@ import io.helidon.config.spi.ConfigNode.ObjectNode;
  */
 class ProviderImpl implements Config.Context {
 
-    private static final System.Logger LOGGER = System.getLogger(ConfigFactory.class.getName());
+    private static final System.Logger LOGGER = System.getLogger(ProviderImpl.class.getName());
     private static final AtomicBoolean FILTER_RELOAD_WARNING = new AtomicBoolean();
 
-    private final List<Consumer<ConfigDiff>> listeners = new LinkedList<>();
+    private final List<Consumer<ConfigDiff>> listeners = new CopyOnWriteArrayList<>();
     private final List<Runnable> stopListeners = new ArrayList<>();
 
     private final ConfigMapperManager configMapperManager;
@@ -113,9 +113,9 @@ class ProviderImpl implements Config.Context {
                 lastConfigImpl = build(configSource.load());
                 if (!listening) {
                     // only start listening for changes once the first config is built
-                    configSource.changeListener(objectNode -> rebuild(objectNode, false));
+                    configSource.changeListener(() -> rebuild(false));
                     configSource.startChanges();
-                    overrideSource.changeListener(() -> rebuild(configSource.latest(), false));
+                    overrideSource.changeListener(() -> rebuild(false));
                     overrideSource.startChanges();
                     if (configSource.changesSupported() || overrideSource.changesSupported()) {
                         warnFixedFilters();
@@ -143,14 +143,9 @@ class ProviderImpl implements Config.Context {
 
     @Override
     public Config reload() {
-        lock.lock();
-        try {
-            warnFixedFilters();
-            rebuild(configSource.latest(), true);
-            return lastConfigInstance();
-        } finally {
-            lock.unlock();
-        }
+        warnFixedFilters();
+        rebuild(true);
+        return last();
     }
 
     @Override
@@ -338,14 +333,27 @@ class ProviderImpl implements Config.Context {
         return token;
     }
 
-    private void rebuild(Optional<ObjectNode> objectNode, boolean force) {
+    private void rebuild(boolean force) {
+        // Merge outside the provider lock, then retry if a concurrent update invalidates the snapshot.
+        while (!rebuild(configSource.latest(), force)) {
+        }
+    }
+
+    private boolean rebuild(ConfigSourcesRuntime.Snapshot snapshot, boolean force) {
         lock.lock();
         try {
             if (stopped && !force) {
-                return;
+                return true;
             }
-            AbstractConfigImpl newConfig = build(objectNode);
+            if (!configSource.isCurrent(snapshot)) {
+                return false;
+            }
+            AbstractConfigImpl newConfig = build(snapshot.rootNode());
             ConfigDiff configsDiff = ConfigDiff.from(lastConfigInstance(), newConfig);
+            // Filters can publish source changes; lazy lookups only populate the cache.
+            if (!configSource.isCurrentVersion(snapshot)) {
+                return false;
+            }
             if (!configsDiff.isEmpty()) {
                 lastConfig = newConfig;
                 lastConfigImpl = newConfig;
@@ -358,6 +366,7 @@ class ProviderImpl implements Config.Context {
                 }
                 LOGGER.log(Level.TRACE, "Change event is not fired, there is no change from the last load.");
             }
+            return true;
         } finally {
             lock.unlock();
         }
@@ -423,7 +432,7 @@ class ProviderImpl implements Config.Context {
             while (!stopped && reloadPending.getAndSet(false)) {
                 try {
                     warnFixedFilters();
-                    rebuild(configSource.latest(), false);
+                    rebuild(false);
                 } catch (RuntimeException _) {
                     LOGGER.log(Level.WARNING, "Cannot reload configuration after a config filter change; "
                             + "the previous configuration remains available.");

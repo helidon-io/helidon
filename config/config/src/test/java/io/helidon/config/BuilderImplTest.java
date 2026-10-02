@@ -31,6 +31,7 @@ import static io.helidon.config.ConfigSourceTest.TEST_ENV_VAR_NAME;
 import static io.helidon.config.ConfigSourceTest.TEST_ENV_VAR_VALUE;
 import static org.hamcrest.MatcherAssert.assertThat;
 import static org.hamcrest.Matchers.is;
+import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.ArgumentMatchers.notNull;
 import static org.mockito.Mockito.spy;
@@ -70,6 +71,43 @@ public class BuilderImplTest {
                                           eq(true), //keyResolving
                                           eq(false) // fail when key resolving cannot find ref
         );
+    }
+
+    @Test
+    void testNullSourceIsRejected() {
+        Config.Builder builder = Config.builder()
+                .disableEnvironmentVariablesSource()
+                .disableSystemPropertiesSource()
+                .addSource(ConfigSources.create(ConfigNode.ObjectNode.simple("property", "value")));
+
+        assertThrows(NullPointerException.class, () -> builder.addSource(null));
+
+        assertThat(builder.build().get("property").asString().get(), is("value"));
+    }
+
+    @Test
+    void testNullMergingStrategyIsRejected() {
+        Config.Builder builder = Config.builder()
+                .disableEnvironmentVariablesSource()
+                .disableSystemPropertiesSource()
+                .sources(sources());
+
+        assertThrows(NullPointerException.class, () -> builder.mergingStrategy(null));
+
+        assertThat(builder.build().get("prop1").asString().get(), is("source-1"));
+    }
+
+    @Test
+    void testNullMergingStrategyPreservesCustomStrategy() {
+        Config.Builder builder = Config.builder()
+                .disableEnvironmentVariablesSource()
+                .disableSystemPropertiesSource()
+                .sources(sources())
+                .mergingStrategy(nodes -> nodes.getLast());
+
+        assertThrows(NullPointerException.class, () -> builder.mergingStrategy(null));
+
+        assertThat(builder.build().get("prop1").asString().get(), is("source-3"));
     }
 
     @Test

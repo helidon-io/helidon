@@ -16,9 +16,11 @@
 
 package io.helidon.config.spi;
 
+import java.util.Objects;
 import java.util.Optional;
 
 import io.helidon.common.Api;
+import io.helidon.config.ConfigException;
 
 /**
  * Config content as provided by a config source that can read all its data at once (an "eager" config source).
@@ -114,9 +116,10 @@ public interface ConfigContent {
              * Data of this override source.
              * @param data the data of this source
              * @return updated builder instance
+             * @throws NullPointerException if data is null
              */
             public Builder data(OverrideSource.OverrideData data) {
-                this.data = data;
+                this.data = Objects.requireNonNull(data, "Override data must be provided");
                 return this;
             }
 
@@ -126,6 +129,9 @@ public interface ConfigContent {
 
             @Override
             public OverrideContent build() {
+                if (data == null) {
+                    throw new ConfigException("Override content exists, yet override data was not configured.");
+                }
                 return new ContentImpl.OverrideContentImpl(this);
             }
         }
@@ -166,9 +172,10 @@ public interface ConfigContent {
              *
              * @param rootNode the root node that links the configuration tree of this source
              * @return updated builder instance
+             * @throws NullPointerException if rootNode is null
              */
             public Builder node(ConfigNode.ObjectNode rootNode) {
-                this.rootNode = rootNode;
+                this.rootNode = Objects.requireNonNull(rootNode, "Root node must be provided");
 
                 return this;
             }
@@ -179,6 +186,9 @@ public interface ConfigContent {
 
             @Override
             public NodeContent build() {
+                if (rootNode == null) {
+                    throw new ConfigException("Node content exists, yet root node was not configured.");
+                }
                 return new ContentImpl.NodeContentImpl(this);
             }
         }

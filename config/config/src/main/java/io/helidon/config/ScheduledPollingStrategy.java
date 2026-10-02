@@ -26,7 +26,6 @@ import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.ScheduledFuture;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
-import java.util.concurrent.locks.Lock;
 import java.util.concurrent.locks.ReentrantLock;
 import java.util.function.BiFunction;
 
@@ -50,12 +49,13 @@ public final class ScheduledPollingStrategy implements PollingStrategy {
 
     private final RecurringPolicy recurringPolicy;
     private final boolean defaultExecutor;
-    private final Lock lifecycleLock = new ReentrantLock();
+    private final ReentrantLock lock = new ReentrantLock();
 
     private ScheduledExecutorService executor;
     private ScheduledFuture<?> scheduledFuture;
     private Polled polled;
     private boolean pollFailureLogged;
+    private long generation;
 
     private ScheduledPollingStrategy(Builder builder) {
         this.recurringPolicy = builder.recurringPolicy;
@@ -112,10 +112,10 @@ public final class ScheduledPollingStrategy implements PollingStrategy {
 
     @Override
     public void start(Polled polled) {
-        lifecycleLock.lock();
-        try {
-            Objects.requireNonNull(polled, "polled");
+        Objects.requireNonNull(polled, "polled");
 
+        lock.lock();
+        try {
             if (defaultExecutor && executor.isShutdown()) {
                 executor = Executors.newSingleThreadScheduledExecutor(new ConfigThreadFactory("file-watch-polling"));
             }
@@ -124,18 +124,22 @@ public final class ScheduledPollingStrategy implements PollingStrategy {
                 throw new ConfigException("Cannot start a scheduled polling strategy, as the executor service is shutdown");
             }
 
+            if (scheduledFuture != null) {
+                scheduledFuture.cancel(false);
+            }
             this.polled = polled;
             this.pollFailureLogged = false;
-            scheduleNext();
+            scheduleNext(++generation);
         } finally {
-            lifecycleLock.unlock();
+            lock.unlock();
         }
     }
 
     @Override
     public void stop() {
-        lifecycleLock.lock();
+        lock.lock();
         try {
+            generation++;
             if (scheduledFuture != null) {
                 scheduledFuture.cancel(true);
             }
@@ -143,13 +147,16 @@ public final class ScheduledPollingStrategy implements PollingStrategy {
                 ConfigUtils.shutdownExecutor(executor);
             }
         } finally {
-            lifecycleLock.unlock();
+            lock.unlock();
         }
     }
 
-    private void scheduleNext() {
+    private void scheduleNext(long generation) {
+        if (this.generation != generation) {
+            return;
+        }
         try {
-            scheduledFuture = executor.schedule(this::fireEvent,
+            scheduledFuture = executor.schedule(() -> fireEvent(generation),
                                                 recurringPolicy.interval().toMillis(),
                                                 TimeUnit.MILLISECONDS);
         } catch (RejectedExecutionException e) {
@@ -163,13 +170,19 @@ public final class ScheduledPollingStrategy implements PollingStrategy {
         }
     }
 
-    private void fireEvent() {
-        lifecycleLock.lock();
+    private void fireEvent(long generation) {
+        lock.lock();
         try {
+            if (this.generation != generation) {
+                return;
+            }
             ChangeEventType event;
             try {
                 event = polled.poll(Instant.now());
             } catch (RuntimeException e) {
+                if (this.generation != generation) {
+                    return;
+                }
                 if (!pollFailureLogged) {
                     LOGGER.log(Level.WARNING, "Failed to poll config source, polling will continue; "
                             + "further failures are logged at debug.", e);
@@ -177,28 +190,25 @@ public final class ScheduledPollingStrategy implements PollingStrategy {
                 } else {
                     LOGGER.log(Level.DEBUG, "Config polling failure", e);
                 }
-                scheduleNext();
+                scheduleNext(generation);
                 return;
             }
 
+            if (this.generation != generation) {
+                return;
+            }
             Objects.requireNonNull(event, "Change event type must not be null");
             pollFailureLogged = false;
 
             switch (event) {
-            case CHANGED:
-            case DELETED:
-                recurringPolicy.shorten();
-                break;
-            case UNCHANGED:
-                recurringPolicy.lengthen();
-                break;
-            case CREATED:
-            default:
-                break;
+            case CHANGED, DELETED -> recurringPolicy.shorten();
+            case UNCHANGED -> recurringPolicy.lengthen();
+            default -> {
             }
-            scheduleNext();
+            }
+            scheduleNext(generation);
         } finally {
-            lifecycleLock.unlock();
+            lock.unlock();
         }
     }
 

@@ -1,5 +1,5 @@
 /*
- * Copyright (c) 2020, 2023 Oracle and/or its affiliates.
+ * Copyright (c) 2020, 2026 Oracle and/or its affiliates.
  *
  * Licensed under the Apache License, Version 2.0 (the "License");
  * you may not use this file except in compliance with the License.
@@ -16,11 +16,16 @@
 
 package io.helidon.config;
 
+import java.time.Instant;
+import java.util.HashMap;
 import java.util.Map;
 import java.util.Optional;
+import java.util.concurrent.atomic.AtomicReference;
 import java.util.stream.Collectors;
 
+import io.helidon.config.spi.ChangeEventType;
 import io.helidon.config.spi.ConfigSource;
+import io.helidon.config.spi.PollingStrategy;
 
 import org.junit.jupiter.api.Test;
 
@@ -33,6 +38,36 @@ import static org.junit.jupiter.api.Assertions.assertThrows;
  * Tests {@link io.helidon.config.MapConfigSource}.
  */
 public class MapConfigSourceTest {
+
+    @Test
+    void testPollingOnlyReportsChangedMaps() {
+        Map<String, String> values = new HashMap<>(Map.of("value", "initial"));
+        var polled = new AtomicReference<PollingStrategy.Polled>();
+        var source = MapConfigSource.builder()
+                .map(values)
+                .pollingStrategy(polled::set)
+                .build();
+        Config config = Config.builder()
+                .sources(source)
+                .disableEnvironmentVariablesSource()
+                .disableSystemPropertiesSource()
+                .changesExecutor(Runnable::run)
+                .build();
+
+        try {
+            assertThat(polled.get().poll(Instant.EPOCH), is(ChangeEventType.UNCHANGED));
+            values.put("value", "updated");
+            assertThat(polled.get().poll(Instant.EPOCH), is(ChangeEventType.CHANGED));
+            assertThat(config.context().last().get("value").asString().get(), is("updated"));
+            assertThat(polled.get().poll(Instant.EPOCH), is(ChangeEventType.UNCHANGED));
+            values.remove("value");
+            assertThat(polled.get().poll(Instant.EPOCH), is(ChangeEventType.CHANGED));
+            assertThat(config.context().last().get("value").exists(), is(false));
+            assertThat(polled.get().poll(Instant.EPOCH), is(ChangeEventType.UNCHANGED));
+        } finally {
+            config.context().stopChangeSupport();
+        }
+    }
 
     @Test
     public void testDescription() {

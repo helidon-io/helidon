@@ -19,9 +19,10 @@
  */
 module io.helidon.config.testing {
 
-    requires org.hamcrest;
-    requires io.helidon.config;
+    requires transitive org.hamcrest;
+    requires transitive io.helidon.config;
     requires transitive io.helidon.common.testing.junit5;
     requires org.junit.jupiter.api;
 
+    exports io.helidon.config.testing;
 }

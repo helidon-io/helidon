@@ -16,6 +16,8 @@
 
 package io.helidon.config;
 
+import java.util.Collections;
+import java.util.LinkedHashMap;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Optional;
@@ -93,8 +95,10 @@ public class MapConfigSource extends AbstractConfigSource implements ConfigSourc
 
     @Override
     public Optional<NodeContent> load() throws ConfigException {
+        Map<?, ?> snapshot = Collections.unmodifiableMap(new LinkedHashMap<>(map));
         return Optional.of(NodeContent.builder()
-                                   .node(ConfigUtils.mapToObjectNode(map, false))
+                                   .node(ConfigUtils.mapToObjectNode(snapshot, false))
+                                   .stamp(snapshot)
                                    .build());
     }
 

@@ -22,6 +22,7 @@ import java.io.InputStream;
 import java.io.PrintWriter;
 import java.net.URL;
 import java.net.URLClassLoader;
+import java.util.ArrayList;
 import java.util.List;
 import java.util.Optional;
 import java.util.function.Function;
@@ -138,6 +139,40 @@ class CmModelTest {
         assertThat(CmType.simpleTypeName("com.acme.AcmeConfig"), is("AcmeConfig"));
         assertThat(type.simpleTypeName(), is("AcmeConfig"));
         assertThat(option.simpleTypeName(), is("AcmeMode"));
+    }
+
+    @Test
+    void testBuilderListsAreDetachedFromCaller() {
+        var option = CmOption.builder().key("mode").build();
+        var options = new ArrayList<>(List.of(option));
+        var inherits = new ArrayList<>(List.of("com.acme.BaseConfig"));
+        var provides = new ArrayList<>(List.of("com.acme.Provider"));
+        var type = CmType.builder()
+                .type("com.acme.AcmeConfig")
+                .prefix("acme")
+                .options(options)
+                .inherits(inherits)
+                .provides(provides)
+                .build();
+
+        options.clear();
+        inherits.set(0, "com.acme.OtherConfig");
+        provides.add("com.acme.OtherProvider");
+
+        assertThat(type.options(), is(List.of(option)));
+        assertThat(type.inherits(), is(List.of("com.acme.BaseConfig")));
+        assertThat(type.provides(), is(List.of("com.acme.Provider")));
+    }
+
+    @Test
+    void testAllowedValuesAreDetachedFromCaller() {
+        var value = CmAllowedValue.of("first", "First mode");
+        var values = new ArrayList<>(List.of(value));
+        var option = CmOption.builder().key("mode").allowedValues(values).build();
+
+        values.clear();
+
+        assertThat(option.allowedValues(), is(List.of(value)));
     }
 
     static Hson.Array parseJson(InputStream is) {

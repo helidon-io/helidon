@@ -226,7 +226,8 @@ public final class FileSystemWatcher implements ChangeWatcher<Path> {
             this.watchServiceModifiers = watchServiceModifiers;
             this.fileExists = Files.exists(target);
             this.watchingFile = !Files.isDirectory(target);
-            this.watchedDir = watchingFile ? target.getParent() : target;
+            Path directory = watchingFile ? target.getParent() : target;
+            this.watchedDir = directory == null ? target.getFileSystem().getPath("") : directory;
         }
 
         @SuppressWarnings("unchecked")

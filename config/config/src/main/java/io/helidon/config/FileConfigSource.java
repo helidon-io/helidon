@@ -137,7 +137,7 @@ public class FileConfigSource extends AbstractConfigSource
     @Override
     public Function<String, Optional<InputStream>> relativeResolver() {
         return it -> {
-            Path path = filePath.resolveSibling(it);
+            Path path = filePath.toAbsolutePath().resolveSibling(it);
             if (Files.exists(path) && Files.isReadable(path) && !Files.isDirectory(path)) {
                 try {
                     return Optional.of(Files.newInputStream(path));

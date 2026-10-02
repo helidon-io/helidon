@@ -30,6 +30,7 @@ import org.hamcrest.TypeSafeDiagnosingMatcher;
 import org.junit.jupiter.api.Test;
 
 import static org.hamcrest.MatcherAssert.assertThat;
+import static org.hamcrest.Matchers.is;
 
 /**
  * Tests {@link CmDocCodegenTest}.
@@ -40,6 +41,25 @@ class CmDocCodegenTest {
     void testBaseline() throws Exception {
         var testDir = testDir("baseline");
         var outputDir = generate(testDir);
+        assertThat(outputDir, isDirectory(testDir.resolve("expected")));
+    }
+
+    @Test
+    void testObsoleteOutputIsRemoved() throws Exception {
+        var testDir = testDir("baseline");
+        var outputDir = generate(testDir);
+        var obsoleteFile = outputDir.resolve("obsolete.md");
+        var obsoleteNestedFile = outputDir.resolve("obsolete").resolve("nested.md");
+        Files.writeString(obsoleteFile, "Obsolete configuration");
+        Files.createDirectories(obsoleteNestedFile.getParent());
+        Files.writeString(obsoleteNestedFile, "Obsolete nested configuration");
+
+        try (var input = Files.newInputStream(testDir.resolve("config-metadata.json"))) {
+            new CmDocCodegen(outputDir, CmModel.fromJson(input)).process();
+        }
+
+        assertThat(Files.exists(obsoleteFile), is(false));
+        assertThat(Files.exists(obsoleteNestedFile), is(false));
         assertThat(outputDir, isDirectory(testDir.resolve("expected")));
     }
 

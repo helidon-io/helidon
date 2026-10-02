@@ -16,7 +16,6 @@
 package io.helidon.config.metadata.model;
 
 import java.util.Collection;
-import java.util.Collections;
 import java.util.List;
 import java.util.Optional;
 
@@ -198,7 +197,7 @@ record CmModelImpl(List<CmModule> modules) implements CmModel {
             @Override
             public Builder options(List<CmOption> options) {
                 if (options != null) {
-                    this.options = Collections.unmodifiableList(options);
+                    this.options = List.copyOf(options);
                 }
                 return this;
             }
@@ -206,7 +205,7 @@ record CmModelImpl(List<CmModule> modules) implements CmModel {
             @Override
             public Builder inherits(List<String> inherits) {
                 if (inherits != null) {
-                    this.inherits = Collections.unmodifiableList(inherits);
+                    this.inherits = List.copyOf(inherits);
                 }
                 return this;
             }
@@ -214,7 +213,7 @@ record CmModelImpl(List<CmModule> modules) implements CmModel {
             @Override
             public Builder provides(List<String> provides) {
                 if (provides != null) {
-                    this.provides = Collections.unmodifiableList(provides);
+                    this.provides = List.copyOf(provides);
                 }
                 return this;
             }
@@ -424,7 +423,7 @@ record CmModelImpl(List<CmModule> modules) implements CmModel {
             @Override
             public Builder allowedValues(List<CmAllowedValue> allowedValues) {
                 if (allowedValues != null) {
-                    this.allowedValues = Collections.unmodifiableList(allowedValues);
+                    this.allowedValues = List.copyOf(allowedValues);
                 }
                 return this;
             }

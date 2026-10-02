@@ -422,7 +422,7 @@ class OverrideReloadTest {
         var changes = new LinkedBlockingQueue<Config>();
         target.onChange(changes::add);
         var warnings = new LinkedBlockingQueue<LogRecord>();
-        Logger logger = Logger.getLogger("io.helidon.config.ConfigFactory");
+        Logger logger = Logger.getLogger("io.helidon.config.ProviderImpl");
         Level previousLevel = logger.getLevel();
         Handler handler = new Handler() {
             @Override

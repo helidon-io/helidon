@@ -19,7 +19,6 @@ package io.helidon.config;
 import java.util.AbstractMap.SimpleEntry;
 import java.util.List;
 import java.util.Map;
-import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.stream.Stream;
 
@@ -32,9 +31,11 @@ import org.junit.jupiter.params.provider.MethodSource;
 
 import static io.helidon.config.ConfigTest.waitForAssert;
 import static org.hamcrest.MatcherAssert.assertThat;
-import static org.hamcrest.Matchers.greaterThan;
+import static org.hamcrest.Matchers.greaterThanOrEqualTo;
 import static org.hamcrest.Matchers.is;
+import static org.hamcrest.Matchers.not;
 import static org.hamcrest.Matchers.nullValue;
+import static org.hamcrest.Matchers.sameInstance;
 
 /**
  * Tests {@link Config.Context} and {@link Config#context()}.
@@ -42,7 +43,6 @@ import static org.hamcrest.Matchers.nullValue;
 public class ConfigContextTest {
 
     private static final String PROP1 = "prop1";
-    private static final int TEST_DELAY_MS = 1;
 
     private static class TestContext {
 
@@ -79,7 +79,6 @@ public class ConfigContextTest {
         }
 
         private void changeSource(String valuePrefix) throws InterruptedException {
-            TimeUnit.MILLISECONDS.sleep(TEST_DELAY_MS); // Make sure timestamp will change.
             configSource.changeLoadedObjectNode(createSource(valuePrefix));
         }
     }
@@ -130,11 +129,11 @@ public class ConfigContextTest {
         assertThat(c.config.get(PROP1).asString().get(), is(c.oldValue));
 
         // RELOAD config
-        TimeUnit.MILLISECONDS.sleep(TEST_DELAY_MS); // Make sure the timestamp changes.
         Config reloaded = c.config.context().reload();
 
-        // new config -> new timestamp
-        assertThat(reloaded.timestamp(), greaterThan(c.config.timestamp()));
+        assertThat(reloaded, not(sameInstance(c.config)));
+        // The creation timestamp must not move backwards.
+        assertThat(reloaded.timestamp(), greaterThanOrEqualTo(c.config.timestamp()));
         // config same -> old data
         assertThat(reloaded.get(PROP1).asString(), is(ConfigValues.simpleValue(c.oldValue)));
         // context references the last reloaded config
@@ -165,13 +164,13 @@ public class ConfigContextTest {
         c.changeSource("new");
 
         // RELOAD config
-        TimeUnit.MILLISECONDS.sleep(TEST_DELAY_MS); // Make sure the timestamp changes.
         // wait until the change is propagated
         listener.get(500, true);
         Config reloaded = c.config.context().reload();
 
-        // new config -> new timestamp
-        assertThat(reloaded.timestamp(), greaterThan(c.config.timestamp()));
+        assertThat(reloaded, not(sameInstance(c.config)));
+        // The creation timestamp must not move backwards.
+        assertThat(reloaded.timestamp(), greaterThanOrEqualTo(c.config.timestamp()));
         // config same -> new data
         assertThat(reloaded.get(PROP1).asString(), is(ConfigValues.simpleValue(c.newValue)));
         // context references the last reloaded config
@@ -196,7 +195,6 @@ public class ConfigContextTest {
         assertThat(c.config.get(PROP1).asString().get(), is(c.oldValue));
 
         // CHANGE source
-        TimeUnit.MILLISECONDS.sleep(TEST_DELAY_MS); // Make sure timestamp changes.
         c.changeSource("old");
 
         // no other events
@@ -217,7 +215,6 @@ public class ConfigContextTest {
         assertThat(c.config.get(PROP1).asString().get(), is(c.oldValue));
 
         // CHANGE source
-        TimeUnit.MILLISECONDS.sleep(TEST_DELAY_MS); // Make sure time changes to trigger notification.
         c.changeSource("new");
 
         // change event
@@ -225,8 +222,9 @@ public class ConfigContextTest {
         assertThat(last1.key().toString(), is(c.key));
         assertThat(last1.get(PROP1).asString(), is(ConfigValues.simpleValue(c.newValue)));
 
-        // new config -> new timestamp
-        assertThat(last1.timestamp(), greaterThan(c.config.timestamp()));
+        assertThat(last1, not(sameInstance(c.config)));
+        // The creation timestamp must not move backwards.
+        assertThat(last1.timestamp(), greaterThanOrEqualTo(c.config.timestamp()));
         // config same -> new data
         assertThat(last1.get(PROP1).asString(), is(ConfigValues.simpleValue(c.newValue)));
         // context references the last reloaded config
@@ -241,7 +239,6 @@ public class ConfigContextTest {
         assertThat(c.config.get(PROP1).asString().get(), is(c.oldValue));
 
         // CHANGE source
-        TimeUnit.MILLISECONDS.sleep(TEST_DELAY_MS); // Make sure time changes to trigger notification.
         c.changeSource("new");
 
         //wait for a new configuration is loaded
@@ -252,8 +249,9 @@ public class ConfigContextTest {
         assertThat(last1.key().toString(), is(c.key));
         assertThat(last1.get(PROP1).asString(), is(ConfigValues.simpleValue(c.newValue)));
 
-        // new config -> new timestamp
-        assertThat(last1.timestamp(), greaterThan(c.config.timestamp()));
+        assertThat(last1, not(sameInstance(c.config)));
+        // The creation timestamp must not move backwards.
+        assertThat(last1.timestamp(), greaterThanOrEqualTo(c.config.timestamp()));
         // config same -> new data
         assertThat(last1.get(PROP1).asString(), is(ConfigValues.simpleValue(c.newValue)));
         // context references the last reloaded config

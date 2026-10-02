@@ -139,6 +139,7 @@ class BuilderImpl implements Config.Builder {
 
     @Override
     public Config.Builder addSource(ConfigSource source) {
+        Objects.requireNonNull(source, "Source must be provided");
         sources.add(source);
         if (source instanceof ConfigSources.EnvironmentVariablesConfigSource) {
             hasEnvVarSource = true;
@@ -434,7 +435,7 @@ class BuilderImpl implements Config.Builder {
 
     @Override
     public Config.Builder mergingStrategy(MergingStrategy strategy) {
-        this.mergingStrategy = strategy;
+        this.mergingStrategy = Objects.requireNonNull(strategy, "Merging strategy must be provided");
         return this;
     }
 

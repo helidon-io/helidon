@@ -68,7 +68,7 @@ class ConfigNodeDescriptionRuntimeTest {
         ObjectNode second = runtime(new FixedSource(shared, "second-source")).load().orElseThrow();
 
         assertTreeDescription(first, "first-source");
-        assertTreeDescription(firstRuntime.latest().orElseThrow(), "first-source");
+        assertTreeDescription(firstRuntime.latest().rootNode().orElseThrow(), "first-source");
         assertTreeDescription(second, "second-source");
         assertTreeDescription(shared, "N/A");
     }
@@ -101,7 +101,8 @@ class ConfigNodeDescriptionRuntimeTest {
         assertThat(port.value(), is(Optional.of("9090")));
         assertThat(port.description(), is("lazy-source"));
         assertThat(original.description(), is("N/A"));
-        assertThat(((ObjectNode) runtime.latest().orElseThrow().get("server")).get("port").description(), is("lazy-source"));
+        assertThat(((ObjectNode) runtime.latest().rootNode().orElseThrow().get("server")).get("port").description(),
+                   is("lazy-source"));
     }
 
     @Test
@@ -120,8 +121,8 @@ class ConfigNodeDescriptionRuntimeTest {
 
         assertTreeDescription(firstLoaded, "first-lazy-source");
         assertTreeDescription(secondLoaded, "second-lazy-source");
-        assertTreeDescription(first.latest().orElseThrow().get("server"), "first-lazy-source");
-        assertTreeDescription(second.latest().orElseThrow().get("server"), "second-lazy-source");
+        assertTreeDescription(first.latest().rootNode().orElseThrow().get("server"), "first-lazy-source");
+        assertTreeDescription(second.latest().rootNode().orElseThrow().get("server"), "second-lazy-source");
         assertTreeDescription(shared, "N/A");
         assertThat(firstLoaded.value(), is(Optional.of("server-name")));
     }
@@ -133,7 +134,7 @@ class ConfigNodeDescriptionRuntimeTest {
         ConfigSourcesRuntime runtime = runtime(source);
         ObjectNode first = runtime.load().orElseThrow();
         List<ObjectNode> notifications = new ArrayList<>();
-        runtime.changeListener(changed -> notifications.add(changed.orElseThrow()));
+        runtime.changeListener(() -> notifications.add(runtime.latest().rootNode().orElseThrow()));
         runtime.startChanges();
         try {
             ObjectNode replacement = ObjectNode.builder()
@@ -144,7 +145,7 @@ class ConfigNodeDescriptionRuntimeTest {
 
             assertThat(notifications, hasSize(1));
             assertTreeDescription(notifications.getFirst(), "event-source");
-            assertTreeDescription(runtime.latest().orElseThrow(), "event-source");
+            assertTreeDescription(runtime.latest().rootNode().orElseThrow(), "event-source");
             assertThat(((ObjectNode) first.get("server")).get("port").value(), is(Optional.of("8080")));
             assertTreeDescription(first, "event-source");
             assertTreeDescription(original, "N/A");
@@ -163,7 +164,7 @@ class ConfigNodeDescriptionRuntimeTest {
         ConfigSourcesRuntime runtime = runtime(source);
         runtime.load();
         List<ObjectNode> notifications = new ArrayList<>();
-        runtime.changeListener(changed -> notifications.add(changed.orElseThrow()));
+        runtime.changeListener(() -> notifications.add(runtime.latest().rootNode().orElseThrow()));
         runtime.startChanges();
         try {
             ValueNode port = ValueNode.create("8080");
@@ -183,7 +184,7 @@ class ConfigNodeDescriptionRuntimeTest {
 
             ObjectNode tls = ObjectNode.builder().addValue("enabled", "true").build();
             source.change("server.tls", tls);
-            ObjectNode latestServer = (ObjectNode) runtime.latest().orElseThrow().get("server");
+            ObjectNode latestServer = (ObjectNode) runtime.latest().rootNode().orElseThrow().get("server");
             assertTreeDescription(latestServer.get("tls"), "event-source");
             assertThat(latestServer.get("host").description(), is("included-file"));
             assertThat(latestServer.get("port").description(), is("event-source"));
@@ -203,20 +204,20 @@ class ConfigNodeDescriptionRuntimeTest {
         ConfigSourcesRuntime second = runtime(secondSource);
         first.load();
         second.load();
-        first.changeListener(_ -> { });
-        second.changeListener(_ -> { });
+        first.changeListener(() -> { });
+        second.changeListener(() -> { });
         first.startChanges();
         second.startChanges();
         try {
             ObjectNode shared = ObjectNode.builder()
                     .addList("ports", ListNode.builder().addValue("8080").build()).build();
             firstSource.change("server", shared);
-            ObjectNode firstSnapshot = first.latest().orElseThrow();
+            ObjectNode firstSnapshot = first.latest().rootNode().orElseThrow();
             secondSource.change("server", shared);
 
             assertTreeDescription(firstSnapshot.get("server"), "first-source");
-            assertTreeDescription(first.latest().orElseThrow().get("server"), "first-source");
-            assertTreeDescription(second.latest().orElseThrow().get("server"), "second-source");
+            assertTreeDescription(first.latest().rootNode().orElseThrow().get("server"), "first-source");
+            assertTreeDescription(second.latest().rootNode().orElseThrow().get("server"), "second-source");
             assertTreeDescription(shared, "N/A");
         } finally {
             first.stopChanges();

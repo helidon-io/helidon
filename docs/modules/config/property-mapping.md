@@ -108,7 +108,7 @@ bl.initial-id = 10000000000
 Your application can use `Config.as` to interpret the value as a `BigDecimal`:
 
 ```java
-BigDecimal initialId = config.get("bl.initial-id").as(BigDecimal.class);
+BigDecimal initialId = config.get("bl.initial-id").as(BigDecimal.class).get();
 ```
 
 ## Converting Configuration to `enum` Values

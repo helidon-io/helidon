@@ -1,5 +1,5 @@
 /*
- * Copyright (c) 2017, 2020 Oracle and/or its affiliates.
+ * Copyright (c) 2017, 2026 Oracle and/or its affiliates.
  *
  * Licensed under the Apache License, Version 2.0 (the "License");
  * you may not use this file except in compliance with the License.
@@ -128,7 +128,7 @@
  * <p>
  * If the {@code Config.as} method finds no matching registered mapper it will throw
  * a {@link io.helidon.config.ConfigMappingException}.
- * Support for automated mapping to types is available in module config-beans.
+ * Support for automated mapping to types is available in module helidon-config-object-mapping.
  *
  * @see io.helidon.config.spi Configuration SPI
  */

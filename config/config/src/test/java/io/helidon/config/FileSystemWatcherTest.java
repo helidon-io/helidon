@@ -92,6 +92,32 @@ public class FileSystemWatcherTest {
     }
 
     @Test
+    void testBareRelativeFileWatching() throws IOException, InterruptedException {
+        Path watchedPath = Files.createTempFile(Path.of(""), "relative-config-watch-", ".properties");
+        var registered = new CountDownLatch(1);
+        var changed = new CountDownLatch(1);
+        try (var executor = new ScheduledThreadPoolExecutor(1) {
+            @Override
+            protected void afterExecute(Runnable runnable, Throwable failure) {
+                super.afterExecute(runnable, failure);
+                registered.countDown();
+            }
+        }) {
+            var watcher = FileSystemWatcher.builder().executor(executor).build();
+            try {
+                watcher.start(watchedPath.getFileName(), _ -> changed.countDown());
+                assertThat("Initial watch registration completed", registered.await(10, TimeUnit.SECONDS), is(true));
+                Files.writeString(watchedPath, "changed=true");
+                assertThat("Relative file modification was delivered", changed.await(10, TimeUnit.SECONDS), is(true));
+            } finally {
+                watcher.stop();
+            }
+        } finally {
+            Files.deleteIfExists(watchedPath);
+        }
+    }
+
+    @Test
     public void testWatchedDirectoryDeleted() throws IOException, InterruptedException {
         CountDownLatch watchedDirLatch = new CountDownLatch(1);
 

@@ -110,7 +110,7 @@ import io.helidon.service.registry.Services;
  * }</pre> Method {@link #key()} always returns fully-qualified
  * {@link Config.Key} of a config node.
  * <pre>{@code
- * assert greeting.key().toString().equals("greeting")
+ * assert greeting.key().toString().equals("greeting");
  * }</pre> These are equivalent ways of obtaining the same {@code Config}
  * instance, and the two assertions will succeed:
  * <pre>{@code
@@ -119,8 +119,8 @@ import io.helidon.service.registry.Services;
  * Config name3 = config.get("app.services").get("svc1").get("name");
  * Config name4 = config.get("app").get("services").get("svc1").get("name");
  *
- * assert name4.key().equals(Key.create("app.services.svc1.name"))
- * assert name1 == name2 == name3 == name4
+ * assert name4.key().equals(Config.Key.create("app.services.svc1.name"));
+ * assert name1 == name2 && name2 == name3 && name3 == name4;
  * }</pre> The {@link #get} method always returns a {@code Config} object, even
  * if no configuration is present using the corresponding key. The application
  * can invoke the {@link #type} method to find out the type of the node,
@@ -140,7 +140,7 @@ import io.helidon.service.registry.Services;
  *     .traverse()                                           // traverse through logging' nodes
  *     .filter(node -> node.isLeaf())                        // filter leaf values
  *     .filter(node -> node.name().equals("level"))          // filter key suffix '.level'
- *     .collect(Collectors.toMap(Config::key, Config::asString));
+ *     .collect(Collectors.toMap(node -> node.key().toString(), node -> node.asString().get()));
  * }</pre>
  * <p>
  * To retrieve children of a config node use

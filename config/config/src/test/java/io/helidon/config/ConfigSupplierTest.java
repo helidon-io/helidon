@@ -17,7 +17,6 @@
 package io.helidon.config;
 
 import java.util.Optional;
-import java.util.concurrent.TimeUnit;
 import java.util.function.Supplier;
 
 import io.helidon.config.spi.ConfigNode;
@@ -35,7 +34,6 @@ import static org.hamcrest.Matchers.is;
  */
 public class ConfigSupplierTest {
 
-    private static final int TEST_DELAY_MS = 1;
 
     @Test
     public void testSupplierFromMissingToObjectNode() throws InterruptedException {
@@ -55,7 +53,6 @@ public class ConfigSupplierTest {
         Supplier<Optional<Config>> supplier = config.get("key1").asNode().optionalSupplier();
 
         // change config source
-        TimeUnit.MILLISECONDS.sleep(TEST_DELAY_MS); // Make sure time changes to trigger notification.
         configSource.changeLoadedObjectNode(
                 ObjectNode.builder()
                         .addObject("key1", ObjectNode.builder()
@@ -87,7 +84,6 @@ public class ConfigSupplierTest {
         Supplier<Optional<String>> supplier = config.get("key1.sub1").asString().optionalSupplier();
 
         // change config source
-        TimeUnit.MILLISECONDS.sleep(TEST_DELAY_MS); // Make sure time changes to trigger notification.
         configSource.changeLoadedObjectNode(
                 ObjectNode.builder()
                         .addObject("key1", ObjectNode.builder()
@@ -99,7 +95,6 @@ public class ConfigSupplierTest {
         waitForAssert(() -> supplier.get().get(), is("string value"));
 
         // change config source
-        TimeUnit.MILLISECONDS.sleep(TEST_DELAY_MS); // Make sure time changes to trigger notification.
         configSource.changeLoadedObjectNode(
                 ObjectNode.builder()
                         .addObject("key1", ObjectNode.builder()
@@ -144,7 +139,6 @@ public class ConfigSupplierTest {
         assertThat(detachedConfigSupplier.get().get().key().toString(), is(""));
 
         // change config source
-        TimeUnit.MILLISECONDS.sleep(TEST_DELAY_MS); // Make sure time changes to trigger notification.
         configSource.changeLoadedObjectNode(
                 ObjectNode.builder().addValue("key-1-1.key-2-1", "NEW item 1").build());
 
@@ -176,7 +170,6 @@ public class ConfigSupplierTest {
         Supplier<Optional<Config>> optionalSupplier = config.asNode().optionalSupplier();
 
         // change config source
-        TimeUnit.MILLISECONDS.sleep(TEST_DELAY_MS); // Make sure time changes to trigger notification.
         configSource.changeLoadedObjectNode(
                 ObjectNode.builder().addValue("key-1-1.key-2-1", "NEW item 1").build());
 

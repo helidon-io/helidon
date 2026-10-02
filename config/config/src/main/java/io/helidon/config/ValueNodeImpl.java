@@ -44,7 +44,7 @@ public class ValueNodeImpl implements ValueNode, MergeableNode {
     }
 
     ValueNodeImpl(String value, String description) {
-        this.value = Objects.requireNonNull(value);
+        this.value = Objects.requireNonNull(value, "Value must be provided");
         this.description = Objects.requireNonNullElse(description, "N/A");
     }
 

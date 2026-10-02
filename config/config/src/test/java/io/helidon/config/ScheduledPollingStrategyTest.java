@@ -17,11 +17,13 @@
 package io.helidon.config;
 
 import java.time.Duration;
+import java.util.ArrayList;
 import java.util.List;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.Executors;
 import java.util.concurrent.ScheduledExecutorService;
+import java.util.concurrent.ScheduledFuture;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.logging.Handler;
@@ -33,6 +35,8 @@ import io.helidon.config.spi.ChangeEventType;
 import io.helidon.config.spi.PollingStrategy;
 
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 
 import static org.hamcrest.CoreMatchers.containsString;
 import static org.hamcrest.CoreMatchers.instanceOf;
@@ -42,6 +46,12 @@ import static org.hamcrest.CoreMatchers.notNullValue;
 import static org.hamcrest.CoreMatchers.sameInstance;
 import static org.hamcrest.MatcherAssert.assertThat;
 import static org.junit.jupiter.api.Assertions.assertThrows;
+import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.anyLong;
+import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.never;
+import static org.mockito.Mockito.verify;
+import static org.mockito.Mockito.when;
 
 /**
  * Tests {@link io.helidon.config.ScheduledPollingStrategy}.
@@ -59,6 +69,79 @@ public class ScheduledPollingStrategyTest {
     private static final Duration POLLING_STRATEGY_DURATION =
             Duration.ofMillis(POLLING_STRATEGY_MILLIS);
     private static final int NEXT_LATCH_WAIT_MILLIS = POLLING_STRATEGY_MILLIS * 5;
+
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void testStopFromCallbackDoesNotReschedule(boolean fail) {
+        List<Runnable> scheduled = new ArrayList<>();
+        ScheduledExecutorService executor = recordingExecutor(scheduled);
+        ScheduledPollingStrategy strategy = ScheduledPollingStrategy.create(() -> POLLING_STRATEGY_DURATION, executor);
+        strategy.start(_ -> {
+            strategy.stop();
+            if (fail) {
+                throw new ConfigException("Failure after stop");
+            }
+            return ChangeEventType.UNCHANGED;
+        });
+
+        scheduled.getFirst().run();
+
+        assertThat("Stopped callback must not submit another task", scheduled.size(), is(1));
+        verify(executor, never()).shutdown();
+        verify(executor, never()).shutdownNow();
+        verify(executor, never()).close();
+    }
+
+    @Test
+    void testStoppedTaskCannotPollAfterRestart() {
+        List<Runnable> scheduled = new ArrayList<>();
+        ScheduledExecutorService executor = recordingExecutor(scheduled);
+        ScheduledPollingStrategy strategy = ScheduledPollingStrategy.create(() -> POLLING_STRATEGY_DURATION, executor);
+        var calls = new AtomicInteger();
+        strategy.start(_ -> {
+            calls.incrementAndGet();
+            return ChangeEventType.UNCHANGED;
+        });
+        strategy.stop();
+        strategy.start(_ -> {
+            calls.incrementAndGet();
+            strategy.stop();
+            return ChangeEventType.UNCHANGED;
+        });
+
+        scheduled.getFirst().run();
+        assertThat("An old task must not invoke the replacement callback", calls.get(), is(0));
+        scheduled.get(1).run();
+        assertThat(calls.get(), is(1));
+        assertThat(scheduled.size(), is(2));
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void testRestartFromCallbackSchedulesOnlyReplacement(boolean fail) {
+        List<Runnable> scheduled = new ArrayList<>();
+        ScheduledExecutorService executor = recordingExecutor(scheduled);
+        ScheduledPollingStrategy strategy = ScheduledPollingStrategy.create(() -> POLLING_STRATEGY_DURATION, executor);
+        var calls = new AtomicInteger();
+        strategy.start(_ -> {
+            strategy.stop();
+            strategy.start(_ -> {
+                calls.incrementAndGet();
+                strategy.stop();
+                return ChangeEventType.UNCHANGED;
+            });
+            if (fail) {
+                throw new ConfigException("Failure after restart");
+            }
+            return ChangeEventType.UNCHANGED;
+        });
+
+        scheduled.getFirst().run();
+        assertThat("Restart must leave only one replacement task", scheduled.size(), is(2));
+        scheduled.get(1).run();
+        assertThat(calls.get(), is(1));
+        assertThat(scheduled.size(), is(2));
+    }
 
     @Test
     void testFactoriesRequireNonNullParameters() {
@@ -381,5 +464,14 @@ public class ScheduledPollingStrategyTest {
         } finally {
             pollingStrategy.stop();
         }
+    }
+
+    private static ScheduledExecutorService recordingExecutor(List<Runnable> scheduled) {
+        ScheduledExecutorService executor = mock(ScheduledExecutorService.class);
+        when(executor.schedule(any(Runnable.class), anyLong(), any(TimeUnit.class))).thenAnswer(invocation -> {
+            scheduled.add(invocation.getArgument(0));
+            return mock(ScheduledFuture.class);
+        });
+        return executor;
     }
 }

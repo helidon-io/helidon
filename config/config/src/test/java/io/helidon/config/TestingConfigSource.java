@@ -32,9 +32,9 @@ import static org.hamcrest.MatcherAssert.assertThat;
  * Testing implementation of {@link io.helidon.config.spi.ConfigSource}.
  */
 public class TestingConfigSource extends AbstractConfigSource
-        implements PollableSource<Instant>, NodeConfigSource {
+        implements PollableSource<Long>, NodeConfigSource {
 
-    private volatile Instant timestamp;
+    private volatile long revision;
     private volatile ObjectNode loadedObjectNode;
     private String uid;
 
@@ -42,7 +42,6 @@ public class TestingConfigSource extends AbstractConfigSource
         super(builder);
 
         this.loadedObjectNode = builder.getObjectNode();
-        this.timestamp = Instant.now();
         this.uid = builder.uid;
     }
 
@@ -52,16 +51,17 @@ public class TestingConfigSource extends AbstractConfigSource
     }
 
     @Override
-    public boolean isModified(Instant stamp) {
-        return stamp.isBefore(timestamp);
+    public boolean isModified(Long stamp) {
+        return stamp != revision;
     }
 
     @Override
     public Optional<NodeContent> load() throws ConfigException {
-        return Optional.ofNullable(NodeContent.builder()
-                                           .node(loadedObjectNode)
-                                           .stamp(timestamp)
-                                           .build());
+        return Optional.ofNullable(loadedObjectNode)
+                .map(node -> NodeContent.builder()
+                        .node(node)
+                        .stamp(revision)
+                        .build());
     }
 
     @Override
@@ -72,7 +72,7 @@ public class TestingConfigSource extends AbstractConfigSource
     public void changeLoadedObjectNode(ObjectNode newObjectNode) {
         loadedObjectNode = newObjectNode;
         // A logical stamp makes consecutive changes independent of the platform clock resolution.
-        timestamp = timestamp.plusNanos(1);
+        revision++;
         pollingStrategy().ifPresent(ps -> {
             if (ps instanceof TestingPollingStrategy) {
                 ((TestingPollingStrategy) ps).changed();

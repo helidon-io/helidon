@@ -22,6 +22,7 @@ import java.util.Set;
 
 import io.helidon.config.Config;
 import io.helidon.config.ConfigSources;
+import io.helidon.config.spi.ConfigNode;
 import io.helidon.http.Status;
 import io.helidon.json.JsonObject;
 import io.helidon.webserver.http.HttpRouting;
@@ -117,6 +118,50 @@ class ConfigServiceTest {
         JsonObject values = read("/config/values");
         assertThat(values.stringValue("api.key").orElseThrow(), is(MASKED));
         assertThat(values.stringValue("server.host").orElseThrow(), is("visible-value"));
+    }
+
+    @Test
+    void socketListLeavesAreSafeAndAdjacentValuesRemainMasked() {
+        var sockets = ConfigNode.ListNode.builder()
+                .addValue("admin")
+                .addValue("public")
+                .build();
+        var observe = ConfigNode.ObjectNode.builder()
+                .addList("sockets", sockets)
+                .addValue("password", "private-password")
+                .addValue("custom", "private-value")
+                .build();
+        var configNode = ConfigNode.ObjectNode.builder()
+                .addObject("server.features.observe", observe)
+                .build();
+        createClient(Config.just(ConfigSources.create(configNode)));
+
+        JsonObject values = read("/config/values");
+
+        assertThat(values.stringValue("server.features.observe.sockets.0").orElseThrow(), is("admin"));
+        assertThat(values.stringValue("server.features.observe.sockets.1").orElseThrow(), is("public"));
+        assertThat(values.stringValue("server.features.observe.password").orElseThrow(), is(MASKED));
+        assertThat(values.stringValue("server.features.observe.custom").orElseThrow(), is(MASKED));
+        assertValue("server.features.observe.sockets.0", "admin");
+        assertValue("server.features.observe.sockets.1", "public");
+    }
+
+    @Test
+    void nonIndexedSocketChildrenRemainMasked() {
+        createClient(Config.just(ConfigSources.create(Map.of("server.features.observe.sockets.custom", "private-value",
+                                                            "server.features.observe.sockets.0.password", "private-password"))));
+
+        JsonObject values = read("/config/values");
+
+        assertThat(values.stringValue("server.features.observe.sockets.custom").orElseThrow(), is(MASKED));
+        assertThat(values.stringValue("server.features.observe.sockets.0.password").orElseThrow(), is(MASKED));
+    }
+
+    @Test
+    void scalarSocketValueRemainsSafe() {
+        createClient(Config.just(ConfigSources.create(Map.of("server.features.observe.sockets", "admin"))));
+
+        assertValue("server.features.observe.sockets", "admin");
     }
 
     private void createClient(Config config) {

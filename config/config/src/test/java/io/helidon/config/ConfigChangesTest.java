@@ -1,5 +1,5 @@
 /*
- * Copyright (c) 2017, 2020 Oracle and/or its affiliates.
+ * Copyright (c) 2017, 2026 Oracle and/or its affiliates.
  *
  * Licensed under the Apache License, Version 2.0 (the "License");
  * you may not use this file except in compliance with the License.
@@ -40,7 +40,6 @@ import static org.junit.jupiter.api.Assertions.fail;
  */
 public class ConfigChangesTest {
 
-    private static final int TEST_DELAY_MS = 1;
 
     @Test
     public void testChangesFromMissingToObjectNode() throws InterruptedException {
@@ -65,7 +64,6 @@ public class ConfigChangesTest {
         config.get("key1").onChange(listener::onChange);
 
         // change config source
-        TimeUnit.MILLISECONDS.sleep(TEST_DELAY_MS); // Make sure timestamp changes.
         configSource.changeLoadedObjectNode(
                 ObjectNode.builder()
                         .addObject("key1", ObjectNode.builder()
@@ -108,7 +106,6 @@ public class ConfigChangesTest {
         config.get("key-1-1.key-2-1").onChange(listener::onChange);
 
         // change config source
-        TimeUnit.MILLISECONDS.sleep(TEST_DELAY_MS); // Make sure timestamp changes.        
         configSource.changeLoadedObjectNode(
                 ObjectNode.builder()
                         .addObject("key-1-1", ObjectNode.builder()
@@ -158,7 +155,6 @@ public class ConfigChangesTest {
                 .onChange(listener3::onChange);
 
         // change config source
-        TimeUnit.MILLISECONDS.sleep(TEST_DELAY_MS); // Make sure timestamp changes.
         configSource.changeLoadedObjectNode(ObjectNode.simple("key-1-1.key-2-1", "NEW item 1"));
 
         // wait for event1
@@ -217,7 +213,6 @@ public class ConfigChangesTest {
                 .onChange(subscriber2::onChange);
 
         // change config source
-        TimeUnit.MILLISECONDS.sleep(TEST_DELAY_MS); // Make sure timestamp changes.
         configSource.changeLoadedObjectNode(
                 ObjectNode.builder().addValue("key-1-1.key-2-1", "NEW item 1").build());
 
@@ -264,7 +259,6 @@ public class ConfigChangesTest {
         config.onChange(subscriber1::onChange);
 
         // change config source
-        TimeUnit.MILLISECONDS.sleep(TEST_DELAY_MS); // Make sure timestamp changes.
         configSource.changeLoadedObjectNode(
                 ObjectNode.builder().addValue("key-1-1.key-2-1", "NEW item 1").build());
 
@@ -319,7 +313,6 @@ public class ConfigChangesTest {
         config.get("key1").onChange(subscriber::onChange);
 
         // change config source
-        TimeUnit.MILLISECONDS.sleep(TEST_DELAY_MS); // Make sure timestamp changes.
         configSource.changeLoadedObjectNode(
                 ObjectNode.builder()
                         .addList("key1", ConfigNode.ListNode.builder()
@@ -356,7 +349,6 @@ public class ConfigChangesTest {
         config.get("key1").onChange(subscriber::onChange);
 
         // change config source
-        TimeUnit.MILLISECONDS.sleep(TEST_DELAY_MS); // Make sure timestamp changes.
         configSource.changeLoadedObjectNode(
                 ObjectNode.builder()
                         .addValue("key1", "string value")
@@ -400,7 +392,6 @@ public class ConfigChangesTest {
         config.get("key1").onChange(subscriber::onChange);
 
         // change config source
-        TimeUnit.MILLISECONDS.sleep(TEST_DELAY_MS); // Make sure timestamp changes.
         configSource.changeLoadedObjectNode(null);
 
         // wait for event
@@ -441,7 +432,6 @@ public class ConfigChangesTest {
         config.get("key1").onChange(subscriber::onChange);
 
         // change config source
-        TimeUnit.MILLISECONDS.sleep(TEST_DELAY_MS); // Make sure timestamp changes.
         configSource.changeLoadedObjectNode(null);
 
         // wait for event
@@ -480,7 +470,6 @@ public class ConfigChangesTest {
         config.get("key1").onChange(subscriber::onChange);
 
         // change config source
-        TimeUnit.MILLISECONDS.sleep(TEST_DELAY_MS); // Make sure timestamp changes.
         configSource.changeLoadedObjectNode(null);
 
         // wait for event
@@ -573,7 +562,6 @@ public class ConfigChangesTest {
 
         ///////////////////////////// FIRST change -> subscriber receives event
         // change source => config v2
-        TimeUnit.MILLISECONDS.sleep(TEST_DELAY_MS); // Make sure timestamp changes.
         configSource.changeLoadedObjectNode(
                 ObjectNode.builder().addValue(fullKey, "value 2").build());
         // s1 receives v2
@@ -586,7 +574,6 @@ public class ConfigChangesTest {
 
         ///////////////////////////// another change -> BOTH subscribers receives NEW event
         // change source => config v3
-        TimeUnit.MILLISECONDS.sleep(TEST_DELAY_MS); // Make sure timestamp changes.
         configSource.changeLoadedObjectNode(
                 ObjectNode.builder().addValue(fullKey, "value 3").build());
         // s1 receives v3
@@ -612,7 +599,6 @@ public class ConfigChangesTest {
 
         ///////////////////////////// another change -> ALL subscribers receives NEW event, no matter what ver. they subscribed on
         // change source => config v4
-        TimeUnit.MILLISECONDS.sleep(TEST_DELAY_MS); // Make sure timestamp changes.
         configSource.changeLoadedObjectNode(
                 ObjectNode.builder().addValue(fullKey, "value 4").build());
         // s1 receives v4
@@ -646,7 +632,6 @@ public class ConfigChangesTest {
 
         ///////////////////////////// another change -> ALL subscribers receives NEW event, no matter what ver. they subscribed on
         // change source => config v5
-        TimeUnit.MILLISECONDS.sleep(TEST_DELAY_MS); // Make sure timestamp changes.
         configSource.changeLoadedObjectNode(
                 ObjectNode.builder().addValue(fullKey, "value 5").build());
         // s1 receives v5
