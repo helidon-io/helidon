@@ -1,5 +1,5 @@
 /*
- * Copyright (c) 2022, 2024 Oracle and/or its affiliates.
+ * Copyright (c) 2022, 2026 Oracle and/or its affiliates.
  *
  * Licensed under the Apache License, Version 2.0 (the "License");
  * you may not use this file except in compliance with the License.
@@ -15,8 +15,12 @@
  */
 package io.helidon.tracing.opentelemetry;
 
+import java.util.IdentityHashMap;
+import java.util.List;
 import java.util.Map;
 import java.util.Optional;
+import java.util.TreeMap;
+import java.util.stream.StreamSupport;
 
 import io.helidon.config.Config;
 import io.helidon.tracing.HeaderConsumer;
@@ -34,6 +38,12 @@ import io.opentelemetry.context.propagation.TextMapPropagator;
 import io.opentelemetry.context.propagation.TextMapSetter;
 
 class OpenTelemetryTracer implements Tracer {
+    private static final int MAX_BAGGAGE_LENGTH = 8192;
+    private static final int MAX_BAGGAGE_ENTRIES = 64;
+    private static final int W3C_BAGGAGE = 0;
+    private static final int JAEGER_BAGGAGE = 1;
+    private static final int OT_TRACE_BAGGAGE = 2;
+    private static final int BAGGAGE_FORMAT_COUNT = 3;
     private static final TextMapGetter GETTER = new Getter();
     private static final TextMapSetter SETTER = new Setter();
     private final OpenTelemetry telemetry;
@@ -68,7 +78,7 @@ class OpenTelemetryTracer implements Tracer {
 
     @Override
     public Optional<SpanContext> extract(HeaderProvider headersProvider) {
-        Context context = propagator.extract(Context.current(), headersProvider, GETTER);
+        Context context = propagator.extract(Context.current(), limitBaggage(headersProvider), GETTER);
 
         // OTel Span.current() returns a no-op span if there is no current one. Use fromContextOrNull instead to distinguish.
         io.opentelemetry.api.trace.Span otelSpan = io.opentelemetry.api.trace.Span.fromContextOrNull(context);
@@ -88,6 +98,92 @@ class OpenTelemetryTracer implements Tracer {
         }
         throw new IllegalArgumentException("Cannot provide an instance of " + tracerClass.getName()
                                                    + ", telemetry tracer is: " + delegate.getClass().getName());
+    }
+
+    // The upstream propagators in this release do not limit baggage. Discard all baggage in a
+    // format if its limit is exceeded so that no oversized or partially trusted baggage is forwarded.
+    private static HeaderProvider limitBaggage(HeaderProvider headers) {
+        int[] counts = null;
+        int discardedFormats = 0;
+        String firstBaggageKey = null;
+        Iterable<String> firstBaggageValues = null;
+        TreeMap<String, IdentityHashMap<Iterable<String>, Boolean>> countedKeys = null;
+        headerLoop:
+        for (String key : headers.keys()) {
+            int format = baggageFormat(key);
+            if (format < 0 || (discardedFormats & (1 << format)) != 0) {
+                continue;
+            }
+            Iterable<String> values = headers.getAll(key);
+            // Only W3C baggage aliases are deduplicated; legacy propagators can inspect prefixed keys separately.
+            if (format == W3C_BAGGAGE) {
+                // Providers may expose case aliases with either shared or distinct value lists.
+                if (firstBaggageKey == null) {
+                    firstBaggageKey = key;
+                    firstBaggageValues = values;
+                } else if (countedKeys == null) {
+                    if (firstBaggageKey.equalsIgnoreCase(key) && firstBaggageValues == values) {
+                        continue;
+                    }
+                    countedKeys = new TreeMap<>(String.CASE_INSENSITIVE_ORDER);
+                    IdentityHashMap<Iterable<String>, Boolean> firstValues = new IdentityHashMap<>();
+                    firstValues.put(firstBaggageValues, Boolean.TRUE);
+                    countedKeys.put(firstBaggageKey, firstValues);
+                }
+                if (countedKeys != null && countedKeys.computeIfAbsent(key, ignored -> new IdentityHashMap<>())
+                        .put(values, Boolean.TRUE) != null) {
+                    continue;
+                }
+            }
+            if (counts == null) {
+                counts = new int[BAGGAGE_FORMAT_COUNT * 2];
+            }
+            int prefixLength = format == W3C_BAGGAGE || key.equalsIgnoreCase("jaeger-baggage")
+                    ? 0 : format == JAEGER_BAGGAGE ? 8 : 11;
+            int keyLength = prefixLength == 0 ? 0 : key.length() - prefixLength;
+            if (keyLength > MAX_BAGGAGE_LENGTH - counts[format]) {
+                discardedFormats |= 1 << format;
+                continue;
+            }
+            for (String value : values) {
+                if (value == null) {
+                    continue;
+                }
+                if (value.length() > MAX_BAGGAGE_LENGTH - counts[format] - keyLength) {
+                    discardedFormats |= 1 << format;
+                    continue headerLoop;
+                }
+                counts[format] += keyLength + value.length();
+                int entriesIndex = format + BAGGAGE_FORMAT_COUNT;
+                if (++counts[entriesIndex] > MAX_BAGGAGE_ENTRIES) {
+                    discardedFormats |= 1 << format;
+                    continue headerLoop;
+                }
+                if (prefixLength == 0) {
+                    // Both W3C baggage and the legacy Jaeger baggage header contain comma-separated entries.
+                    for (int i = 0; i < value.length(); i++) {
+                        if (value.charAt(i) == ',' && ++counts[entriesIndex] > MAX_BAGGAGE_ENTRIES) {
+                            discardedFormats |= 1 << format;
+                            continue headerLoop;
+                        }
+                    }
+                }
+            }
+        }
+        return discardedFormats == 0 ? headers : new WithoutBaggage(headers, discardedFormats);
+    }
+
+    private static int baggageFormat(String key) {
+        if (key.equalsIgnoreCase("baggage")) {
+            return W3C_BAGGAGE;
+        }
+        if (key.equalsIgnoreCase("jaeger-baggage") || key.regionMatches(true, 0, "uberctx-", 0, 8)) {
+            return JAEGER_BAGGAGE;
+        }
+        if (key.regionMatches(true, 0, "ot-baggage-", 0, 11)) {
+            return OT_TRACE_BAGGAGE;
+        }
+        return -1;
     }
 
     static class Builder implements TracerBuilder<Builder> {
@@ -195,6 +291,43 @@ class OpenTelemetryTracer implements Tracer {
         @Override
         public void set(HeaderConsumer carrier, String key, String value) {
             carrier.set(key, value);
+        }
+    }
+
+    private static class WithoutBaggage implements HeaderProvider {
+        private final HeaderProvider delegate;
+        private final int discardedFormats;
+
+        private WithoutBaggage(HeaderProvider delegate, int discardedFormats) {
+            this.delegate = delegate;
+            this.discardedFormats = discardedFormats;
+        }
+
+        @Override
+        public Iterable<String> keys() {
+            return () -> StreamSupport.stream(delegate.keys().spliterator(), false)
+                    .filter(this::includes)
+                    .iterator();
+        }
+
+        @Override
+        public Optional<String> get(String key) {
+            return includes(key) ? delegate.get(key) : Optional.empty();
+        }
+
+        @Override
+        public Iterable<String> getAll(String key) {
+            return includes(key) ? delegate.getAll(key) : List.of();
+        }
+
+        @Override
+        public boolean contains(String key) {
+            return includes(key) && delegate.contains(key);
+        }
+
+        private boolean includes(String key) {
+            int format = baggageFormat(key);
+            return format < 0 || (discardedFormats & (1 << format)) == 0;
         }
     }
 }

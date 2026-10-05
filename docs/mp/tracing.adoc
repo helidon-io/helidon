@@ -1,6 +1,6 @@
 ///////////////////////////////////////////////////////////////////////////////
 
-    Copyright (c) 2018, 2023 Oracle and/or its affiliates.
+    Copyright (c) 2018, 2026 Oracle and/or its affiliates.
 
     Licensed under the Apache License, Version 2.0 (the "License");
     you may not use this file except in compliance with the License.
@@ -864,6 +864,12 @@ Automated trace propagation is supported currently only with Jersey client.
 
 Tracing propagation works automatically as long as you run within the scope of
 Helidon MP and use Helidon components to invoke external services.
+
+When using Helidon's OpenTelemetry tracer, including through Jaeger, inbound W3C, Jaeger, and OtTrace baggage each have
+an independent limit of 8,192 characters (as counted by Java `String.length()`) and 64 entries. Exceeding either limit
+discards all inbound baggage in that format while retaining the trace context. The configured propagators determine
+which baggage formats are extracted and propagated. These limits apply to extraction through Helidon's tracer, not to
+direct use of the OpenTelemetry API.
 
 === Manual handling of traces in Jersey Client
 
