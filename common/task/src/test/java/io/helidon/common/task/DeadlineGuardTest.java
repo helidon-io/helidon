@@ -50,16 +50,21 @@ class DeadlineGuardTest {
     }
 
     @Test
-    void timeoutStateIsPublishedWhenTimeoutWins() throws Exception {
+    void closePreservesRunningTimeoutActionAndTimeoutState() throws Exception {
         CountDownLatch timeoutActionStarted = new CountDownLatch(1);
         CountDownLatch releaseTimeoutAction = new CountDownLatch(1);
+        CountDownLatch timeoutActionFinished = new CountDownLatch(1);
+        AtomicBoolean timeoutActionInterrupted = new AtomicBoolean();
         DeadlineGuard guard = DeadlineGuard.create(Duration.ofMillis(10),
                                                    () -> {
                                                        timeoutActionStarted.countDown();
                                                        try {
                                                            releaseTimeoutAction.await();
-                                                       } catch (InterruptedException e) {
+                                                       } catch (InterruptedException _) {
+                                                           timeoutActionInterrupted.set(true);
                                                            Thread.currentThread().interrupt();
+                                                       } finally {
+                                                           timeoutActionFinished.countDown();
                                                        }
                                                    });
         try {
@@ -67,6 +72,9 @@ class DeadlineGuardTest {
             assertThat(guard.timedOut(), is(true));
             guard.close();
             assertThat(guard.timedOut(), is(true));
+            releaseTimeoutAction.countDown();
+            assertThat(timeoutActionFinished.await(5, TimeUnit.SECONDS), is(true));
+            assertThat(timeoutActionInterrupted.get(), is(false));
         } finally {
             releaseTimeoutAction.countDown();
             guard.close();

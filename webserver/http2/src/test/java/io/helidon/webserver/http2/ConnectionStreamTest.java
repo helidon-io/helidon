@@ -50,7 +50,6 @@ import io.helidon.http.http2.Http2StreamState;
 import io.helidon.http.http2.Http2StreamWriter;
 import io.helidon.http.http2.Http2WindowUpdate;
 import io.helidon.webserver.ConnectionContext;
-import io.helidon.webserver.ListenerConfig;
 import io.helidon.webserver.ListenerContext;
 import io.helidon.webserver.Router;
 import io.helidon.webserver.ServerConnectionException;
@@ -597,8 +596,7 @@ class ConnectionStreamTest {
                 .initialWindowSize(8192)
                 .maxFrameSize(16384)
                 .build();
-        ListenerContext listenerContext = mock(ListenerContext.class);
-        when(listenerContext.config()).thenReturn(ListenerConfig.create());
+        ListenerContext listenerContext = Http2TestFixtures.listenerContext();
         when(listenerContext.directHandlers()).thenReturn(DirectHandlers.create());
 
         ConnectionContext ctx = mock(ConnectionContext.class);
