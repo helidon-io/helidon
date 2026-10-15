@@ -26,6 +26,7 @@ import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.concurrent.locks.Lock;
 import java.util.concurrent.locks.ReentrantLock;
+import java.util.function.Consumer;
 
 import io.helidon.common.Api;
 import io.helidon.common.buffers.BufferData;
@@ -46,11 +47,12 @@ public class Http2ConnectionWriter implements Http2StreamWriter {
 
     private final DataWriter writer;
 
-    private final Lock streamLock = new ReentrantLock(true);
+    private final ReentrantLock streamLock = new ReentrantLock(true);
     private final Lock windowUpdateLock = new ReentrantLock();
     private final Map<Integer, Long> pendingWindowUpdates = new LinkedHashMap<>();
     private final AtomicBoolean windowUpdateWriteScheduled = new AtomicBoolean();
     private final AtomicReference<Throwable> terminalFailure = new AtomicReference<>();
+    private final AtomicBoolean writerCloseStarted = new AtomicBoolean();
     private final SocketContext ctx;
     private final Http2FrameListener listener;
     private final Http2Headers.DynamicTable outboundDynamicTable;
@@ -126,7 +128,7 @@ public class Http2ConnectionWriter implements Http2StreamWriter {
                 failWriter(t);
                 throw t;
             } finally {
-                streamLock.unlock();
+                unlock();
             }
             return;
         }
@@ -147,13 +149,51 @@ public class Http2ConnectionWriter implements Http2StreamWriter {
         if (!streamLock.tryLock()) {
             return false;
         }
+        boolean reset = frame.header().type() == Http2FrameType.RST_STREAM;
+        long fenceGeneration = -1;
         try {
             throwIfTerminalFailure();
             beforeWrite.run();
-            noLockWrite(frame);
+            try {
+                if (reset) {
+                    List<Http2FrameData> windowUpdates = new ArrayList<>();
+                    fenceGeneration = beginResetWrite(frame.header().streamId(), windowUpdates);
+                    for (Http2FrameData windowUpdate : windowUpdates) {
+                        noLockWrite(windowUpdate);
+                    }
+                }
+                noLockWrite(frame);
+            } catch (Throwable t) {
+                if (reset) {
+                    failWriter(t);
+                }
+                throw t;
+            }
             return true;
         } finally {
-            streamLock.unlock();
+            unlock();
+            if (reset) {
+                endResetWrite(fenceGeneration);
+            }
+        }
+    }
+
+    /**
+     * Discards stream WINDOW_UPDATE frames that were queued before a peer reset.
+     * An update already being written remains in flight.
+     *
+     * @param streamId peer-reset stream ID
+     */
+    @Api.Internal
+    public void discardPendingWindowUpdates(int streamId) {
+        if (streamId <= 0) {
+            throw new IllegalArgumentException("Expected a positive stream ID");
+        }
+        windowUpdateLock.lock();
+        try {
+            pendingWindowUpdates.remove(streamId);
+        } finally {
+            windowUpdateLock.unlock();
         }
     }
 
@@ -182,6 +222,58 @@ public class Http2ConnectionWriter implements Http2StreamWriter {
             written += splitAndWrite(f, flowControl, onEndStreamFrameWritten);
         }
         return written;
+    }
+
+    /**
+     * Write client DATA with checks performed under frame serialization, without wrapping its flow controller.
+     * The final-frame check runs only after the entire frame has outbound credit.
+     *
+     * @param frame data frame
+     * @param flowControl outbound flow control
+     * @param context state passed to the checks
+     * @param beforeCut check before attempting each flow-control cut
+     * @param beforeFinalFrame check before writing a fully writable {@code END_STREAM} frame
+     * @param <T> type of the state passed to the checks
+     */
+    @Api.Internal
+    public <T> void writeDataGuarded(Http2FrameData frame,
+                                    FlowControl.Outbound flowControl,
+                                    T context,
+                                    Consumer<? super T> beforeCut,
+                                    Consumer<? super T> beforeFinalFrame) {
+        writeDataGuarded(frame, flowControl, context, beforeCut, beforeFinalFrame, NO_OP);
+    }
+
+    /**
+     * Write client DATA with checks performed under frame serialization, and notify after the final frame is published.
+     * The final-frame check runs only after the entire frame has outbound credit. The completion callback runs after
+     * the frame is written and accounted for, outside writer serialization.
+     *
+     * @param frame data frame
+     * @param flowControl outbound flow control
+     * @param context state passed to the checks
+     * @param beforeCut check before attempting each flow-control cut
+     * @param beforeFinalFrame check before writing a fully writable {@code END_STREAM} frame
+     * @param onEndStreamFrameWritten action to run after writing the {@code END_STREAM} frame
+     * @param <T> type of the state passed to the checks
+     */
+    @Api.Internal
+    public <T> void writeDataGuarded(Http2FrameData frame,
+                                    FlowControl.Outbound flowControl,
+                                    T context,
+                                    Consumer<? super T> beforeCut,
+                                    Consumer<? super T> beforeFinalFrame,
+                                    Runnable onEndStreamFrameWritten) {
+        Objects.requireNonNull(frame);
+        Objects.requireNonNull(flowControl);
+        Objects.requireNonNull(context);
+        Objects.requireNonNull(beforeCut);
+        Objects.requireNonNull(beforeFinalFrame);
+        Objects.requireNonNull(onEndStreamFrameWritten);
+        throwIfTerminalFailure();
+        for (Http2FrameData f : frame.split(flowControl.maxFrameSize())) {
+            splitAndWrite(f, flowControl, onEndStreamFrameWritten, false, context, beforeCut, beforeFinalFrame);
+        }
     }
 
     @Override
@@ -232,7 +324,7 @@ public class Http2ConnectionWriter implements Http2StreamWriter {
                 throw t;
             }
         } finally {
-            streamLock.unlock();
+            unlock();
         }
         if (flags.endOfStream()) {
             onEndStreamFrameWritten.run();
@@ -322,10 +414,13 @@ public class Http2ConnectionWriter implements Http2StreamWriter {
                         if (writableFrame != null) {
                             noLockFrameBuffers(writableFrame, batch, 2);
                         }
-                        writer.writeNow(BufferData.create(batch));
-                        clearPendingHeaderTableSizeUpdates();
+                        BufferData batchData = BufferData.create(batch);
                         if (writableFrame != null) {
                             flowControl.decrementWindowSize(writableFrame.header().length());
+                        }
+                        writer.writeNow(batchData);
+                        clearPendingHeaderTableSizeUpdates();
+                        if (writableFrame != null) {
                             bytesWritten += frameBytes(writableFrame);
                         }
                     }
@@ -338,7 +433,7 @@ public class Http2ConnectionWriter implements Http2StreamWriter {
                 throw t;
             }
         } finally {
-            streamLock.unlock();
+            unlock();
         }
 
         if (splitFrames.length == 1) {
@@ -371,7 +466,7 @@ public class Http2ConnectionWriter implements Http2StreamWriter {
             unacknowledgedHeaderTableSize = effectiveSize;
             unacknowledgedProtocolMaxHeaderTableSize = newSize;
         } finally {
-            streamLock.unlock();
+            unlock();
         }
     }
 
@@ -415,18 +510,7 @@ public class Http2ConnectionWriter implements Http2StreamWriter {
         try {
             if (reset) {
                 List<Http2FrameData> windowUpdates = new ArrayList<>();
-                windowUpdateLock.lock();
-                try {
-                    int streamId = frame.header().streamId();
-                    resetStreamId = streamId;
-                    fenceGeneration = ++resetGeneration;
-                    Http2FrameData windowUpdate;
-                    while ((windowUpdate = pollWindowUpdateNoLock(streamId)) != null) {
-                        windowUpdates.add(windowUpdate);
-                    }
-                } finally {
-                    windowUpdateLock.unlock();
-                }
+                fenceGeneration = beginResetWrite(frame.header().streamId(), windowUpdates);
                 for (Http2FrameData windowUpdate : windowUpdates) {
                     noLockWrite(windowUpdate);
                 }
@@ -438,17 +522,36 @@ public class Http2ConnectionWriter implements Http2StreamWriter {
             }
             throw t;
         } finally {
-            streamLock.unlock();
+            unlock();
             if (reset) {
-                windowUpdateLock.lock();
-                try {
-                    if (resetGeneration == fenceGeneration) {
-                        resetStreamId = NO_RESET_STREAM;
-                    }
-                } finally {
-                    windowUpdateLock.unlock();
-                }
+                endResetWrite(fenceGeneration);
             }
+        }
+    }
+
+    private long beginResetWrite(int streamId, List<Http2FrameData> windowUpdates) {
+        windowUpdateLock.lock();
+        try {
+            resetStreamId = streamId;
+            long generation = ++resetGeneration;
+            Http2FrameData windowUpdate;
+            while ((windowUpdate = pollWindowUpdateNoLock(streamId)) != null) {
+                windowUpdates.add(windowUpdate);
+            }
+            return generation;
+        } finally {
+            windowUpdateLock.unlock();
+        }
+    }
+
+    private void endResetWrite(long fenceGeneration) {
+        windowUpdateLock.lock();
+        try {
+            if (resetGeneration == fenceGeneration) {
+                resetStreamId = NO_RESET_STREAM;
+            }
+        } finally {
+            windowUpdateLock.unlock();
         }
     }
 
@@ -480,7 +583,7 @@ public class Http2ConnectionWriter implements Http2StreamWriter {
                 // Publish the terminal state while still owning streamLock so a waiting writer cannot slip through.
                 failWriter(t);
             } finally {
-                streamLock.unlock();
+                unlock();
             }
         } catch (Throwable t) {
             failWriter(t);
@@ -542,10 +645,18 @@ public class Http2ConnectionWriter implements Http2StreamWriter {
     }
 
     private void failWriter(Throwable failure) {
-        if (!terminalFailure.compareAndSet(null, failure)) {
+        if (terminalFailure.compareAndSet(null, failure)) {
+            clearWindowUpdates();
+        }
+        closeFailedWriter();
+    }
+
+    private void closeFailedWriter() {
+        Throwable failure = terminalFailure.get();
+        if (failure == null || streamLock.isHeldByCurrentThread() || !writerCloseStarted.compareAndSet(false, true)) {
             return;
         }
-        clearWindowUpdates();
+        // Connection cleanup may acquire stream locks held by callbacks waiting for this writer.
         try {
             writer.close();
         } catch (Throwable closeFailure) {
@@ -580,9 +691,15 @@ public class Http2ConnectionWriter implements Http2StreamWriter {
         try {
             throwIfTerminalFailure();
         } catch (Throwable t) {
-            streamLock.unlock();
+            unlock();
             throw t;
         }
+    }
+
+    private void unlock() {
+        streamLock.unlock();
+        // Reentrant writes must release their outermost lock before closing the connection.
+        closeFailedWriter();
     }
 
     private void noLockWrite(Http2FrameData frame) {
@@ -752,15 +869,31 @@ public class Http2ConnectionWriter implements Http2StreamWriter {
                               FlowControl.Outbound flowControl,
                               Runnable onEndStreamFrameWritten,
                               boolean terminateOnFailure) {
+        return splitAndWrite(frame, flowControl, onEndStreamFrameWritten, terminateOnFailure, null, null, null);
+    }
+
+    private <T> int splitAndWrite(Http2FrameData frame,
+                                  FlowControl.Outbound flowControl,
+                                  Runnable onEndStreamFrameWritten,
+                                  boolean terminateOnFailure,
+                                  T context,
+                                  Consumer<? super T> beforeCut,
+                                  Consumer<? super T> beforeFinalFrame) {
         int written = 0;
         Http2FrameData currFrame = frame;
         while (true) {
             Http2FrameData[] splitFrames;
             lock();
             try {
+                if (beforeCut != null) {
+                    beforeCut.accept(context);
+                }
                 splitFrames = flowControl.cut(currFrame);
                 if (splitFrames.length == 1) {
                     // windows are wide enough
+                    if (beforeFinalFrame != null && currFrame.header().flags(Http2FrameTypes.DATA).endOfStream()) {
+                        beforeFinalFrame.accept(context);
+                    }
                     written += noLockWriteData(currFrame, flowControl);
                     break;
                 } else if (splitFrames.length == 2) {
@@ -773,7 +906,7 @@ public class Http2ConnectionWriter implements Http2StreamWriter {
                 }
                 throw t;
             } finally {
-                streamLock.unlock();
+                unlock();
             }
             if (splitFrames.length == 0) {
                 // block until window update
@@ -788,8 +921,17 @@ public class Http2ConnectionWriter implements Http2StreamWriter {
     }
 
     private int noLockWriteData(Http2FrameData frame, FlowControl.Outbound flowControl) {
-        noLockWrite(frame);
+        BufferData data = noLockFrameBuffer(frame);
+        // The peer can replenish credit as soon as DATA is visible, before the transport write returns.
         flowControl.decrementWindowSize(frame.header().length());
+        try {
+            writer.writeNow(data);
+            applyAcknowledgedHeaderTableSizeUpdates(frame.header());
+        } catch (Throwable t) {
+            // A failed write may have published bytes; keep their reservation and terminate the writer.
+            failWriter(t);
+            throw t;
+        }
         return frameBytes(frame);
     }
 

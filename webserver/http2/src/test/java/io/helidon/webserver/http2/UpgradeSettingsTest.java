@@ -96,7 +96,8 @@ class UpgradeSettingsTest {
                                        false);
         DataWriter dataWriter = mock(DataWriter.class);
         when(ctx.router()).thenReturn(Router.empty());
-        when(ctx.listenerContext()).thenReturn(mock(ListenerContext.class));
+        ListenerContext listenerContext = Http2TestFixtures.listenerContext();
+        when(ctx.listenerContext()).thenReturn(listenerContext);
         when(ctx.dataWriter()).thenReturn(dataWriter);
         when(ctx.dataReader()).thenReturn(mock(DataReader.class));
     }
@@ -139,7 +140,8 @@ class UpgradeSettingsTest {
         }).when(dataWriter).writeNow(any(BufferData.class));
         ConnectionContext connectionContext = mock(ConnectionContext.class);
         when(connectionContext.router()).thenReturn(Router.empty());
-        when(connectionContext.listenerContext()).thenReturn(mock(ListenerContext.class));
+        ListenerContext listenerContext = Http2TestFixtures.listenerContext();
+        when(connectionContext.listenerContext()).thenReturn(listenerContext);
         when(connectionContext.dataWriter()).thenReturn(dataWriter);
         when(connectionContext.dataReader()).thenReturn(settingsReader(Http2Settings.builder().build()));
         ExecutorService executor = mock(ExecutorService.class);
@@ -284,7 +286,8 @@ class UpgradeSettingsTest {
 
         ConnectionContext connectionContext = mock(ConnectionContext.class);
         when(connectionContext.router()).thenReturn(Router.empty());
-        when(connectionContext.listenerContext()).thenReturn(mock(ListenerContext.class));
+        ListenerContext listenerContext = Http2TestFixtures.listenerContext();
+        when(connectionContext.listenerContext()).thenReturn(listenerContext);
         when(connectionContext.dataWriter()).thenReturn(dataWriter);
         when(connectionContext.dataReader()).thenReturn(mock(DataReader.class));
 
@@ -315,7 +318,8 @@ class UpgradeSettingsTest {
 
         ConnectionContext connectionContext = mock(ConnectionContext.class);
         when(connectionContext.router()).thenReturn(Router.empty());
-        when(connectionContext.listenerContext()).thenReturn(mock(ListenerContext.class));
+        ListenerContext listenerContext = Http2TestFixtures.listenerContext();
+        when(connectionContext.listenerContext()).thenReturn(listenerContext);
         when(connectionContext.dataWriter()).thenReturn(dataWriter);
         when(connectionContext.dataReader()).thenReturn(settingsReader(Http2Settings.builder()
                                                                   .add(MAX_FRAME_SIZE, 0L)
@@ -356,7 +360,8 @@ class UpgradeSettingsTest {
 
         ConnectionContext connectionContext = mock(ConnectionContext.class);
         when(connectionContext.router()).thenReturn(Router.empty());
-        when(connectionContext.listenerContext()).thenReturn(mock(ListenerContext.class));
+        ListenerContext listenerContext = Http2TestFixtures.listenerContext();
+        when(connectionContext.listenerContext()).thenReturn(listenerContext);
         when(connectionContext.dataWriter()).thenReturn(dataWriter);
         when(connectionContext.dataReader()).thenReturn(settingsReader(Http2Settings.builder()
                                                                   .add(INITIAL_WINDOW_SIZE, MAX_UNSIGNED_INT)
@@ -393,7 +398,8 @@ class UpgradeSettingsTest {
 
         ConnectionContext connectionContext = mock(ConnectionContext.class);
         when(connectionContext.router()).thenReturn(Router.empty());
-        when(connectionContext.listenerContext()).thenReturn(mock(ListenerContext.class));
+        ListenerContext listenerContext = Http2TestFixtures.listenerContext();
+        when(connectionContext.listenerContext()).thenReturn(listenerContext);
         when(connectionContext.dataWriter()).thenReturn(dataWriter);
         when(connectionContext.dataReader()).thenReturn(mock(DataReader.class));
 

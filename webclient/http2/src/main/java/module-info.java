@@ -27,6 +27,7 @@ import io.helidon.common.features.api.HelidonFlavor;
 module io.helidon.webclient.http2 {
 
     requires io.helidon.common;
+    requires io.helidon.common.task;
     requires static io.helidon.common.features.api;
     requires static io.helidon.config.metadata;
 

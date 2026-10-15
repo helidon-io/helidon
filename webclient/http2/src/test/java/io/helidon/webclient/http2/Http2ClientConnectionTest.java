@@ -21,6 +21,7 @@ import java.io.UncheckedIOException;
 import java.net.InetAddress;
 import java.nio.charset.StandardCharsets;
 import java.time.Duration;
+import java.util.ArrayList;
 import java.util.List;
 import java.util.Optional;
 import java.util.concurrent.CompletableFuture;
@@ -32,6 +33,7 @@ import java.util.concurrent.LinkedBlockingQueue;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicReference;
 
 import io.helidon.common.Size;
@@ -41,6 +43,7 @@ import io.helidon.common.buffers.DataWriter;
 import io.helidon.common.socket.SocketContext;
 import io.helidon.common.tls.Tls;
 import io.helidon.http.ClientResponseHeaders;
+import io.helidon.http.ClientResponseTrailers;
 import io.helidon.http.HeaderNames;
 import io.helidon.http.HeaderValues;
 import io.helidon.http.Headers;
@@ -86,11 +89,14 @@ import org.mockito.InOrder;
 
 import static org.hamcrest.MatcherAssert.assertThat;
 import static org.hamcrest.Matchers.greaterThan;
+import static org.hamcrest.Matchers.greaterThanOrEqualTo;
 import static org.hamcrest.Matchers.instanceOf;
 import static org.hamcrest.Matchers.is;
 import static org.hamcrest.Matchers.lessThan;
+import static org.hamcrest.Matchers.not;
 import static org.hamcrest.Matchers.notNullValue;
 import static org.hamcrest.Matchers.nullValue;
+import static org.hamcrest.Matchers.sameInstance;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertThrows;
@@ -110,6 +116,9 @@ import static org.mockito.Mockito.withSettings;
 
 class Http2ClientConnectionTest {
     private static final Duration TEST_WAIT_TIMEOUT = Duration.ofSeconds(10);
+    private static final Duration TEST_BLOCK_TIMEOUT = TEST_WAIT_TIMEOUT.multipliedBy(3);
+    // Contended error GOAWAY writes receive this grace period before forced transport closure.
+    private static final Duration ERROR_GO_AWAY_GRACE_PERIOD = Duration.ofMillis(500);
     private static final io.helidon.http.HeaderName SHARED_HEADER = HeaderNames.create("x-shared");
     private static final io.helidon.http.HeaderName LARGE_HEADER = HeaderNames.create("x-large");
     private static final io.helidon.http.HeaderName GRPC_STATUS_HEADER = HeaderNames.create("grpc-status");
@@ -1183,11 +1192,11 @@ class Http2ClientConnectionTest {
             CompletableFuture<Void> secondWrite = CompletableFuture.runAsync(() -> {
                 writersStarted.countDown();
                 secondStream.writeData(BufferData.create(new byte[] {1}), true);
-            });
+            }, test.writeExecutor);
             CompletableFuture<Void> thirdWrite = CompletableFuture.runAsync(() -> {
                 writersStarted.countDown();
                 thirdStream.writeData(BufferData.create(new byte[] {1}), true);
-            });
+            }, test.writeExecutor);
 
             try {
                 assertThat(writersStarted.await(TEST_WAIT_TIMEOUT.toMillis(), TimeUnit.MILLISECONDS), is(true));
@@ -1546,6 +1555,98 @@ class Http2ClientConnectionTest {
     }
 
     @Test
+    void failedDataWriteDoesNotDeadlockTrailersCallback() throws Exception {
+        try (MockedConnectionTestContext test = new MockedConnectionTestContext()) {
+            test.offerInbound(settingsFrame(10));
+            Http2ClientConnection connection = test.createConnection(false);
+            Http2StreamConfig responseConfig = spy(STREAM_CONFIG);
+            when(responseConfig.readTimeout()).thenReturn(TEST_BLOCK_TIMEOUT);
+            Http2ClientStream responseStream = connection.createStream(responseConfig);
+            responseStream.writeHeaders(requestHeaders(), true);
+            Http2ClientStream failingUpload = connection.createStream(STREAM_CONFIG);
+            failingUpload.writeHeaders(requestHeaders(), false);
+            Http2ClientStream callbackUpload = connection.createStream(STREAM_CONFIG);
+            callbackUpload.writeHeaders(requestHeaders(), false);
+
+            WritableHeaders<?> responseHeaders = WritableHeaders.create();
+            responseHeaders.set(HeaderNames.TRAILER, "grpc-status");
+            Http2Headers.DynamicTable inboundTable =
+                    Http2Headers.DynamicTable.create(Http2Setting.HEADER_TABLE_SIZE.defaultValue());
+            Http2HuffmanEncoder huffman = Http2HuffmanEncoder.create();
+            test.offerInbound(encodedHeaderFrame(responseStream.streamId(),
+                                                 Http2Headers.create(responseHeaders).status(Status.OK_200),
+                                                 inboundTable,
+                                                 huffman));
+            assertThat(responseStream.readHeaders(TEST_WAIT_TIMEOUT).status(), is(Status.OK_200));
+
+            CountDownLatch callbackEntered = new CountDownLatch(1);
+            AtomicReference<Thread> callbackThread = new AtomicReference<>();
+            // Use the same derived future exposed through WebClientServiceResponse.
+            CompletableFuture<ClientResponseTrailers> trailers = responseStream.trailers()
+                    .thenApply(ClientResponseTrailers::create);
+            CompletableFuture<ClientResponseTrailers> callback = trailers.whenComplete((_, _) -> {
+                callbackThread.set(Thread.currentThread());
+                callbackEntered.countDown();
+                callbackUpload.writeData(BufferData.create(new byte[] {2}), false);
+            });
+            MockedConnectionTestContext.BlockedWrite blockedWrite = test.blockAndFailNextWriteNow();
+            CompletableFuture<Void> failedWrite = CompletableFuture.runAsync(
+                    () -> failingUpload.writeData(BufferData.create(new byte[] {1}), false),
+                    test.writeExecutor);
+            CompletableFuture<BufferData> body = null;
+            try {
+                assertThat(blockedWrite.awaitEntered(), is(true));
+                test.offerInbound(encodedHeaderFrame(responseStream.streamId(),
+                                                     encodedTrailers(),
+                                                     inboundTable,
+                                                     huffman,
+                                                     true));
+                body = CompletableFuture.supplyAsync(responseStream::read, test.writeExecutor);
+                assertThat(callbackEntered.await(TEST_WAIT_TIMEOUT.toMillis(), TimeUnit.MILLISECONDS), is(true));
+
+                // The callback must already be waiting for serialization when the first DATA write fails.
+                long deadline = System.nanoTime() + TEST_WAIT_TIMEOUT.toNanos();
+                Thread.State callbackState;
+                do {
+                    callbackState = callbackThread.get().getState();
+                    if (callbackState != Thread.State.WAITING) {
+                        TimeUnit.MILLISECONDS.sleep(1);
+                    }
+                } while (callbackState != Thread.State.WAITING && System.nanoTime() < deadline);
+                assertThat(callbackState, is(Thread.State.WAITING));
+                blockedWrite.release();
+
+                ExecutionException writeFailure = assertThrows(ExecutionException.class,
+                        () -> failedWrite.get(TEST_WAIT_TIMEOUT.toMillis(), TimeUnit.MILLISECONDS));
+                assertThat(writeFailure.getCause(), sameInstance(blockedWrite.writeFailure));
+                ExecutionException callbackFailure = assertThrows(ExecutionException.class,
+                        () -> callback.get(TEST_WAIT_TIMEOUT.toMillis(), TimeUnit.MILLISECONDS));
+                assertThat(callbackFailure.getCause(), instanceOf(IllegalStateException.class));
+                assertThat(callbackFailure.getCause().getCause(), sameInstance(blockedWrite.writeFailure));
+                assertThat(body.get(TEST_WAIT_TIMEOUT.toMillis(), TimeUnit.MILLISECONDS).available(), is(0));
+                assertThat(trailers.get(TEST_WAIT_TIMEOUT.toMillis(), TimeUnit.MILLISECONDS).get(GRPC_STATUS_HEADER).get(),
+                           is("0"));
+                test.assertConnectionClosed();
+            } finally {
+                blockedWrite.releaseAndFail();
+                Thread thread = callbackThread.get();
+                if (thread != null) {
+                    // Break the original lock cycle before waiting for either application task during cleanup.
+                    thread.interrupt();
+                }
+                if (body != null) {
+                    body.handle((_, _) -> null).get(TEST_WAIT_TIMEOUT.toMillis(), TimeUnit.MILLISECONDS);
+                }
+                failedWrite.handle((_, _) -> null).get(TEST_WAIT_TIMEOUT.toMillis(), TimeUnit.MILLISECONDS);
+                responseStream.close();
+                failingUpload.close();
+                callbackUpload.close();
+                connection.closeNow();
+            }
+        }
+    }
+
+    @Test
     void peerGoAwayWritesReciprocalGoAwayBeforeClosing() throws Exception {
         try (MockedConnectionTestContext test = new MockedConnectionTestContext()) {
             test.offerInbound(settingsFrame(10));
@@ -1620,7 +1721,7 @@ class Http2ClientConnectionTest {
 
             connection.retire();
             MockedConnectionTestContext.BlockedWrite blockedRetirement = test.blockNextWriteNow();
-            CompletableFuture<Void> drained = CompletableFuture.runAsync(stream::close);
+            CompletableFuture<Void> drained = CompletableFuture.runAsync(stream::close, test.writeExecutor);
             assertThat(blockedRetirement.awaitEntered(), is(true));
 
             test.offerInbound(dataFrame(stream.streamId() + 2,
@@ -1830,10 +1931,10 @@ class Http2ClientConnectionTest {
 
             stream.writeHeaders(requestHeaders(), false);
             MockedConnectionTestContext.BlockedWrite blockedWrite = test.blockNextWriteNow();
-            CompletableFuture<Void> cancel = CompletableFuture.runAsync(stream::cancel);
+            CompletableFuture<Void> cancel = CompletableFuture.runAsync(stream::cancel, test.writeExecutor);
 
             assertTrue(blockedWrite.awaitEntered());
-            CompletableFuture<Void> closed = CompletableFuture.runAsync(connection::closeNow);
+            CompletableFuture<Void> closed = CompletableFuture.runAsync(connection::closeNow, test.writeExecutor);
             closed.get(1, TimeUnit.SECONDS);
             test.assertConnectionClosed();
             cancel.get(TEST_WAIT_TIMEOUT.toMillis(), TimeUnit.MILLISECONDS);
@@ -1851,20 +1952,20 @@ class Http2ClientConnectionTest {
 
             MockedConnectionTestContext.BlockedWrite blockedWrite = test.blockNextWriteNow();
             CompletableFuture<Void> write = CompletableFuture.runAsync(
-                    () -> connection.writer().write(dataFrame(stream.streamId(), new byte[] {1}, false)));
+                    () -> connection.writer().write(dataFrame(stream.streamId(), new byte[] {1}, false)), test.writeExecutor);
             assertThat(blockedWrite.awaitEntered(), is(true));
 
             Http2ClientProtocolConfig noPing = Http2ClientProtocolConfig.builder()
                     .ping(false)
                     .buildPrototype();
-            CompletableFuture<Void> firstClose = CompletableFuture.runAsync(connection::close);
+            CompletableFuture<Void> firstClose = CompletableFuture.runAsync(connection::close, test.writeExecutor);
             long deadline = System.nanoTime() + TEST_WAIT_TIMEOUT.toNanos();
             while (!connection.closed(noPing) && System.nanoTime() < deadline) {
                 Thread.onSpinWait();
             }
             assertThat(connection.closed(noPing), is(true));
 
-            CompletableFuture<Void> secondClose = CompletableFuture.runAsync(connection::close);
+            CompletableFuture<Void> secondClose = CompletableFuture.runAsync(connection::close, test.writeExecutor);
             secondClose.get(1, TimeUnit.SECONDS);
             test.assertConnectionClosed();
             firstClose.get(TEST_WAIT_TIMEOUT.toMillis(), TimeUnit.MILLISECONDS);
@@ -1886,10 +1987,10 @@ class Http2ClientConnectionTest {
 
             connection.retire();
             MockedConnectionTestContext.BlockedWrite blockedRetirement = test.blockNextWriteNow();
-            CompletableFuture<Void> drained = CompletableFuture.runAsync(stream::close);
+            CompletableFuture<Void> drained = CompletableFuture.runAsync(stream::close, test.writeExecutor);
             assertThat(blockedRetirement.awaitEntered(), is(true));
 
-            CompletableFuture<Void> closed = CompletableFuture.runAsync(connection::close);
+            CompletableFuture<Void> closed = CompletableFuture.runAsync(connection::close, test.writeExecutor);
             closed.get(1, TimeUnit.SECONDS);
             test.assertConnectionClosed();
             drained.get(TEST_WAIT_TIMEOUT.toMillis(), TimeUnit.MILLISECONDS);
@@ -1949,6 +2050,154 @@ class Http2ClientConnectionTest {
                                                                         TEST_WAIT_TIMEOUT.toMillis(),
                                                                         TimeUnit.MILLISECONDS));
             assertNotNull(connectionFailure.getCause());
+        }
+    }
+
+    @ParameterizedTest
+    @CsvSource({"0, 0, PROTOCOL", "0, 2147483647, FLOW_CONTROL", "3, 1, PROTOCOL"})
+    void fatalWindowUpdateStopsFrameProcessing(int streamId, int increment, Http2ErrorCode expectedError) throws Exception {
+        try (MockedConnectionTestContext test = new MockedConnectionTestContext()) {
+            test.offerInbound(settingsFrame(10));
+            Http2ClientConnection connection = test.createConnection(false);
+            Http2ClientStream stream = connection.createStream(STREAM_CONFIG);
+            stream.writeHeaders(requestHeaders(), false);
+
+            Http2FrameData update = new Http2WindowUpdate(increment)
+                    .toFrameData(null, streamId, Http2Flag.NoFlags.create());
+            BufferData pingData = BufferData.create(Long.BYTES).writeInt64(1);
+            Http2FrameData ping = new Http2FrameData(Http2FrameHeader.create(pingData.available(),
+                                                                            Http2FrameTypes.PING,
+                                                                            Http2Flag.PingFlags.create(0),
+                                                                            0),
+                                                    pingData);
+            test.offerInbound(update, ping);
+
+            Http2FrameData goAway = test.awaitWrittenFrame(Http2FrameType.GO_AWAY);
+            assertThat(Http2GoAway.create(goAway.data()).errorCode(), is(expectedError));
+            test.assertConnectionClosed();
+            test.connectionExecutor.submit(() -> { }).get(TEST_WAIT_TIMEOUT.toMillis(), TimeUnit.MILLISECONDS);
+            assertThat(test.inboundFrames.size(), is(1));
+            assertThat(test.writtenFrames.isEmpty(), is(true));
+            Http2Exception failure = assertThrows(Http2Exception.class, () -> stream.readHeaders(TEST_WAIT_TIMEOUT));
+            assertThat(failure.code(), is(expectedError));
+            assertFailedTrailers(stream, expectedError);
+            assertThat(connection.stream(stream.streamId()), is(nullValue()));
+            connection.closeNow();
+        }
+    }
+
+    @Test
+    void fatalWindowUpdateWaitsForActiveWriterBeforeGoAway() throws Exception {
+        try (MockedConnectionTestContext test = new MockedConnectionTestContext()) {
+            AtomicLong windowUpdateReceivedAt = new AtomicLong();
+            when(test.client.recvListener()).thenReturn(new Http2FrameListener() {
+                @Override
+                public void frame(SocketContext ctx, int streamId, Http2WindowUpdate frame) {
+                    windowUpdateReceivedAt.set(System.nanoTime());
+                }
+            });
+            test.offerInbound(settingsFrame(10));
+            Http2ClientConnection connection = test.createConnection(false);
+            Http2ClientStream stream = connection.createStream(STREAM_CONFIG);
+            stream.writeHeaders(requestHeaders(), false);
+            assertThat(test.initialWriteNowCallsCompleted.await(TEST_WAIT_TIMEOUT.toMillis(), TimeUnit.MILLISECONDS), is(true));
+            test.writtenFrames.clear();
+
+            MockedConnectionTestContext.BlockedWrite blockedWrite = test.blockNextWriteNow();
+            CompletableFuture<Void> activeWrite = CompletableFuture.runAsync(stream::cancel, test.writeExecutor);
+            assertThat(blockedWrite.awaitEntered(), is(true));
+            try {
+                test.offerInbound(new Http2WindowUpdate(Integer.MAX_VALUE)
+                                          .toFrameData(null, 0, Http2Flag.NoFlags.create()));
+                awaitTerminalConnectionState(connection);
+            } finally {
+                blockedWrite.release();
+            }
+
+            activeWrite.get(TEST_WAIT_TIMEOUT.toMillis(), TimeUnit.MILLISECONDS);
+            assertErrorGoAwayOrExpiredGrace(test, windowUpdateReceivedAt.get(), false);
+            assertFailedTrailers(stream, Http2ErrorCode.FLOW_CONTROL);
+            assertThat(connection.stream(stream.streamId()), is(nullValue()));
+            connection.closeNow();
+        }
+    }
+
+    @Test
+    void fatalWindowUpdateClosesPermanentlyBlockedWriter() throws Exception {
+        try (MockedConnectionTestContext test = new MockedConnectionTestContext()) {
+            test.offerInbound(settingsFrame(10));
+            Http2ClientConnection connection = test.createConnection(false);
+            Http2ClientStream stream = connection.createStream(STREAM_CONFIG);
+            Http2ClientStream waitingStream = connection.createStream(STREAM_CONFIG);
+            stream.writeHeaders(requestHeaders(), false);
+            waitingStream.writeHeaders(requestHeaders(), false);
+
+            MockedConnectionTestContext.BlockedWrite blockedWrite = test.blockNextWriteNow();
+            CompletableFuture<Void> activeWrite = CompletableFuture.runAsync(stream::cancel, test.writeExecutor);
+            assertThat(blockedWrite.awaitEntered(), is(true));
+            try {
+                test.offerInbound(new Http2WindowUpdate(Integer.MAX_VALUE)
+                                          .toFrameData(null, 0, Http2Flag.NoFlags.create()));
+                test.assertConnectionClosed();
+                activeWrite.get(TEST_WAIT_TIMEOUT.toMillis(), TimeUnit.MILLISECONDS);
+                Http2Exception failure = assertThrows(Http2Exception.class,
+                                                        () -> waitingStream.readHeaders(TEST_WAIT_TIMEOUT));
+                assertThat(failure.code(), is(Http2ErrorCode.FLOW_CONTROL));
+                assertFailedTrailers(waitingStream, Http2ErrorCode.FLOW_CONTROL);
+                assertThat(connection.stream(waitingStream.streamId()), is(nullValue()));
+            } finally {
+                blockedWrite.release();
+                connection.closeNow();
+            }
+        }
+    }
+
+    @Test
+    void fatalWindowUpdateFollowsTransientRetirementGoAway() throws Exception {
+        try (MockedConnectionTestContext test = new MockedConnectionTestContext()) {
+            CountDownLatch windowUpdateReceived = new CountDownLatch(1);
+            AtomicLong windowUpdateReceivedAt = new AtomicLong();
+            AtomicReference<Thread> listenerThread = new AtomicReference<>();
+            Http2FrameListener receiveListener = new Http2FrameListener() {
+                @Override
+                public void frame(SocketContext ctx, int streamId, Http2WindowUpdate frame) {
+                    listenerThread.set(Thread.currentThread());
+                    windowUpdateReceivedAt.set(System.nanoTime());
+                    windowUpdateReceived.countDown();
+                }
+            };
+            when(test.client.recvListener()).thenReturn(receiveListener);
+            test.offerInbound(settingsFrame(10));
+            Http2ClientConnection connection = test.createConnection(false);
+            Http2ClientStream stream = connection.createStream(STREAM_CONFIG);
+            stream.writeHeaders(requestHeaders(), false);
+            test.writtenFrames.clear();
+
+            connection.retire();
+            MockedConnectionTestContext.BlockedWrite blockedRetirement = test.blockNextWriteNow();
+            CompletableFuture<Void> retirement = CompletableFuture.runAsync(stream::close, test.writeExecutor);
+            assertThat(blockedRetirement.awaitEntered(), is(true));
+            try {
+                test.offerInbound(new Http2WindowUpdate(Integer.MAX_VALUE)
+                                          .toFrameData(null, 0, Http2Flag.NoFlags.create()));
+                assertThat(windowUpdateReceived.await(TEST_WAIT_TIMEOUT.toMillis(), TimeUnit.MILLISECONDS), is(true));
+                // The error handler must reach the retirement wait, or the watchdog may already have closed the transport.
+                long deadline = System.nanoTime() + TEST_WAIT_TIMEOUT.toNanos();
+                boolean waitingOrClosed;
+                do {
+                    waitingOrClosed = test.transportClosed.get() || listenerThread.get().getState() == Thread.State.WAITING;
+                    if (!waitingOrClosed) {
+                        TimeUnit.MILLISECONDS.sleep(1);
+                    }
+                } while (!waitingOrClosed && System.nanoTime() < deadline);
+                assertThat(waitingOrClosed, is(true));
+            } finally {
+                blockedRetirement.release();
+            }
+
+            retirement.get(TEST_WAIT_TIMEOUT.toMillis(), TimeUnit.MILLISECONDS);
+            assertErrorGoAwayOrExpiredGrace(test, windowUpdateReceivedAt.get(), true);
+            connection.closeNow();
         }
     }
 
@@ -2106,7 +2355,9 @@ class Http2ClientConnectionTest {
         try (MockedConnectionTestContext test = new MockedConnectionTestContext()) {
             test.offerInbound(settingsFrame(1));
             Http2ClientConnection connection = test.createConnection(false);
-            Http2ClientStream stream = connection.createStream(STREAM_CONFIG);
+            Http2StreamConfig streamConfig = spy(STREAM_CONFIG);
+            when(streamConfig.readTimeout()).thenReturn(TEST_WAIT_TIMEOUT);
+            Http2ClientStream stream = connection.createStream(streamConfig);
             stream.writeHeaders(requestHeaders(), true);
             Http2Headers.DynamicTable inboundTable =
                     Http2Headers.DynamicTable.create(Http2Setting.HEADER_TABLE_SIZE.defaultValue());
@@ -2117,13 +2368,12 @@ class Http2ClientConnectionTest {
                                                  huffman),
                               dataFrame(stream.streamId(), new byte[16_384], false),
                               dataFrame(stream.streamId(), new byte[16_384], false));
-            assertThat(stream.readHeaders().status(), is(Status.OK_200));
-            stream.readOne(Duration.ofSeconds(1));
+            assertThat(stream.readHeaders(TEST_WAIT_TIMEOUT).status(), is(Status.OK_200));
+            assertThat(stream.read().available(), is(16_384));
 
             MockedConnectionTestContext.BlockedWrite blockedWrite = test.blockNextWriteNow();
-            CompletableFuture<Http2FrameData> secondRead = CompletableFuture.supplyAsync(
-                    () -> stream.readOne(Duration.ofSeconds(1)));
-            assertTrue(blockedWrite.awaitEntered());
+            CompletableFuture<BufferData> secondRead = CompletableFuture.supplyAsync(stream::read, test.writeExecutor);
+            assertThat(blockedWrite.awaitEntered(), is(true));
             try {
                 BufferData pingData = BufferData.create(Long.BYTES)
                         .writeInt64(0);
@@ -2132,7 +2382,7 @@ class Http2ClientConnectionTest {
                                                                              Http2Flag.PingFlags.create(0),
                                                                              1),
                                                      pingData));
-                verify(test.clientConnection, timeout(1_000)).closeResource();
+                verify(test.clientConnection, timeout(TEST_WAIT_TIMEOUT.toMillis())).closeResource();
             } finally {
                 blockedWrite.release();
             }
@@ -2164,11 +2414,11 @@ class Http2ClientConnectionTest {
                 clearInvocations(test.dataWriter);
                 MockedConnectionTestContext.BlockedWrite blockedWrite = test.blockNextWriteNow();
                 CompletableFuture<Void> activeWrite = CompletableFuture.runAsync(
-                        () -> connection.writer().write(windowUpdateFrame(0)));
+                        () -> connection.writer().write(windowUpdateFrame(0)), test.writeExecutor);
 
                 assertTrue(blockedWrite.awaitEntered());
                 try {
-                    CompletableFuture<BufferData> read = CompletableFuture.supplyAsync(stream::read);
+                    CompletableFuture<BufferData> read = CompletableFuture.supplyAsync(stream::read, test.writeExecutor);
                     BufferData data = read.get(2, TimeUnit.SECONDS);
                     assertThat(data.readBytes(), is(responseData));
                 } finally {
@@ -3470,6 +3720,59 @@ class Http2ClientConnectionTest {
         }
     }
 
+    private static void awaitTerminalConnectionState(Http2ClientConnection connection) throws InterruptedException {
+        Http2ClientProtocolConfig noPing = Http2ClientProtocolConfig.builder()
+                .ping(false)
+                .buildPrototype();
+        long deadline = System.nanoTime() + TEST_WAIT_TIMEOUT.toNanos();
+        boolean closed;
+        do {
+            closed = connection.closed(noPing);
+            if (!closed) {
+                TimeUnit.MILLISECONDS.sleep(1);
+            }
+        } while (!closed && System.nanoTime() < deadline);
+        assertThat(closed, is(true));
+    }
+
+    private static void assertFailedTrailers(Http2ClientStream stream, Http2ErrorCode expectedError) {
+        ExecutionException failure = assertThrows(ExecutionException.class,
+                                                    () -> stream.trailers().get(TEST_WAIT_TIMEOUT.toMillis(),
+                                                                               TimeUnit.MILLISECONDS));
+        assertThat(failure.getCause(), instanceOf(Http2Exception.class));
+        assertThat(((Http2Exception) failure.getCause()).code(), is(expectedError));
+    }
+
+    private static void assertErrorGoAwayOrExpiredGrace(MockedConnectionTestContext test,
+                                                        long windowUpdateReceivedAt,
+                                                        boolean retiring) throws Exception {
+        assertThat(test.transportCloseRecorded.await(TEST_WAIT_TIMEOUT.toMillis(), TimeUnit.MILLISECONDS), is(true));
+        test.connectionExecutor.submit(() -> { }).get(TEST_WAIT_TIMEOUT.toMillis(), TimeUnit.MILLISECONDS);
+        assertThat(windowUpdateReceivedAt, is(not(0L)));
+        assertThat(test.transportClosed.get(), is(true));
+
+        // Capture and close are serialized by the fixture, so every recorded frame was published before closure.
+        List<Http2ErrorCode> goAwayCodes = new ArrayList<>();
+        for (BufferData written : test.writtenFrames) {
+            BufferData data = written.copy();
+            Http2FrameHeader header = Http2FrameHeader.create(data);
+            if (header.type() == Http2FrameType.GO_AWAY) {
+                goAwayCodes.add(Http2GoAway.create(data).errorCode());
+            }
+        }
+        if (goAwayCodes.contains(Http2ErrorCode.FLOW_CONTROL)) {
+            assertThat(goAwayCodes, is(retiring
+                                              ? List.of(Http2ErrorCode.NO_ERROR, Http2ErrorCode.FLOW_CONTROL)
+                                              : List.of(Http2ErrorCode.FLOW_CONTROL)));
+        } else {
+            assertThat(goAwayCodes,
+                       is(retiring && !goAwayCodes.isEmpty() ? List.of(Http2ErrorCode.NO_ERROR) : List.of()));
+            // A slow test thread can miss the grace period. Validate the actual close time, not when the test observes it.
+            assertThat(test.transportClosedAt.get() - windowUpdateReceivedAt,
+                       greaterThanOrEqualTo(ERROR_GO_AWAY_GRACE_PERIOD.toNanos()));
+        }
+    }
+
     private static BufferData capturedHeaderBlock(DataWriter dataWriter) {
         ArgumentCaptor<BufferData> frameCaptor = ArgumentCaptor.forClass(BufferData.class);
         verify(dataWriter).writeNow(frameCaptor.capture());
@@ -3539,6 +3842,10 @@ class Http2ClientConnectionTest {
         private static final byte[] END_INBOUND = new byte[0];
 
         private final ExecutorService connectionExecutor = Executors.newSingleThreadExecutor();
+        private final ExecutorService writeExecutor = Executors.newVirtualThreadPerTaskExecutor();
+        private final Object writeObservationLock = new Object();
+        private final CountDownLatch transportCloseRecorded = new CountDownLatch(1);
+        private final AtomicLong transportClosedAt = new AtomicLong();
         private final LinkedBlockingQueue<byte[]> inboundFrames = new LinkedBlockingQueue<>();
         private final LinkedBlockingQueue<BufferData> writtenFrames = new LinkedBlockingQueue<>();
         // The client preface is the first writeNow call; the initial SETTINGS ACK is the second.
@@ -3610,19 +3917,25 @@ class Http2ClientConnectionTest {
             doAnswer(invocation -> {
                 maybeFailWrites();
                 maybeBlockWriteNow();
-                BufferData frame = invocation.getArgument(0);
-                byte[] bytes = new byte[frame.available()];
-                for (int i = 0; i < bytes.length; i++) {
-                    bytes[i] = (byte) frame.get(i);
+                synchronized (writeObservationLock) {
+                    requireOpenTransport();
+                    BufferData frame = invocation.getArgument(0);
+                    byte[] bytes = new byte[frame.available()];
+                    for (int i = 0; i < bytes.length; i++) {
+                        bytes[i] = (byte) frame.get(i);
+                    }
+                    writtenFrames.add(BufferData.create(bytes));
+                    initialWriteNowCallsCompleted.countDown();
                 }
-                writtenFrames.add(BufferData.create(bytes));
-                initialWriteNowCallsCompleted.countDown();
                 return null;
             }).when(dataWriter).writeNow(any(BufferData.class));
             doAnswer(invocation -> {
                 maybeFailWrites();
                 maybeBlockWriteNow();
-                initialWriteNowCallsCompleted.countDown();
+                synchronized (writeObservationLock) {
+                    requireOpenTransport();
+                    initialWriteNowCallsCompleted.countDown();
+                }
                 return null;
             }).when(dataWriter).writeNow(any(BufferData[].class));
 
@@ -3636,12 +3949,24 @@ class Http2ClientConnectionTest {
             when(clientConnection.writer()).thenReturn(dataWriter);
             when(clientConnection.helidonSocket()).thenReturn(socket);
             doAnswer(_ -> {
-                transportClosed.set(true);
+                synchronized (writeObservationLock) {
+                    if (transportClosed.compareAndSet(false, true)) {
+                        transportClosedAt.set(System.nanoTime());
+                    }
+                }
                 failBlockedWrite();
+                transportCloseRecorded.countDown();
                 return null;
             }).when(clientConnection).closeResource();
             when(socket.socketId()).thenReturn("test-socket");
             when(socket.childSocketId()).thenReturn("0");
+        }
+
+        @Override
+        public void close() {
+            failBlockedWrite();
+            writeExecutor.shutdownNow();
+            connectionExecutor.shutdownNow();
         }
 
         private Http2ClientConnection createConnection(boolean sendSettings) {
@@ -3724,6 +4049,12 @@ class Http2ClientConnectionTest {
             }
         }
 
+        private void requireOpenTransport() {
+            if (transportClosed.get()) {
+                throw new UncheckedIOException(new IOException("expected test write failure"));
+            }
+        }
+
         private void maybeBlockWriteNow() {
             BlockedWrite block = blockedWrite.getAndSet(null);
             if (block != null) {
@@ -3760,17 +4091,13 @@ class Http2ClientConnectionTest {
             }
         }
 
-        @Override
-        public void close() {
-            failBlockedWrite();
-            connectionExecutor.shutdownNow();
-        }
-
         private static final class BlockedWrite {
             private final CountDownLatch entered = new CountDownLatch(1);
             private final CountDownLatch released = new CountDownLatch(1);
             private final AtomicBoolean timedOut = new AtomicBoolean();
             private final AtomicBoolean failAfterRelease;
+            private final UncheckedIOException writeFailure =
+                    new UncheckedIOException(new IOException("expected blocked test write failure"));
 
             private BlockedWrite(boolean failAfterRelease) {
                 this.failAfterRelease = new AtomicBoolean(failAfterRelease);
@@ -3792,12 +4119,12 @@ class Http2ClientConnectionTest {
             private void block() {
                 entered.countDown();
                 try {
-                    if (!released.await(TEST_WAIT_TIMEOUT.toMillis(), TimeUnit.MILLISECONDS)) {
+                    if (!released.await(TEST_BLOCK_TIMEOUT.toMillis(), TimeUnit.MILLISECONDS)) {
                         timedOut.set(true);
                         throw new IllegalStateException("Timed out waiting for test to release blocked write");
                     }
                     if (failAfterRelease.get()) {
-                        throw new UncheckedIOException(new IOException("expected blocked test write failure"));
+                        throw writeFailure;
                     }
                 } catch (InterruptedException e) {
                     Thread.currentThread().interrupt();

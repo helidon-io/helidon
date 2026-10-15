@@ -92,7 +92,6 @@ public class GrpcTransportCompatibilityJmhBenchmark {
     private static final String BIDIRECTIONAL = "Bidirectional";
     private static final String EARLY_CLOSE = "EarlyClose";
     private static final int MESSAGE_COUNT = 8;
-
     private static final MetricsFactory METRICS_FACTORY = Services.get(MetricsFactory.class);
     private static final List<Tag> COMPLETED_STREAM_TAGS = List.of(METRICS_FACTORY.tagCreate("role", "server"),
                                                                   METRICS_FACTORY.tagCreate("protocol", "http/2"),
@@ -112,12 +111,12 @@ public class GrpcTransportCompatibilityJmhBenchmark {
     @Param({"false", "true"})
     private boolean transportMetrics;
 
-    private MeterRegistry registry;
     private byte[] payload;
     private WebServer server;
     private GrpcClient grpcClient;
     private GrpcServiceClient client;
     private Channel channel;
+    private MeterRegistry registry;
 
     @Setup
     public void setup() {
@@ -135,36 +134,18 @@ public class GrpcTransportCompatibilityJmhBenchmark {
                            ServerCalls.asyncBidiStreamingCall(this::bidirectional))
                 .build();
 
-        setupServer(service);
-
-        grpcClient = GrpcClient.builder()
-                .baseUri("http://localhost:" + server.port())
-                .tls(tls -> tls.enabled(false))
-                .build();
-        ClientInterceptor deadlineInterceptor = new ClientInterceptor() {
-            @Override
-            public <ReqT, ResT> ClientCall<ReqT, ResT> interceptCall(MethodDescriptor<ReqT, ResT> method,
-                                                                  CallOptions options,
-                                                                  Channel next) {
-                // Each call gets its own deadline. Keep it beyond the complete steady-state trial.
-                return next.newCall(method, deadlineEnabled ? options.withDeadlineAfter(10, TimeUnit.MINUTES) : options);
+        try {
+            setupServer(service);
+            setupClient();
+            verifyCompletedStreams();
+        } catch (RuntimeException | Error failure) {
+            try {
+                closeResources();
+            } catch (RuntimeException | Error cleanupFailure) {
+                failure.addSuppressed(cleanupFailure);
             }
-        };
-        channel = grpcClient.channel(deadlineInterceptor);
-        client = grpcClient.serviceClient(GrpcServiceDescriptor.builder()
-                                                   .serviceName(SERVICE_NAME)
-                                                   .addInterceptor(deadlineInterceptor)
-                                                   .putMethod(SERVER_STREAMING,
-                                                              clientMethod(SERVER_STREAMING,
-                                                                           MethodDescriptor.MethodType.SERVER_STREAMING))
-                                                   .putMethod(CLIENT_STREAMING,
-                                                              clientMethod(CLIENT_STREAMING,
-                                                                           MethodDescriptor.MethodType.CLIENT_STREAMING))
-                                                   .putMethod(BIDIRECTIONAL,
-                                                              clientMethod(BIDIRECTIONAL,
-                                                                           MethodDescriptor.MethodType.BIDI_STREAMING))
-                                                   .build());
-        verifyCompletedStreams();
+            throw failure;
+        }
     }
 
     @TearDown
@@ -243,6 +224,20 @@ public class GrpcTransportCompatibilityJmhBenchmark {
         blackhole.consume(firstResponse);
     }
 
+    private static GrpcClientMethodDescriptor clientMethod(String methodName,
+                                                           MethodDescriptor.MethodType methodType) {
+        return GrpcClientMethodDescriptor.create(SERVICE_NAME, methodName, method(methodName, methodType));
+    }
+
+    private static MethodDescriptor.Builder<byte[], byte[]> method(String methodName,
+                                                                    MethodDescriptor.MethodType methodType) {
+        return MethodDescriptor.<byte[], byte[]>newBuilder()
+                .setFullMethodName(MethodDescriptor.generateFullMethodName(SERVICE_NAME, methodName))
+                .setType(methodType)
+                .setRequestMarshaller(ByteArrayMarshaller.INSTANCE)
+                .setResponseMarshaller(ByteArrayMarshaller.INSTANCE);
+    }
+
     private void setupServer(ServerServiceDefinition service) {
         registry = METRICS_FACTORY.createMeterRegistry(MetricsConfig.builder()
                                                               .warnOnMultipleRegistries(false)
@@ -273,6 +268,36 @@ public class GrpcTransportCompatibilityJmhBenchmark {
         }
         server = serverBuilder.build();
         server.start();
+    }
+
+    private void setupClient() {
+        grpcClient = GrpcClient.builder()
+                .baseUri("http://localhost:" + server.port())
+                .tls(tls -> tls.enabled(false))
+                .build();
+        ClientInterceptor deadlineInterceptor = new ClientInterceptor() {
+            @Override
+            public <ReqT, ResT> ClientCall<ReqT, ResT> interceptCall(MethodDescriptor<ReqT, ResT> method,
+                                                                  CallOptions options,
+                                                                  Channel next) {
+                // Each call gets its own deadline. Keep it beyond the complete steady-state trial.
+                return next.newCall(method, deadlineEnabled ? options.withDeadlineAfter(10, TimeUnit.MINUTES) : options);
+            }
+        };
+        channel = grpcClient.channel(deadlineInterceptor);
+        client = grpcClient.serviceClient(GrpcServiceDescriptor.builder()
+                                                   .serviceName(SERVICE_NAME)
+                                                   .addInterceptor(deadlineInterceptor)
+                                                   .putMethod(SERVER_STREAMING,
+                                                              clientMethod(SERVER_STREAMING,
+                                                                           MethodDescriptor.MethodType.SERVER_STREAMING))
+                                                   .putMethod(CLIENT_STREAMING,
+                                                              clientMethod(CLIENT_STREAMING,
+                                                                           MethodDescriptor.MethodType.CLIENT_STREAMING))
+                                                   .putMethod(BIDIRECTIONAL,
+                                                              clientMethod(BIDIRECTIONAL,
+                                                                           MethodDescriptor.MethodType.BIDI_STREAMING))
+                                                   .build());
     }
 
     private void verifyCompletedStreams() {
@@ -445,20 +470,6 @@ public class GrpcTransportCompatibilityJmhBenchmark {
             call.request(1);
             return response;
         }
-    }
-
-    private static GrpcClientMethodDescriptor clientMethod(String methodName,
-                                                           MethodDescriptor.MethodType methodType) {
-        return GrpcClientMethodDescriptor.create(SERVICE_NAME, methodName, method(methodName, methodType));
-    }
-
-    private static MethodDescriptor.Builder<byte[], byte[]> method(String methodName,
-                                                                    MethodDescriptor.MethodType methodType) {
-        return MethodDescriptor.<byte[], byte[]>newBuilder()
-                .setFullMethodName(MethodDescriptor.generateFullMethodName(SERVICE_NAME, methodName))
-                .setType(methodType)
-                .setRequestMarshaller(ByteArrayMarshaller.INSTANCE)
-                .setResponseMarshaller(ByteArrayMarshaller.INSTANCE);
     }
 
     private enum ByteArrayMarshaller implements MethodDescriptor.Marshaller<byte[]> {

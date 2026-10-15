@@ -78,14 +78,13 @@ interface Http2ConfigBlueprint extends ProtocolConfig, HttpConfig {
     long maxConcurrentStreams();
 
     /**
-     * This setting indicates the sender's maximum window size in bytes for stream-level flow control.
-     * Defaults to {@code 1048576} bytes. The maximum value is 2<sup>31</sup>-1 = 2147483647 bytes.
-     * This setting affects the window size
-     * of HTTP/2 connection.
-     * Any value greater than 2147483647 causes an error. Any value smaller than initial window size causes an error.
+     * Initial window size in bytes advertised for stream-level flow control.
+     * The default is 1048576 bytes; the maximum is 2<sup>31</sup>-1 = 2147483647 bytes.
+     * When larger than the protocol default of 65535 bytes, this value also increases the initial
+     * connection-level receive window.
      * See RFC 9113 section 6.9.1 for details.
      *
-     * @return maximum window size in bytes
+     * @return initial window size in bytes
      */
     @Option.Configured
     @Option.DefaultInt(1048576)

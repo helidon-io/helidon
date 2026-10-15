@@ -462,7 +462,7 @@ public class Http2Connection implements ServerConnection, InterruptableTask<Void
             streamAdmissionLock.unlock();
         }
         try {
-            writeGoAway(goAwayLastStreamId, errorCode, details);
+            writeFinalGoAway(goAwayLastStreamId, errorCode, details);
             if (transportObservation != null) {
                 HttpTransportObserverSupport.connectionOutcome(ctx, errorCode == Http2ErrorCode.NO_ERROR
                         ? ConnectionOutcome.LOCAL_CLOSE : ConnectionOutcome.ERROR);
@@ -578,6 +578,21 @@ public class Http2Connection implements ServerConnection, InterruptableTask<Void
         if (maxFrameSize < WindowSize.DEFAULT_MAX_FRAME_SIZE || maxFrameSize > WindowSize.MAX_MAX_FRAME_SIZE) {
             throw new Http2Exception(Http2ErrorCode.PROTOCOL,
                                      "Frame size must be between 2^14 and 2^24-1, but is: " + maxFrameSize);
+        }
+    }
+
+    private void writeFinalGoAway(int lastStreamId, Http2ErrorCode errorCode, String details) {
+        if (errorCode == Http2ErrorCode.NO_ERROR) {
+            writeGoAway(lastStreamId, errorCode, details);
+            return;
+        }
+
+        Http2GoAwayTimeout timeout = new Http2GoAwayTimeout(ctx);
+        try {
+            // The deadline includes waiting for an earlier writer to release frame serialization.
+            writeGoAway(lastStreamId, errorCode, details);
+        } finally {
+            timeout.complete();
         }
     }
 
@@ -764,19 +779,19 @@ public class Http2Connection implements ServerConnection, InterruptableTask<Void
         if (streamId == 0) {
             // overall connection
             if (increment == 0) {
-                writeGoAway(Http2ErrorCode.PROTOCOL, "Window size 0");
+                throw new Http2Exception(Http2ErrorCode.PROTOCOL, "Window size increment must not be zero");
             }
 
             long size = flowControl.incrementOutboundConnectionWindowSize(increment);
             if (size > WindowSize.MAX_WIN_SIZE || size < 0) {
-                writeGoAway(Http2ErrorCode.FLOW_CONTROL, "Window size too big.");
+                throw new Http2Exception(Http2ErrorCode.FLOW_CONTROL, "Window size exceeds " + WindowSize.MAX_WIN_SIZE);
             }
         } else {
             StreamContext stream = streams.get(streamId);
             if (stream == null) {
                 if (streamId > lastStreamId) {
                     String msg = "Received WINDOW_UPDATE for stream " + streamId + " in state IDLE";
-                    writeGoAway(Http2ErrorCode.PROTOCOL, msg);
+                    throw new Http2Exception(Http2ErrorCode.PROTOCOL, msg);
                 }
                 return;
             }

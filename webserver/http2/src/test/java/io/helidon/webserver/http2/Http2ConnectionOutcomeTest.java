@@ -329,7 +329,6 @@ class Http2ConnectionOutcomeTest {
             return null;
         }).when(observationContext).httpTransportOutcome(ConnectionOutcome.REMOTE_CLOSE);
         when(ctx.router()).thenReturn(Router.empty());
-        ListenerContext listenerContext = mock(ListenerContext.class);
         ListenerConfig listenerConfig = spy(ListenerConfig.builder()
                                                    .errorHandling(ErrorHandling.builder().includeEntity(false).build())
                                                    .build());
@@ -337,7 +336,7 @@ class Http2ConnectionOutcomeTest {
             teardownStarted.countDown();
             return writeMode == TerminalWriteMode.SUCCESS ? Duration.ofNanos(Long.MAX_VALUE) : Duration.ZERO;
         }).when(listenerConfig).shutdownGracePeriod();
-        when(listenerContext.config()).thenReturn(listenerConfig);
+        ListenerContext listenerContext = Http2TestFixtures.listenerContext(listenerConfig);
         when(listenerContext.directHandlers()).thenReturn(DirectHandlers.create());
         when(ctx.listenerContext()).thenReturn(listenerContext);
         when(ctx.dataReader()).thenReturn(reader);
@@ -427,8 +426,7 @@ class Http2ConnectionOutcomeTest {
         ConnectionContext ctx = mock(ConnectionContext.class,
                                      withSettings().extraInterfaces(ConnectionObservationContext.class));
         when(ctx.router()).thenReturn(Router.empty());
-        ListenerContext listenerContext = mock(ListenerContext.class);
-        when(listenerContext.config()).thenReturn(ListenerConfig.create());
+        ListenerContext listenerContext = Http2TestFixtures.listenerContext();
         when(ctx.listenerContext()).thenReturn(listenerContext);
         when(ctx.dataWriter()).thenReturn(writer);
         when(ctx.dataReader()).thenReturn(reader);

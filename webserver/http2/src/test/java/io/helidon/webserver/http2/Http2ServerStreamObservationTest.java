@@ -56,7 +56,6 @@ import io.helidon.http.http2.Http2StreamWriter;
 import io.helidon.webserver.ConnectionContext;
 import io.helidon.webserver.ErrorHandling;
 import io.helidon.webserver.ListenerConfig;
-import io.helidon.webserver.ListenerContext;
 import io.helidon.webserver.Router;
 import io.helidon.webserver.ServerConnectionException;
 import io.helidon.webserver.http.DirectHandlers;
@@ -377,8 +376,7 @@ class Http2ServerStreamObservationTest {
                                    ConnectionFlowControl.ConnectionFlowControlBuilder flowControlBuilder,
                                    Runnable afterTerminalWrite) {
         var config = Http2Config.create();
-        var listenerContext = mock(ListenerContext.class);
-        when(listenerContext.config()).thenReturn(listenerConfig);
+        var listenerContext = Http2TestFixtures.listenerContext(listenerConfig);
         when(listenerContext.directHandlers()).thenReturn(DirectHandlers.create());
         var context = mock(ConnectionContext.class);
         when(context.router()).thenReturn(Router.empty());

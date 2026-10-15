@@ -38,6 +38,63 @@ import static org.junit.jupiter.api.Assertions.assertThrows;
 class WindowSizeTest {
 
     @Test
+    void connectionWindowIncrementReportsOverflowAndSaturates() {
+        ConnectionFlowControl connection = ConnectionFlowControl.clientBuilder((_, _) -> { }).build();
+
+        long remaining = connection.incrementOutboundConnectionWindowSize(WindowSize.MAX_WIN_SIZE);
+
+        assertThat(remaining, is((long) WindowSize.DEFAULT_WIN_SIZE + WindowSize.MAX_WIN_SIZE));
+        assertThat(connection.outbound().getRemainingWindowSize(), is(WindowSize.MAX_WIN_SIZE));
+    }
+
+    @Test
+    void connectionWindowAcceptsMaximumAndReportsNextIncrementAsOverflow() {
+        ConnectionFlowControl connection = ConnectionFlowControl.clientBuilder((_, _) -> { }).build();
+        int increment = WindowSize.MAX_WIN_SIZE - WindowSize.DEFAULT_WIN_SIZE;
+
+        long remaining = connection.incrementOutboundConnectionWindowSize(increment);
+
+        assertThat(remaining, is((long) WindowSize.MAX_WIN_SIZE));
+        assertThat(connection.outbound().getRemainingWindowSize(), is(WindowSize.MAX_WIN_SIZE));
+        assertThat(connection.incrementOutboundConnectionWindowSize(1), is((long) WindowSize.MAX_WIN_SIZE + 1));
+        assertThat(connection.outbound().getRemainingWindowSize(), is(WindowSize.MAX_WIN_SIZE));
+    }
+
+    @Test
+    void streamWindowIncrementReportsOverflowAndSaturates() {
+        ConnectionFlowControl connection = ConnectionFlowControl.clientBuilder((_, _) -> { }).build();
+        FlowControl.Outbound stream = connection.createStreamFlowControl(1,
+                                                                         WindowSize.DEFAULT_WIN_SIZE,
+                                                                         WindowSize.DEFAULT_MAX_FRAME_SIZE)
+                .outbound();
+        connection.incrementOutboundConnectionWindowSize(WindowSize.MAX_WIN_SIZE - WindowSize.DEFAULT_WIN_SIZE);
+
+        long remaining = stream.incrementStreamWindowSize(WindowSize.MAX_WIN_SIZE);
+
+        assertThat(remaining, is((long) WindowSize.DEFAULT_WIN_SIZE + WindowSize.MAX_WIN_SIZE));
+        assertThat(stream.getRemainingWindowSize(), is(WindowSize.MAX_WIN_SIZE));
+    }
+
+    @Test
+    void streamWindowIncrementRestoresNegativeCredit() {
+        ConnectionFlowControl connection = ConnectionFlowControl.clientBuilder((_, _) -> { }).build();
+        FlowControl.Outbound stream = connection.createStreamFlowControl(1,
+                                                                         WindowSize.DEFAULT_WIN_SIZE,
+                                                                         WindowSize.DEFAULT_MAX_FRAME_SIZE)
+                .outbound();
+        stream.decrementWindowSize(20);
+        stream.resetStreamWindowSize(0);
+
+        assertThat(stream.incrementStreamWindowSize(19), is(-1L));
+        assertThat(stream.getRemainingWindowSize(), is(0));
+        assertThat(stream.incrementStreamWindowSize(1), is(0L));
+        assertThat(stream.getRemainingWindowSize(), is(0));
+        assertThat(stream.incrementStreamWindowSize(1), is(1L));
+        assertThat(stream.getRemainingWindowSize(), is(1));
+        assertThat(connection.outbound().getRemainingWindowSize(), is(WindowSize.DEFAULT_WIN_SIZE - 20));
+    }
+
+    @Test
     void observesUpdateBeforeBlockingWaitStarts() {
         ConnectionFlowControl connection = ConnectionFlowControl.clientBuilder((_, _) -> { })
                 .blockTimeout(Duration.ofSeconds(1))

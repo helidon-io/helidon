@@ -44,6 +44,7 @@ import io.helidon.common.buffers.BufferData;
 import io.helidon.common.buffers.DataReader;
 import io.helidon.common.buffers.DataWriter;
 import io.helidon.common.socket.SocketContext;
+import io.helidon.common.task.DeadlineGuard;
 import io.helidon.http.HttpTransportObserver;
 import io.helidon.http.HttpTransportObserver.ConnectionObservation;
 import io.helidon.http.HttpTransportObserver.ConnectionOutcome;
@@ -94,7 +95,7 @@ public class Http2ClientConnection {
     private static final int FRAME_HEADER_LENGTH = 9;
     private static final int SETTINGS_ENTRY_LENGTH = Short.BYTES + Integer.BYTES;
     private static final int MAX_QUEUED_HEADER_FRAMES = 8192;
-    private static final long ERROR_GO_AWAY_WRITE_TIMEOUT_MILLIS = 500;
+    private static final Duration ERROR_GO_AWAY_WRITE_TIMEOUT = Duration.ofMillis(500);
     private static final long MIN_HEADER_BLOCK_SIZE = 64 * 1024;
     private static final long NO_PING_ACK = Long.MIN_VALUE;
     private static final Http2Headers EMPTY_INBOUND_HEADERS = Http2Headers.create(WritableHeaders.create());
@@ -535,6 +536,31 @@ public class Http2ClientConnection {
     }
 
     /**
+     * Handles a peer-frame failure from the reader or a deferred stream operation.
+     *
+     * @param cause the original failure
+     */
+    void failFrameProcessing(Throwable cause) {
+        if (!(cause instanceof DataReader.InsufficientDataAvailableException)) {
+            transportFailed(cause);
+        }
+        RuntimeException failure = cause instanceof RuntimeException runtimeException
+                ? runtimeException
+                : new IllegalStateException("HTTP/2 connection failed", cause);
+        if (failure instanceof DataReader.InsufficientDataAvailableException
+                || failure instanceof UncheckedIOException) {
+            closeConnection(failure);
+        } else {
+            close(failure instanceof Http2Exception
+                          ? failure
+                          : new Http2Exception(Http2ErrorCode.INTERNAL,
+                                               "HTTP/2 connection failed while processing a peer frame",
+                                               failure));
+        }
+        ctx.log(LOGGER, DEBUG, "Failed to handle HTTP/2 client connection", cause);
+    }
+
+    /**
      * Hook invoked on the connection thread once an inbound header block has
      * been decoded and survived the post-decode stream-membership check, but
      * before it is logged and delivered to the stream. Production code leaves
@@ -628,12 +654,13 @@ public class Http2ClientConnection {
                     ? http2Exception.code()
                     : Http2ErrorCode.NO_ERROR;
             // Closing must reach the transport to break an in-flight retirement GOAWAY write.
-            if (state.get() == State.RETIREMENT_GO_AWAY
+            if (errorCode == Http2ErrorCode.NO_ERROR
+                    && state.get() == State.RETIREMENT_GO_AWAY
                     && goAwayWriteComplete.getCount() != 0) {
                 return;
             }
             // A protocol error must put GOAWAY on the wire before a failed request can make its caller exit.
-            this.goAway(0, errorCode, actualFailure.getMessage());
+            goAwayBeforeClose(errorCode, actualFailure);
         } catch (Throwable e) {
             ctx.log(LOGGER, TRACE, "Failed to send HTTP/2 GOAWAY before closing connection.", e);
         } finally {
@@ -642,6 +669,17 @@ public class Http2ClientConnection {
             } finally {
                 closeOrderingLock.unlock();
             }
+        }
+    }
+
+    private void goAwayBeforeClose(Http2ErrorCode errorCode, RuntimeException failure) {
+        if (errorCode == Http2ErrorCode.NO_ERROR) {
+            goAway(0, errorCode, failure.getMessage());
+            return;
+        }
+        // Bound both an earlier frame's serialization and the error GOAWAY's transport write.
+        try (var _ = DeadlineGuard.create(ERROR_GO_AWAY_WRITE_TIMEOUT, () -> closeConnection(failure))) {
+            goAway(0, errorCode, failure.getMessage());
         }
     }
 
@@ -687,7 +725,7 @@ public class Http2ClientConnection {
                     failActiveStreams(failedStreams, actualFailure);
                 } finally {
                     failedStreams.forEach(stream ->
-                            Thread.startVirtualThread(() -> stream.completeTrailersFailure(actualFailure)));
+                            Thread.startVirtualThread(stream::completeTrailersFailure));
                 }
             }
         }
@@ -829,23 +867,7 @@ public class Http2ClientConnection {
                 }
                 ctx.log(LOGGER, TRACE, "Client listener interrupted");
             } catch (Throwable t) {
-                if (!(t instanceof DataReader.InsufficientDataAvailableException)) {
-                    transportFailed(t);
-                }
-                RuntimeException failure = t instanceof RuntimeException runtimeException
-                        ? runtimeException
-                        : new IllegalStateException("HTTP/2 connection failed", t);
-                if (failure instanceof DataReader.InsufficientDataAvailableException
-                        || failure instanceof UncheckedIOException) {
-                    closeConnection(failure);
-                } else {
-                    close(failure instanceof Http2Exception
-                                  ? failure
-                                  : new Http2Exception(Http2ErrorCode.INTERNAL,
-                                                       "HTTP/2 connection failed while processing a peer frame",
-                                                       failure));
-                }
-                ctx.log(LOGGER, DEBUG, "Failed to handle HTTP/2 client connection", t);
+                failFrameProcessing(t);
             }
         });
 
@@ -1204,7 +1226,7 @@ public class Http2ClientConnection {
                 validateKnownAbandonedClientStream(streamId, frameHeader.type());
                 logDroppedFrame(frameHeader.type(), streamId);
             } else {
-                stream.windowUpdate(windowUpdate);
+                stream.windowUpdateFromReader(windowUpdate);
             }
         }
         return true;
@@ -1213,13 +1235,10 @@ public class Http2ClientConnection {
     private void updateConnectionWindow(Http2WindowUpdate windowUpdate) {
         int increment = windowUpdate.windowSizeIncrement();
         if (increment == 0) {
-            Http2GoAway frame = new Http2GoAway(0, Http2ErrorCode.PROTOCOL, "Window size 0");
-            writer.write(frame.toFrameData(serverSettings, 0, Http2Flag.NoFlags.create()));
+            throw new Http2Exception(Http2ErrorCode.PROTOCOL, "Window size increment must not be zero");
         }
-        boolean overflow = connectionFlowControl.incrementOutboundConnectionWindowSize(increment) > WindowSize.MAX_WIN_SIZE;
-        if (overflow) {
-            Http2GoAway frame = new Http2GoAway(0, Http2ErrorCode.FLOW_CONTROL, "Window size too big. Max: ");
-            writer.write(frame.toFrameData(serverSettings, 0, Http2Flag.NoFlags.create()));
+        if (connectionFlowControl.incrementOutboundConnectionWindowSize(increment) > WindowSize.MAX_WIN_SIZE) {
+            throw new Http2Exception(Http2ErrorCode.FLOW_CONTROL, "Window size exceeds " + WindowSize.MAX_WIN_SIZE);
         }
     }
 
@@ -1399,42 +1418,7 @@ public class Http2ClientConnection {
         Http2Settings http2Settings = Http2Settings.create();
         Http2GoAway frame = new Http2GoAway(streamId, errorCode, msg);
         Http2FrameData frameData = frame.toFrameData(http2Settings, 0, Http2Flag.NoFlags.create());
-        if (errorCode == Http2ErrorCode.NO_ERROR) {
-            writer.write(frameData);
-            return;
-        }
-
-        RuntimeException failure = closeFailure.get();
-        if (failure == null) {
-            failure = new Http2Exception(errorCode, msg);
-        }
-        RuntimeException closeCause = failure;
-        AtomicReference<Thread> closeWatchdog = new AtomicReference<>();
-        try {
-            boolean written = writer.tryWrite(frameData, () -> {
-                Thread watchdog = Thread.ofVirtual()
-                        .name("helidon-http2-go-away-close-" + ctx.socketId())
-                        .inheritInheritableThreadLocals(false)
-                        .unstarted(() -> {
-                            try {
-                                TimeUnit.MILLISECONDS.sleep(ERROR_GO_AWAY_WRITE_TIMEOUT_MILLIS);
-                                closeConnection(closeCause);
-                            } catch (InterruptedException _) {
-                                // GOAWAY completed before the deadline.
-                            }
-                        });
-                closeWatchdog.set(watchdog);
-                watchdog.start();
-            });
-            if (!written) {
-                closeConnection(closeCause);
-            }
-        } finally {
-            Thread watchdog = closeWatchdog.get();
-            if (watchdog != null) {
-                watchdog.interrupt();
-            }
-        }
+        writer.write(frameData);
     }
 
     private enum State {
@@ -1564,34 +1548,67 @@ public class Http2ClientConnection {
     }
 
     private final class ConnectionDataWriter implements DataWriter {
+        private final AtomicReference<Throwable> writeFailure = new AtomicReference<>();
+
         @Override
         public void write(BufferData... buffers) {
-            dataWriter.write(buffers);
+            try {
+                dataWriter.write(buffers);
+            } catch (Throwable t) {
+                writeFailure.compareAndSet(null, t);
+                throw t;
+            }
         }
 
         @Override
         public void write(BufferData buffer) {
-            dataWriter.write(buffer);
+            try {
+                dataWriter.write(buffer);
+            } catch (Throwable t) {
+                writeFailure.compareAndSet(null, t);
+                throw t;
+            }
         }
 
         @Override
         public void writeNow(BufferData... buffers) {
-            dataWriter.writeNow(buffers);
+            try {
+                dataWriter.writeNow(buffers);
+            } catch (Throwable t) {
+                writeFailure.compareAndSet(null, t);
+                throw t;
+            }
         }
 
         @Override
         public void writeNow(BufferData buffer) {
-            dataWriter.writeNow(buffer);
+            try {
+                dataWriter.writeNow(buffer);
+            } catch (Throwable t) {
+                writeFailure.compareAndSet(null, t);
+                throw t;
+            }
         }
 
         @Override
         public void flush() {
-            dataWriter.flush();
+            try {
+                dataWriter.flush();
+            } catch (Throwable t) {
+                writeFailure.compareAndSet(null, t);
+                throw t;
+            }
         }
 
         @Override
         public void close() {
-            transportOutcome(ConnectionOutcome.ERROR);
+            // The connection writer closes before the operation's caller can classify its failure.
+            Throwable failure = writeFailure.get();
+            if (failure == null) {
+                transportOutcome(ConnectionOutcome.ERROR);
+            } else {
+                transportFailed(failure);
+            }
             closeNow();
         }
     }

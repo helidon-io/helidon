@@ -66,7 +66,6 @@ import static org.junit.jupiter.api.Assertions.assertThrows;
 
 class HeadersClientTest {
 
-    private static final System.Logger LOGGER = System.getLogger(HeadersClientTest.class.getName());
     private static final Header BEFORE_HEADER = HeaderValues.create("test", "before");
     private static final Header TRAILER_HEADER = HeaderValues.create("Trailer-header", "trailer-test");
     private static final Duration TIMEOUT = Duration.ofSeconds(10);
@@ -165,18 +164,13 @@ class HeadersClientTest {
                             });
                             res.putHeader("before_100", "test");
                             req.end();
-                            VERTX.executeBlocking(future -> {
-                                try {
-                                    Thread.sleep(200);
-                                } catch (InterruptedException e) {
-                                    LOGGER.log(System.Logger.Level.INFO, "100 test interrupted", e);
-                                }
+                            // Keep the header update on the request event loop so its body callback cannot commit first.
+                            VERTX.setTimer(200, _ -> {
                                 continueSent.set(true);
                                 if (!"true".equals(req.getHeader("no-continue"))) {
                                     res.writeContinue();
                                 }
                                 res.putHeader("after_100", "test");
-                                future.complete();
                             });
                         }
                         default -> res.setStatusCode(404).end();

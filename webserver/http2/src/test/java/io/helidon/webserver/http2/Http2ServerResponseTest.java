@@ -1312,10 +1312,9 @@ class Http2ServerResponseTest {
                                                       ContentEncodingContext contentEncodingContext,
                                                       ServerRequestHeaders requestHeaders,
                                                       ListenerConfig listenerConfig) {
-        ListenerContext listenerContext = mock(ListenerContext.class);
+        ListenerContext listenerContext = Http2TestFixtures.listenerContext(listenerConfig);
         when(listenerContext.contentEncodingContext()).thenReturn(contentEncodingContext);
         when(listenerContext.mediaContext()).thenReturn(MediaContext.create());
-        when(listenerContext.config()).thenReturn(listenerConfig);
 
         ConnectionContext connectionContext = mock(ConnectionContext.class);
         when(connectionContext.listenerContext()).thenReturn(listenerContext);

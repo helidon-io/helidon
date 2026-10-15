@@ -226,9 +226,11 @@ interface ListenerConfigBlueprint {
 
     /**
      * Grace period in ISO 8601 duration format to allow running tasks to complete before listener shutdown
-     * or teardown of HTTP/2 connections with HTTP transport observation.
+     * and to bound HTTP/2 error GOAWAY writes and observed HTTP/2 connection teardown.
      * Default is {@code 500} milliseconds.
-     * HTTP/2 teardown waits for admitted terminal response writes before interrupting pending writers
+     * An error GOAWAY waits for writer serialization and transport publication within this period,
+     * after which the transport is aborted, including when HTTP transport observation is disabled.
+     * Observed HTTP/2 teardown waits for admitted terminal response writes before interrupting pending writers
      * and aborting the transport.
      * <p>Configuration file values example: {@code PT0.5S}, {@code PT2S}.
      *

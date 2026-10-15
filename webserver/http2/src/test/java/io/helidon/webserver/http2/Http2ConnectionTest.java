@@ -725,10 +725,11 @@ class Http2ConnectionTest {
         }
 
         AtomicBoolean failNextWrite = new AtomicBoolean();
+        IllegalStateException writeFailure = new IllegalStateException("test terminal write failure");
         DataWriter writer = mock(DataWriter.class);
         doAnswer(invocation -> {
             if (failNextWrite.compareAndSet(true, false)) {
-                throw new IllegalStateException("test terminal write failure");
+                throw writeFailure;
             }
             return null;
         }).when(writer).writeNow(any(BufferData.class));
@@ -762,9 +763,16 @@ class Http2ConnectionTest {
                                                          Http2Config.builder().maxConcurrentStreams(2).build(),
                                                          List.of(selector));
 
-        assertThrows(CloseConnectionException.class,
-                     () -> connection.handle(mock(Limit.class)));
+        IllegalStateException failure;
+        try {
+            failure = assertThrows(IllegalStateException.class, () -> connection.handle(mock(Limit.class)));
+        } finally {
+            // This fixture executes stream tasks inline, so terminal writer cleanup can interrupt the test thread.
+            Thread.interrupted();
+        }
 
+        assertThat(failure.getCause(), is(writeFailure));
+        assertThat(input.size(), is(1));
         verify(executor, times(1)).submit(any(Runnable.class));
     }
 
@@ -992,11 +1000,10 @@ class Http2ConnectionTest {
         when(proxyProtocolData.sourceAddress()).thenReturn("192.168.0.1");
         when(proxyProtocolData.destPort()).thenReturn(443);
         when(ctx.proxyProtocolData()).thenReturn(Optional.of(proxyProtocolData));
-        ListenerContext listenerContext = mock(ListenerContext.class);
+        ListenerContext listenerContext = Http2TestFixtures.listenerContext(WebServer.builder().buildPrototype());
         ContentEncodingContext contentEncodingContext = mock(ContentEncodingContext.class);
         when(contentEncodingContext.contentDecodingEnabled()).thenReturn(false);
         when(listenerContext.contentEncodingContext()).thenReturn(contentEncodingContext);
-        when(listenerContext.config()).thenReturn(WebServer.builder().buildPrototype());
         when(listenerContext.mediaContext()).thenReturn(MediaContext.create());
         when(ctx.listenerContext()).thenReturn(listenerContext);
 
@@ -1064,11 +1071,10 @@ class Http2ConnectionTest {
         when(proxyProtocolData.sourceAddress()).thenReturn("/tmp/source\r\nx-forwarded-for: attacker");
         when(proxyProtocolData.destPort()).thenReturn(-1);
         when(ctx.proxyProtocolData()).thenReturn(Optional.of(proxyProtocolData));
-        ListenerContext listenerContext = mock(ListenerContext.class);
+        ListenerContext listenerContext = Http2TestFixtures.listenerContext(WebServer.builder().buildPrototype());
         ContentEncodingContext contentEncodingContext = mock(ContentEncodingContext.class);
         when(contentEncodingContext.contentDecodingEnabled()).thenReturn(false);
         when(listenerContext.contentEncodingContext()).thenReturn(contentEncodingContext);
-        when(listenerContext.config()).thenReturn(WebServer.builder().buildPrototype());
         when(listenerContext.mediaContext()).thenReturn(MediaContext.create());
         when(ctx.listenerContext()).thenReturn(listenerContext);
 
@@ -1136,11 +1142,10 @@ class Http2ConnectionTest {
         when(proxyProtocolData.sourceAddress()).thenReturn("192.168.0.1");
         when(proxyProtocolData.destPort()).thenReturn(-1);
         when(ctx.proxyProtocolData()).thenReturn(Optional.of(proxyProtocolData));
-        ListenerContext listenerContext = mock(ListenerContext.class);
+        ListenerContext listenerContext = Http2TestFixtures.listenerContext(WebServer.builder().buildPrototype());
         ContentEncodingContext contentEncodingContext = mock(ContentEncodingContext.class);
         when(contentEncodingContext.contentDecodingEnabled()).thenReturn(false);
         when(listenerContext.contentEncodingContext()).thenReturn(contentEncodingContext);
-        when(listenerContext.config()).thenReturn(WebServer.builder().buildPrototype());
         when(listenerContext.mediaContext()).thenReturn(MediaContext.create());
         when(ctx.listenerContext()).thenReturn(listenerContext);
 
@@ -1396,7 +1401,8 @@ class Http2ConnectionTest {
     private static ConnectionContext http2Context(DataWriter writer, DataReader reader) {
         ConnectionContext ctx = mock(ConnectionContext.class);
         when(ctx.router()).thenReturn(Router.empty());
-        when(ctx.listenerContext()).thenReturn(mock(ListenerContext.class));
+        ListenerContext listenerContext = Http2TestFixtures.listenerContext();
+        when(ctx.listenerContext()).thenReturn(listenerContext);
         when(ctx.dataWriter()).thenReturn(writer);
         when(ctx.dataReader()).thenReturn(reader);
         return ctx;
@@ -1410,7 +1416,7 @@ class Http2ConnectionTest {
             return null;
         }).when(executor).submit(any(Runnable.class));
         when(ctx.executor()).thenReturn(executor);
-        ListenerContext listenerContext = mock(ListenerContext.class);
+        ListenerContext listenerContext = Http2TestFixtures.listenerContext();
         ContentEncodingContext contentEncodingContext = mock(ContentEncodingContext.class);
         when(listenerContext.contentEncodingContext()).thenReturn(contentEncodingContext);
         when(ctx.listenerContext()).thenReturn(listenerContext);

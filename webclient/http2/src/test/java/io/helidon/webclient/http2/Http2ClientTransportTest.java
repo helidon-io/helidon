@@ -22,6 +22,11 @@ import java.net.SocketTimeoutException;
 import java.time.Duration;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.ExecutionException;
+import java.util.concurrent.FutureTask;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicReference;
 
@@ -51,9 +56,11 @@ import io.helidon.http.http2.Http2FrameTypes;
 import io.helidon.http.http2.Http2Headers;
 import io.helidon.http.http2.Http2RstStream;
 import io.helidon.http.http2.Http2Settings;
+import io.helidon.http.http2.Http2WindowUpdate;
 import io.helidon.webclient.api.ClientConnection;
 import io.helidon.webclient.api.HttpTransportObserverSupport.ConnectionObservationContext;
 
+import org.junit.jupiter.api.RepeatedTest;
 import org.junit.jupiter.api.Test;
 
 import static org.hamcrest.MatcherAssert.assertThat;
@@ -167,6 +174,90 @@ class Http2ClientTransportTest {
         stream.rstStream(new Http2RstStream(Http2ErrorCode.REFUSED_STREAM));
 
         assertThat(fixture.outcomes, is(List.of(StreamOutcome.REJECTED)));
+    }
+
+    @Test
+    void invalidWindowUpdateObservesResetAfterPublication() throws Exception {
+        var fixture = new Fixture();
+        var stream = fixture.stream();
+        stream.writeHeaders(requestHeaders(), true);
+        CountDownLatch writeEntered = new CountDownLatch(1);
+        CountDownLatch releaseWrite = new CountDownLatch(1);
+        doAnswer(_ -> {
+            writeEntered.countDown();
+            assertThat(releaseWrite.await(10, TimeUnit.SECONDS), is(true));
+            return null;
+        }).when(fixture.writer).writeNow(any(BufferData.class));
+
+        try {
+            stream.windowUpdateFromReader(new Http2WindowUpdate(0));
+            assertThat(writeEntered.await(10, TimeUnit.SECONDS), is(true));
+            assertThat(fixture.outcomes, is(List.of()));
+            releaseWrite.countDown();
+
+            assertThat(fixture.firstStreamOutcome.get(10, TimeUnit.SECONDS), is(StreamOutcome.RESET));
+            assertThrows(ExecutionException.class, () -> stream.trailers().get(10, TimeUnit.SECONDS));
+            stream.close();
+            assertThat(fixture.outcomes, is(List.of(StreamOutcome.RESET)));
+        } finally {
+            releaseWrite.countDown();
+        }
+    }
+
+    @Test
+    void invalidWindowUpdateResetWriteFailureObservesError() throws Exception {
+        var fixture = new Fixture();
+        var stream = fixture.stream();
+        stream.writeHeaders(requestHeaders(), true);
+        doThrow(new UncheckedIOException(new IOException("Reset write failed")))
+                .when(fixture.writer).writeNow(any(BufferData.class));
+
+        stream.windowUpdateFromReader(new Http2WindowUpdate(0));
+
+        assertThat(fixture.firstStreamOutcome.get(10, TimeUnit.SECONDS), is(StreamOutcome.ERROR));
+        assertThrows(ExecutionException.class, () -> stream.trailers().get(10, TimeUnit.SECONDS));
+        stream.close();
+        assertThat(fixture.outcomes, is(List.of(StreamOutcome.ERROR)));
+    }
+
+    @RepeatedTest(100)
+    void peerRefusalCancelsDeferredResetAndObservesRejection() throws Exception {
+        var fixture = new Fixture();
+        var stream = fixture.stream();
+        stream.writeHeaders(requestHeaders(), true);
+        var sibling = fixture.stream();
+        sibling.writeHeaders(requestHeaders(), false);
+        CountDownLatch writeEntered = new CountDownLatch(1);
+        CountDownLatch releaseWrite = new CountDownLatch(1);
+        doAnswer(_ -> {
+            writeEntered.countDown();
+            assertThat(releaseWrite.await(10, TimeUnit.SECONDS), is(true));
+            return null;
+        }).when(fixture.writer).writeNow(any(BufferData.class));
+        FutureTask<Void> heldWrite = new FutureTask<>(() -> {
+            sibling.writeData(BufferData.create("pending"), false);
+            return null;
+        });
+        Thread dataWriter = Thread.ofVirtual().start(heldWrite);
+
+        try {
+            assertThat(writeEntered.await(10, TimeUnit.SECONDS), is(true));
+            stream.windowUpdateFromReader(new Http2WindowUpdate(0));
+            // The sibling still owns writer serialization, so the local reset cannot have been published.
+            stream.rstStream(new Http2RstStream(Http2ErrorCode.REFUSED_STREAM));
+            assertThat(fixture.firstStreamOutcome.get(10, TimeUnit.SECONDS), is(StreamOutcome.REJECTED));
+            assertThat(releaseWrite.getCount(), is(1L));
+            releaseWrite.countDown();
+
+            heldWrite.get(10, TimeUnit.SECONDS);
+            assertThrows(ExecutionException.class, () -> stream.trailers().get(10, TimeUnit.SECONDS));
+            stream.close();
+            assertThat(fixture.outcomes, is(List.of(StreamOutcome.REJECTED)));
+        } finally {
+            releaseWrite.countDown();
+            dataWriter.join(Duration.ofSeconds(10));
+            assertThat(dataWriter.isAlive(), is(false));
+        }
     }
 
     @Test
@@ -369,6 +460,7 @@ class Http2ClientTransportTest {
     private static final class Fixture {
         private final List<String> events = new ArrayList<>();
         private final List<StreamOutcome> outcomes = new ArrayList<>();
+        private final CompletableFuture<StreamOutcome> firstStreamOutcome = new CompletableFuture<>();
         private final AtomicReference<ConnectionOutcome> connectionOutcome = new AtomicReference<>(ConnectionOutcome.LOCAL_CLOSE);
         private final DataWriter writer = mock(DataWriter.class);
         private final HelidonSocket socket = mock(HelidonSocket.class);
@@ -394,6 +486,7 @@ class Http2ClientTransportTest {
                     return outcome -> {
                         outcomes.add(outcome);
                         events.add("closed:" + outcome);
+                        firstStreamOutcome.complete(outcome);
                     };
                 }
 
