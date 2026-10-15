@@ -81,7 +81,8 @@ public interface FlowControl {
          * Increment stream window size.
          *
          * @param increment increment in bytes
-         * @return remaining stream window size in bytes after the increment
+         * @return remaining stream window size in bytes after the increment; a value greater than
+         *         {@value io.helidon.http.http2.WindowSize#MAX_WIN_SIZE} indicates overflow
          */
         long incrementStreamWindowSize(int increment);
 

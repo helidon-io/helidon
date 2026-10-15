@@ -57,6 +57,19 @@ mvn test -Ptests,jmh -pl :helidon-data-jdbc,:helidon-tests-benchmark-jmh -am \
     -Djdbc.client.creation.jmh.measurementIterations=1 -Djdbc.client.creation.jmh.measurementMillis=100 -ntp
 ```
 
+## HTTP/2 client DATA
+
+`Http2ClientDataJmhBenchmark` exercises the real client stream, connection writer and flow-control path using a bounded in-memory transport. It measures repeated nonfinal DATA on an open stream, new streams with final DATA or empty final DATA, and a HEADERS-only control. Payloads of 1, 16,384 and 32,768 bytes distinguish tiny, single-frame and fragmented writes. Run it with one thread, then with four threads sharing the same connection:
+
+```sh
+mvn -B -ntp -Ptests,jmh -pl :helidon-tests-benchmark-jmh -am \
+    -Dtest=Http2ClientDataJmhRunnerTest -Dsurefire.failIfNoSpecifiedTests=false \
+    -Dhttp2.client.data.jmh.threads=1 \
+    -Dhttp2.client.data.jmh.result=./target/http2-client-data-t1.json test
+```
+
+Change `threads` to `4` and the result file name for the shared-writer run. The runner defaults to three JVM forks, five one-second warmups and eight one-second measurements; `http2.client.data.jmh.forks`, `warmupIterations`, `warmupMillis`, `measurementIterations`, `measurementMillis`, and `include` can be set for an isolated comparison or smoke run. Results include `gc.alloc.rate.norm` (bytes per benchmark operation). Both scores and allocation include real framing, HPACK for new streams, flow-credit return and the in-memory sink; they exclude sockets, TLS and transport-level full payload copying. Protocol fragmentation still copies payload data as in production. Compare exact base and candidate with the same compiled benchmark, dependencies, JVM settings and CPU affinity before attributing a difference to the client change. An isolated writer benchmark does not exercise the client stream path.
+
 ## Messaging runtime
 
 The messaging benchmarks separate payload and batch construction, runtime dispatch, singleton-versus-batch

@@ -69,26 +69,12 @@ class StreamBuffer {
         }
     }
 
-    void push(Http2FrameData frameData) {
-        push(new InboundData(frameData));
+    boolean push(Http2FrameData frameData) {
+        return push(new InboundData(frameData));
     }
 
     void pushTrailers(Http2Headers headers, boolean endOfStream) {
         push(new InboundTrailers(headers, endOfStream));
-    }
-
-    private void push(InboundItem item) {
-        try {
-            streamLock.lock();
-            buffer.add(item);
-            if (item instanceof InboundData inboundData) {
-                unprocessedDataLength.addAndGet(inboundData.frameData().header().length());
-            }
-        } finally {
-            streamLock.unlock();
-            // Release deque threads
-            dequeSemaphore.release();
-        }
     }
 
     void fail(RuntimeException failure) {
@@ -121,6 +107,24 @@ class StreamBuffer {
 
     void dataProcessed(int dataLength) {
         unprocessedDataLength.addAndGet(-dataLength);
+    }
+
+    private boolean push(InboundItem item) {
+        try {
+            streamLock.lock();
+            if (failure != null) {
+                return false;
+            }
+            buffer.add(item);
+            if (item instanceof InboundData inboundData) {
+                unprocessedDataLength.addAndGet(inboundData.frameData().header().length());
+            }
+        } finally {
+            streamLock.unlock();
+        }
+        // Release deque threads only after accepting the item.
+        dequeSemaphore.release();
+        return true;
     }
 
     sealed interface InboundItem permits InboundData, InboundTrailers {

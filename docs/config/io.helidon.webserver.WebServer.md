@@ -258,7 +258,7 @@ WebServer configuration bean
 <td>
 <code>PT0.<wbr>5S</code>
 </td>
-<td>Grace period in ISO 8601 duration format to allow running tasks to complete before listener's shutdown</td>
+<td>Grace period in ISO 8601 duration format to allow running tasks to complete before listener shutdown and to bound HTTP/2 error GOAWAY writes</td>
 </tr>
 <tr>
 <td>

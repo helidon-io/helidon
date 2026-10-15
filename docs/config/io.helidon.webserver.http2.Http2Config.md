@@ -89,7 +89,7 @@ HTTP/2 server configuration
 <td>
 <code>1048576</code>
 </td>
-<td>This setting indicates the sender's maximum window size in bytes for stream-level flow control</td>
+<td>Initial window size in bytes advertised for stream-level flow control</td>
 </tr>
 <tr>
 <td>
