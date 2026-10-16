@@ -150,8 +150,7 @@ public class Http2Connection implements ServerConnection, InterruptableTask<Void
     private final Http2TransportObservation transportObservation;
     private int emptyFrames = 0;
     // initial client settings, until we receive real ones
-    private Http2Settings clientSettings = Http2Settings.builder()
-            .build();
+    private Http2Settings clientSettings = Http2Settings.builder().build();
     private Http2FrameHeader frameHeader;
     private BufferData frameInProgress;
     private Http2Ping ping;
@@ -742,8 +741,7 @@ public class Http2Connection implements ServerConnection, InterruptableTask<Void
             return;
         }
 
-        stream(streamId)
-                .addContinuation(new Http2FrameData(frameHeader, inProgressFrame()));
+        stream(streamId).addContinuation(new Http2FrameData(frameHeader, inProgressFrame()));
 
         if (flags.endOfHeaders()) {
             state = State.HEADERS;
@@ -1270,12 +1268,7 @@ public class Http2Connection implements ServerConnection, InterruptableTask<Void
                                            UriQuery.empty(),
                                            UriFragment.empty());
         } else {
-            prologue = HttpPrologue.create(FULL_PROTOCOL,
-                                           PROTOCOL,
-                                           PROTOCOL_VERSION,
-                                           method,
-                                           path,
-                                           http2Config.validatePath());
+            prologue = HttpPrologue.create(FULL_PROTOCOL, PROTOCOL, PROTOCOL_VERSION, method, path, http2Config.validatePath());
         }
         if (http2Config.validatePath() && prologue.hasQuery()) {
             UriValidator.validateQuery(prologue.query().rawValue());
@@ -1407,25 +1400,30 @@ public class Http2Connection implements ServerConnection, InterruptableTask<Void
             return;
         }
 
-        if (streamId % 2 != 0 && streamId <= lastStreamId && streams.get(streamId) == null) {
-            // A reset can arrive after a closed stream has been removed and a newer stream has opened.
-            // Do not recreate the closed stream or fail unrelated requests on the connection.
+        if (closing) {
+            throw new CloseConnectionException("HTTP/2 connection is closing.");
+        }
+        if (streamId % 2 == 0) {
+            throw new Http2Exception(Http2ErrorCode.PROTOCOL,
+                                     "Stream " + streamId + " is even, only odd numbers allowed");
+        }
+        StreamContext streamContext = streams.get(streamId);
+        if (streamContext == null) {
+            if (streamId > lastStreamId) {
+                throw new Http2Exception(Http2ErrorCode.PROTOCOL,
+                                         "Received RST_STREAM for stream " + streamId + " in IDLE state");
+            }
+            // A completed stream may have been removed before its peer's reset arrives.
+            // Do not enqueue another removal for an absent stream.
             state = State.READ_FRAME;
             return;
         }
 
         try {
-            StreamContext streamContext = stream(streamId);
+            lastRequestTimestamp = DateTime.timestamp();
             boolean rapidReset = streamContext.stream().rstStream(rstStream);
             connectionChecks.rapidResetCheck(rapidReset);
             state = State.READ_FRAME;
-        } catch (Http2Exception e) {
-            if (e.getMessage().startsWith("Stream closed")) {
-                // expected state, probably closed by remote peer
-                state = State.READ_FRAME;
-                return;
-            }
-            throw e;
         } finally {
             locallyResetStreams.remoteComplete(streamId);
             streams.remove(streamId);
@@ -1762,17 +1760,11 @@ public class Http2Connection implements ServerConnection, InterruptableTask<Void
                                    boolean remoteComplete,
                                    Http2ServerStream.LocallyResetStreamState discardState) {
             private StreamState withLocalComplete() {
-                return new StreamState(streamId,
-                                       true,
-                                       remoteComplete,
-                                       discardState);
+                return new StreamState(streamId, true, remoteComplete, discardState);
             }
 
             private StreamState withRemoteComplete() {
-                return new StreamState(streamId,
-                                       localComplete,
-                                       true,
-                                       discardState);
+                return new StreamState(streamId, localComplete, true, discardState);
             }
 
             private boolean complete() {
