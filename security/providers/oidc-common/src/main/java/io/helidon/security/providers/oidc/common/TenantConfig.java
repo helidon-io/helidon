@@ -1,5 +1,5 @@
 /*
- * Copyright (c) 2022 Oracle and/or its affiliates.
+ * Copyright (c) 2022, 2026 Oracle and/or its affiliates.
  *
  * Licensed under the Apache License, Version 2.0 (the "License");
  * you may not use this file except in compliance with the License.
@@ -68,6 +68,16 @@ public interface TenantConfig {
      * @return if we should validate JWT with JWK
      */
     boolean validateJwtWithJwk();
+
+    /**
+     * Clock-skew allowance for validating inbound JWT issue time, not-before time, and expiration time.
+     * If empty, the OIDC provider setting is used, or five seconds when the provider has no setting.
+     *
+     * @return configured tenant clock-skew allowance, or empty to inherit the provider setting
+     */
+    default Optional<Duration> jwtTimeSkew() {
+        return Optional.empty();
+    }
 
     /**
      * Introspection endpoint URI.

@@ -1,5 +1,5 @@
 /*
- * Copyright (c) 2022 Oracle and/or its affiliates.
+ * Copyright (c) 2022, 2026 Oracle and/or its affiliates.
  *
  * Licensed under the Apache License, Version 2.0 (the "License");
  * you may not use this file except in compliance with the License.
@@ -43,6 +43,7 @@ class TenantConfigImpl implements TenantConfig {
     private final String realm;
     private final OidcConfig.ClientAuthentication tokenEndpointAuthentication;
     private final Duration clientTimeout;
+    private final Optional<Duration> jwtTimeSkew;
     private final JwkKeys signJwk;
     private final String clientSecret;
     private final URI introspectUri;
@@ -65,6 +66,7 @@ class TenantConfigImpl implements TenantConfig {
         this.tokenEndpointUri = builder.tokenEndpointUri();
         this.tokenEndpointAuthentication = builder.tokenEndpointAuthentication();
         this.clientTimeout = builder.clientTimeout();
+        this.jwtTimeSkew = Optional.ofNullable(builder.jwtTimeSkew());
         this.authorizationEndpointUri = builder.authorizationEndpointUri();
         this.logoutEndpointUri = builder.logoutEndpointUri();
         this.serverType = builder.serverType();
@@ -127,6 +129,11 @@ class TenantConfigImpl implements TenantConfig {
     @Override
     public boolean validateJwtWithJwk() {
         return validateJwtWithJwk;
+    }
+
+    @Override
+    public Optional<Duration> jwtTimeSkew() {
+        return jwtTimeSkew;
     }
 
     @Override

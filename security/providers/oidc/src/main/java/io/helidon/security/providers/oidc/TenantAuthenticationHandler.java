@@ -19,6 +19,8 @@ package io.helidon.security.providers.oidc;
 import java.net.URI;
 import java.net.URLEncoder;
 import java.nio.charset.StandardCharsets;
+import java.time.Duration;
+import java.time.Instant;
 import java.util.Arrays;
 import java.util.HashSet;
 import java.util.LinkedList;
@@ -58,6 +60,7 @@ import io.helidon.security.jwt.Jwt;
 import io.helidon.security.jwt.JwtException;
 import io.helidon.security.jwt.JwtUtil;
 import io.helidon.security.jwt.SignedJwt;
+import io.helidon.security.jwt.Validator;
 import io.helidon.security.jwt.jwk.JwkKeys;
 import io.helidon.security.providers.common.TokenCredential;
 import io.helidon.security.providers.oidc.common.OidcConfig;
@@ -80,6 +83,7 @@ class TenantAuthenticationHandler {
     private final boolean optional;
     private final OidcConfig oidcConfig;
     private final TenantConfig tenantConfig;
+    private final Duration jwtTimeSkew;
     private final Tenant tenant;
     private final boolean useJwtGroups;
     private final BiFunction<SignedJwt, Errors.Collector, Single<Errors.Collector>> jwtValidator;
@@ -90,6 +94,13 @@ class TenantAuthenticationHandler {
         this.oidcConfig = oidcConfig;
         this.tenant = tenant;
         this.tenantConfig = tenant.tenantConfig();
+        Duration effectiveTimeSkew = tenantConfig.jwtTimeSkew()
+                .or(() -> oidcConfig.jwtTimeSkew())
+                .orElse(OidcConfig.DEFAULT_JWT_TIME_SKEW);
+        if (effectiveTimeSkew.isNegative() || effectiveTimeSkew.compareTo(OidcConfig.MAX_JWT_TIME_SKEW) > 0) {
+            throw new IllegalArgumentException("jwt-time-skew must be between PT0S and PT5M");
+        }
+        this.jwtTimeSkew = effectiveTimeSkew;
         this.useJwtGroups = useJwtGroups;
         this.optional = optional;
 
@@ -532,7 +543,17 @@ class TenantAuthenticationHandler {
                                                            Errors.Collector collector) {
         Jwt jwt = signedJwt.getJwt();
         Errors errors = collector.collect();
-        Errors validationErrors = jwt.validate(tenant.issuer(), tenantConfig.audience());
+        List<Validator<Jwt>> validators = Jwt.defaultTimeValidators(Instant.now(), jwtTimeSkew, false);
+        String issuer = tenant.issuer();
+        if (issuer != null) {
+            Jwt.addIssuerValidator(validators, issuer, true);
+        }
+        String audience = tenantConfig.audience();
+        if (audience != null) {
+            Jwt.addAudienceValidator(validators, audience, true);
+        }
+        Jwt.addUserPrincipalValidator(validators);
+        Errors validationErrors = jwt.validate(validators);
 
         if (errors.isValid() && validationErrors.isValid()) {
 

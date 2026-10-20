@@ -1,5 +1,5 @@
 /*
- * Copyright (c) 2018, 2022 Oracle and/or its affiliates.
+ * Copyright (c) 2018, 2026 Oracle and/or its affiliates.
  *
  * Licensed under the Apache License, Version 2.0 (the "License");
  * you may not use this file except in compliance with the License.
@@ -16,6 +16,7 @@
 
 package io.helidon.security.jwt;
 
+import java.time.Duration;
 import java.time.Instant;
 import java.time.temporal.ChronoUnit;
 import java.util.ArrayList;
@@ -153,5 +154,60 @@ public class JwtTest {
         assertThat(exception.getMessage(),
                    startsWith("FATAL: Issuer must contain issuer \"I am invalid issuer\", "
                                       + "yet it contains: [I am issuer, I am second issuer]"));
+    }
+
+    @Test
+    public void testIssueTimeAtConfiguredSkewBoundary() {
+        Instant now = Instant.parse("2026-01-01T00:00:00Z");
+        Duration skew = Duration.ofSeconds(30).plusNanos(1);
+
+        Jwt atBoundary = Jwt.builder().issueTime(now.plus(skew)).build();
+        Jwt outsideBoundary = Jwt.builder().issueTime(now.plus(skew).plusNanos(1)).build();
+
+        assertThat(atBoundary.validate(Jwt.defaultTimeValidators(now, skew, false)).isValid(), is(true));
+        assertThat(outsideBoundary.validate(Jwt.defaultTimeValidators(now, skew, false)).isValid(), is(false));
+    }
+
+    @Test
+    public void testNotBeforeAtConfiguredSkewBoundary() {
+        Instant now = Instant.parse("2026-01-01T00:00:00Z");
+        Duration skew = Duration.ofSeconds(30).plusNanos(1);
+
+        Jwt atBoundary = Jwt.builder().notBefore(now.plus(skew)).build();
+        Jwt outsideBoundary = Jwt.builder().notBefore(now.plus(skew).plusNanos(1)).build();
+
+        assertThat(atBoundary.validate(Jwt.defaultTimeValidators(now, skew, false)).isValid(), is(true));
+        assertThat(outsideBoundary.validate(Jwt.defaultTimeValidators(now, skew, false)).isValid(), is(false));
+    }
+
+    @Test
+    public void testExpirationAtConfiguredSkewBoundary() {
+        Instant now = Instant.parse("2026-01-01T00:00:00Z");
+        Duration skew = Duration.ofSeconds(30).plusNanos(1);
+
+        Jwt atBoundary = Jwt.builder().expirationTime(now.minus(skew)).build();
+        Jwt outsideBoundary = Jwt.builder().expirationTime(now.minus(skew).minusNanos(1)).build();
+
+        assertThat(atBoundary.validate(Jwt.defaultTimeValidators(now, skew, false)).isValid(), is(true));
+        assertThat(outsideBoundary.validate(Jwt.defaultTimeValidators(now, skew, false)).isValid(), is(false));
+    }
+
+    @Test
+    public void testConfigurableTimeSkewRejectsInvalidArguments() {
+        Instant now = Instant.parse("2026-01-01T00:00:00Z");
+
+        assertThrows(NullPointerException.class, () -> Jwt.defaultTimeValidators(null, Duration.ZERO, false));
+        assertThrows(NullPointerException.class, () -> Jwt.defaultTimeValidators(now, null, false));
+        assertThrows(IllegalArgumentException.class,
+                     () -> Jwt.defaultTimeValidators(now, Duration.ofNanos(-1), false));
+    }
+
+    @Test
+    public void testConfigurableTimeSkewPreservesOptionalTimeClaims() {
+        Instant now = Instant.parse("2026-01-01T00:00:00Z");
+        Jwt withoutTimes = Jwt.builder().build();
+
+        assertThat(withoutTimes.validate(Jwt.defaultTimeValidators(now, Duration.ZERO, false)).isValid(), is(true));
+        assertThat(withoutTimes.validate(Jwt.defaultTimeValidators(now, Duration.ZERO, true)).isValid(), is(false));
     }
 }

@@ -94,6 +94,7 @@ Type: link:{javadoc-base-url}/io.helidon.security.providers.oidc.common/io/helid
 |`introspect-endpoint-uri` |URI |{nbsp} |Endpoint to use to validate JWT.
  Either use this or set #signJwk(JwkKeys) or #signJwk(Resource).
 |`issuer` |string |{nbsp} |Issuer of issued tokens.
+|`jwt-time-skew` |Duration |`PT5S` |Allowed clock skew for inbound JWT issue time, not-before time, and expiration time (PT0S to PT5M). Tenants inherit this value unless overridden. Increasing it can accept tokens before their not-before time or after their expiration time.
 |`legacy-cookie-encryption` |boolean |`false` |Whether password-based encrypted OIDC cookies should be written without a version byte and with the legacy PBKDF2 iteration count.
  This can be enabled during rolling upgrades so upgraded nodes continue creating cookies that older nodes can decrypt. Leave disabled for steady-state deployments and reset to `false` after all nodes run the new version. This setting does not affect named Security encryption configured with `cookie-encryption-name`.
 |`legacy-cookie-fallback` |boolean |`false` |Whether password-based encrypted OIDC cookies should retry decryption with the alternate cookie format after primary decryption fails.

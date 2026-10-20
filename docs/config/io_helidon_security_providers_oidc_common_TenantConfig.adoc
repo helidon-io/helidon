@@ -70,6 +70,7 @@ Type: link:{javadoc-base-url}/io.helidon.security.providers.oidc.common/io/helid
 |`introspect-endpoint-uri` |URI |{nbsp} |Endpoint to use to validate JWT.
  Either use this or set #signJwk(JwkKeys) or #signJwk(Resource).
 |`issuer` |string |{nbsp} |Issuer of issued tokens.
+|`jwt-time-skew` |Duration |provider value, or `PT5S` |Allowed clock skew for inbound JWT issue time, not-before time, and expiration time (PT0S to PT5M). If absent, this tenant inherits the provider setting. Increasing it can accept tokens before their not-before time or after their expiration time.
 |`oidc-metadata-well-known` |boolean |`true` |If set to true, metadata will be loaded from default (well known)
  location, unless it is explicitly defined using oidc-metadata-resource. If set to false, it would not be loaded
  even if oidc-metadata-resource is not defined. In such a case all URIs must be explicitly defined (e.g.

@@ -59,6 +59,7 @@ Type: java.lang.Object
 |`introspect-endpoint-uri` |URI |{nbsp} |Endpoint to use to validate JWT.
  Either use this or set #signJwk(JwkKeys) or #signJwk(Resource).
 |`issuer` |string |{nbsp} |Issuer of issued tokens.
+|`jwt-time-skew` |Duration |{nbsp} |Allowed clock skew for inbound JWT iat, nbf, and exp claims (PT0S to PT5M). Tenants inherit the provider value; the default is PT5S. Larger values can accept tokens before nbf or after exp.
 |`oidc-metadata-well-known` |boolean |`true` |If set to true, metadata will be loaded from default (well known)
  location, unless it is explicitly defined using oidc-metadata-resource. If set to false, it would not be loaded
  even if oidc-metadata-resource is not defined. In such a case all URIs must be explicitly defined (e.g.

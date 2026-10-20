@@ -126,6 +126,18 @@ While legacy flags are enabled, the hardened encrypted state and query handoff b
 compatibility. Raw `state` values are not authenticated or time-bound; use the raw state flags only for the shortest
 rolling-update window that can clear old login redirects.
 
+==== Inbound JWT Clock Skew
+
+The OIDC provider allows five seconds of clock skew by default when validating `iat` (issue time), `nbf` (not-before),
+and `exp` (expiration) in an incoming JWT. Set `jwt-time-skew` on the `oidc` configuration node to an ISO-8601 duration
+such as `PT30S` if an identity provider and the application need a different allowance. An entry under `tenants` can
+override the provider setting; this also works when tenants are added programmatically. Values from `PT0S` through
+`PT5M` are accepted; `PT0S` disables the allowance, and negative or larger values fail configuration.
+
+Increasing the allowance can accept a token before its `nbf` or after its `exp`. Keep the identity provider and
+application clocks synchronized; use this setting only for small, measured differences. This allowance is separate
+from the 60-second clock skew for encrypted OIDC redirect state and query handoff values.
+
 Helidon obtains a token from request (from cookie, header, or query parameter):
 
 1. Token is parsed as a singed JWT

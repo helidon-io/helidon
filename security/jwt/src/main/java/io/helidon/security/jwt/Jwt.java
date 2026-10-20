@@ -1,5 +1,5 @@
 /*
- * Copyright (c) 2018, 2022 Oracle and/or its affiliates.
+ * Copyright (c) 2018, 2026 Oracle and/or its affiliates.
  *
  * Licensed under the Apache License, Version 2.0 (the "License");
  * you may not use this file except in compliance with the License.
@@ -17,6 +17,7 @@
 package io.helidon.security.jwt;
 
 import java.net.URI;
+import java.time.Duration;
 import java.time.Instant;
 import java.time.LocalDate;
 import java.time.ZoneId;
@@ -330,6 +331,29 @@ public class Jwt {
                 .or(() -> subject);
 
         this.userGroups = builder.userGroups;
+    }
+
+    /**
+     * Return validators for expiration, issue, and not-before times using an explicit clock-skew allowance.
+     * Create these validators for each validation when using the current time as {@code now}.
+     *
+     * @param now time against which to validate the JWT
+     * @param timeSkew allowed non-negative difference between the JWT time claims and {@code now}
+     * @param mandatory whether all three time claims are mandatory
+     * @return list of time validators
+     * @throws IllegalArgumentException if the time skew is negative
+     */
+    public static List<Validator<Jwt>> defaultTimeValidators(Instant now, Duration timeSkew, boolean mandatory) {
+        Objects.requireNonNull(now, "now");
+        Duration skew = Objects.requireNonNull(timeSkew, "timeSkew");
+        if (skew.isNegative()) {
+            throw new IllegalArgumentException("timeSkew must not be negative");
+        }
+        List<Validator<Jwt>> validators = new LinkedList<>();
+        validators.add(new ExpirationValidator(now, skew, mandatory));
+        validators.add(new IssueTimeValidator(now, skew, mandatory));
+        validators.add(new NotBeforeValidator(now, skew, mandatory));
+        return validators;
     }
 
     @SuppressWarnings("unchecked")
@@ -1017,36 +1041,38 @@ public class Jwt {
 
     private abstract static class InstantValidator extends OptionalValidator {
         private final Instant instant;
-        private final long allowedTimeSkewAmount;
-        private final TemporalUnit allowedTimeSkewUnit;
+        private final Duration allowedTimeSkew;
 
         private InstantValidator() {
             this.instant = null;
-            this.allowedTimeSkewAmount = 5;
-            this.allowedTimeSkewUnit = ChronoUnit.SECONDS;
+            this.allowedTimeSkew = Duration.ofSeconds(5);
         }
 
         private InstantValidator(boolean mandatory) {
             super(mandatory);
             this.instant = null;
-            this.allowedTimeSkewAmount = 5;
-            this.allowedTimeSkewUnit = ChronoUnit.SECONDS;
+            this.allowedTimeSkew = Duration.ofSeconds(5);
         }
 
         private InstantValidator(Instant instant, int allowedTimeSkew, TemporalUnit allowedTimeSkewUnit, boolean mandatory) {
             super(mandatory);
 
             this.instant = instant;
-            this.allowedTimeSkewAmount = allowedTimeSkew;
-            this.allowedTimeSkewUnit = allowedTimeSkewUnit;
+            this.allowedTimeSkew = Duration.of(allowedTimeSkew, allowedTimeSkewUnit);
+        }
+
+        private InstantValidator(Instant instant, Duration allowedTimeSkew, boolean mandatory) {
+            super(mandatory);
+            this.instant = instant;
+            this.allowedTimeSkew = allowedTimeSkew;
         }
 
         Instant latest() {
-            return instant().plus(allowedTimeSkewAmount, allowedTimeSkewUnit);
+            return instant().plus(allowedTimeSkew);
         }
 
         Instant earliest() {
-            return instant().minus(allowedTimeSkewAmount, allowedTimeSkewUnit);
+            return instant().minus(allowedTimeSkew);
         }
 
         Instant instant() {
@@ -1200,6 +1226,10 @@ public class Jwt {
             super(now, allowedTimeSkew, allowedTimeSkewUnit, mandatory);
         }
 
+        private IssueTimeValidator(Instant now, Duration allowedTimeSkew, boolean mandatory) {
+            super(now, allowedTimeSkew, mandatory);
+        }
+
 
         /**
          * New instance with default values (allowed time skew 5 seconds, optional).
@@ -1250,6 +1280,10 @@ public class Jwt {
 
         private ExpirationValidator(Instant now, int allowedTimeSkew, TemporalUnit allowedTimeSkewUnit, boolean mandatory) {
             super(now, allowedTimeSkew, allowedTimeSkewUnit, mandatory);
+        }
+
+        private ExpirationValidator(Instant now, Duration allowedTimeSkew, boolean mandatory) {
+            super(now, allowedTimeSkew, mandatory);
         }
 
         /**
@@ -1315,6 +1349,10 @@ public class Jwt {
 
         private NotBeforeValidator(Instant now, int allowedTimeSkew, TemporalUnit allowedTimeSkewUnit, boolean mandatory) {
             super(now, allowedTimeSkew, allowedTimeSkewUnit, mandatory);
+        }
+
+        private NotBeforeValidator(Instant now, Duration allowedTimeSkew, boolean mandatory) {
+            super(now, allowedTimeSkew, mandatory);
         }
 
         /**
