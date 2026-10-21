@@ -17,6 +17,7 @@
 package io.helidon.security.providers.httpauth;
 
 import java.math.BigInteger;
+import java.net.URI;
 import java.security.SecureRandom;
 import java.util.Arrays;
 import java.util.Base64;
@@ -51,6 +52,14 @@ import io.helidon.security.spi.SynchronousProvider;
 /**
  * Http authentication security provider.
  * Provides support for username and password authentication, with support for roles list.
+ * <p>
+ * The Digest URI must match {@link SecurityEnvironment#requestedTarget()}, including the raw query and path encoding.
+ * For an origin-form target, an absolute Digest URI must match the externally requested origin discovered by the
+ * integration, including any trusted proxy rewrite. Otherwise, the single Host header and request scheme determine the
+ * origin. For an absolute-form target, the Digest URI must match the request's scheme and authority.
+ * The raw path and query must match the recorded request target.
+ * Schemes and hostnames are compared case-insensitively, and omitted HTTP or HTTPS ports use their respective defaults.
+ * A mismatch fails authentication, or causes this provider to abstain when configured as optional.
  */
 public final class HttpDigestAuthProvider extends SynchronousProvider implements AuthenticationProvider {
     static final String HEADER_AUTHENTICATION_REQUIRED = "WWW-Authenticate";
@@ -59,6 +68,7 @@ public final class HttpDigestAuthProvider extends SynchronousProvider implements
     private static final int UNAUTHORIZED_STATUS_CODE = 401;
     private static final int SALT_LENGTH = 16;
     private static final int AES_NONCE_LENGTH = 12;
+    private static final String REQUESTED_ORIGIN = "io.helidon.security.requested-origin";
     private static final Logger LOGGER = Logger.getLogger(HttpDigestAuthProvider.class.getName());
 
     private final List<HttpDigest.Qop> digestQopOptions = new LinkedList<>();
@@ -149,6 +159,156 @@ public final class HttpDigestAuthProvider extends SynchronousProvider implements
 
     }
 
+    private static boolean matchesRequestTarget(String uri, SecurityEnvironment env) {
+        URI targetUri = env.targetUri();
+        if (targetUri != null && (targetUri.getRawFragment() != null
+                || targetUri.isAbsolute() && (targetUri.getRawUserInfo() != null
+                || targetUri.getRawAuthority() != null && targetUri.getRawAuthority().indexOf('@') >= 0))) {
+            return false;
+        }
+        String requestTarget = env.requestedTarget();
+        if ("*".equals(requestTarget)) {
+            return "*".equals(uri);
+        }
+
+        try {
+            if (requestTarget.startsWith("/")) {
+                // Parsing the path with an explicit origin keeps a leading // in the path, not in the authority.
+                if (URI.create("http://localhost" + requestTarget).getRawFragment() != null) {
+                    return false;
+                }
+                if (uri.equals(requestTarget)) {
+                    return true;
+                }
+            } else {
+                URI absoluteTarget = URI.create(requestTarget);
+                URI digestUri = URI.create(uri);
+                return absoluteTarget.isAbsolute()
+                        && authorityHost(absoluteTarget) != null
+                        && absoluteTarget.getRawUserInfo() == null
+                        && absoluteTarget.getRawFragment() == null
+                        && digestUri.isAbsolute()
+                        && authorityHost(digestUri) != null
+                        && digestUri.getRawUserInfo() == null
+                        && digestUri.getRawFragment() == null
+                        && absoluteTarget.getScheme().equalsIgnoreCase(digestUri.getScheme())
+                        && matchesAuthority(digestUri, absoluteTarget.getScheme(), absoluteTarget.getRawAuthority())
+                        && pathAndQuery(absoluteTarget).equals(pathAndQuery(digestUri));
+            }
+
+            URI digestUri = URI.create(uri);
+            if (!digestUri.isAbsolute() || authorityHost(digestUri) == null
+                    || digestUri.getRawUserInfo() != null || digestUri.getRawFragment() != null) {
+                return false;
+            }
+
+            List<String> hostHeaders = env.headers().get("host");
+            if (hostHeaders != null && (hostHeaders.size() != 1 || hostHeaders.get(0).isEmpty())) {
+                return false;
+            }
+            String authority;
+            String scheme;
+            Object discoveredOrigin = env.abacAttributeRaw(REQUESTED_ORIGIN);
+            if (discoveredOrigin != null) {
+                if (!(discoveredOrigin instanceof String originValue)) {
+                    return false;
+                }
+                URI requestedOrigin = URI.create(originValue);
+                if (authorityHost(requestedOrigin) == null || requestedOrigin.getRawUserInfo() != null
+                        || !requestedOrigin.getRawPath().isEmpty() || requestedOrigin.getRawQuery() != null
+                        || requestedOrigin.getRawFragment() != null) {
+                    return false;
+                }
+                authority = requestedOrigin.getRawAuthority();
+                scheme = requestedOrigin.getScheme();
+            } else {
+                if (hostHeaders == null) {
+                    if (targetUri == null || !targetUri.isAbsolute()) {
+                        return false;
+                    }
+                    authority = targetUri.getRawAuthority();
+                } else {
+                    authority = hostHeaders.get(0);
+                }
+                scheme = targetUri == null || targetUri.getScheme() == null ? env.transport() : targetUri.getScheme();
+            }
+            if (scheme == null || authority == null || authority.isEmpty()
+                    || !scheme.equalsIgnoreCase(digestUri.getScheme())
+                    || !matchesAuthority(digestUri, scheme, authority)) {
+                return false;
+            }
+            return pathAndQuery(digestUri).equals(requestTarget);
+        } catch (IllegalArgumentException ignored) {
+            // Rules 0.1 and 1.5: Java 17 requires a name for the unused exception.
+            return false;
+        }
+    }
+
+    private static String pathAndQuery(URI uri) {
+        String rawPath = uri.getRawPath();
+        String path = rawPath == null || rawPath.isEmpty() ? "/" : rawPath;
+        String rawQuery = uri.getRawQuery();
+        return rawQuery == null ? path : path + "?" + rawQuery;
+    }
+
+    private static boolean matchesAuthority(URI digestUri, String scheme, String authority) {
+        URI requestOrigin = URI.create(scheme + "://" + authority);
+        String host = authorityHost(requestOrigin);
+        if (host == null
+                || requestOrigin.getRawUserInfo() != null
+                || !requestOrigin.getRawPath().isEmpty()
+                || requestOrigin.getRawQuery() != null
+                || requestOrigin.getRawFragment() != null) {
+            return false;
+        }
+        String digestHost = authorityHost(digestUri);
+        return digestHost != null && host.equalsIgnoreCase(digestHost)
+                // Do not case-fold an IPv6 zone identifier.
+                && (host.indexOf('%') < 0 || Objects.equals(host, digestHost))
+                && effectivePort(requestOrigin) == effectivePort(digestUri);
+    }
+
+    private static String authorityHost(URI uri) {
+        String authority = uri.getRawAuthority();
+        if (authority == null || authority.isEmpty() || authority.indexOf('@') >= 0) {
+            return null;
+        }
+        String host = uri.getHost();
+        if (host != null) {
+            return host;
+        }
+        int colon = authority.lastIndexOf(':');
+        String registeredName = colon < 0 ? authority : authority.substring(0, colon);
+        return registeredName.isEmpty() || registeredName.indexOf(':') >= 0
+                || registeredName.indexOf('[') >= 0 || registeredName.indexOf(']') >= 0 ? null : registeredName;
+    }
+
+    private static int effectivePort(URI uri) {
+        if (uri.getPort() != -1) {
+            return uri.getPort();
+        }
+        if (uri.getHost() == null) {
+            String authority = uri.getRawAuthority();
+            int colon = authority.lastIndexOf(':');
+            if (colon > authority.lastIndexOf(']') && colon < authority.length() - 1) {
+                for (int i = colon + 1; i < authority.length(); i++) {
+                    char digit = authority.charAt(i);
+                    if (digit < '0' || digit > '9') {
+                        throw new IllegalArgumentException("Invalid authority port");
+                    }
+                }
+                return Integer.parseInt(authority.substring(colon + 1));
+            }
+        }
+        if ("http".equalsIgnoreCase(uri.getScheme())) {
+            return 80;
+        }
+        if ("https".equalsIgnoreCase(uri.getScheme())) {
+            return 443;
+        }
+        return -1;
+    }
+
     private AuthenticationResponse validateDigestAuth(String headerValue, SecurityEnvironment env) {
         DigestToken token;
         try {
@@ -157,6 +317,9 @@ public final class HttpDigestAuthProvider extends SynchronousProvider implements
         } catch (HttpAuthException e) {
             LOGGER.log(Level.FINEST, "Failed to process digest token", e);
             return failOrAbstain(e.getMessage());
+        }
+        if (!matchesRequestTarget(token.getUri(), env)) {
+            return failOrAbstain("Digest URI does not match request target");
         }
         // decrypt
         byte[] bytes;

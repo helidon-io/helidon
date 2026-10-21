@@ -53,6 +53,8 @@ abstract class SecurityFilterCommon {
     static final String PROP_FILTER_CONTEXT = "io.helidon.security.jersey.FilterContext";
 
     private static final String PROP_REQUESTED_URI = "io.helidon.jaxrs.requested-uri";
+    private static final String REQUESTED_ORIGIN = "io.helidon.security.requested-origin";
+    private static final String REQUESTED_SCHEME_DISCOVERED = "io.helidon.webserver.requested-uri-scheme-discovered";
     private static final List<SecurityResponseMapper> RESPONSE_MAPPERS = HelidonServiceLoader
             .builder(ServiceLoader.load(SecurityResponseMapper.class)).build().asList();
 
@@ -90,13 +92,20 @@ abstract class SecurityFilterCommon {
         String query = requestUri.getRawQuery();
         String rawPath = requestUri.getRawPath();
         rawPath = rawPath == null || rawPath.isEmpty() ? "/" : rawPath;
+        String externalPrefix = "";
+        String requestedOrigin = null;
         Object requestedUriProperty = request.getProperty(PROP_REQUESTED_URI);
         if (requestedUriProperty instanceof io.helidon.common.http.UriInfo requestedUri) {
+            boolean trustedScheme = serverRequest.context() != null
+                    && serverRequest.context().get(REQUESTED_SCHEME_DISCOVERED, Boolean.class).orElse(false);
+            String scheme = trustedScheme ? requestedUri.scheme() : (serverRequest.isSecure() ? "https" : "http");
+            requestedOrigin = scheme + "://" + requestedUri.authority();
             String requestedPath = requestedUri.path();
             String serverPath = serverRequest.path().absolute().toString();
             // Preserve raw path encoding while adding the externally requested prefix.
             if (requestedPath != null && requestedPath.endsWith(serverPath)) {
-                rawPath = requestedPath.substring(0, requestedPath.length() - serverPath.length()) + rawPath;
+                externalPrefix = requestedPath.substring(0, requestedPath.length() - serverPath.length());
+                rawPath = externalPrefix + rawPath;
             }
         }
         String origRequest;
@@ -108,13 +117,34 @@ abstract class SecurityFilterCommon {
         Map<String, List<String>> allHeaders = new HashMap<>(filterContext.getHeaders());
         allHeaders.put(Security.HEADER_ORIG_URI, List.of(origRequest));
 
+        String requestedTarget = query == null ? rawPath : rawPath + "?" + query;
+        if (serverRequest != null) {
+            // Jersey's reconstructed URI can omit an empty query or a trailing slash.
+            URI transportTarget = serverRequest.uri();
+            requestedTarget = transportTarget.toString();
+            if (!externalPrefix.isEmpty()) {
+                String targetText = transportTarget.toString();
+                int queryIndex = targetText.indexOf('?');
+                String transportPath = targetText.startsWith("/")
+                        ? targetText.substring(0, queryIndex < 0 ? targetText.length() : queryIndex)
+                        : transportTarget.getRawPath();
+                String transportQuery = transportTarget.getRawQuery();
+                requestedTarget = externalPrefix + (transportPath == null || transportPath.isEmpty() ? "/" : transportPath)
+                        + (transportQuery == null ? "" : "?" + transportQuery);
+            }
+        }
+
         SecurityEnvironment.Builder envBuilder = SecurityEnvironment.builder(security.serverTime())
                 .path(filterContext.getResourcePath())
                 .targetUri(filterContext.getTargetUri())
                 .method(filterContext.getMethod())
                 .queryParams(filterContext.getQueryParams())
+                .requestedTarget(requestedTarget)
                 .headers(allHeaders)
                 .addAttribute("resourceType", filterContext.getResourceName());
+        if (requestedOrigin != null) {
+            envBuilder.addAttribute(REQUESTED_ORIGIN, requestedOrigin);
+        }
 
         // The following two lines are not possible in JAX-RS or Jersey - we would have to touch
         // underlying web server's request...

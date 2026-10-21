@@ -46,6 +46,7 @@ import io.helidon.security.QueryParamMapping;
 import io.helidon.security.Security;
 import io.helidon.security.SecurityClientBuilder;
 import io.helidon.security.SecurityContext;
+import io.helidon.security.SecurityEnvironment;
 import io.helidon.security.SecurityRequest;
 import io.helidon.security.SecurityRequestBuilder;
 import io.helidon.security.SecurityResponse;
@@ -286,10 +287,12 @@ public final class SecurityHandler implements Handler, ProtocolUpgradeHandler {
         //only in web server, must explicitly send them with security requests
         //headers.forEach(req.headers()::put);
 
-        // update environment in context with the found headers
-        securityContext.env(securityContext.env().derive()
+        // Update headers and query parameters without changing the observed request target.
+        SecurityEnvironment environment = securityContext.env();
+        securityContext.env(environment.derive()
                                     .headers(headers)
                                     .queryParams(req.queryParams())
+                                    .requestedTarget(environment.requestedTarget())
                                     .build());
     }
 

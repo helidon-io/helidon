@@ -230,6 +230,88 @@ class CurrentHttpSignatureTest {
     }
 
     @Test
+    void testSignedStringUsesPathAndQueryForAbsoluteRequestTargets() {
+        HttpSignature signature = new HttpSignature("key",
+                                                    "hmac-sha256",
+                                                    List.of("(request-target)"),
+                                                    false);
+
+        for (String[] targets : new String[][] {
+                {"http://example.org/my%2Fresource/?b=2&a=1", "/my%2Fresource/?b=2&a=1"},
+                {"http://example.org/my%2Fresource?", "/my%2Fresource?"},
+                {"http://example.org", "/"},
+                {"http://example.org?x=1", "/?x=1"},
+                {"//example.org/signed?x=1", "//example.org/signed?x=1"}
+        }) {
+            SecurityEnvironment env = SecurityEnvironment.builder()
+                    .targetUri(URI.create("http://example.org/rewritten"))
+                    .requestedTarget(targets[0])
+                    .build();
+
+            assertThat(signature.getSignedString(null, env),
+                       is("(request-target): get " + targets[1]));
+        }
+    }
+
+    @Test
+    void testAbsoluteRequestTargetRequiresSignedHost() {
+        SecurityEnvironment env = SecurityEnvironment.builder()
+                .targetUri(URI.create("http://example.org/signed"))
+                .requestedTarget("http://example.org/signed")
+                .header("host", "example.org")
+                .build();
+        HttpSignature signature = new HttpSignature("key", "hmac-sha256",
+                                                    List.of("(request-target)"), false);
+        InboundClientDefinition client = InboundClientDefinition.builder("key")
+                .hmacSecret("secret")
+                .build();
+
+        assertThat(signature.validate(env, client, List.of("(request-target)"), Duration.ZERO),
+                   is(Optional.of("Host must be signed for an absolute request target")));
+    }
+
+    @Test
+    void absoluteRequestTargetAcceptsSignedRegisteredName() {
+        for (String host : List.of("svc_name", "svc_name:", "svc_name:80", "svc_name:8080")) {
+            String target = "http://" + host + "/signed?x=1";
+            String date = "Thu, 08 Jun 2014 18:32:30 GMT";
+            List<String> signedHeaders = List.of("date", "host", "(request-target)");
+            SecurityEnvironment env = SecurityEnvironment.builder()
+                    .targetUri(URI.create(target)).requestedTarget(target)
+                    .header("date", date).header("host", host).build();
+            OutboundTargetDefinition outbound = OutboundTargetDefinition.builder("key")
+                    .hmacSecret("secret")
+                    .signedHeaders(SignedHeadersConfig.builder()
+                                           .defaultConfig(SignedHeadersConfig.HeadersConfig.create(signedHeaders)).build())
+                    .build();
+            HttpSignature signed = HttpSignature.sign(env, outbound, new HashMap<>(), false);
+            HttpSignature incoming = HttpSignature.fromHeader(signed.toSignatureHeader(), false);
+            InboundClientDefinition client = InboundClientDefinition.builder("key").hmacSecret("secret").build();
+            assertThat(incoming.validate(), is(Optional.empty()));
+            assertThat(incoming.validate(env, client, signedHeaders, Duration.ZERO), is(Optional.empty()));
+
+            SecurityEnvironment mismatched = SecurityEnvironment.builder()
+                    .targetUri(URI.create(target)).requestedTarget(target)
+                    .header("date", date).header("host", "other_name").build();
+            assertThat(incoming.validate(mismatched, client, signedHeaders, Duration.ZERO),
+                       is(Optional.of("Host does not match the absolute request target")));
+            String nonAsciiTarget = "http://\u017F" + host.substring(1) + "/signed?x=1";
+            SecurityEnvironment nonAscii = SecurityEnvironment.builder()
+                    .targetUri(URI.create(nonAsciiTarget)).requestedTarget(nonAsciiTarget)
+                    .header("date", date).header("host", host).build();
+            assertThat(incoming.validate(nonAscii, client, signedHeaders, Duration.ZERO),
+                       is(Optional.of("Host does not match the absolute request target")));
+            for (String invalidHost : List.of("svc_name:bad", "svc_name:-1", "user@svc_name", "svc_name/other")) {
+                SecurityEnvironment invalid = SecurityEnvironment.builder()
+                        .targetUri(URI.create(target)).requestedTarget(target)
+                        .header("date", date).header("host", invalidHost).build();
+                assertThat(incoming.validate(invalid, client, signedHeaders, Duration.ZERO),
+                           is(Optional.of("Host does not match the absolute request target")));
+            }
+        }
+    }
+
+    @Test
     void testSignHmacAddHeaders() {
         SecurityEnvironment env = SecurityEnvironment.builder()
                 .targetUri(URI.create("http://localhost/test/path"))

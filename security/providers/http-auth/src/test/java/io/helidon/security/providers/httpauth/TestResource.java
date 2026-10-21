@@ -1,5 +1,5 @@
 /*
- * Copyright (c) 2018, 2021 Oracle and/or its affiliates.
+ * Copyright (c) 2018, 2026 Oracle and/or its affiliates.
  *
  * Licensed under the Apache License, Version 2.0 (the "License");
  * you may not use this file except in compliance with the License.
@@ -52,6 +52,14 @@ public class TestResource {
         return "Digest provider\n"
                 + " user: " + securityContext.userName() + "\n"
                 + " subject: " + securityContext.user();
+    }
+
+    @Authenticated(provider = "http-digest-auth")
+    @GET
+    @Produces(MediaType.TEXT_PLAIN)
+    @Path("/digest/other")
+    public String anotherDigest(@Context SecurityContext securityContext) {
+        return digest(securityContext);
     }
 
     @Authenticated(provider = "digest_old")

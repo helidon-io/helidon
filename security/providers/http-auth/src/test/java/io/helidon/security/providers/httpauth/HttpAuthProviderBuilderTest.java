@@ -30,6 +30,7 @@ import io.helidon.security.AuthenticationResponse;
 import io.helidon.security.Principal;
 import io.helidon.security.Security;
 import io.helidon.security.SecurityContext;
+import io.helidon.security.SecurityEnvironment;
 import io.helidon.security.SecurityResponse;
 import io.helidon.security.Subject;
 import io.helidon.security.spi.AuthenticationProvider;
@@ -115,6 +116,7 @@ public class HttpAuthProviderBuilderTest {
     @BeforeEach
     public void init() {
         context = security.contextBuilder(String.valueOf(COUNTER.getAndIncrement()))
+                .env(SecurityEnvironment.builder().path("/digest").build())
                 .build();
     }
 

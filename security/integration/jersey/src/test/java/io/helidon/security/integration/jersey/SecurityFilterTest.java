@@ -212,7 +212,9 @@ class SecurityFilterTest {
         when(uriInfo.getRequestUri()).thenReturn(requestUri);
         when(uriInfo.getQueryParameters()).thenReturn(new MultivaluedHashMap<>());
 
-        filter.doFilter(request, securityContext, mock(ServerRequest.class));
+        ServerRequest serverRequest = mock(ServerRequest.class);
+        when(serverRequest.uri()).thenReturn(requestUri);
+        filter.doFilter(request, securityContext, serverRequest);
 
         assertThat(securityContext.env().headers().get(Security.HEADER_ORIG_URI),
                    is(List.of("/raw%2Fresource?return=https%3A%2F%2Fexample.com%2Ftest")));
@@ -319,6 +321,87 @@ class SecurityFilterTest {
                                 "/api/resource?new=2");
     }
 
+    @Test
+    void testRequestedTargetUsesTransportUriBeforeJerseyReconstruction() {
+        for (String target : List.of("/resource?", "/resource/?a=1", "http://example.org/resource")) {
+            SecurityContext context = security.createContext("raw-request-target");
+            SecurityFilterCommon filter = new TestSecurityFilter(security);
+            ContainerRequest request = mock(ContainerRequest.class);
+            ExtendedUriInfo uriInfo = mock(ExtendedUriInfo.class);
+            when(request.getMethod()).thenReturn("GET");
+            when(request.getUriInfo()).thenReturn(uriInfo);
+            when(request.getHeaders()).thenReturn(new MultivaluedHashMap<>());
+            when(uriInfo.getRequestUri()).thenReturn(URI.create("http://127.0.0.1/resource"));
+            when(uriInfo.getQueryParameters()).thenReturn(new MultivaluedHashMap<>());
+            ServerRequest serverRequest = mock(ServerRequest.class);
+            when(serverRequest.uri()).thenReturn(URI.create(target));
+
+            filter.doFilter(request, context, serverRequest);
+
+            assertThat(context.env().requestedTarget(), is(target));
+        }
+    }
+
+    @Test
+    void testRequestedTargetWithoutTransportPreservesEmptyQuery() {
+        SecurityContext context = security.createContext("jersey-request-target");
+        SecurityFilterCommon filter = new TestSecurityFilter(security);
+        ContainerRequest request = mock(ContainerRequest.class);
+        ExtendedUriInfo uriInfo = mock(ExtendedUriInfo.class);
+        when(request.getMethod()).thenReturn("GET");
+        when(request.getUriInfo()).thenReturn(uriInfo);
+        when(request.getHeaders()).thenReturn(new MultivaluedHashMap<>());
+        when(uriInfo.getRequestUri()).thenReturn(URI.create("http://example.org/resource?"));
+        when(uriInfo.getQueryParameters()).thenReturn(new MultivaluedHashMap<>());
+
+        filter.doFilter(request, context, null);
+
+        assertThat(context.env().requestedTarget(), is("/resource?"));
+    }
+
+    @Test
+    void testRequestedTargetUsesReconstructedExternalPrefixAndRawTransportUri() {
+        SecurityContext context = security.createContext("proxied-request-target");
+        SecurityFilterCommon filter = new TestSecurityFilter(security);
+        ContainerRequest request = mock(ContainerRequest.class);
+        ExtendedUriInfo uriInfo = mock(ExtendedUriInfo.class);
+        when(request.getMethod()).thenReturn("GET");
+        when(request.getUriInfo()).thenReturn(uriInfo);
+        when(request.getHeaders()).thenReturn(new MultivaluedHashMap<>());
+        when(request.getProperty("io.helidon.jaxrs.requested-uri"))
+                .thenReturn(new UriInfo("http", "example.org", 80, "/external/digest/child",
+                                        Optional.of("account=one")));
+        when(uriInfo.getRequestUri()).thenReturn(URI.create("http://example.org/digest%2Fchild?account=one"));
+        when(uriInfo.getQueryParameters()).thenReturn(new MultivaluedHashMap<>());
+
+        ServerRequest serverRequest = serverRequest("/digest/child");
+        when(serverRequest.uri()).thenReturn(URI.create("/digest%2Fchild?account=one"));
+        filter.doFilter(request, context, serverRequest);
+
+        assertThat(context.env().requestedTarget(), is("/external/digest%2Fchild?account=one"));
+    }
+
+    @Test
+    void testRequestedTargetPreservesDoubleSlashAfterTrustedPrefix() {
+        SecurityContext context = security.createContext("proxied-double-slash-target");
+        SecurityFilterCommon filter = new TestSecurityFilter(security);
+        ContainerRequest request = mock(ContainerRequest.class);
+        ExtendedUriInfo uriInfo = mock(ExtendedUriInfo.class);
+        when(request.getMethod()).thenReturn("GET");
+        when(request.getUriInfo()).thenReturn(uriInfo);
+        when(request.getHeaders()).thenReturn(new MultivaluedHashMap<>());
+        when(request.getProperty("io.helidon.jaxrs.requested-uri"))
+                .thenReturn(new UriInfo("http", "example.org", 80, "/external/user@host/digest", Optional.empty()));
+        when(uriInfo.getRequestUri()).thenReturn(URI.create("http://example.org/user@host/digest"));
+        when(uriInfo.getQueryParameters()).thenReturn(new MultivaluedHashMap<>());
+
+        ServerRequest serverRequest = serverRequest("/user@host/digest");
+        when(serverRequest.uri()).thenReturn(URI.create("//user@host/digest"));
+        filter.doFilter(request, context, serverRequest);
+
+        assertThat(context.env().requestedTarget(), is("/external//user@host/digest"));
+    }
+
     private void assertOriginalUriHeader(String requestUriString,
                                          String requestedPath,
                                          String serverPath,
@@ -345,6 +428,7 @@ class SecurityFilterTest {
 
     private static ServerRequest serverRequest(String path) {
         ServerRequest serverRequest = mock(ServerRequest.class);
+        when(serverRequest.uri()).thenReturn(URI.create(path));
         HttpRequest.Path requestPath = mock(HttpRequest.Path.class);
         when(serverRequest.path()).thenReturn(requestPath);
         when(requestPath.absolute()).thenReturn(requestPath);

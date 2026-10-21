@@ -16,6 +16,7 @@
 
 package io.helidon.security.integration.webserver;
 
+import java.util.List;
 import java.util.concurrent.ForkJoinPool;
 import java.util.concurrent.TimeoutException;
 import java.util.concurrent.atomic.AtomicInteger;
@@ -93,6 +94,35 @@ public class WebSecurityTest {
     }
 
     @Test
+    void registeredNameHostReachesPublicRouteWithSecurity() throws TimeoutException, InterruptedException {
+        Routing routing = Routing.builder()
+                .register(WebSecurity.create(Security.builder().build()))
+                .get("/hello", (req, res) -> res.send("hello"))
+                .build();
+
+        TestResponse response = TestClient.create(routing).path("/hello").header("Host", "service_name").get();
+
+        assertThat(response.status(), is(Http.Status.OK_200));
+    }
+
+    @Test
+    void testSecurityEnvironmentKeepsRawRequestTarget() throws TimeoutException, InterruptedException {
+        TrackingAuthenticator authenticator = new TrackingAuthenticator(false);
+        Security security = Security.builder().addAuthenticationProvider(authenticator, "capture").build();
+        Routing routing = Routing.builder()
+                .register(WebSecurity.create(security))
+                .any(WebSecurity.enforce().authenticator("capture"),
+                     (req, res) -> res.send(req.context().get(SecurityContext.class).orElseThrow().userName()))
+                .build();
+
+        for (String target : List.of("//unit_test", "/unit%2Ftest", "/unit_test/")) {
+            TestResponse response = TestClient.create(routing).path(target).get();
+            assertThat(response.status(), is(Http.Status.OK_200));
+            assertThat(authenticator.requestedTarget.get(), is(target));
+        }
+    }
+
+    @Test
     public void testNamedAuthenticatorEnablesAuthentication() throws TimeoutException, InterruptedException {
         TrackingAuthenticator defaultAuthenticator = new TrackingAuthenticator(false);
         TrackingAuthenticator namedAuthenticator = new TrackingAuthenticator(true);
@@ -119,6 +149,7 @@ public class WebSecurityTest {
     private static final class TrackingAuthenticator extends SynchronousProvider implements AuthenticationProvider {
         private final boolean reject;
         private final AtomicInteger calls = new AtomicInteger();
+        private final AtomicReference<String> requestedTarget = new AtomicReference<>();
 
         private TrackingAuthenticator(boolean reject) {
             this.reject = reject;
@@ -127,6 +158,7 @@ public class WebSecurityTest {
         @Override
         protected AuthenticationResponse syncAuthenticate(ProviderRequest providerRequest) {
             calls.incrementAndGet();
+            requestedTarget.set(providerRequest.env().requestedTarget());
             if (reject) {
                 return AuthenticationResponse.failed("rejector invoked");
             }

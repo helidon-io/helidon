@@ -330,6 +330,29 @@ class HttpSignature {
             }
         }
 
+        String target = env.requestedTarget();
+        URI requestTarget;
+        try {
+            // Origin-form targets remain paths even when they start with a double slash.
+            requestTarget = URI.create(target.startsWith("/") ? "." + target : target);
+        } catch (IllegalArgumentException ignored) {
+            // Rules 0.1 and 1.5: Java 17 requires a name for the unused exception.
+            return Optional.of("Invalid request target");
+        }
+        if (requestTarget.isAbsolute() && requestTarget.getRawAuthority() != null) {
+            if (headers.stream().noneMatch("host"::equalsIgnoreCase)) {
+                return Optional.of("Host must be signed for an absolute request target");
+            }
+            List<String> hostHeaders = env.headers().get("host");
+            if (requestTarget.getRawUserInfo() != null
+                    || requestTarget.getRawFragment() != null
+                    || hostHeaders == null
+                    || hostHeaders.size() != 1
+                    || !matchesAuthority(requestTarget, hostHeaders.get(0))) {
+                return Optional.of("Host does not match the absolute request target");
+            }
+        }
+
         if (!dateValidity.isZero() && headers.stream().anyMatch("date"::equalsIgnoreCase)) {
             List<String> dateHeaderValues = env.headers().get("date");
             if (dateHeaderValues == null) {
@@ -371,6 +394,91 @@ class HttpSignature {
         default:
             return Optional.of("Unsupported algorithm: " + algorithm);
         }
+    }
+
+    private static String signatureRequestTarget(String requestTarget) {
+        // Prefix origin-form paths for parsing only; the signed value retains the raw request target.
+        URI uri = URI.create(requestTarget.startsWith("/") ? "." + requestTarget : requestTarget);
+        if (!uri.isAbsolute() || uri.isOpaque() || uri.getRawAuthority() == null) {
+            return requestTarget;
+        }
+        // The (request-target) signature field uses the HTTP/2 :path form, even for an absolute-form HTTP/1 request.
+        String rawPath = uri.getRawPath();
+        String rawQuery = uri.getRawQuery();
+        return (rawPath == null || rawPath.isEmpty() ? "/" : rawPath)
+                + (rawQuery == null ? "" : "?" + rawQuery);
+    }
+
+    private static boolean matchesAuthority(URI requestTarget, String hostHeader) {
+        try {
+            URI hostUri = URI.create(requestTarget.getScheme() + "://" + hostHeader);
+            String headerHost = authorityHost(hostUri);
+            if (headerHost == null
+                    || hostUri.getRawUserInfo() != null
+                    || hostUri.getRawPath() == null
+                    || !hostUri.getRawPath().isEmpty()
+                    || hostUri.getRawQuery() != null
+                    || hostUri.getRawFragment() != null) {
+                return false;
+            }
+            String targetHost = authorityHost(requestTarget);
+            return targetHost != null
+                    && targetHost.equalsIgnoreCase(headerHost)
+                    && (targetHost.indexOf('%') < 0 || targetHost.equals(headerHost))
+                    && effectivePort(requestTarget) == effectivePort(hostUri);
+        } catch (IllegalArgumentException ignored) {
+            // Rules 0.1 and 1.5: Java 17 requires a name for the unused exception.
+            return false;
+        }
+    }
+
+    private static String authorityHost(URI uri) {
+        String authority = uri.getRawAuthority();
+        if (authority == null || authority.isEmpty() || authority.indexOf('@') >= 0) {
+            return null;
+        }
+        String host = uri.getHost();
+        if (host != null) {
+            return host;
+        }
+        int colon = authority.lastIndexOf(':');
+        String registeredName = colon < 0 ? authority : authority.substring(0, colon);
+        if (registeredName.isEmpty() || registeredName.indexOf(':') >= 0
+                || registeredName.indexOf('[') >= 0 || registeredName.indexOf(']') >= 0) {
+            return null;
+        }
+        for (int i = 0; i < registeredName.length(); i++) {
+            if (registeredName.charAt(i) > 0x7f) {
+                return null;
+            }
+        }
+        return registeredName;
+    }
+
+    private static int effectivePort(URI uri) {
+        if (uri.getPort() != -1) {
+            return uri.getPort();
+        }
+        if (uri.getHost() == null) {
+            String authority = uri.getRawAuthority();
+            int colon = authority.lastIndexOf(':');
+            if (colon > authority.lastIndexOf(']') && colon < authority.length() - 1) {
+                for (int i = colon + 1; i < authority.length(); i++) {
+                    char digit = authority.charAt(i);
+                    if (digit < '0' || digit > '9') {
+                        throw new IllegalArgumentException("Invalid authority port");
+                    }
+                }
+                return Integer.parseInt(authority.substring(colon + 1));
+            }
+        }
+        if ("http".equalsIgnoreCase(uri.getScheme())) {
+            return 80;
+        }
+        if ("https".equalsIgnoreCase(uri.getScheme())) {
+            return 443;
+        }
+        return -1;
     }
 
     private byte[] signRsaSha256(SecurityEnvironment env, KeyConfig keyConfig, Map<String, List<String>> newHeaders) {
@@ -460,7 +568,7 @@ class HttpSignature {
                 //special case
                 linesToSign.add(header
                                         + ": " + env.requestedMethod().toLowerCase()
-                                        + " " + env.requestedTarget());
+                                        + " " + signatureRequestTarget(env.requestedTarget()));
             } else {
                 List<String> headerValues = requestHeaders.get(header);
                 if (null == headerValues && null == newHeaders) {

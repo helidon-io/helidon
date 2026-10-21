@@ -52,13 +52,14 @@ import io.helidon.tracing.config.TracingConfigUtil;
  */
 abstract class Request implements ServerRequest {
 
-    private static final String TRACING_CONTENT_READ_NAME = "content-read";
-
     /**
      * The default charset to use in case that no charset or no mime-type is
      * defined in the content type header.
      */
     static final Charset DEFAULT_CHARSET = StandardCharsets.UTF_8;
+
+    private static final String TRACING_CONTENT_READ_NAME = "content-read";
+    private static final String REQUESTED_SCHEME_DISCOVERED = "io.helidon.webserver.requested-uri-scheme-discovered";
 
     private final BareRequest bareRequest;
     private final WebServer webServer;
@@ -248,6 +249,22 @@ abstract class Request implements ServerRequest {
                             host = discovery.host();
                             port = discovery.port();
                             path = discovery.path();
+                            if (host != null) {
+                                try {
+                                    Authority forwardedHost = Authority.create(host);
+                                    // Only a trailing colon denotes an empty port; an explicit -1 remains invalid.
+                                    if ((forwardedHost.port() != -1 && (port == -1 || port == forwardedHost.port()))
+                                            || host.endsWith(":")) {
+                                        host = forwardedHost.host();
+                                        if (port == -1) {
+                                            port = forwardedHost.port();
+                                        }
+                                    }
+                                } catch (NumberFormatException ignored) {
+                                    // Rules 0.1 and 1.5: Java 17 requires a name for the unused exception.
+                                    // Leave malformed forwarded authorities for request-origin validation.
+                                }
+                            }
 
                             break nextDiscoveryType;
                         }
@@ -262,6 +279,9 @@ abstract class Request implements ServerRequest {
             }
         }
 
+        // Host-port inference is not evidence that a trusted proxy supplied an external scheme.
+        context.register(REQUESTED_SCHEME_DISCOVERED, scheme != null);
+
         // now we must fill values that were not discovered (to have a valid URI information)
         if (host == null && authority == null) {
             authority = headers.first(Http.Header.HOST).orElse(null);
@@ -272,12 +292,7 @@ abstract class Request implements ServerRequest {
         }
 
         if (host == null && authority != null) {
-            Authority a;
-            if (scheme == null) {
-                a = Authority.create(authority);
-            } else {
-                a = Authority.create(scheme, authority);
-            }
+            Authority a = Authority.create(authority);
             if (a.host() != null) {
                 host = a.host();
             }
@@ -302,11 +317,14 @@ abstract class Request implements ServerRequest {
 
         if (host == null) {
             host = localAddress();
+            if (host != null && host.indexOf(':') >= 0 && !host.startsWith("[")) {
+                host = "[" + host + "]";
+            }
         }
 
         // we may still have -1, if port was not explicitly defined by a header - use default port of protocol
         if (port == -1) {
-            if ("https".equals(scheme)) {
+            if ("https".equalsIgnoreCase(scheme)) {
                 port = 443;
             } else {
                 port = 80;
@@ -392,20 +410,10 @@ abstract class Request implements ServerRequest {
                 // there is a port
                 String hostString = hostHeader.substring(0, colon);
                 String portString = hostHeader.substring(colon + 1);
-                return new Authority(hostString, Integer.parseInt(portString));
+                return new Authority(hostString, portString.isEmpty() ? -1 : Integer.parseInt(portString));
             }
             // there is no port
             return new Authority(hostHeader, -1);
-        }
-        static Authority create(String scheme, String hostHeader) {
-            int colon = hostHeader.indexOf(':');
-            if (colon == -1) {
-                // define port by protocol
-                return new Authority(hostHeader, "https".equals(scheme) ? 443 : 80);
-            }
-            String hostString = hostHeader.substring(0, colon);
-            String portString = hostHeader.substring(colon + 1);
-            return new Authority(hostString, Integer.parseInt(portString));
         }
     }
 

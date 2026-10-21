@@ -16,6 +16,7 @@
 
 package io.helidon.security.integration.webserver;
 
+import java.net.URI;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
@@ -26,12 +27,14 @@ import java.util.logging.Logger;
 import java.util.stream.Collectors;
 
 import io.helidon.common.http.Http;
+import io.helidon.common.http.UriInfo;
 import io.helidon.config.Config;
 import io.helidon.config.ConfigValue;
 import io.helidon.security.EndpointConfig;
 import io.helidon.security.Security;
 import io.helidon.security.SecurityContext;
 import io.helidon.security.SecurityEnvironment;
+import io.helidon.webserver.HttpException;
 import io.helidon.webserver.Routing;
 import io.helidon.webserver.ServerRequest;
 import io.helidon.webserver.ServerResponse;
@@ -96,6 +99,8 @@ public final class WebSecurity implements Service {
 
     private static final Logger LOGGER = Logger.getLogger(WebSecurity.class.getName());
     private static final AtomicInteger SECURITY_COUNTER = new AtomicInteger();
+    private static final String REQUESTED_ORIGIN = "io.helidon.security.requested-origin";
+    private static final String REQUESTED_SCHEME_DISCOVERED = "io.helidon.webserver.requested-uri-scheme-discovered";
 
     private final Security security;
     private final Config config;
@@ -341,10 +346,53 @@ public final class WebSecurity implements Service {
 
         //make sure there is no context
         if (!req.context().get(SecurityContext.class).isPresent()) {
+            URI transportTarget = req.uri();
+            String requestedTarget = transportTarget.toString();
+            String serverPath = req.path().absolute().toString();
+            String requestedPath;
+            String requestedOrigin;
+            try {
+                UriInfo requestedUri = req.requestedUri();
+                requestedPath = requestedUri.path();
+                String scheme = req.context().get(REQUESTED_SCHEME_DISCOVERED, Boolean.class).orElse(false)
+                        ? requestedUri.scheme() : (req.isSecure() ? "https" : "http");
+                URI origin = URI.create(scheme + "://" + requestedUri.authority());
+                String rawAuthority = origin.getRawAuthority();
+                String requestedHost = requestedUri.host();
+                boolean invalidRegisteredHost = origin.getHost() == null
+                        && (requestedHost == null || requestedHost.isEmpty() || requestedHost.indexOf(':') >= 0
+                        || requestedHost.indexOf('[') >= 0 || requestedHost.indexOf(']') >= 0);
+                if (rawAuthority == null || rawAuthority.isEmpty() || rawAuthority.indexOf('@') >= 0
+                        || invalidRegisteredHost
+                        || origin.getRawUserInfo() != null
+                        || !origin.getRawPath().isEmpty() || origin.getRawQuery() != null
+                        || origin.getRawFragment() != null) {
+                    throw new IllegalArgumentException("Invalid requested origin");
+                }
+                requestedOrigin = origin.toString();
+            } catch (IllegalArgumentException e) {
+                throw new HttpException("Invalid requested URI", Http.Status.BAD_REQUEST_400, e);
+            }
+            if (requestedPath != null && requestedPath.endsWith(serverPath)) {
+                // Only requestedUri() can supply a prefix from a configured, trusted proxy.
+                String prefix = requestedPath.substring(0, requestedPath.length() - serverPath.length());
+                if (!prefix.isEmpty()) {
+                    String targetText = transportTarget.toString();
+                    int queryIndex = targetText.indexOf('?');
+                    String rawPath = targetText.startsWith("/")
+                            ? targetText.substring(0, queryIndex < 0 ? targetText.length() : queryIndex)
+                            : transportTarget.getRawPath();
+                    String rawQuery = transportTarget.getRawQuery();
+                    requestedTarget = prefix + (rawPath == null || rawPath.isEmpty() ? "/" : rawPath)
+                            + (rawQuery == null ? "" : "?" + rawQuery);
+                }
+            }
             SecurityEnvironment env = security.environmentBuilder()
-                    .targetUri(req.uri())
+                    .targetUri(transportTarget)
                     .path(req.path().toString())
                     .method(req.method().name())
+                    .requestedTarget(requestedTarget)
+                    .addAttribute(REQUESTED_ORIGIN, requestedOrigin)
                     .addAttribute("userIp", req.remoteAddress())
                     .addAttribute("userPort", req.remotePort())
                     .transport(req.isSecure() ? "https" : "http")

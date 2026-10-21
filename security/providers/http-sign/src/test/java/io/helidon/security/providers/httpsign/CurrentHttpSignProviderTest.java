@@ -169,6 +169,60 @@ abstract class CurrentHttpSignProviderTest {
     }
 
     @Test
+    void testInboundSignatureHmacWithAbsoluteRequestTarget() {
+        Map<String, List<String>> headers = new TreeMap<>(String.CASE_INSENSITIVE_ORDER);
+        headers.put("host", List.of("example.org"));
+        headers.put("date", List.of(INBOUND_DATE));
+        headers.put("authorization", List.of("basic dXNlcm5hbWU6cGFzc3dvcmQ="));
+
+        SecurityEnvironment signingEnv = SecurityEnvironment.builder(inboundTime())
+                .targetUri(URI.create("http://example.org/signed%2Fpath?x=1"))
+                .headers(headers)
+                .build();
+        headers.put("Signature",
+                    List.of(signatureHeader(signingEnv,
+                                            OutboundTargetDefinition.builder("myServiceKeyId")
+                                                    .hmacSecret("MyPasswordForHmac")
+                                                    .signedHeaders(signedHeaders())
+                                                    .build(),
+                                            false)));
+
+        SecurityContext context = mock(SecurityContext.class);
+        when(context.executorService()).thenReturn(ForkJoinPool.commonPool());
+        ProviderRequest request = mock(ProviderRequest.class);
+        when(request.securityContext()).thenReturn(context);
+        when(request.endpointConfig()).thenReturn(EndpointConfig.create());
+
+        SecurityEnvironment received = SecurityEnvironment.builder(inboundTime())
+                .targetUri(URI.create("http://example.org/signed%2Fpath?x=1"))
+                .requestedTarget("http://example.org/signed%2Fpath?x=1")
+                .headers(headers)
+                .build();
+        when(request.env()).thenReturn(received);
+        HttpSignProvider provider = getProvider();
+        AuthenticationResponse accepted = Single.create(provider.authenticate(request)).await(TIMEOUT);
+        assertThat(accepted.status(), is(SecurityResponse.SecurityStatus.SUCCESS));
+
+        SecurityEnvironment differentHost = SecurityEnvironment.builder(inboundTime())
+                .targetUri(URI.create("http://other.example.org/signed%2Fpath?x=1"))
+                .requestedTarget("http://other.example.org/signed%2Fpath?x=1")
+                .headers(headers)
+                .build();
+        when(request.env()).thenReturn(differentHost);
+        AuthenticationResponse rejectedHost = Single.create(provider.authenticate(request)).await(TIMEOUT);
+        assertThat(rejectedHost.status(), is(SecurityResponse.SecurityStatus.FAILURE));
+
+        SecurityEnvironment replayed = SecurityEnvironment.builder(inboundTime())
+                .targetUri(URI.create("http://example.org/other?x=1"))
+                .requestedTarget("http://example.org/other?x=1")
+                .headers(headers)
+                .build();
+        when(request.env()).thenReturn(replayed);
+        AuthenticationResponse rejected = Single.create(provider.authenticate(request)).await(TIMEOUT);
+        assertThat(rejected.status(), is(SecurityResponse.SecurityStatus.FAILURE));
+    }
+
+    @Test
     void testInboundSignatureRejectsStaleDate() {
         Map<String, List<String>> headers = new TreeMap<>(String.CASE_INSENSITIVE_ORDER);
 
