@@ -1,5 +1,5 @@
 /*
- * Copyright (c) 2020, 2024 Oracle and/or its affiliates.
+ * Copyright (c) 2020, 2026 Oracle and/or its affiliates.
  *
  * Licensed under the Apache License, Version 2.0 (the "License");
  * you may not use this file except in compliance with the License.
@@ -24,8 +24,11 @@ import java.util.HashSet;
 import java.util.LinkedList;
 import java.util.List;
 import java.util.Map;
+import java.util.Objects;
 import java.util.Set;
+import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.function.Function;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
@@ -35,6 +38,9 @@ import graphql.ExecutionResult;
 import graphql.GraphQL;
 import graphql.GraphQLError;
 import graphql.GraphQLException;
+import graphql.ParseAndValidate;
+import graphql.execution.preparsed.PreparsedDocumentEntry;
+import graphql.language.Document;
 import graphql.language.SourceLocation;
 import graphql.schema.GraphQLSchema;
 import graphql.schema.idl.SchemaPrinter;
@@ -51,6 +57,7 @@ import static io.helidon.graphql.server.GraphQlConstants.PATH;
 
 class InvocationHandlerImpl implements InvocationHandler {
     private static final System.Logger LOGGER = System.getLogger(InvocationHandlerImpl.class.getName());
+    private static final Object PARSED_DOCUMENT_KEY = new Object();
     private static final Pattern VALIDATION_ERROR_PATTERN = Pattern.compile("Validation error \\((\\w+)@\\[(.*)]\\) : (.*$)");
     private static final Pattern ERROR_ENUM_REPLACE_PATTERN =
             Pattern.compile("Literal value not in allowable values for enum '.*?' - ('.*\\{.*}')");
@@ -71,7 +78,7 @@ class InvocationHandlerImpl implements InvocationHandler {
         this.schemaPrinter = builder.schemaPrinter();
         this.defaultErrorMessage = builder.defaultErrorMessage();
 
-        this.graphQl = graphQl;
+        this.graphQl = graphQl.transform(graphQlBuilder -> graphQlBuilder.preparsedDocumentProvider(this::preparsedDocument));
 
         this.exceptionDenySet.addAll(builder.denyExceptions());
         this.exceptionAllowSet.addAll(builder.allowExceptions());
@@ -79,8 +86,64 @@ class InvocationHandlerImpl implements InvocationHandler {
 
     @Override
     public Map<String, Object> execute(String query, String operationName, Map<String, Object> variables) {
+        return execute(query, operationName, variables, null);
+    }
+
+    @Override
+    public Map<String, Object> executeParsed(String query, Document document, Map<String, Object> variables) {
+        Objects.requireNonNull(query, "query");
+        Objects.requireNonNull(document, "document");
+        Objects.requireNonNull(variables, "variables");
+        return execute(query, null, variables, document);
+    }
+
+    @Override
+    public Map<String, Object> executeParsed(String query,
+                                             Document document,
+                                             String operationName,
+                                             Map<String, Object> variables) {
+        Objects.requireNonNull(query, "query");
+        Objects.requireNonNull(document, "document");
+        Objects.requireNonNull(operationName, "operationName");
+        Objects.requireNonNull(variables, "variables");
+        return execute(query, operationName, variables, document);
+    }
+
+    @Override
+    public String schemaString() {
+        return schemaPrinter.print(schema);
+    }
+
+    @Override
+    public String defaultErrorMessage() {
+        return defaultErrorMessage;
+    }
+
+    @Override
+    public Set<String> blacklistedExceptions() {
+        return Collections.unmodifiableSet(exceptionDenySet);
+    }
+
+    @Override
+    public Set<String> whitelistedExceptions() {
+        return Collections.unmodifiableSet(exceptionAllowSet);
+    }
+
+    private CompletableFuture<PreparsedDocumentEntry> preparsedDocument(ExecutionInput input,
+                                                                        Function<ExecutionInput, PreparsedDocumentEntry> parse) {
+        Document document = input.getGraphQLContext().get(PARSED_DOCUMENT_KEY);
+        PreparsedDocumentEntry entry = document == null
+                ? parse.apply(input)
+                : new PreparsedDocumentEntry(document, ParseAndValidate.validate(schema, document));
+        return CompletableFuture.completedFuture(entry);
+    }
+
+    private Map<String, Object> execute(String query,
+                                        String operationName,
+                                        Map<String, Object> variables,
+                                        Document document) {
         try {
-            return doExecute(query, operationName, variables);
+            return doExecute(query, operationName, variables, document);
         } catch (RuntimeException e) {
             LOGGER.log(Level.DEBUG, "Failed to execute query " + query, e);
             Map<String, Object> result = new HashMap<>();
@@ -89,16 +152,21 @@ class InvocationHandlerImpl implements InvocationHandler {
         }
     }
 
-    private Map<String, Object> doExecute(String query, String operationName, Map<String, Object> variables) {
+    private Map<String, Object> doExecute(String query,
+                                          String operationName,
+                                          Map<String, Object> variables,
+                                          Document document) {
         ExecutionContext context = new ExecutionContextImpl();
-        ExecutionInput executionInput = ExecutionInput.newExecutionInput()
+        ExecutionInput.Builder inputBuilder = ExecutionInput.newExecutionInput()
                 .query(query)
                 .operationName(operationName)
                 .context(context)
-                .variables(variables)
-                .build();
+                .variables(variables);
+        if (document != null) {
+            inputBuilder.graphQLContext(builder -> builder.put(PARSED_DOCUMENT_KEY, document));
+        }
 
-        ExecutionResult result = graphQl.execute(executionInput);
+        ExecutionResult result = graphQl.execute(inputBuilder.build());
         List<GraphQLError> errors = result.getErrors();
 
         if (errors.isEmpty() && context.hasPartialResultsException()) {
@@ -375,23 +443,4 @@ class InvocationHandlerImpl implements InvocationHandler {
         return throwable.getMessage();
     }
 
-    @Override
-    public String schemaString() {
-        return schemaPrinter.print(schema);
-    }
-
-    @Override
-    public String defaultErrorMessage() {
-        return defaultErrorMessage;
-    }
-
-    @Override
-    public Set<String> blacklistedExceptions() {
-        return Collections.unmodifiableSet(exceptionDenySet);
-    }
-
-    @Override
-    public Set<String> whitelistedExceptions() {
-        return Collections.unmodifiableSet(exceptionAllowSet);
-    }
 }

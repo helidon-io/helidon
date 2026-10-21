@@ -22,6 +22,7 @@ import java.util.concurrent.atomic.AtomicInteger;
 import io.helidon.config.Config;
 import io.helidon.config.ConfigSources;
 
+import graphql.language.Document;
 import graphql.schema.GraphQLSchema;
 import graphql.schema.idl.RuntimeWiring;
 import graphql.schema.idl.SchemaGenerator;
@@ -174,6 +175,66 @@ class InvocationHandlerTest {
 
         assertThat(complexQueryResult.containsKey("errors"), is(false));
         assertThat(valueResolverCalls.get(), is(DEFAULT_MAX_QUERY_COMPLEXITY + 1));
+    }
+
+    @Test
+    void shouldRejectParsedDeepQueryBeforeResolverExecution() {
+        ExecutionState state = new ExecutionState();
+        InvocationHandler handler = InvocationHandler.builder()
+                .maxQueryDepth(3)
+                .schema(recursiveSchema(5, state))
+                .build();
+        String query = deepQuery(5);
+        Document document = handler.parse(query);
+
+        Map<String, Object> result = handler.executeParsed(query, document, "DeepProbe", Map.of());
+
+        assertThat(firstErrorMessage(result), containsString("maximum query depth exceeded"));
+        assertThat(state.childResolverCalls(), is(0));
+    }
+
+    @Test
+    void shouldRejectParsedComplexQueryBeforeResolverExecution() {
+        AtomicInteger valueResolverCalls = new AtomicInteger();
+        InvocationHandler handler = InvocationHandler.builder()
+                .maxQueryComplexity(5)
+                .schema(aliasSchema(valueResolverCalls))
+                .build();
+        String query = aliasQuery(10);
+        Document document = handler.parse(query);
+
+        Map<String, Object> result = handler.executeParsed(query, document, Map.of());
+
+        assertThat(firstErrorMessage(result), containsString("maximum query complexity exceeded"));
+        assertThat(valueResolverCalls.get(), is(0));
+    }
+
+    @Test
+    void shouldValidateParsedQueryBeforeResolverExecution() {
+        AtomicInteger valueResolverCalls = new AtomicInteger();
+        InvocationHandler handler = InvocationHandler.create(aliasSchema(valueResolverCalls));
+        String query = "{ value missingField }";
+        Document document = handler.parse(query);
+
+        Map<String, Object> result = handler.executeParsed(query, document, Map.of());
+
+        assertThat(firstErrorMessage(result), containsString("missingField"));
+        assertThat(valueResolverCalls.get(), is(0));
+    }
+
+    @Test
+    void shouldNotReuseParsedDocumentForAnotherExecution() {
+        AtomicInteger valueResolverCalls = new AtomicInteger();
+        InvocationHandler handler = InvocationHandler.create(aliasSchema(valueResolverCalls));
+        String query = "{ value }";
+        Document document = handler.parse(query);
+
+        Map<String, Object> first = handler.executeParsed(query, document, Map.of());
+        Map<String, Object> second = handler.execute("{ missingField }");
+
+        assertThat(first.containsKey("errors"), is(false));
+        assertThat(firstErrorMessage(second), containsString("missingField"));
+        assertThat(valueResolverCalls.get(), is(1));
     }
 
     private static GraphQLSchema recursiveSchema(int queryDepth, ExecutionState state) {

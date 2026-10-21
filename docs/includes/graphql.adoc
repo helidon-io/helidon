@@ -50,3 +50,9 @@ The following configuration keys can be used to set up GraphQL invocation:
 By default, GraphQL invocation rejects queries deeper than `graphql.max-query-depth` or more complex than
 `graphql.max-query-complexity`. Applications that intentionally serve deeper or more complex queries should tune these
 limits for their schemas. Setting a limit to `0` restores the previous unlimited behavior for that limit.
+
+Queries can use HTTP GET or POST. Mutations must use HTTP POST. A GET request that selects a mutation is rejected before
+invocation with HTTP `405 Method Not Allowed` and an `Allow: POST` header. The selected operation is determined by
+`operationName`, so a document containing both queries and mutations can still use GET when it selects a query.
+GET requests with invalid GraphQL syntax, an unknown operation name, or no uniquely selected operation return HTTP
+`400 Bad Request`.

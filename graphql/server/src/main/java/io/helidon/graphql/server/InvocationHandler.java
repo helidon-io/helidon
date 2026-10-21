@@ -20,6 +20,7 @@ import java.util.ArrayList;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
+import java.util.Objects;
 import java.util.Set;
 
 import io.helidon.config.Config;
@@ -30,6 +31,10 @@ import graphql.analysis.MaxQueryDepthInstrumentation;
 import graphql.execution.SubscriptionExecutionStrategy;
 import graphql.execution.instrumentation.ChainedInstrumentation;
 import graphql.execution.instrumentation.Instrumentation;
+import graphql.language.Document;
+import graphql.parser.Parser;
+import graphql.parser.ParserEnvironment;
+import graphql.parser.ParserOptions;
 import graphql.schema.GraphQLSchema;
 import graphql.schema.idl.SchemaPrinter;
 
@@ -78,6 +83,71 @@ public interface InvocationHandler {
      * @return GraphQL result
      */
     Map<String, Object> execute(String query, String operationName, Map<String, Object> variables);
+
+    /**
+     * Parse a complete GraphQL query document using the operation parser options.
+     *
+     * Custom handlers may override this method to reuse a parsed-document cache. Cached documents must correspond to the
+     * complete query and the current operation parser options. HTTP GET operation selection is checked on every request,
+     * including requests using a cached document.
+     *
+     * @param query query string
+     * @return parsed document
+     * @throws graphql.parser.InvalidSyntaxException if the document cannot be parsed within the operation parser limits
+     */
+    default Document parse(String query) {
+        Objects.requireNonNull(query, "query");
+        ParserEnvironment environment = ParserEnvironment.newParserEnvironment()
+                .document(query)
+                .parserOptions(ParserOptions.getDefaultOperationParserOptions())
+                .build();
+        return Parser.parse(environment);
+    }
+
+    /**
+     * Execute a parsed GraphQL query without an operation name.
+     *
+     * The document must be the result of parsing the complete query. It still requires schema validation before execution.
+     * The built-in handler reuses the document for validation and execution. For compatibility with existing custom handlers,
+     * the default implementation delegates to {@link #execute(String, String, Map)}. Custom handlers can override this
+     * method to avoid parsing the query again.
+     *
+     * @param query original query string
+     * @param document parsed query document
+     * @param variables variables to use, or an empty map
+     * @return GraphQL result
+     */
+    default Map<String, Object> executeParsed(String query, Document document, Map<String, Object> variables) {
+        Objects.requireNonNull(query, "query");
+        Objects.requireNonNull(document, "document");
+        Objects.requireNonNull(variables, "variables");
+        return execute(query, null, variables);
+    }
+
+    /**
+     * Execute a parsed GraphQL query with an operation name.
+     *
+     * The document must be the result of parsing the complete query. It still requires schema validation before execution.
+     * The built-in handler reuses the document for validation and execution. For compatibility with existing custom handlers,
+     * the default implementation delegates to {@link #execute(String, String, Map)}. Custom handlers can override this
+     * method to avoid parsing the query again.
+     *
+     * @param query original query string
+     * @param document parsed query document
+     * @param operationName operation name; an empty string selects the sole operation
+     * @param variables variables to use, or an empty map
+     * @return GraphQL result
+     */
+    default Map<String, Object> executeParsed(String query,
+                                              Document document,
+                                              String operationName,
+                                              Map<String, Object> variables) {
+        Objects.requireNonNull(query, "query");
+        Objects.requireNonNull(document, "document");
+        Objects.requireNonNull(operationName, "operationName");
+        Objects.requireNonNull(variables, "variables");
+        return execute(query, operationName, variables);
+    }
 
     /**
      * The schema of this GraphQL endpoint.

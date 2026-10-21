@@ -17,6 +17,7 @@
 package io.helidon.graphql.server;
 
 import java.util.LinkedHashMap;
+import java.util.List;
 import java.util.Map;
 import java.util.Objects;
 import java.util.concurrent.ExecutorService;
@@ -26,6 +27,7 @@ import java.util.logging.Logger;
 
 import io.helidon.common.GenericType;
 import io.helidon.common.configurable.ServerThreadPoolSupplier;
+import io.helidon.common.http.Http;
 import io.helidon.common.http.Parameters;
 import io.helidon.config.Config;
 import io.helidon.media.common.MessageBodyReader;
@@ -38,15 +40,24 @@ import io.helidon.webserver.Service;
 import io.helidon.webserver.cors.CorsEnabledServiceHelper;
 import io.helidon.webserver.cors.CrossOriginConfig;
 
+import graphql.language.Document;
+import graphql.language.OperationDefinition;
+import graphql.parser.InvalidSyntaxException;
 import graphql.schema.GraphQLSchema;
 import jakarta.json.bind.Jsonb;
 import jakarta.json.bind.JsonbBuilder;
 import jakarta.json.bind.JsonbConfig;
 
+import static io.helidon.graphql.server.GraphQlConstants.ERRORS;
+import static io.helidon.graphql.server.GraphQlConstants.MESSAGE;
 import static org.eclipse.yasson.YassonConfig.ZERO_TIME_PARSE_DEFAULTING;
 
 /**
  * Support for GraphQL for Helidon WebServer.
+ *
+ * Queries can use HTTP GET or POST. Mutations require POST; a GET request selecting a mutation is rejected before
+ * invocation with status {@code 405 Method Not Allowed} and an {@code Allow: POST} header. GET requests with invalid
+ * GraphQL syntax or without a uniquely selected operation are rejected with status {@code 400 Bad Request}.
  */
 public class GraphQlSupport implements Service {
     private static final Logger LOGGER = Logger.getLogger(GraphQlSupport.class.getName());
@@ -106,6 +117,31 @@ public class GraphQlSupport implements Service {
                 .post(context, this::graphQlPost);
     }
 
+    private static boolean validateGetRequest(ServerResponse res, Document document, String operationName) {
+        List<OperationDefinition> operations = document.getDefinitionsOfType(OperationDefinition.class);
+        if (operationName != null && !operationName.isEmpty()) {
+            operations = operations.stream()
+                    .filter(operation -> operationName.equals(operation.getName()))
+                    .toList();
+        }
+        if (operations.size() != 1) {
+            sendRequestError(res, Http.Status.BAD_REQUEST_400,
+                             Map.of(MESSAGE, "The request must select exactly one GraphQL operation"));
+            return false;
+        }
+        if (operations.get(0).getOperation() == OperationDefinition.Operation.MUTATION) {
+            res.headers().put(Http.Header.ALLOW, Http.Method.POST.name());
+            sendRequestError(res, Http.Status.METHOD_NOT_ALLOWED_405,
+                             Map.of(MESSAGE, "GraphQL mutations require HTTP POST"));
+            return false;
+        }
+        return true;
+    }
+
+    private static void sendRequestError(ServerResponse res, Http.Status status, Map<String, Object> error) {
+        res.status(status).send(JSONB_WRITER.marshall(Map.of(ERRORS, List.of(error))));
+    }
+
     // handle POST request for GraphQL endpoint
     private void graphQlPost(ServerRequest req, ServerResponse res) {
         JSONB_READER
@@ -113,7 +149,8 @@ public class GraphQlSupport implements Service {
                 .forSingle(entity -> processRequest(res,
                                                     (String) entity.get("query"),
                                                     (String) entity.get("operationName"),
-                                                    toVariableMap(entity.get("variables"))))
+                                                    toVariableMap(entity.get("variables")),
+                                                    Http.Method.POST))
                 .exceptionallyAccept(res::send);
     }
 
@@ -126,7 +163,7 @@ public class GraphQlSupport implements Service {
                 .map(this::toVariableMap)
                 .orElseGet(Map::of);
 
-        processRequest(res, query, operationName, variables);
+        processRequest(res, query, operationName, variables, Http.Method.GET);
     }
 
     // handle GET request to obtain GraphQL schema
@@ -137,10 +174,28 @@ public class GraphQlSupport implements Service {
     private void processRequest(ServerResponse res,
                                 String query,
                                 String operationName,
-                                Map<String, Object> variables) {
+                                Map<String, Object> variables,
+                                Http.Method method) {
         executor.submit(() -> {
             try {
-                Map<String, Object> result = invocationHandler.execute(query, operationName, variables);
+                Map<String, Object> result;
+                if (method == Http.Method.GET) {
+                    Document document;
+                    try {
+                        document = invocationHandler.parse(query);
+                    } catch (InvalidSyntaxException e) {
+                        sendRequestError(res, Http.Status.BAD_REQUEST_400, e.toInvalidSyntaxError().toSpecification());
+                        return;
+                    }
+                    if (!validateGetRequest(res, document, operationName)) {
+                        return;
+                    }
+                    result = operationName == null
+                            ? invocationHandler.executeParsed(query, document, variables)
+                            : invocationHandler.executeParsed(query, document, operationName, variables);
+                } else {
+                    result = invocationHandler.execute(query, operationName, variables);
+                }
                 res.send(JSONB_WRITER.marshall(result));
             } catch (Error e) {
                 res.send(e);
