@@ -19,9 +19,17 @@ package io.helidon.webserver.security;
 import java.util.List;
 import java.util.Map;
 
+import io.helidon.config.Config;
+import io.helidon.config.ConfigSources;
 import io.helidon.http.HeaderNames;
 import io.helidon.http.ServerRequestHeaders;
+import io.helidon.http.Status;
 import io.helidon.http.WritableHeaders;
+import io.helidon.security.Security;
+import io.helidon.webclient.http1.Http1Client;
+import io.helidon.webclient.http1.Http1ClientResponse;
+import io.helidon.webserver.WebServer;
+import io.helidon.webserver.context.ContextFeature;
 import io.helidon.webserver.http.HttpRequest;
 
 import org.junit.jupiter.api.Test;
@@ -49,5 +57,71 @@ class SecurityContextFilterTest {
         assertThat(headers.get("DATE"), is(List.of("Sun, 08 Jun 2014 18:32:30 GMT")));
         verify(request).headers();
         verifyNoMoreInteractions(request);
+    }
+
+    @Test
+    void sharedHandlerUsesDefaultsFromEachListener() {
+        Config config = Config.just(ConfigSources.classpath("security-application.yaml"));
+        Security security = Security.builder(config.get("security"))
+                .tracingEnabled(false)
+                .build();
+        SecurityHandler sharedHandler = SecurityFeature.enforce();
+
+        WebServer publicServer = serverWithDefaults(security, SecurityFeature.enforce(), sharedHandler);
+        try {
+            WebServer adminServer = serverWithDefaults(security, SecurityFeature.rolesAllowed("admin"), sharedHandler);
+            try {
+                Http1Client publicClient = Http1Client.builder()
+                        .baseUri("http://localhost:" + publicServer.port())
+                        .servicesDiscoverServices(false)
+                        .build();
+                try {
+                    Http1Client adminClient = Http1Client.builder()
+                            .baseUri("http://localhost:" + adminServer.port())
+                            .servicesDiscoverServices(false)
+                            .build();
+                    try {
+                        try (Http1ClientResponse response = adminClient.get("/control").request()) {
+                            assertThat(response.status(), is(Status.UNAUTHORIZED_401));
+                        }
+                        try (Http1ClientResponse response = publicClient.get("/shared").request()) {
+                            assertThat(response.status(), is(Status.OK_200));
+                        }
+                        try (Http1ClientResponse response = adminClient.get("/shared").request()) {
+                            assertThat(response.status(), is(Status.UNAUTHORIZED_401));
+                        }
+                        try (Http1ClientResponse response = publicClient.get("/shared").request()) {
+                            assertThat(response.status(), is(Status.OK_200));
+                        }
+                    } finally {
+                        adminClient.closeResource();
+                    }
+                } finally {
+                    publicClient.closeResource();
+                }
+            } finally {
+                adminServer.stop();
+            }
+        } finally {
+            publicServer.stop();
+        }
+    }
+
+    private static WebServer serverWithDefaults(Security security, SecurityHandler defaults, SecurityHandler sharedHandler) {
+        return WebServer.builder()
+                .host("localhost")
+                .port(0)
+                .shutdownHook(false)
+                .featuresDiscoverServices(false)
+                .addFeature(ContextFeature.create())
+                .addFeature(SecurityFeature.builder()
+                                    .security(security)
+                                    .defaults(defaults)
+                                    .build())
+                .routing(routing -> routing
+                        .get("/control", SecurityHandler.builder().build(), (_, res) -> res.send())
+                        .get("/shared", sharedHandler, (_, res) -> res.send()))
+                .build()
+                .start();
     }
 }
