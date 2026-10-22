@@ -26,13 +26,17 @@ import java.util.Arrays;
 import java.util.List;
 import java.util.Optional;
 import java.util.Queue;
+import java.util.concurrent.BrokenBarrierException;
 import java.util.concurrent.ConcurrentLinkedQueue;
 import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.CyclicBarrier;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.TimeoutException;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.logging.Handler;
 import java.util.logging.Level;
@@ -55,6 +59,7 @@ import io.helidon.http.Method;
 import io.helidon.http.Status;
 import io.helidon.http.WritableHeaders;
 import io.helidon.http.encoding.ContentEncodingContext;
+import io.helidon.http.http2.ConnectionFlowControl;
 import io.helidon.http.http2.FlowControl;
 import io.helidon.http.http2.Http2ErrorCode;
 import io.helidon.http.http2.Http2Exception;
@@ -83,6 +88,7 @@ import io.helidon.webserver.ProxyProtocolData;
 import io.helidon.webserver.Router;
 import io.helidon.webserver.ServerConnectionException;
 import io.helidon.webserver.WebServer;
+import io.helidon.webserver.http.DirectHandlers;
 import io.helidon.webserver.http.HttpRouting;
 import io.helidon.webserver.http2.spi.Http2SubProtocolSelector;
 import io.helidon.webserver.http2.spi.SubProtocolResult;
@@ -1295,6 +1301,104 @@ class Http2ConnectionTest {
     }
 
     @Test
+    void madeYouResetCountsConcurrentRejectedStreams() throws Exception {
+        int resetLimit = 50;
+        int racingStreams = 128;
+        Http2Config config = Http2Config.builder().maxRapidResets(resetLimit).build();
+        Http2ConnectionChecks checks = new Http2ConnectionChecks(config, mock(Http2Connection.class));
+        for (int reset = 1; reset < resetLimit; reset++) {
+            checks.madeYouResetCheck();
+        }
+
+        ConnectionContext context = http2Context(mock(DataWriter.class));
+        when(context.sniContext()).thenReturn(Optional.empty());
+        ListenerContext listenerContext = context.listenerContext();
+        ContentEncodingContext encodingContext = mock(ContentEncodingContext.class);
+        when(encodingContext.contentDecodingEnabled()).thenReturn(true);
+        when(listenerContext.contentEncodingContext()).thenReturn(encodingContext);
+        when(listenerContext.directHandlers()).thenReturn(DirectHandlers.create());
+
+        AtomicInteger resetFrames = new AtomicInteger();
+        AtomicInteger acceptedResets = new AtomicInteger();
+        AtomicInteger rejectedResets = new AtomicInteger();
+        CyclicBarrier resetBarrier = new CyclicBarrier(racingStreams);
+        Http2StreamWriter writer = mock(Http2StreamWriter.class);
+        doAnswer(invocation -> {
+            Http2FrameData frame = invocation.getArgument(0);
+            if (frame.header().type() == Http2FrameType.RST_STREAM) {
+                resetFrames.incrementAndGet();
+                try {
+                    resetBarrier.await(30, TimeUnit.SECONDS);
+                } catch (InterruptedException exception) {
+                    Thread.currentThread().interrupt();
+                    throw new AssertionError("Interrupted while aligning rejected streams", exception);
+                } catch (BrokenBarrierException | TimeoutException exception) {
+                    throw new AssertionError("Rejected streams did not reach the reset counter together", exception);
+                }
+            }
+            return null;
+        }).when(writer).write(any(Http2FrameData.class));
+
+        try (ExecutorService executor = Executors.newThreadPerTaskExecutor(Thread.ofVirtual().factory())) {
+            List<Future<?>> futures = new ArrayList<>(racingStreams);
+            for (int streamNumber = 0; streamNumber < racingStreams; streamNumber++) {
+                int streamId = 2 * streamNumber + 1;
+                Http2ServerStream stream = unsupportedEncodingStream(config, context, checks, writer, streamId);
+                futures.add(executor.submit(() -> {
+                    try {
+                        stream.run();
+                        acceptedResets.incrementAndGet();
+                    } catch (CloseConnectionException _) {
+                        rejectedResets.incrementAndGet();
+                    }
+                }));
+            }
+            for (Future<?> future : futures) {
+                future.get(30, TimeUnit.SECONDS);
+            }
+        }
+
+        assertAll(
+                () -> assertThat(resetFrames.get(), is(racingStreams)),
+                () -> assertThat(acceptedResets.get(), is(1)),
+                () -> assertThat(rejectedResets.get(), is(racingStreams - 1))
+        );
+    }
+
+    @Test
+    void madeYouResetEnforcesLimitUnderConcurrentChecks() throws Exception {
+        int resetLimit = 100_000;
+        int workerCount = 32;
+        Http2Config config = Http2Config.builder().maxRapidResets(resetLimit).build();
+        Http2ConnectionChecks checks = new Http2ConnectionChecks(config, mock(Http2Connection.class));
+        CyclicBarrier startBarrier = new CyclicBarrier(workerCount);
+
+        int acceptedResets = 0;
+        try (ExecutorService executor = Executors.newFixedThreadPool(workerCount)) {
+            List<Future<Integer>> futures = new ArrayList<>(workerCount);
+            for (int worker = 0; worker < workerCount; worker++) {
+                futures.add(executor.submit(() -> {
+                    startBarrier.await(30, TimeUnit.SECONDS);
+                    int successfulChecks = 0;
+                    while (true) {
+                        try {
+                            checks.madeYouResetCheck();
+                            successfulChecks++;
+                        } catch (CloseConnectionException _) {
+                            return successfulChecks;
+                        }
+                    }
+                }));
+            }
+            for (Future<Integer> future : futures) {
+                acceptedResets += future.get(30, TimeUnit.SECONDS);
+            }
+        }
+
+        assertThat(acceptedResets, is(resetLimit));
+    }
+
+    @Test
     void madeYouResetCanBeDisabled() {
         DataWriter writer = mock(DataWriter.class);
         Http2Config config = Http2Config.builder()
@@ -1385,6 +1489,47 @@ class Http2ConnectionTest {
                                                           Http2Flag.SettingsFlags.create(0),
                                                           0);
         return new Http2FrameData(header, data);
+    }
+
+    private static Http2ServerStream unsupportedEncodingStream(Http2Config config,
+                                                               ConnectionContext context,
+                                                               Http2ConnectionChecks checks,
+                                                               Http2StreamWriter writer,
+                                                               int streamId) {
+        Http2ConnectionStreams streams = new Http2ConnectionStreams();
+        ConnectionFlowControl flowControl = ConnectionFlowControl.serverBuilder((_, _) -> { })
+                .initialWindowSize(config.initialWindowSize())
+                .maxFrameSize(config.maxFrameSize())
+                .build();
+        Http2ServerStream stream = new Http2ServerStream(context,
+                                                         streams,
+                                                         new Http2StreamAdmissionGate(),
+                                                         mock(Http2ServerStream.LocallyResetStreamTracker.class),
+                                                         HttpRouting.empty(),
+                                                         config,
+                                                         List.of(),
+                                                         streamId,
+                                                         Http2Settings.create(),
+                                                         Http2Settings.create(),
+                                                         writer,
+                                                         flowControl,
+                                                         new InboundDataBudget(1024, 2L * config.initialWindowSize()),
+                                                         checks);
+        streams.put(new Http2Connection.StreamContext(streamId, config.maxHeaderListSize(), stream));
+        stream.prologue(HttpPrologue.create(Http2Connection.FULL_PROTOCOL,
+                                            Http2Connection.PROTOCOL,
+                                            Http2Connection.PROTOCOL_VERSION,
+                                            Method.POST,
+                                            "/",
+                                            true));
+        WritableHeaders<?> headers = WritableHeaders.create();
+        headers.add(HeaderNames.CONTENT_ENCODING, "br");
+        stream.headers(Http2Headers.create(headers)
+                               .method(Method.POST)
+                               .path("/")
+                               .scheme("http")
+                               .authority("localhost"), false);
+        return stream;
     }
 
     private static ConnectionContext http2Context(DataWriter writer) {
