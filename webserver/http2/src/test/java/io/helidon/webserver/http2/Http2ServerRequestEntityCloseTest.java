@@ -150,6 +150,36 @@ class Http2ServerRequestEntityCloseTest {
         assertThat(encoding + " raw completion never repeats", fixture.completions.get(), lessThanOrEqualTo(1));
     }
 
+    @Test
+    void bufferedDeflateBodyDoesNotReuseClosedDecoderForResponseCleanup() throws IOException {
+        var fixture = encodedFixture("deflate", BODY, BODY.length, BODY.length);
+        fixture.entity.buffer();
+
+        assertThat("Buffering closes the decoder", fixture.decoderCloses.get(), is(1));
+        assertThat("Decoded EOF does not imply transport EOF", fixture.entity.consumed(), is(false));
+        int requests = fixture.requests.get();
+        try (InputStream input = fixture.entity.inputStreamForConsumption()) {
+            assertThat("Buffering has already consumed the decoded body", input.read(), is(-1));
+        }
+        assertThat("Transport cleanup performs one bounded raw EOF probe", fixture.requests.get(), is(requests + 1));
+        assertThat("Transport cleanup completes the raw body", fixture.entity.consumed(), is(true));
+        assertThat("Response cleanup must not close the decoder again", fixture.decoderCloses.get(), is(1));
+    }
+
+    @Test
+    void materializedDeflateBodyDoesNotReuseClosedDecoderForResponseCleanup() throws IOException {
+        var fixture = encodedFixture("deflate", BODY, BODY.length, BODY.length);
+        assertThat(fixture.entity.as(String.class), is(new String(BODY, StandardCharsets.US_ASCII)));
+        assertThrows(IOException.class, fixture.decodedStream::read, "Materialization closes the decoder");
+        int decoderCloses = fixture.decoderCloses.get();
+        assertThat("Decoded EOF does not imply transport EOF", fixture.entity.consumed(), is(false));
+        try (InputStream input = fixture.entity.inputStreamForConsumption()) {
+            assertThat("Materialization has already consumed the decoded body", input.read(), is(-1));
+        }
+        assertThat("Transport cleanup completes the raw body", fixture.entity.consumed(), is(true));
+        assertThat("Transport cleanup must not close the decoder again", fixture.decoderCloses.get(), is(decoderCloses));
+    }
+
     private static Fixture encodedFixture(String encoding, byte[] decoded, long maxPayloadSize) throws IOException {
         return encodedFixture(encoding, decoded, maxPayloadSize, 1);
     }

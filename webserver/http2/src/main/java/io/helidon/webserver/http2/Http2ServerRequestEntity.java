@@ -17,6 +17,7 @@
 package io.helidon.webserver.http2;
 
 import java.io.FilterInputStream;
+import java.io.IOException;
 import java.io.InputStream;
 import java.util.function.Function;
 import java.util.function.UnaryOperator;
@@ -44,6 +45,8 @@ public final class Http2ServerRequestEntity extends ReadableEntityBase implement
     private final long maxPayloadSize;
 
     private InputStream decodedInputStream;
+    private InputStream rawInputStream;
+    private boolean decodedInputStreamClosed;
 
     @SuppressWarnings("checkstyle:ParameterNumber")
     private Http2ServerRequestEntity(UnaryOperator<InputStream> streamFilter,
@@ -151,18 +154,42 @@ public final class Http2ServerRequestEntity extends ReadableEntityBase implement
         if (bufferedEntityAvailable()) {
             return stream;
         }
+        rawInputStream = stream;
         var transportStream = new FilterInputStream(stream) {
             @Override
             public void close() {
+                // The HTTP transport owns raw cleanup; closing the raw stream can request more body bytes.
             }
         };
         var decoded = decoder.apply(transportStream);
-        decodedInputStream = streamFilter.apply(DecodedLimiter.limit(decoded, maxPayloadSize));
+        decodedInputStream = new FilterInputStream(streamFilter.apply(DecodedLimiter.limit(decoded, maxPayloadSize))) {
+            @Override
+            public void close() throws IOException {
+                decodedInputStreamClosed = true;
+                super.close();
+            }
+        };
         return decodedInputStream;
     }
 
     InputStream inputStreamForConsumption() {
-        return decodedInputStream == null ? inputStream() : decodedInputStream;
+        if (decodedInputStream == null) {
+            inputStream();
+        }
+        // Reuse the decoder and its byte count when the handler has already read part of the entity.
+        InputStream stream = decodedInputStreamClosed ? InputStream.nullInputStream() : decodedInputStream;
+        InputStream raw = rawInputStream;
+        return new FilterInputStream(stream) {
+            @Override
+            public void close() throws IOException {
+                try {
+                    super.close();
+                } finally {
+                    // Only transport cleanup may perform the existing bounded raw EOF/trailer probe.
+                    raw.close();
+                }
+            }
+        };
     }
 
     @Override
