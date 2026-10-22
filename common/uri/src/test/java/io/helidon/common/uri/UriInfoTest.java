@@ -57,6 +57,21 @@ class UriInfoTest {
     }
 
     @Test
+    void testEmptyAuthorityPortKeepsConfiguredDefault() {
+        UriInfo uriInfo = UriInfo.builder()
+                .scheme("https")
+                .authority("example.org:")
+                .build();
+        UriInfo ipv6Info = UriInfo.builder()
+                .scheme("http")
+                .authority("[::1]:")
+                .build();
+
+        assertThat(uriInfo.authority(), is("example.org:443"));
+        assertThat(ipv6Info.authority(), is("[::1]:80"));
+    }
+
+    @Test
     void testUppercaseHttpsDefaultPort() {
         UriInfo uriInfo = UriInfo.builder()
                 .scheme("HTTPS")

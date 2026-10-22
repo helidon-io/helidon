@@ -269,9 +269,9 @@ class ContentLengthTest {
         h2conn.assertWindowsUpdate(0, TIMEOUT);
         h2conn.assertSettings(TIMEOUT);
 
-        h2conn.assertGoAway(Http2ErrorCode.PROTOCOL,
-                            "Content-Length header must be a number.",
-                            TIMEOUT);
+        assertProtocolRstStream(h2conn, 1);
+        acknowledgeResetPing(h2conn);
+        assertNextRequestSucceeds(h2conn, 3);
     }
 
     @Test
@@ -285,9 +285,9 @@ class ContentLengthTest {
         h2conn.assertWindowsUpdate(0, TIMEOUT);
         h2conn.assertSettings(TIMEOUT);
 
-        h2conn.assertGoAway(Http2ErrorCode.PROTOCOL,
-                            "Content-Length header must be a number.",
-                            TIMEOUT);
+        assertProtocolRstStream(h2conn, 1);
+        acknowledgeResetPing(h2conn);
+        assertNextRequestSucceeds(h2conn, 3);
     }
 
     @Test
@@ -301,9 +301,9 @@ class ContentLengthTest {
         h2conn.assertWindowsUpdate(0, TIMEOUT);
         h2conn.assertSettings(TIMEOUT);
 
-        h2conn.assertGoAway(Http2ErrorCode.PROTOCOL,
-                            "Content-Length header must be a number.",
-                            TIMEOUT);
+        assertProtocolRstStream(h2conn, 1);
+        acknowledgeResetPing(h2conn);
+        assertNextRequestSucceeds(h2conn, 3);
     }
 
     @Test
@@ -317,9 +317,9 @@ class ContentLengthTest {
         h2conn.assertWindowsUpdate(0, TIMEOUT);
         h2conn.assertSettings(TIMEOUT);
 
-        h2conn.assertGoAway(Http2ErrorCode.PROTOCOL,
-                            "Content-Length header must have exactly one value.",
-                            TIMEOUT);
+        assertProtocolRstStream(h2conn, 1);
+        acknowledgeResetPing(h2conn);
+        assertNextRequestSucceeds(h2conn, 3);
     }
 
     @Test
@@ -333,9 +333,9 @@ class ContentLengthTest {
         h2conn.assertWindowsUpdate(0, TIMEOUT);
         h2conn.assertSettings(TIMEOUT);
 
-        h2conn.assertGoAway(Http2ErrorCode.PROTOCOL,
-                            "Content-Length header must have exactly one value.",
-                            TIMEOUT);
+        assertProtocolRstStream(h2conn, 1);
+        acknowledgeResetPing(h2conn);
+        assertNextRequestSucceeds(h2conn, 3);
     }
 
     @Test
@@ -349,9 +349,9 @@ class ContentLengthTest {
         h2conn.assertWindowsUpdate(0, TIMEOUT);
         h2conn.assertSettings(TIMEOUT);
 
-        h2conn.assertGoAway(Http2ErrorCode.PROTOCOL,
-                            "Content-Length header must have exactly one value.",
-                            TIMEOUT);
+        assertProtocolRstStream(h2conn, 1);
+        acknowledgeResetPing(h2conn);
+        assertNextRequestSucceeds(h2conn, 3);
     }
 
     @Test
@@ -365,9 +365,9 @@ class ContentLengthTest {
         h2conn.assertWindowsUpdate(0, TIMEOUT);
         h2conn.assertSettings(TIMEOUT);
 
-        h2conn.assertGoAway(Http2ErrorCode.PROTOCOL,
-                            "Content-Length header must have exactly one value.",
-                            TIMEOUT);
+        assertProtocolRstStream(h2conn, 1);
+        acknowledgeResetPing(h2conn);
+        assertNextRequestSucceeds(h2conn, 3);
     }
 
     @Test
@@ -381,9 +381,9 @@ class ContentLengthTest {
         h2conn.assertWindowsUpdate(0, TIMEOUT);
         h2conn.assertSettings(TIMEOUT);
 
-        h2conn.assertGoAway(Http2ErrorCode.PROTOCOL,
-                            "Content-Length header must have exactly one value.",
-                            TIMEOUT);
+        assertProtocolRstStream(h2conn, 1);
+        acknowledgeResetPing(h2conn);
+        assertNextRequestSucceeds(h2conn, 3);
     }
 
     @Test
@@ -397,9 +397,9 @@ class ContentLengthTest {
         h2conn.assertWindowsUpdate(0, TIMEOUT);
         h2conn.assertSettings(TIMEOUT);
 
-        h2conn.assertGoAway(Http2ErrorCode.PROTOCOL,
-                            "Content-Length header must be a number.",
-                            TIMEOUT);
+        assertProtocolRstStream(h2conn, 1);
+        acknowledgeResetPing(h2conn);
+        assertNextRequestSucceeds(h2conn, 3);
     }
 
     @Test
@@ -736,6 +736,12 @@ class ContentLengthTest {
 
     private void assertProtocolRstStream(Http2TestConnection h2conn, int streamId) {
         assertThat(h2conn.assertRstStream(streamId, TIMEOUT).errorCode(), is(Http2ErrorCode.PROTOCOL));
+    }
+
+    private void acknowledgeResetPing(Http2TestConnection h2conn) {
+        Http2FrameData ping = h2conn.assertNextFrame(Http2FrameType.PING, TIMEOUT);
+        h2conn.writer().write(Http2Ping.create(ping.data())
+                                     .toFrameData(Http2Settings.create(), 0, Http2Flag.PingFlags.create(Http2Flag.ACK)));
     }
 
     private static final class TestProbe {

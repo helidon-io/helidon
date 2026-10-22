@@ -918,17 +918,26 @@ public class Http2Connection implements ServerConnection, InterruptableTask<Void
             return;
         }
 
-        headers.validateRequest();
-        if (http2Config.validateRequestHeaders()) {
-            for (var header : headers.httpHeaders()) {
-                if (!SERVER_CONTROLLED_REQUEST_HEADERS.contains(header.headerName())) {
-                    try {
-                        header.validate();
-                    } catch (IllegalArgumentException e) {
-                        throw new Http2Exception(Http2ErrorCode.PROTOCOL, e.getMessage(), e);
+        try {
+            headers.validateRequest();
+            if (http2Config.validateRequestHeaders()) {
+                for (var header : headers.httpHeaders()) {
+                    if (!SERVER_CONTROLLED_REQUEST_HEADERS.contains(header.headerName())) {
+                        try {
+                            header.validate();
+                        } catch (IllegalArgumentException e) {
+                            throw new Http2Exception(Http2ErrorCode.PROTOCOL, e.getMessage(), e);
+                        }
                     }
                 }
             }
+        } catch (Http2Exception e) {
+            if (e.code() != Http2ErrorCode.PROTOCOL) {
+                throw e;
+            }
+            stream.resetProtocolError(0, endOfStream);
+            state = State.READ_FRAME;
+            return;
         }
 
         ProxyProtocolData proxyProtocolData = ctx.proxyProtocolData().orElse(null);

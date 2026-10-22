@@ -368,45 +368,6 @@ public class Http1Connection implements ServerConnection, InterruptableTask<Void
         }
     }
 
-    private static RequestException toRequestException(BadRequestException exception,
-                                                       HttpPrologue prologue,
-                                                       WritableHeaders<?> headers) {
-        var builder = RequestException.builder()
-                .message(exception.getMessage())
-                .cause(exception)
-                .type(EventType.BAD_REQUEST)
-                .status(exception.status());
-        if (prologue != null && headers != null) {
-            builder.request(DirectTransportRequest.create(prologue, headers));
-        }
-        return builder.build();
-    }
-
-    private void handleUpgradeConnection(Limit limit, ServerConnection upgradeConnection) throws InterruptedException {
-        clearCurrentRequest();
-        if (LOGGER.isLoggable(TRACE)) {
-            LOGGER.log(TRACE, "Connection upgrade using " + upgradeConnection);
-        }
-        this.upgradeConnection = upgradeConnection;
-        if (!canRun) {
-            upgradeConnection.close(closeInterrupt);
-            return;
-        }
-        // this will block until the connection terminates
-        upgradeConnection.handle(limit);
-    }
-
-    private RequestException tooManyConcurrentRequests(HttpPrologue prologue, WritableHeaders<?> headers) {
-        ctx.log(LOGGER, TRACE, "Too many concurrent requests, rejecting request and closing connection.");
-        return RequestException.builder()
-                .setKeepAlive(false)
-                .status(Status.SERVICE_UNAVAILABLE_503)
-                .type(EventType.OTHER)
-                .request(DirectTransportRequest.create(prologue, headers))
-                .message("Too Many Concurrent Requests")
-                .build();
-    }
-
     /**
      * Only accept protocol upgrades if no entity is present. Otherwise, a successful
      * upgrade may result in the request entity interpreted as part of the new protocol
@@ -443,6 +404,58 @@ public class Http1Connection implements ServerConnection, InterruptableTask<Void
         } else {
             simpleHostHeaderValidation(prologue, headers);
         }
+    }
+
+    private static RequestException toRequestException(BadRequestException exception,
+                                                       HttpPrologue prologue,
+                                                       WritableHeaders<?> headers) {
+        var builder = RequestException.builder()
+                .message(exception.getMessage())
+                .cause(exception)
+                .type(EventType.BAD_REQUEST)
+                .status(exception.status());
+        if (prologue != null && headers != null) {
+            builder.request(DirectTransportRequest.create(prologue, headers));
+        }
+        return builder.build();
+    }
+
+    private static void validateHostPort(String port) {
+        if (port.isEmpty()) {
+            return;
+        }
+        for (int i = 0; i < port.length(); i++) {
+            char c = port.charAt(i);
+            if (c < '0' || c > '9') {
+                throw new NumberFormatException("Port is not numeric");
+            }
+        }
+        Integer.parseInt(port);
+    }
+
+    private void handleUpgradeConnection(Limit limit, ServerConnection upgradeConnection) throws InterruptedException {
+        clearCurrentRequest();
+        if (LOGGER.isLoggable(TRACE)) {
+            LOGGER.log(TRACE, "Connection upgrade using " + upgradeConnection);
+        }
+        this.upgradeConnection = upgradeConnection;
+        if (!canRun) {
+            upgradeConnection.close(closeInterrupt);
+            return;
+        }
+        // this will block until the connection terminates
+        upgradeConnection.handle(limit);
+    }
+
+    private RequestException tooManyConcurrentRequests(HttpPrologue prologue, WritableHeaders<?> headers) {
+        ctx.log(LOGGER, TRACE, "Too many concurrent requests, rejecting request and closing connection.");
+        return RequestException.builder()
+                .setKeepAlive(false)
+                .status(Status.SERVICE_UNAVAILABLE_503)
+                .type(EventType.OTHER)
+                .request(DirectTransportRequest.create(prologue, headers))
+                .message("Too Many Concurrent Requests")
+                .build();
     }
 
     private void validatePrologue(HttpPrologue prologue) {
@@ -547,8 +560,8 @@ public class Http1Connection implements ServerConnection, InterruptableTask<Void
             }
 
             try {
-                // port must be parseable to int
-                Integer.parseInt(host.substring(index + 1));
+                // A non-empty port must be a valid integer.
+                validateHostPort(host.substring(index + 1));
             } catch (NumberFormatException e) {
                 throw RequestException.builder()
                         .type(EventType.BAD_REQUEST)
@@ -614,7 +627,7 @@ public class Http1Connection implements ServerConnection, InterruptableTask<Void
 
         String portString = host.substring(colon + 1);
         try {
-            Integer.parseInt(portString);
+            validateHostPort(portString);
         } catch (NumberFormatException e) {
             throw RequestException.builder()
                     .type(EventType.BAD_REQUEST)

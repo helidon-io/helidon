@@ -1184,18 +1184,19 @@ class Http2ConnectionTest {
         when(ctx.proxyProtocolData()).thenReturn(Optional.of(proxyProtocolData));
 
         Http2Connection connection = new Http2Connection(ctx, Http2Config.create(), List.of());
-        connection.handle(FixedLimit.create());
+        assertThrows(CloseConnectionException.class, () -> connection.handle(FixedLimit.create()));
 
-        BufferData goAwayData = writtenFrames.get(writtenFrames.size() - 1);
+        BufferData resetData = writtenFrames.get(writtenFrames.size() - 1);
         byte[] headerBytes = new byte[Http2FrameHeader.LENGTH];
-        goAwayData.read(headerBytes);
+        resetData.read(headerBytes);
         Http2FrameHeader frameHeader = Http2FrameHeader.create(BufferData.create(headerBytes));
-        assertThat(frameHeader.type(), is(Http2FrameType.GO_AWAY));
+        assertThat(frameHeader.type(), is(Http2FrameType.RST_STREAM));
+        assertThat(frameHeader.streamId(), is(1));
 
         byte[] payloadBytes = new byte[frameHeader.length()];
-        goAwayData.read(payloadBytes);
-        Http2GoAway goAway = Http2GoAway.create(BufferData.create(payloadBytes));
-        assertThat(goAway.errorCode(), is(Http2ErrorCode.PROTOCOL));
+        resetData.read(payloadBytes);
+        Http2RstStream reset = Http2RstStream.create(BufferData.create(payloadBytes));
+        assertThat(reset.errorCode(), is(Http2ErrorCode.PROTOCOL));
         verify(executor, never()).submit(any(Runnable.class));
     }
 

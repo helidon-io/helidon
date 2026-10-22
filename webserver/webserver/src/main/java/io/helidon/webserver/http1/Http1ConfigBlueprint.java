@@ -69,8 +69,8 @@ interface Http1ConfigBlueprint extends HttpConfig, ProtocolConfig {
      * The validation is done according to RFC-3986 (see {@link io.helidon.common.uri.UriValidator}). This is a requirement of
      * the HTTP specification.
      * <p>
-     * This option allows you to disable the "full-blown" validation ("simple" validation is still in - the port must be
-     * parseable to integer).
+     * This option allows you to disable the "full-blown" validation. Simple validation still requires any non-empty
+     * port to be an ASCII decimal integer in the supported range; an empty port uses the scheme's default.
      *
      * @return whether to do a full validation of {@code Host} header according to the specification
      * @deprecated this switch exists for temporary backward compatible behavior, and will be removed in a future Helidon

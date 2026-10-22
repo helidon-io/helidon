@@ -27,9 +27,14 @@ import io.helidon.http.Status;
 import io.helidon.http.WritableHeaders;
 
 import org.openjdk.jmh.annotations.Benchmark;
+import org.openjdk.jmh.annotations.Param;
 import org.openjdk.jmh.annotations.Scope;
+import org.openjdk.jmh.annotations.Setup;
 import org.openjdk.jmh.annotations.State;
 
+/**
+ * HTTP encoding and request-header validation benchmarks.
+ */
 public class HttpCodecJmhBenchmark {
     private static final String SIMPLE_CONTENT_TYPE = "application/json";
     private static final String QUOTED_CONTENT_TYPE = "text/plain; profile=\"a\u0080\u00ff\"";
@@ -109,6 +114,18 @@ public class HttpCodecJmhBenchmark {
         return state.responseLatin1.write();
     }
 
+    /**
+     * Validate prebuilt HTTP/2 request headers without including their construction in the measured invocation.
+     *
+     * @param state reusable request headers for the selected authority shape
+     * @return the validated request headers
+     */
+    @Benchmark
+    public Http2Headers validateRequest(ValidationState state) {
+        state.headers.validateRequest();
+        return state.headers;
+    }
+
     private static Http2Headers requestHeaders(String value) {
         return Http2Headers.create(headers(value))
                 .method(CUSTOM_METHOD)
@@ -142,6 +159,46 @@ public class HttpCodecJmhBenchmark {
         private final HeaderBlockState requestLatin1 = new HeaderBlockState(requestHeaders(LATIN1_VALUE));
         private final HeaderBlockState responseAscii = new HeaderBlockState(responseHeaders(ASCII_VALUE));
         private final HeaderBlockState responseLatin1 = new HeaderBlockState(responseHeaders(LATIN1_VALUE));
+    }
+
+    /**
+     * Representative valid authorities prepared once per JMH thread.
+     */
+    @State(Scope.Thread)
+    public static class ValidationState {
+        @Param({"dns", "dnsPort", "ipv4Port", "ipv6", "ipv6Port", "hostOnly"})
+        private String authorityShape;
+        private Http2Headers headers;
+
+        /**
+         * Prepare a reusable request for the selected authority shape.
+         */
+        @Setup
+        public void setup() {
+            String authority = switch (authorityShape) {
+            case "dns" -> "example.org";
+            case "dnsPort", "hostOnly" -> "example.org:8080";
+            case "ipv4Port" -> "192.0.2.1:8080";
+            case "ipv6" -> "[2001:db8::1]";
+            case "ipv6Port" -> "[2001:db8::1]:8443";
+            default -> throw new IllegalArgumentException("Unknown authority shape: " + authorityShape);
+            };
+            WritableHeaders<?> regularHeaders = WritableHeaders.create();
+            headers = Http2Headers.create(regularHeaders)
+                    .method(Method.GET)
+                    .scheme("http")
+                    .path("/");
+            if (authorityShape.equals("hostOnly")) {
+                // Http2Headers.create() promotes a pre-existing Host to :authority, so add Host afterward.
+                regularHeaders.set(HeaderNames.HOST, authority);
+                if (headers.authority() != null || !headers.httpHeaders().contains(HeaderNames.HOST)) {
+                    throw new IllegalStateException("Host-only benchmark must not contain :authority");
+                }
+            } else {
+                headers.authority(authority);
+            }
+            headers.validateRequest();
+        }
     }
 
     private static class HeaderBlockState {

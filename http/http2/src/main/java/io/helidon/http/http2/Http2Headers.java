@@ -33,6 +33,7 @@ import java.util.function.Supplier;
 
 import io.helidon.common.Api;
 import io.helidon.common.buffers.BufferData;
+import io.helidon.common.uri.UriValidator;
 import io.helidon.http.Header;
 import io.helidon.http.HeaderName;
 import io.helidon.http.HeaderNames;
@@ -459,6 +460,16 @@ public class Http2Headers {
         if (!pseudoHeaders.hasScheme()) {
             throw new Http2Exception(Http2ErrorCode.PROTOCOL, "Missing :scheme pseudo header");
         }
+        String scheme = pseudoHeaders.scheme();
+        try {
+            HttpToken.validate(scheme);
+            if (!Character.isLetter(scheme.charAt(0))) {
+                throw new IllegalArgumentException("Scheme must start with a letter");
+            }
+            UriValidator.validateScheme(scheme);
+        } catch (IllegalArgumentException e) {
+            throw new Http2Exception(Http2ErrorCode.PROTOCOL, "Invalid :scheme pseudo header", e);
+        }
         if (!pseudoHeaders.hasPath()) {
             throw new Http2Exception(Http2ErrorCode.PROTOCOL, "Missing :path pseudo header");
         }
@@ -475,6 +486,10 @@ public class Http2Headers {
         if (!hasAuthority && !hasHost) {
             throw new Http2Exception(Http2ErrorCode.PROTOCOL, "Missing :authority pseudo header or Host header");
         }
+        if (!hostValues.isEmpty() && hostValues.get(0).indexOf('@') >= 0) {
+            throw new Http2Exception(Http2ErrorCode.PROTOCOL, "Host header must not contain userinfo");
+        }
+        validateAuthority(scheme, hasAuthority ? pseudoHeaders.authority() : hostValues.get(0));
         if (pseudoHeaders.hasAuthority() && !hostValues.isEmpty()
                 && !authoritiesMatch(pseudoHeaders.scheme(), pseudoHeaders.authority(), hostValues.get(0))) {
             throw new Http2Exception(Http2ErrorCode.PROTOCOL, "Host header does not match :authority pseudo header");
@@ -624,6 +639,66 @@ public class Http2Headers {
 
     private static boolean authoritiesMatch(String scheme, String authority, String host) {
         return normalizeAuthority(scheme, authority).equals(normalizeAuthority(scheme, host));
+    }
+
+    private static void validateAuthority(String scheme, String authority) {
+        try {
+            String hostAndPort = authority;
+            int userInfoDelimiter = authority.lastIndexOf('@');
+            if (userInfoDelimiter >= 0) {
+                if (HTTP.equalsIgnoreCase(scheme) || HTTPS.equalsIgnoreCase(scheme)) {
+                    throw new IllegalArgumentException("Userinfo is not allowed for HTTP or HTTPS");
+                }
+                String userInfo = authority.substring(0, userInfoDelimiter);
+                // Userinfo has the fragment grammar without '/', '?' or '@'.
+                if (userInfo.indexOf('/') >= 0 || userInfo.indexOf('?') >= 0 || userInfo.indexOf('@') >= 0) {
+                    throw new IllegalArgumentException("Invalid userinfo");
+                }
+                UriValidator.validateFragment(userInfo);
+                hostAndPort = authority.substring(userInfoDelimiter + 1);
+            }
+            int portDelimiter = authorityPortDelimiter(hostAndPort);
+            int hostEnd = portDelimiter < 0 ? hostAndPort.length() : portDelimiter;
+            if (hostAndPort.startsWith("[")) {
+                UriValidator.validateHost(hostAndPort.substring(0, hostEnd));
+            } else {
+                UriValidator.validateNonIpLiteral(hostAndPort, 0, hostEnd);
+            }
+            if (portDelimiter >= 0) {
+                int port = 0;
+                for (int i = portDelimiter + 1; i < hostAndPort.length(); i++) {
+                    char c = hostAndPort.charAt(i);
+                    if (c < '0' || c > '9') {
+                        throw new IllegalArgumentException("Port is not numeric");
+                    }
+                    int digit = c - '0';
+                    if (port > (Integer.MAX_VALUE - digit) / 10) {
+                        throw new IllegalArgumentException("Port is out of range");
+                    }
+                    port = port * 10 + digit;
+                }
+            }
+        } catch (IllegalArgumentException e) {
+            throw new Http2Exception(Http2ErrorCode.PROTOCOL, "Invalid :authority pseudo header", e);
+        }
+    }
+
+    private static int authorityPortDelimiter(String authority) {
+        if (!authority.startsWith("[")) {
+            return authority.lastIndexOf(':');
+        }
+
+        int closingBracket = authority.lastIndexOf(']');
+        if (closingBracket < 0) {
+            throw new IllegalArgumentException("Invalid :authority pseudo header");
+        }
+        if (closingBracket + 1 == authority.length()) {
+            return -1;
+        }
+        if (authority.charAt(closingBracket + 1) == ':') {
+            return closingBracket + 1;
+        }
+        throw new IllegalArgumentException("Invalid :authority pseudo header");
     }
 
     private static String normalizeAuthority(String scheme, String authority) {
