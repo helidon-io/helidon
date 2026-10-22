@@ -16,7 +16,9 @@
 
 package io.helidon.security.providers.httpauth;
 
+import java.nio.ByteBuffer;
 import java.nio.charset.StandardCharsets;
+import java.security.GeneralSecurityException;
 import java.time.Instant;
 import java.time.temporal.ChronoUnit;
 import java.util.Base64;
@@ -25,6 +27,9 @@ import java.util.Random;
 import java.util.Set;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.function.Supplier;
+
+import javax.crypto.Cipher;
+import javax.crypto.SecretKey;
 
 import io.helidon.security.AuthenticationResponse;
 import io.helidon.security.Principal;
@@ -52,6 +57,7 @@ import static org.hamcrest.MatcherAssert.assertThat;
 public class HttpAuthProviderBuilderTest {
     private static final AtomicInteger COUNTER = new AtomicInteger();
     private static final String QUOTE = "\"";
+    private static final SecretKey NONCE_KEY = HttpAuthUtil.nonceKey("pwd".toCharArray());
 
     private static Security security;
 
@@ -460,7 +466,7 @@ public class HttpAuthProviderBuilderTest {
                   buildDigest(HttpDigest.Qop.AUTH,
                               "jack",
                               "jackIsGreat",
-                              HttpDigestAuthProvider.nonce(in.toEpochMilli(), random, "pwd".toCharArray()),
+                              nonce(in.toEpochMilli()),
                               "mic"));
 
         AuthenticationResponse response = context.atnClientBuilder()
@@ -495,7 +501,7 @@ public class HttpAuthProviderBuilderTest {
                   buildDigest(HttpDigest.Qop.AUTH,
                               "jack",
                               "jackIsGreat",
-                              // must be base64 encoded string of less than 17 bytes
+                              // Must be base64 encoded but shorter than a complete nonce.
                               "wrongNonce",
                               "mic"));
 
@@ -514,7 +520,7 @@ public class HttpAuthProviderBuilderTest {
                               "jack",
                               "jackIsGreat",
                               Base64.getEncoder()
-                                      .encodeToString("4444444444444444444444444444444444444444444444".getBytes()),
+                                      .encodeToString(new byte[52]),
                               "mic"));
 
         AuthenticationResponse response = context.atnClientBuilder()
@@ -531,7 +537,7 @@ public class HttpAuthProviderBuilderTest {
                   buildDigest(HttpDigest.Qop.AUTH,
                               "jack",
                               "jackIsGreat",
-                              HttpDigestAuthProvider.nonce(System.currentTimeMillis(), random, "pwd".toCharArray()),
+                              nonce(System.currentTimeMillis()),
                               "wrongRealm"));
         AuthenticationResponse response = context.atnClientBuilder()
                 .explicitProvider("digest")
@@ -595,8 +601,28 @@ public class HttpAuthProviderBuilderTest {
         return buildDigest(qop,
                            user,
                            password,
-                           HttpDigestAuthProvider.nonce(System.currentTimeMillis(), random, "pwd".toCharArray()),
+                           nonce(System.currentTimeMillis()),
                            "mic");
+    }
+
+    private String nonce(long timeInMillis) {
+        byte[] salt = new byte[16];
+        byte[] aesNonce = new byte[12];
+        random.nextBytes(salt);
+        random.nextBytes(aesNonce);
+
+        try {
+            byte[] encryptedTimestamp = HttpAuthUtil.cipher(NONCE_KEY, salt, aesNonce, Cipher.ENCRYPT_MODE)
+                    .doFinal(HttpAuthUtil.toBytes(timeInMillis));
+            byte[] nonce = ByteBuffer.allocate(salt.length + aesNonce.length + encryptedTimestamp.length)
+                    .put(salt)
+                    .put(aesNonce)
+                    .put(encryptedTimestamp)
+                    .array();
+            return Base64.getEncoder().encodeToString(nonce);
+        } catch (GeneralSecurityException e) {
+            throw new AssertionError("Could not create test nonce", e);
+        }
     }
 
     private String createCnonce() {
