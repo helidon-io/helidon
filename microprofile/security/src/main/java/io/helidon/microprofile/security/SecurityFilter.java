@@ -505,12 +505,12 @@ public class SecurityFilter extends SecurityFilterCommon implements ContainerReq
             resourcesToProcess.add(resourceKey);
             List<ResourceMethodKey> resourcePath = List.copyOf(resourcesToProcess);
 
-            Config methodConfig = findMethodConfig(UriPath.create(uriInfo.getPath()), requestContext.getMethod());
-            SubResourceMethodCacheKey methodKey = new SubResourceMethodCacheKey(resourcePath, methodConfig.key().toString());
+            PathConfig pathConfig = findMethodConfig(UriPath.create(uriInfo.getPath()), requestContext.getMethod());
+            SubResourceMethodCacheKey methodKey = new SubResourceMethodCacheKey(resourcePath, pathConfig);
             Map<SubResourceMethodCacheKey, SecurityDefinition> subResourceMethodSecurity =
                     subResourceMethodSecurity(appRealClass);
 
-            // now full path together with matched method configuration can be used as a cache
+            // The resource path and matched endpoint configuration identify this definition.
             SecurityDefinition cached = cachedMethodSecurity(subResourceMethodSecurityLock, subResourceMethodSecurity, methodKey);
             if (cached != null) {
                 return cached;
@@ -519,7 +519,7 @@ public class SecurityFilter extends SecurityFilterCommon implements ContainerReq
             ClassicSubResourceMethodCacheKey classicMethodKey = new ClassicSubResourceMethodCacheKey(
                     jaxRsDefinitionClass,
                     resourcesToProcess.stream().map(ResourceMethodKey::definitionMethod).toList(),
-                    methodConfig.key().toString());
+                    pathConfig);
             List<ClassicMethodAnalysis> classicAnalysis = classicSubResourceAnalysis(appRealClass,
                                                                                       classicMethodKey,
                                                                                       resourcesToProcess,
@@ -556,8 +556,8 @@ public class SecurityFilter extends SecurityFilterCommon implements ContainerReq
             return cached == null ? current : cached;
         }
 
-        Config methodConfig = findMethodConfig(UriPath.create(uriInfo.getRequestUri().getPath()), requestContext.getMethod());
-        ResourceMethodCacheKey methodKey = new ResourceMethodCacheKey(resourceKey, methodConfig.key().toString());
+        PathConfig pathConfig = findMethodConfig(UriPath.create(uriInfo.getRequestUri().getPath()), requestContext.getMethod());
+        ResourceMethodCacheKey methodKey = new ResourceMethodCacheKey(resourceKey, pathConfig);
         Map<ResourceMethodCacheKey, SecurityDefinition> resourceMethodSecurity = resourceMethodSecurity(appRealClass);
 
         SecurityDefinition cached = cachedMethodSecurity(resourceMethodSecurityLock, resourceMethodSecurity, methodKey);
@@ -573,7 +573,7 @@ public class SecurityFilter extends SecurityFilterCommon implements ContainerReq
         SecurityDefinition methodDef = classSecurity;
         ClassicResourceMethodCacheKey classicMethodKey = new ClassicResourceMethodCacheKey(jaxRsDefinitionClass,
                                                                                              definitionMethod,
-                                                                                             methodConfig.key().toString());
+                                                                                             pathConfig);
         ClassicMethodAnalysis classicMethodAnalysis = classicResourceMethodAnalysis(appRealClass,
                                                                                       classicMethodKey,
                                                                                       appClassSecurity,
@@ -814,7 +814,7 @@ public class SecurityFilter extends SecurityFilterCommon implements ContainerReq
 
         if (!processHandlingMethod) {
             if (handlingClassAdded) {
-                findMethodConfig(UriPath.create(path), httpMethod)
+                findMethodConfig(UriPath.create(path), httpMethod).config()
                         .asNode()
                         .ifPresent(current::fromConfig);
             }
@@ -1103,7 +1103,7 @@ public class SecurityFilter extends SecurityFilterCommon implements ContainerReq
                                              Method method,
                                              ClassicMethodAnalysis classicAnalysis) {
         SecurityDefinition methodDef = current.copyMe();
-        findMethodConfig(UriPath.create(path), httpMethod)
+        findMethodConfig(UriPath.create(path), httpMethod).config()
                 .asNode()
                 .ifPresentOrElse(methodDef::fromConfig,
                                  () -> {
@@ -1312,18 +1312,18 @@ public class SecurityFilter extends SecurityFilterCommon implements ContainerReq
         INHERITED_ONLY
     }
 
-    private record ResourceMethodCacheKey(ResourceMethodKey resource, String configKey) {
+    private record ResourceMethodCacheKey(ResourceMethodKey resource, PathConfig pathConfig) {
     }
 
-    private record SubResourceMethodCacheKey(List<ResourceMethodKey> resourcePath, String configKey) {
+    private record SubResourceMethodCacheKey(List<ResourceMethodKey> resourcePath, PathConfig pathConfig) {
     }
 
-    private record ClassicResourceMethodCacheKey(Class<?> resourceClass, Method method, String configKey) {
+    private record ClassicResourceMethodCacheKey(Class<?> resourceClass, Method method, PathConfig pathConfig) {
     }
 
     private record ClassicSubResourceMethodCacheKey(Class<?> finalResourceClass,
                                                      List<Method> methods,
-                                                     String configKey) {
+                                                     PathConfig pathConfig) {
 
         private ClassicSubResourceMethodCacheKey {
             methods = List.copyOf(methods);

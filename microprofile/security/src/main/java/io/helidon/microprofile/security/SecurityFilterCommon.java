@@ -65,6 +65,7 @@ abstract class SecurityFilterCommon {
     private static final List<SecurityResponseMapper> RESPONSE_MAPPERS = HelidonServiceLoader
             .builder(ServiceLoader.load(SecurityResponseMapper.class)).build().asList();
     private static final LazyValue<List<PathConfig>> PATH_CONFIGS = LazyValue.create(SecurityFilterCommon::createPathConfigs);
+    private static final PathConfig NO_PATH_CONFIG = new PathConfig(null, Set.of(), Config.empty());
 
     private final Security security;
 
@@ -178,7 +179,7 @@ abstract class SecurityFilterCommon {
 
         SecurityEnvironment env = envBuilder.build();
         Map<String, io.helidon.common.config.Config> configMap = new HashMap<>();
-        findMethodConfig(UriPath.create(requestUri.getPath()), request.getMethod())
+        findMethodConfig(UriPath.create(requestUri.getPath()), request.getMethod()).config()
                 .asNode()
                 .ifPresent(conf -> conf.asNodeList().get().forEach(node -> configMap.put(node.name(), node)));
 
@@ -209,14 +210,13 @@ abstract class SecurityFilterCommon {
         }
     }
 
-    Config findMethodConfig(UriPath path, String method) {
+    PathConfig findMethodConfig(UriPath path, String method) {
         return PATH_CONFIGS.get()
                 .stream()
                 .filter(pathConfig -> pathConfig.method.isEmpty() || pathConfig.method.contains(method.toUpperCase()))
                 .filter(pathConfig -> pathConfig.pathMatcher.prefixMatch(path).accepted())
                 .findFirst()
-                .map(PathConfig::config)
-                .orElseGet(Config::empty);
+                .orElse(NO_PATH_CONFIG);
     }
 
     protected void authenticate(SecurityFilterContext context, SecurityContext securityContext, AtnTracing atnTracing) {
@@ -519,7 +519,17 @@ abstract class SecurityFilterCommon {
         return Config.config(security.configFor(child));
     }
 
-    private record PathConfig(PathMatcher pathMatcher, Set<String> method, Config config) {
+    // Identity distinguishes endpoint entries whose Config nodes have the same relative key.
+    static final class PathConfig {
+        private final PathMatcher pathMatcher;
+        private final Set<String> method;
+        private final Config config;
+
+        private PathConfig(PathMatcher pathMatcher, Set<String> method, Config config) {
+            this.pathMatcher = pathMatcher;
+            this.method = method;
+            this.config = config;
+        }
 
         static PathConfig create(Config config) {
             String path = config.get("path").asString().orElseThrow();
@@ -530,5 +540,8 @@ abstract class SecurityFilterCommon {
             return new PathConfig(matcher, method, config.get("config"));
         }
 
+        Config config() {
+            return config;
+        }
     }
 }
