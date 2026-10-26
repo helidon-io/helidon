@@ -1353,25 +1353,30 @@ public class Http2Connection implements ServerConnection, InterruptableTask<Void
             return;
         }
 
-        if (streamId % 2 != 0 && streamId <= lastStreamId && streams.get(streamId) == null) {
-            // A reset can arrive after a closed stream has been removed and a newer stream has opened.
-            // Do not recreate the closed stream or fail unrelated requests on the connection.
+        if (closing) {
+            throw new CloseConnectionException("HTTP/2 connection is closing.");
+        }
+        if (streamId % 2 == 0) {
+            throw new Http2Exception(Http2ErrorCode.PROTOCOL,
+                                     "Stream " + streamId + " is even, only odd numbers allowed");
+        }
+        StreamContext streamContext = streams.get(streamId);
+        if (streamContext == null) {
+            if (streamId > lastStreamId) {
+                throw new Http2Exception(Http2ErrorCode.PROTOCOL,
+                                         "Received RST_STREAM for stream " + streamId + " in IDLE state");
+            }
+            // A completed stream may have been removed before its peer's reset arrives.
+            // Do not enqueue another removal for an absent stream.
             state = State.READ_FRAME;
             return;
         }
 
         try {
-            StreamContext streamContext = stream(streamId);
+            lastRequestTimestamp = DateTime.timestamp();
             boolean rapidReset = streamContext.stream().rstStream(rstStream);
             connectionChecks.rapidResetCheck(rapidReset);
             state = State.READ_FRAME;
-        } catch (Http2Exception e) {
-            if (e.getMessage().startsWith("Stream closed")) {
-                // expected state, probably closed by remote peer
-                state = State.READ_FRAME;
-                return;
-            }
-            throw e;
         } finally {
             locallyResetStreams.remoteComplete(streamId);
             streams.remove(streamId);
