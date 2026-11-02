@@ -16,15 +16,26 @@
 
 package io.helidon.security.providers.oidc;
 
+import java.net.IDN;
+import java.net.Inet6Address;
+import java.net.InetAddress;
 import java.net.URI;
+import java.net.UnknownHostException;
 import java.util.Locale;
 import java.util.Optional;
+import java.util.function.Supplier;
 
 import io.helidon.common.http.FormParams;
+import io.helidon.common.http.UriInfo;
+import io.helidon.security.SecurityEnvironment;
 import io.helidon.security.providers.oidc.common.OidcConfig;
 import io.helidon.security.providers.oidc.common.TenantConfig;
+import io.helidon.webserver.HttpException;
+import io.helidon.webserver.ServerRequest;
 
 class OidcUtil {
+    private static final String REQUESTED_ORIGIN = "io.helidon.security.requested-origin";
+    private static final String REQUESTED_SCHEME_DISCOVERED = "io.helidon.webserver.requested-uri-scheme-discovered";
 
     private OidcUtil() {
     }
@@ -58,6 +69,50 @@ class OidcUtil {
         return Optional.of(uri);
     }
 
+    static URI requestedUri(SecurityEnvironment environment) {
+        Object origin = environment.abacAttributeRaw(REQUESTED_ORIGIN);
+        if (origin == null) {
+            return environment.targetUri();
+        }
+        if (!(origin instanceof String value)) {
+            throw new IllegalArgumentException("Invalid requested origin");
+        }
+        return URI.create(value);
+    }
+
+    static URI requestedUri(ServerRequest request) {
+        UriInfo requestedUri = request.requestedUri();
+        String scheme = request.context().get(REQUESTED_SCHEME_DISCOVERED, Boolean.class).orElse(false)
+                ? requestedUri.scheme() : (request.isSecure() ? "https" : "http");
+        URI origin = URI.create(scheme + "://" + requestedUri.authority());
+        if (origin.getRawUserInfo() != null || !origin.getRawPath().isEmpty()
+                || origin.getRawQuery() != null || origin.getRawFragment() != null) {
+            throw new IllegalArgumentException("Invalid requested origin");
+        }
+        return origin;
+    }
+
+    static String frontendUri(OidcConfig oidcConfig, TenantConfig tenantConfig, Supplier<URI> requestedUri) {
+        Optional<String> configuredFrontendUri = oidcConfig.frontendUri();
+        if (configuredFrontendUri.isPresent()) {
+            return configuredFrontendUri.get();
+        }
+
+        URI uri;
+        try {
+            uri = requestedUri.get();
+        } catch (IllegalArgumentException | HttpException e) {
+            throw frontendUriFailure(tenantConfig, "Requested URI does not have a valid HTTP origin", e);
+        }
+        String origin = normalizedOrigin(uri, oidcConfig.forceHttpsRedirects());
+        if (origin == null || !oidcConfig.frontendUriAllowList().test(origin)) {
+            throw frontendUriFailure(tenantConfig,
+                                     "Frontend URI is not configured and requested URI origin is not allowed",
+                                     null);
+        }
+        return origin;
+    }
+
     static void updateRequest(OidcConfig.RequestType type, TenantConfig tenantConfig, FormParams.Builder form) {
         if (type == OidcConfig.RequestType.CODE_TO_TOKEN
                 && tenantConfig.tokenEndpointAuthentication() == OidcConfig.ClientAuthentication.CLIENT_SECRET_POST) {
@@ -66,4 +121,170 @@ class OidcUtil {
         }
     }
 
+    private static OidcFrontendException frontendUriFailure(TenantConfig tenantConfig, String message, Throwable cause) {
+        return new OidcFrontendException(message, cause, tenantConfig.realm());
+    }
+
+    private static String normalizedOrigin(URI uri, boolean forceHttps) {
+        if (uri == null || uri.getScheme() == null || uri.getRawUserInfo() != null) {
+            return null;
+        }
+        String requestedScheme = uri.getScheme().toLowerCase(Locale.ROOT);
+        if (!"http".equals(requestedScheme) && !"https".equals(requestedScheme)) {
+            return null;
+        }
+        String scheme = forceHttps ? "https" : requestedScheme;
+        String host = uri.getHost();
+        if (host == null || host.isBlank()) {
+            return null;
+        }
+        if (host.startsWith("[") && host.endsWith("]")) {
+            String normalizedHost = normalizedIpv6(host);
+            if (normalizedHost == null) {
+                return null;
+            }
+            host = normalizedHost;
+        } else {
+            try {
+                host = IDN.toASCII(host, IDN.USE_STD3_ASCII_RULES).toLowerCase(Locale.ROOT);
+            } catch (IllegalArgumentException e) {
+                return null;
+            }
+            if (isIpv4AddressLike(host)) {
+                String[] segments = host.split("\\.", -1);
+                if (segments.length != 4) {
+                    return null;
+                }
+                for (String segment : segments) {
+                    if (segment.isEmpty()
+                            || segment.length() > 3
+                            || segment.length() > 1 && segment.charAt(0) == '0'
+                            || Integer.parseInt(segment) > 255) {
+                        return null;
+                    }
+                }
+            }
+        }
+
+        int port = uri.getPort();
+        if (port < -1 || port == 0 || port > 65535) {
+            return null;
+        }
+        // Discovery exposes an effective port, not whether it was explicit in the request.
+        if (forceHttps && "http".equals(requestedScheme) && port == 80) {
+            port = -1;
+        }
+        if ((port == 80 && "http".equals(scheme)) || (port == 443 && "https".equals(scheme))) {
+            port = -1;
+        }
+        return scheme + "://" + host + (port == -1 ? "" : ":" + port);
+    }
+
+    private static boolean isIpv4AddressLike(String host) {
+        String ipv4Candidate = host.endsWith(".") ? host.substring(0, host.length() - 1) : host;
+        String[] segments = ipv4Candidate.split("\\.", -1);
+        if (segments.length > 4) {
+            return false;
+        }
+        for (String segment : segments) {
+            if (segment.isEmpty()) {
+                return false;
+            }
+            int firstDigit = segment.startsWith("0x") ? 2 : 0;
+            if (firstDigit == segment.length()) {
+                return false;
+            }
+            for (int i = firstDigit; i < segment.length(); i++) {
+                char character = segment.charAt(i);
+                if (firstDigit == 0 ? !Character.isDigit(character) : Character.digit(character, 16) == -1) {
+                    return false;
+                }
+            }
+        }
+        return true;
+    }
+
+    private static String normalizedIpv6(String host) {
+        String addressText = host.substring(1, host.length() - 1);
+        if (addressText.indexOf('%') >= 0 || addressText.indexOf(':') < 0) {
+            return null;
+        }
+        try {
+            // Validate embedded IPv4 octets before InetAddress parses a mixed IPv6 literal.
+            int lastColon = addressText.lastIndexOf(':');
+            String lastSegment = addressText.substring(lastColon + 1);
+            if (lastSegment.indexOf('.') >= 0) {
+                String[] octets = lastSegment.split("\\.", -1);
+                if (octets.length != 4) {
+                    return null;
+                }
+                for (String octet : octets) {
+                    if (octet.isEmpty() || octet.length() > 3
+                            || octet.length() > 1 && octet.charAt(0) == '0') {
+                        return null;
+                    }
+                    for (int i = 0; i < octet.length(); i++) {
+                        if (octet.charAt(i) < '0' || octet.charAt(i) > '9') {
+                            return null;
+                        }
+                    }
+                    if (Integer.parseInt(octet) > 255) {
+                        return null;
+                    }
+                }
+            }
+            InetAddress address = InetAddress.getByName(addressText);
+            byte[] addressBytes = address.getAddress();
+            if (!(address instanceof Inet6Address)) {
+                byte[] mappedAddress = new byte[16];
+                mappedAddress[10] = (byte) 0xff;
+                mappedAddress[11] = (byte) 0xff;
+                System.arraycopy(addressBytes, 0, mappedAddress, 12, addressBytes.length);
+                addressBytes = mappedAddress;
+            }
+            return '[' + normalizedIpv6(addressBytes) + ']';
+        } catch (UnknownHostException | IllegalArgumentException e) {
+            return null;
+        }
+    }
+
+    private static String normalizedIpv6(byte[] address) {
+        int[] segments = new int[8];
+        for (int i = 0; i < segments.length; i++) {
+            segments[i] = Byte.toUnsignedInt(address[i * 2]) << 8
+                    | Byte.toUnsignedInt(address[i * 2 + 1]);
+        }
+
+        int longestZeroStart = -1;
+        int longestZeroLength = 1;
+        for (int i = 0; i < segments.length;) {
+            if (segments[i] != 0) {
+                i++;
+                continue;
+            }
+            int zeroStart = i;
+            while (i < segments.length && segments[i] == 0) {
+                i++;
+            }
+            int zeroLength = i - zeroStart;
+            if (zeroLength > longestZeroLength) {
+                longestZeroStart = zeroStart;
+                longestZeroLength = zeroLength;
+            }
+        }
+
+        StringBuilder result = new StringBuilder();
+        for (int i = 0; i < segments.length;) {
+            if (i == longestZeroStart) {
+                result.append("::");
+                i += longestZeroLength;
+            } else {
+                if (result.length() > 0 && result.charAt(result.length() - 1) != ':') {
+                    result.append(':');
+                }
+                result.append(Integer.toHexString(segments[i++]));
+            }
+        }
+        return result.toString();
+    }
 }

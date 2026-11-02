@@ -25,7 +25,6 @@ import java.util.Arrays;
 import java.util.HashSet;
 import java.util.LinkedList;
 import java.util.List;
-import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
 import java.util.UUID;
@@ -379,11 +378,20 @@ class TenantAuthenticationHandler {
                     ? Optional.empty()
                     : Optional.of(UUID.randomUUID().toString());
             String redirectUri;
-            if (DEFAULT_TENANT_ID.equals(tenantId)) {
-                redirectUri = encode(redirectUri(providerRequest.env()));
-            } else {
-                redirectUri = encode(redirectUri(providerRequest.env()) + "?"
-                                             + encode(oidcConfig.tenantParamName()) + "=" + encode(tenantId));
+            try {
+                if (DEFAULT_TENANT_ID.equals(tenantId)) {
+                    redirectUri = encode(redirectUri(providerRequest.env()));
+                } else {
+                    redirectUri = encode(redirectUri(providerRequest.env()) + "?"
+                                                 + encode(oidcConfig.tenantParamName()) + "=" + encode(tenantId));
+                }
+            } catch (OidcFrontendException e) {
+                return AuthenticationResponse.builder()
+                        .status(SecurityResponse.SecurityStatus.FAILURE_FINISH)
+                        .statusCode(Http.Status.UNAUTHORIZED_401.code())
+                        .responseHeader(Http.Header.WWW_AUTHENTICATE, e.challenge())
+                        .description(e.getMessage())
+                        .build();
             }
 
 
@@ -423,15 +431,8 @@ class TenantAuthenticationHandler {
     }
 
     private String redirectUri(SecurityEnvironment env) {
-        for (Map.Entry<String, List<String>> entry : env.headers().entrySet()) {
-            if (entry.getKey().equalsIgnoreCase("host") && !entry.getValue().isEmpty()) {
-                String firstHost = entry.getValue().get(0);
-                return oidcConfig.redirectUriWithHost(oidcConfig.forceHttpsRedirects() ? "https" : env.transport()
-                        + "://" + firstHost);
-            }
-        }
-
-        return oidcConfig.redirectUriWithHost();
+        String frontendUri = OidcUtil.frontendUri(oidcConfig, tenantConfig, () -> OidcUtil.requestedUri(env));
+        return oidcConfig.redirectUriWithHost(frontendUri);
     }
 
     private CompletionStage<AuthenticationResponse> failOrAbstain(String message) {

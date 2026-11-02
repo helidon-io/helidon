@@ -37,7 +37,9 @@ import java.util.logging.Level;
 import java.util.logging.LogManager;
 import java.util.logging.LogRecord;
 import java.util.logging.Logger;
+import java.util.regex.Pattern;
 
+import io.helidon.common.configurable.AllowList;
 import io.helidon.common.http.FormParams;
 import io.helidon.common.http.Http;
 import io.helidon.common.http.MediaType;
@@ -90,6 +92,7 @@ class OidcSupportTest {
     private static final String WELL_KNOWN_PATH = "/identity/.well-known/openid-configuration";
 
     private final OidcConfig oidcConfig = OidcConfig.builder()
+                .frontendUriAllowList(AllowList.builder().addAllowedPattern(Pattern.compile("http://localhost:[0-9]+")).build())
             .clientId("id")
             .clientSecret("secret")
             .identityUri(URI.create("http://localhost:7774/identity"))
@@ -99,6 +102,7 @@ class OidcSupportTest {
             .oidcMetadataWellKnown(false)
             .build();
     private final OidcConfig oidcConfigCustomParam = OidcConfig.builder()
+                .frontendUriAllowList(AllowList.builder().addAllowedPattern(Pattern.compile("http://localhost:[0-9]+")).build())
             .clientId("id")
             .clientSecret("secret")
             .identityUri(URI.create("http://localhost:7774/identity"))
@@ -373,6 +377,7 @@ class OidcSupportTest {
     @Test
     void testLogoutRemovesQueryResultNonceCookie() {
         OidcConfig config = OidcConfig.builder()
+                .frontendUriAllowList(AllowList.builder().addAllowedPattern(Pattern.compile("http://localhost:[0-9]+")).build())
                 .clientId("id")
                 .clientSecret("secret")
                 .identityUri(URI.create("http://localhost:7774/identity"))
@@ -495,6 +500,7 @@ class OidcSupportTest {
     @Test
     void testQueryParamWithoutCookiesLogsRecommendation() {
         OidcConfig config = OidcConfig.builder()
+                .frontendUriAllowList(AllowList.builder().addAllowedPattern(Pattern.compile("http://localhost:[0-9]+")).build())
                 .clientId("id")
                 .clientSecret("secret")
                 .identityUri(URI.create("http://localhost:7774/identity"))
@@ -520,6 +526,7 @@ class OidcSupportTest {
     @Test
     void testLegacyQueryParamWithoutCookiesDoesNotLogRecommendation() {
         OidcConfig config = OidcConfig.builder()
+                .frontendUriAllowList(AllowList.builder().addAllowedPattern(Pattern.compile("http://localhost:[0-9]+")).build())
                 .clientId("id")
                 .clientSecret("secret")
                 .identityUri(URI.create("http://localhost:7774/identity"))
@@ -651,6 +658,7 @@ class OidcSupportTest {
     @Test
     void testAuthorizationRedirectUsesCallbackCompatibleStateNonceCookie() {
         OidcConfig config = OidcConfig.builder()
+                .frontendUriAllowList(AllowList.builder().addAllowedPattern(Pattern.compile("http://localhost:[0-9]+")).build())
                 .clientId("id")
                 .clientSecret("secret")
                 .identityUri(URI.create("http://localhost:7774/identity"))
@@ -714,6 +722,7 @@ class OidcSupportTest {
 
         try {
             OidcConfig config = OidcConfig.builder()
+                .frontendUriAllowList(AllowList.builder().addAllowedPattern(Pattern.compile("http://localhost:[0-9]+")).build())
                     .clientId("id")
                     .clientSecret("secret")
                     .identityUri(URI.create("http://localhost:" + tokenServer.port() + "/identity"))
@@ -779,6 +788,7 @@ class OidcSupportTest {
 
         try {
             OidcConfig config = OidcConfig.builder()
+                .frontendUriAllowList(AllowList.builder().addAllowedPattern(Pattern.compile("http://localhost:[0-9]+")).build())
                     .clientId("id")
                     .clientSecret("secret")
                     .identityUri(URI.create("http://localhost:" + tokenServer.port() + "/identity"))
@@ -840,6 +850,7 @@ class OidcSupportTest {
     void testUnknownLogoutTenantDoesNotResolveDefaultTenant() throws Exception {
         try (MockIdpServer idp = new MockIdpServer()) {
             OidcConfig config = OidcConfig.builder()
+                .frontendUriAllowList(AllowList.builder().addAllowedPattern(Pattern.compile("http://localhost:[0-9]+")).build())
                     .clientId("id")
                     .clientSecret("secret")
                     .identityUri(idp.identityUri())
@@ -889,6 +900,7 @@ class OidcSupportTest {
     void testFallbackLogoutTenantUsesDefaultTenant() throws Exception {
         try (MockIdpServer idp = new MockIdpServer()) {
             OidcConfig config = OidcConfig.builder()
+                .frontendUriAllowList(AllowList.builder().addAllowedPattern(Pattern.compile("http://localhost:[0-9]+")).build())
                     .clientId("id")
                     .clientSecret("secret")
                     .identityUri(idp.identityUri())
@@ -942,6 +954,7 @@ class OidcSupportTest {
     void testLogoutStateIsEncoded() throws Exception {
         try (MockIdpServer idp = new MockIdpServer()) {
             OidcConfig config = OidcConfig.builder()
+                .frontendUriAllowList(AllowList.builder().addAllowedPattern(Pattern.compile("http://localhost:[0-9]+")).build())
                     .clientId("id")
                     .clientSecret("secret")
                     .identityUri(idp.identityUri())
@@ -987,6 +1000,7 @@ class OidcSupportTest {
     void testInvalidLogoutStateRejected() throws Exception {
         try (MockIdpServer idp = new MockIdpServer()) {
             OidcConfig config = OidcConfig.builder()
+                .frontendUriAllowList(AllowList.builder().addAllowedPattern(Pattern.compile("http://localhost:[0-9]+")).build())
                     .clientId("id")
                     .clientSecret("secret")
                     .identityUri(idp.identityUri())
@@ -1031,6 +1045,7 @@ class OidcSupportTest {
     void testLogoutWithoutIdTokenDoesNotResolveTenant() throws Exception {
         try (MockIdpServer idp = new MockIdpServer()) {
             OidcConfig config = OidcConfig.builder()
+                .frontendUriAllowList(AllowList.builder().addAllowedPattern(Pattern.compile("http://localhost:[0-9]+")).build())
                     .clientId("id")
                     .clientSecret("secret")
                     .identityUri(idp.identityUri())
@@ -1060,6 +1075,7 @@ class OidcSupportTest {
     void testInvalidLogoutIdTokenDoesNotResolveTenant() throws Exception {
         try (MockIdpServer idp = new MockIdpServer()) {
             OidcConfig config = OidcConfig.builder()
+                .frontendUriAllowList(AllowList.builder().addAllowedPattern(Pattern.compile("http://localhost:[0-9]+")).build())
                     .clientId("id")
                     .clientSecret("secret")
                     .identityUri(idp.identityUri())
@@ -1178,6 +1194,7 @@ class OidcSupportTest {
     @Test
     void testAuthorizationRedirectUsesLegacyStateWhenConfigured() {
         OidcConfig config = OidcConfig.builder()
+                .frontendUriAllowList(AllowList.builder().addAllowedPattern(Pattern.compile("http://localhost:[0-9]+")).build())
                 .clientId("id")
                 .clientSecret("secret")
                 .identityUri(URI.create("http://localhost:7774/identity"))
@@ -1543,6 +1560,7 @@ class OidcSupportTest {
 
         try {
             OidcConfig.Builder builder = OidcConfig.builder()
+                .frontendUriAllowList(AllowList.builder().addAllowedPattern(Pattern.compile("http://localhost:[0-9]+")).build())
                     .clientId("id")
                     .clientSecret("secret")
                     .identityUri(URI.create("http://localhost:" + tokenServer.port() + "/identity"))

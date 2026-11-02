@@ -28,7 +28,9 @@ import java.util.Optional;
 import java.util.OptionalInt;
 import java.util.concurrent.ForkJoinPool;
 
+import io.helidon.common.configurable.AllowList;
 import io.helidon.common.http.HashParameters;
+import io.helidon.common.http.UriComponent;
 import io.helidon.config.Config;
 import io.helidon.config.ConfigSources;
 import io.helidon.security.AuthenticationResponse;
@@ -52,7 +54,9 @@ import org.junit.jupiter.api.Test;
 import jakarta.json.Json;
 
 import static io.helidon.security.providers.oidc.common.spi.TenantConfigFinder.DEFAULT_TENANT_ID;
+import static org.hamcrest.CoreMatchers.hasItem;
 import static org.hamcrest.CoreMatchers.is;
+import static org.hamcrest.CoreMatchers.not;
 import static org.hamcrest.MatcherAssert.assertThat;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.mockito.Mockito.mock;
@@ -68,6 +72,7 @@ public class TenantAuthenticationHandlerTest {
     @Test
     public void testPlainAccessTokenCookieWithEncryptedDefaultFailsAuthentication() {
         OidcConfig oidcConfig = OidcConfig.builder()
+                .frontendUriAllowList(frontendAllowList("http://localhost:1234"))
                 .clientId("test")
                 .clientSecret("123")
                 .identityUri(URI.create("http://localhost:1234"))
@@ -101,6 +106,7 @@ public class TenantAuthenticationHandlerTest {
     @Test
     public void testPlainTenantAndAccessTokenCookiesWithEncryptedDefaultFailAuthentication() {
         OidcConfig oidcConfig = OidcConfig.builder()
+                .frontendUriAllowList(frontendAllowList("http://localhost:1234"))
                 .clientId("test")
                 .clientSecret("123")
                 .identityUri(URI.create("http://localhost:1234"))
@@ -133,6 +139,7 @@ public class TenantAuthenticationHandlerTest {
     @Test
     public void testOriginalUri() {
         OidcConfig oidcConfig = OidcConfig.builder()
+                .frontendUriAllowList(frontendAllowList("http://localhost:1234"))
                 .clientId("test")
                 .clientSecret("123")
                 .identityUri(URI.create("http://localhost:1234"))
@@ -163,6 +170,7 @@ public class TenantAuthenticationHandlerTest {
     @Test
     public void testOriginalUriMissingHeader() {
         OidcConfig oidcConfig = OidcConfig.builder()
+                .frontendUriAllowList(frontendAllowList("http://localhost:1234"))
                 .clientId("test")
                 .clientSecret("123")
                 .identityUri(URI.create("http://localhost:1234"))
@@ -206,6 +214,7 @@ public class TenantAuthenticationHandlerTest {
     @Test
     public void testOriginalUriIgnoresNonLocalHeader() {
         OidcConfig oidcConfig = OidcConfig.builder()
+                .frontendUriAllowList(frontendAllowList("http://localhost:1234"))
                 .clientId("test")
                 .clientSecret("123")
                 .identityUri(URI.create("http://localhost:1234"))
@@ -252,6 +261,7 @@ public class TenantAuthenticationHandlerTest {
     @Test
     public void testRawQueryParamUsesFirstValueByDefault() {
         OidcConfig oidcConfig = OidcConfig.builder()
+                .frontendUriAllowList(frontendAllowList("http://localhost:1234"))
                 .clientId("test")
                 .clientSecret("123")
                 .identityUri(URI.create("http://localhost:1234"))
@@ -271,6 +281,7 @@ public class TenantAuthenticationHandlerTest {
     @Test
     public void testRawQueryParamSkipsExpiredEncryptedQueryResultByDefault() {
         OidcConfig oidcConfig = OidcConfig.builder()
+                .frontendUriAllowList(frontendAllowList("http://localhost:1234"))
                 .clientId("test")
                 .clientSecret("123")
                 .identityUri(URI.create("http://localhost:1234"))
@@ -293,6 +304,7 @@ public class TenantAuthenticationHandlerTest {
     @Test
     public void testRawQueryParamUsesFirstNonEncryptedQueryResultByDefault() {
         OidcConfig oidcConfig = OidcConfig.builder()
+                .frontendUriAllowList(frontendAllowList("http://localhost:1234"))
                 .clientId("test")
                 .clientSecret("123")
                 .identityUri(URI.create("http://localhost:1234"))
@@ -316,6 +328,7 @@ public class TenantAuthenticationHandlerTest {
     @Test
     public void testOversizedQueryResultIsNotTreatedAsRawToken() {
         OidcConfig oidcConfig = OidcConfig.builder()
+                .frontendUriAllowList(frontendAllowList("http://localhost:1234"))
                 .clientId("test")
                 .clientSecret("123")
                 .identityUri(URI.create("http://localhost:1234"))
@@ -336,6 +349,7 @@ public class TenantAuthenticationHandlerTest {
     @Test
     public void testQueryResultRequiresMatchingNonceCookieWhenCookiesEnabled() {
         OidcConfig oidcConfig = OidcConfig.builder()
+                .frontendUriAllowList(frontendAllowList("http://localhost:1234"))
                 .clientId("test")
                 .clientSecret("123")
                 .identityUri(URI.create("http://localhost:1234"))
@@ -363,6 +377,7 @@ public class TenantAuthenticationHandlerTest {
     @Test
     public void testQueryResultRejectsMissingNonceCookieWhenCookiesEnabled() {
         OidcConfig oidcConfig = OidcConfig.builder()
+                .frontendUriAllowList(frontendAllowList("http://localhost:1234"))
                 .clientId("test")
                 .clientSecret("123")
                 .identityUri(URI.create("http://localhost:1234"))
@@ -385,6 +400,7 @@ public class TenantAuthenticationHandlerTest {
     @Test
     public void testLegacyHandoffAcceptsNonceBoundQueryResultWhenCookieIsPresent() {
         OidcConfig oidcConfig = OidcConfig.builder()
+                .frontendUriAllowList(frontendAllowList("http://localhost:1234"))
                 .clientId("test")
                 .clientSecret("123")
                 .identityUri(URI.create("http://localhost:1234"))
@@ -413,6 +429,7 @@ public class TenantAuthenticationHandlerTest {
     @Test
     public void testQueryResultSkipsDecryptWhenNonceCookieIsMissing() {
         OidcConfig oidcConfig = OidcConfig.builder()
+                .frontendUriAllowList(frontendAllowList("http://localhost:1234"))
                 .clientId("test")
                 .clientSecret("123")
                 .identityUri(URI.create("http://localhost:1234"))
@@ -434,6 +451,7 @@ public class TenantAuthenticationHandlerTest {
     @Test
     public void testQueryResultDoesNotReadNonceCookieWithoutQueryResultCandidate() {
         OidcConfig oidcConfig = OidcConfig.builder()
+                .frontendUriAllowList(frontendAllowList("http://localhost:1234"))
                 .clientId("test")
                 .clientSecret("123")
                 .identityUri(URI.create("http://localhost:1234"))
@@ -456,6 +474,7 @@ public class TenantAuthenticationHandlerTest {
     @Test
     public void testQueryResultRejectsMismatchedNonceCookieWhenCookiesEnabled() {
         OidcConfig oidcConfig = OidcConfig.builder()
+                .frontendUriAllowList(frontendAllowList("http://localhost:1234"))
                 .clientId("test")
                 .clientSecret("123")
                 .identityUri(URI.create("http://localhost:1234"))
@@ -482,6 +501,7 @@ public class TenantAuthenticationHandlerTest {
     public void testExpiredQueryResultDoesNotBlockCookieAuthentication() {
         JwkKeys signingKeys = signingKeys();
         OidcConfig oidcConfig = OidcConfig.builder()
+                .frontendUriAllowList(frontendAllowList("http://localhost:1234"))
                 .clientId("test")
                 .clientSecret("123")
                 .identityUri(URI.create("http://localhost:1234"))
@@ -524,6 +544,7 @@ public class TenantAuthenticationHandlerTest {
     public void testTamperedQueryResultDoesNotBlockCookieAuthentication() {
         JwkKeys signingKeys = signingKeys();
         OidcConfig oidcConfig = OidcConfig.builder()
+                .frontendUriAllowList(frontendAllowList("http://localhost:1234"))
                 .clientId("test")
                 .clientSecret("123")
                 .identityUri(URI.create("http://localhost:1234"))
@@ -566,6 +587,7 @@ public class TenantAuthenticationHandlerTest {
     public void testDuplicateQueryResultsUseOnlyLastCandidateBeforeCookieAuthentication() {
         JwkKeys signingKeys = signingKeys();
         OidcConfig oidcConfig = OidcConfig.builder()
+                .frontendUriAllowList(frontendAllowList("http://localhost:1234"))
                 .clientId("test")
                 .clientSecret("123")
                 .identityUri(URI.create("http://localhost:1234"))
@@ -614,6 +636,7 @@ public class TenantAuthenticationHandlerTest {
     public void testExpiredQueryResultDoesNotBlockCookieAuthenticationWithLegacyHandoff() {
         JwkKeys signingKeys = signingKeys();
         OidcConfig oidcConfig = OidcConfig.builder()
+                .frontendUriAllowList(frontendAllowList("http://localhost:1234"))
                 .clientId("test")
                 .clientSecret("123")
                 .identityUri(URI.create("http://localhost:1234"))
@@ -656,6 +679,7 @@ public class TenantAuthenticationHandlerTest {
     @Test
     public void testLegacyRawQueryParamHandoffUsesLastValue() {
         OidcConfig oidcConfig = OidcConfig.builder()
+                .frontendUriAllowList(frontendAllowList("http://localhost:1234"))
                 .clientId("test")
                 .clientSecret("123")
                 .identityUri(URI.create("http://localhost:1234"))
@@ -715,6 +739,7 @@ public class TenantAuthenticationHandlerTest {
                 "tenants.1.jwt-time-skew", "PT1M")));
         OidcConfig configured = OidcConfig.builder().config(source).redirect(false).build();
         OidcConfig config = OidcConfig.builder()
+                .frontendUriAllowList(frontendAllowList("http://localhost:1234"))
                 .config(source)
                 .redirect(false)
                 .jwtTimeSkew(Duration.ofMinutes(2))
@@ -767,6 +792,170 @@ public class TenantAuthenticationHandlerTest {
                      () -> new TenantAuthenticationHandler(oidcConfigForJwt(keys).build(), tenant, false, false));
     }
 
+    @Test
+    void testRedirectUsesAllowedRequestedUriInsteadOfHost() {
+        OidcConfig config = redirectConfig()
+                .frontendUriAllowList(frontendAllowList("https://frontend.example")).build();
+        ProviderRequest request = requestWithUris(URI.create("https://frontend.example/protected"), "attacker.example");
+
+        AuthenticationResponse response = authenticationHandler(config).authenticate(DEFAULT_TENANT_ID, request).toCompletableFuture().join();
+        URI location = URI.create(response.responseHeaders().get("Location").get(0));
+
+        assertThat(UriComponent.decodeQuery(location.getRawQuery(), true).first("redirect_uri").orElseThrow(),
+                   is("https://frontend.example/oidc/redirect"));
+    }
+
+    @Test
+    void testRedirectRequiresConfiguredOrAllowedFrontend() {
+        OidcConfig config = redirectConfig().build();
+        ProviderRequest request = requestWithUris(URI.create("http://localhost:1234/protected"), "localhost:1234");
+
+        AuthenticationResponse response = authenticationHandler(config).authenticate(DEFAULT_TENANT_ID, request).toCompletableFuture().join();
+
+        assertThat(response.status(), is(SecurityResponse.SecurityStatus.FAILURE_FINISH));
+        assertThat(response.statusCode().orElseThrow(), is(401));
+        assertThat(response.responseHeaders().get("WWW-Authenticate"),
+                   is(List.of("Bearer realm=\"helidon\"")));
+        assertThat(response.responseHeaders().keySet(), not(hasItem("Location")));
+    }
+
+    @Test
+    void testRedirectRejectsDisallowedFrontendWithoutDiscoveryContext() {
+        OidcConfig config = redirectConfig()
+                .frontendUriAllowList(frontendAllowList("https://allowed.example")).build();
+        ProviderRequest request = requestWithUris(URI.create("https://attacker.example/protected"), "attacker.example");
+
+        AuthenticationResponse response = authenticationHandler(config).authenticate(DEFAULT_TENANT_ID, request).toCompletableFuture().join();
+
+        assertThat(response.status(), is(SecurityResponse.SecurityStatus.FAILURE_FINISH));
+        assertThat(response.statusCode().orElseThrow(), is(401));
+        assertThat(response.responseHeaders().get("WWW-Authenticate"),
+                   is(List.of("Bearer realm=\"helidon\"")));
+        assertThat(response.responseHeaders().keySet(), not(hasItem("Location")));
+    }
+
+    @Test
+    void testRedirectRejectsInvalidRequestedUriOrigin() {
+        OidcConfig config = redirectConfig().frontendUriAllowList(AllowList.builder().allowAll(true).build()).build();
+        ProviderRequest request = requestWithUris(URI.create("ftp://frontend.example/protected"), "frontend.example");
+
+        AuthenticationResponse response = authenticationHandler(config).authenticate(DEFAULT_TENANT_ID, request).toCompletableFuture().join();
+
+        assertThat(response.status(), is(SecurityResponse.SecurityStatus.FAILURE_FINISH));
+        assertThat(response.statusCode().orElseThrow(), is(401));
+        assertThat(response.responseHeaders().get("WWW-Authenticate"),
+                   is(List.of("Bearer realm=\"helidon\"")));
+        assertThat(response.responseHeaders().keySet(), not(hasItem("Location")));
+    }
+
+    @Test
+    void testFrontendRejectionUsesTenantRealm() {
+        OidcConfig config = redirectConfig()
+                .frontendUriAllowList(frontendAllowList("https://allowed.example")).build();
+        TenantConfig tenantConfig = TenantConfig.tenantBuilder()
+                .name("tenant-a")
+                .realm("tenant-realm")
+                .clientId("test")
+                .clientSecret("123")
+                .identityUri(URI.create("http://localhost:1234"))
+                .oidcMetadataWellKnown(false)
+                .build();
+        Tenant tenant = mock(Tenant.class);
+        when(tenant.tenantConfig()).thenReturn(tenantConfig);
+        when(tenant.authorizationEndpointUri()).thenReturn("http://localhost:1234/authorize");
+        TenantAuthenticationHandler handler = new TenantAuthenticationHandler(config, tenant, false, true);
+
+        for (String origin : List.of("https://attacker.example", "ftp://frontend.example")) {
+            ProviderRequest request = requestWithUris(URI.create(origin + "/protected"), "attacker.example");
+
+            AuthenticationResponse response = handler.authenticate("tenant-a", request).toCompletableFuture().join();
+
+            assertThat(response.status(), is(SecurityResponse.SecurityStatus.FAILURE_FINISH));
+            assertThat(response.statusCode().orElseThrow(), is(401));
+            assertThat(response.responseHeaders().get("WWW-Authenticate"),
+                       is(List.of("Bearer realm=\"tenant-realm\"")));
+            assertThat(response.responseHeaders().keySet(), not(hasItem("Location")));
+        }
+    }
+
+    @Test
+    void testConfiguredFrontendUriDoesNotRequireAllowedOrigin() {
+        OidcConfig config = redirectConfig().frontendUri("https://configured.example").build();
+        ProviderRequest request = requestWithUris(URI.create("ftp://attacker.example/protected"), "attacker.example");
+
+        AuthenticationResponse response = authenticationHandler(config).authenticate(DEFAULT_TENANT_ID, request).toCompletableFuture().join();
+        URI location = URI.create(response.responseHeaders().get("Location").get(0));
+
+        assertThat(UriComponent.decodeQuery(location.getRawQuery(), true).first("redirect_uri").orElseThrow(),
+                   is("https://configured.example/oidc/redirect"));
+    }
+
+    @Test
+    void testForceHttpsRedirectRequiresAllowedHttpsOrigin() {
+        OidcConfig config = redirectConfig().forceHttpsRedirects(true)
+                .frontendUriAllowList(frontendAllowList("http://frontend.example")).build();
+        ProviderRequest request = requestWithUris(URI.create("http://frontend.example/protected"), "frontend.example");
+
+        AuthenticationResponse response = authenticationHandler(config).authenticate(DEFAULT_TENANT_ID, request).toCompletableFuture().join();
+
+        assertThat(response.status(), is(SecurityResponse.SecurityStatus.FAILURE_FINISH));
+        assertThat(response.statusCode().orElseThrow(), is(401));
+        assertThat(response.responseHeaders().keySet(), not(hasItem("Location")));
+    }
+
+    @Test
+    void testForceHttpsRedirectNormalizesDefaultPort() {
+        OidcConfig config = redirectConfig().forceHttpsRedirects(true)
+                .frontendUriAllowList(frontendAllowList("https://frontend.example")).build();
+        ProviderRequest request = requestWithUris(URI.create("http://frontend.example:80/protected"), "frontend.example:80");
+
+        AuthenticationResponse response = authenticationHandler(config).authenticate(DEFAULT_TENANT_ID, request).toCompletableFuture().join();
+        URI location = URI.create(response.responseHeaders().get("Location").get(0));
+
+        assertThat(UriComponent.decodeQuery(location.getRawQuery(), true).first("redirect_uri").orElseThrow(),
+                   is("https://frontend.example/oidc/redirect"));
+    }
+
+    @Test
+    void testRedirectNormalizesExpandedIpv6() {
+        OidcConfig config = redirectConfig()
+                .frontendUriAllowList(frontendAllowList("https://[::1]")).build();
+        ProviderRequest request = requestWithUris(URI.create("https://[0:0:0:0:0:0:0:1]/protected"), "attacker.example");
+
+        AuthenticationResponse response = authenticationHandler(config).authenticate(DEFAULT_TENANT_ID, request).toCompletableFuture().join();
+        URI location = URI.create(response.responseHeaders().get("Location").get(0));
+
+        assertThat(UriComponent.decodeQuery(location.getRawQuery(), true).first("redirect_uri").orElseThrow(), is("https://[::1]/oidc/redirect"));
+    }
+
+    private static TenantAuthenticationHandler authenticationHandler(OidcConfig config) {
+        Tenant tenant = mock(Tenant.class);
+        when(tenant.tenantConfig()).thenReturn(config);
+        when(tenant.authorizationEndpointUri()).thenReturn("http://localhost:1234/authorize");
+        return new TenantAuthenticationHandler(config, tenant, false, true);
+    }
+
+    private static ProviderRequest requestWithUris(URI uri, String host) {
+        ProviderRequest request = mock(ProviderRequest.class);
+        SecurityEnvironment environment = SecurityEnvironment.builder().targetUri(uri).header("Host", host).build();
+        when(request.env()).thenReturn(environment);
+        when(request.endpointConfig()).thenReturn(EndpointConfig.builder().build());
+        return request;
+    }
+
+    private static AllowList frontendAllowList(String... origins) {
+        var builder = AllowList.builder();
+        for (String origin : origins) {
+            builder.addAllowed(origin);
+        }
+        return builder.build();
+    }
+
+    private static OidcConfig.Builder redirectConfig() {
+        return OidcConfig.builder().clientId("test").clientSecret("123")
+                .identityUri(URI.create("http://localhost:1234")).oidcMetadataWellKnown(false);
+    }
+
     private static ProviderRequest requestWithCookies(String cookieHeader) {
         ProviderRequest providerRequest = mock(ProviderRequest.class);
         SecurityContext securityContext = mock(SecurityContext.class);
@@ -811,6 +1000,7 @@ public class TenantAuthenticationHandlerTest {
 
     private static OidcConfig.Builder oidcConfigForJwt(JwkKeys keys) {
         return OidcConfig.builder()
+                .frontendUriAllowList(frontendAllowList("http://localhost:1234"))
                 .clientId("test")
                 .clientSecret("secret")
                 .identityUri(URI.create("http://localhost:1234"))

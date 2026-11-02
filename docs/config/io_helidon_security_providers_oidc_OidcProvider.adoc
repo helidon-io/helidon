@@ -93,8 +93,11 @@ This type provides the following service implementations:
  Set to `true` to restore the previous fallback behavior.
 |`force-https-redirects` |boolean |`false` |Force HTTPS for redirects to identity provider.
  Defaults to `false`.
-|`frontend-uri` |string |{nbsp} |Full URI of this application that is visible from user browser.
- Used to redirect request back from identity server after successful login.
+|`frontend-uri` |string |{nbsp} |Full URI of this application that is visible from the user browser; if not configured, OIDC redirect URI construction
+ uses the dynamically discovered requested URI origin, which must be permitted by
+ `frontend-uri-allow-list` in this OIDC configuration.
+|`frontend-uri-allow-list` |xref:{rootdir}/config/io_helidon_common_configurable_AllowList.adoc[AllowList] |`empty (deny all)` |Allowed dynamically discovered frontend origins when `frontend-uri` is not configured.
+ The default empty list denies all dynamic origins with HTTP 401.
 |`header-token` |xref:{rootdir}/config/io_helidon_security_util_TokenHandler.adoc[TokenHandler] |{nbsp} |A TokenHandler to
  process header containing a JWT.
  Default is "Authorization" header with a prefix "bearer ".

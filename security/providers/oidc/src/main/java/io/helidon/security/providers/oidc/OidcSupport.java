@@ -27,6 +27,7 @@ import java.util.Optional;
 import java.util.ServiceLoader;
 import java.util.UUID;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.CompletionException;
 import java.util.concurrent.ExecutorService;
 import java.util.function.Supplier;
 import java.util.logging.Level;
@@ -321,16 +322,15 @@ public final class OidcSupport implements Service {
                                   Tenant tenant,
                                   String idToken,
                                   String stateQuery) {
+        clearLocalOidcCookies(res.headers());
         StringBuilder sb = new StringBuilder(tenant.logoutEndpointUri()
                                                      + "?id_token_hint="
                                                      + idToken
-                                                     + "&post_logout_redirect_uri=" + postLogoutUri(req));
+                                                     + "&post_logout_redirect_uri=" + postLogoutUri(req, tenant.tenantConfig()));
 
         if (stateQuery != null) {
             sb.append(stateQuery);
         }
-
-        clearLocalOidcCookies(res.headers());
 
         res.status(Http.Status.TEMPORARY_REDIRECT_307)
                 .addHeader(Http.Header.LOCATION, sb.toString())
@@ -462,7 +462,7 @@ public final class OidcSupport implements Service {
         FormParams.Builder form = FormParams.builder()
                 .add("grant_type", "authorization_code")
                 .add("code", code)
-                .add("redirect_uri", redirectUri(req, tenantName));
+                .add("redirect_uri", redirectUri(req, tenantName, tenantConfig));
 
         WebClientRequestBuilder post = webClient.post()
                 .uri(tenant.tokenEndpointUri())
@@ -478,33 +478,28 @@ public final class OidcSupport implements Service {
                 .ignoreElement();
     }
 
-    private Object postLogoutUri(ServerRequest req) {
+    private Object postLogoutUri(ServerRequest req, TenantConfig tenantConfig) {
         URI uri = oidcConfig.postLogoutUri();
         if (uri.getHost() != null) {
             return uri.toString();
         }
-        String path = uri.getPath();
+        String path = uri.getRawPath();
         path = path.startsWith("/") ? path : "/" + path;
-        Optional<String> host = req.headers().first("host");
-        if (host.isPresent()) {
-            String scheme = oidcConfig.forceHttpsRedirects() || req.isSecure() ? "https" : "http";
-            return scheme + "://" + host.get() + path;
-        } else {
-            LOGGER.warning("Request without Host header received, yet post logout URI does not define a host");
-            return oidcConfig.toString();
+        String frontendUri = OidcUtil.frontendUri(oidcConfig, tenantConfig, () -> OidcUtil.requestedUri(req));
+        int authorityEnd = frontendUri.length();
+        for (int i = frontendUri.indexOf("://") + 3; i < frontendUri.length(); i++) {
+            char ch = frontendUri.charAt(i);
+            if (ch == '/' || ch == '?' || ch == '#') {
+                authorityEnd = i;
+                break;
+            }
         }
+        return frontendUri.substring(0, authorityEnd) + path;
     }
 
-    private String redirectUri(ServerRequest req, String tenantName) {
-        Optional<String> host = req.headers().first("host");
-        String uri;
-
-        if (host.isPresent()) {
-            String scheme = req.isSecure() ? "https" : "http";
-            uri = oidcConfig.redirectUriWithHost(scheme + "://" + host.get());
-        } else {
-            uri = oidcConfig.redirectUriWithHost();
-        }
+    private String redirectUri(ServerRequest req, String tenantName, TenantConfig tenantConfig) {
+        String frontendUri = OidcUtil.frontendUri(oidcConfig, tenantConfig, () -> OidcUtil.requestedUri(req));
+        String uri = oidcConfig.redirectUriWithHost(frontendUri);
         if (!DEFAULT_TENANT_ID.equals(tenantName)) {
             return uri + (uri.contains("?") ? "&" : "?") + encode(oidcConfig.tenantParamName()) + "=" + encode(tenantName);
         }
@@ -624,6 +619,16 @@ public final class OidcSupport implements Service {
     }
 
     private void sendError(ServerResponse response, Throwable t) {
+        Throwable cause = t;
+        while (cause instanceof CompletionException && cause.getCause() != null) {
+            cause = cause.getCause();
+        }
+        if (cause instanceof OidcFrontendException failure) {
+            response.status(Http.Status.UNAUTHORIZED_401)
+                    .addHeader(Http.Header.WWW_AUTHENTICATE, failure.challenge())
+                    .send();
+            return;
+        }
         // we cannot send the response back, as we may expose information about internal workings
         // of the security of this service
         if (LOGGER.isLoggable(Level.FINEST)) {
