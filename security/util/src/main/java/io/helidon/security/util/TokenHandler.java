@@ -1,5 +1,5 @@
 /*
- * Copyright (c) 2018, 2021 Oracle and/or its affiliates.
+ * Copyright (c) 2018, 2026 Oracle and/or its affiliates.
  *
  * Licensed under the Apache License, Version 2.0 (the "License");
  * you may not use this file except in compliance with the License.
@@ -54,7 +54,7 @@ public final class TokenHandler {
                 if (m.matches()) {
                     return m.group(1);
                 }
-                throw new SecurityException("Header does not match expected pattern: " + s);
+                throw new SecurityException("Header does not match expected pattern");
             };
         } else if (null != builder.tokenPrefix) {
             int len = builder.tokenPrefix.length();
@@ -64,7 +64,7 @@ public final class TokenHandler {
                 if (s.toLowerCase().startsWith(lcPrefix)) {
                     return s.substring(len);
                 }
-                throw new SecurityException("Header does not start with expected prefix " + lcPrefix + ", it is: " + s);
+                throw new SecurityException("Header does not start with expected prefix");
             };
         } else {
             this.headerExtractor = s -> s;
