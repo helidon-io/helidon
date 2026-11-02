@@ -33,6 +33,8 @@ import io.helidon.config.Config;
 import io.helidon.media.common.MessageBodyReader;
 import io.helidon.media.common.MessageBodyWriter;
 import io.helidon.media.jsonb.JsonbSupport;
+import io.helidon.security.SecurityContext;
+import io.helidon.webserver.Handler;
 import io.helidon.webserver.Routing;
 import io.helidon.webserver.ServerRequest;
 import io.helidon.webserver.ServerResponse;
@@ -76,6 +78,7 @@ public class GraphQlSupport implements Service {
     private final InvocationHandler invocationHandler;
     private final CorsEnabledServiceHelper corsEnabled;
     private final ExecutorService executor;
+    private final boolean permitAll;
 
     private GraphQlSupport(Builder builder) {
         this.context = builder.context;
@@ -83,6 +86,7 @@ public class GraphQlSupport implements Service {
         this.invocationHandler = builder.handler;
         this.corsEnabled = CorsEnabledServiceHelper.create("GraphQL", builder.crossOriginConfig);
         this.executor = builder.executor.get();
+        this.permitAll = builder.permitAll;
     }
 
     /**
@@ -111,10 +115,10 @@ public class GraphQlSupport implements Service {
         // cors
         rules.any(context, corsEnabled.processor());
         // schema
-        rules.get(context + schemaUri, this::graphQlSchema);
+        rules.get(context + schemaUri, protect(this::graphQlSchema));
         // get and post endpoint for graphQL
-        rules.get(context, this::graphQlGet)
-                .post(context, this::graphQlPost);
+        rules.get(context, protect(this::graphQlGet))
+                .post(context, protect(this::graphQlPost));
     }
 
     private static boolean validateGetRequest(ServerResponse res, Document document, String operationName) {
@@ -140,6 +144,19 @@ public class GraphQlSupport implements Service {
 
     private static void sendRequestError(ServerResponse res, Http.Status status, Map<String, Object> error) {
         res.status(status).send(JSONB_WRITER.marshall(Map.of(ERRORS, List.of(error))));
+    }
+
+    private Handler protect(Handler handler) {
+        if (permitAll) {
+            return handler;
+        }
+        return (req, res) -> {
+            if (req.context().get(SecurityContext.class).map(SecurityContext::isAuthenticated).orElse(false)) {
+                handler.accept(req, res);
+            } else {
+                res.status(Http.Status.UNAUTHORIZED_401).send();
+            }
+        };
     }
 
     // handle POST request for GraphQL endpoint
@@ -239,6 +256,7 @@ public class GraphQlSupport implements Service {
         private CrossOriginConfig crossOriginConfig;
         private Supplier<? extends ExecutorService> executor;
         private InvocationHandler handler;
+        private boolean permitAll;
 
         private Builder() {
         }
@@ -281,6 +299,11 @@ public class GraphQlSupport implements Service {
          *     <td>URI that serves the schema (under web context)</td>
          * </tr>
          * <tr>
+         *     <td>permit-all</td>
+         *     <td>{@code false}</td>
+         *     <td>Whether to permit access without authentication.</td>
+         * </tr>
+         * <tr>
          *     <td>cors</td>
          *     <td>default CORS configuration</td>
          *     <td>see {@link CrossOriginConfig#create(io.helidon.config.Config)}</td>
@@ -298,6 +321,7 @@ public class GraphQlSupport implements Service {
         public Builder config(Config config) {
             config.get("web-context").asString().ifPresent(this::webContext);
             config.get("schema-uri").asString().ifPresent(this::schemaUri);
+            config.get("permit-all").asBoolean().ifPresent(this::permitAll);
             config.get("cors").as(CrossOriginConfig::create).ifPresent(this::crossOriginConfig);
 
             if (executor == null) {
@@ -360,6 +384,19 @@ public class GraphQlSupport implements Service {
                 this.schemaUri = "/" + uri;
             }
 
+            return this;
+        }
+
+        /**
+         * Whether to permit access without authentication. Defaults to {@code false}.
+         * This applies to GET and POST requests to the GraphQL endpoint and to the schema endpoint.
+         * When authentication is required, register WebServer security handlers before this support.
+         *
+         * @param permitAll whether requests are permitted without authentication
+         * @return updated builder instance
+         */
+        public Builder permitAll(boolean permitAll) {
+            this.permitAll = permitAll;
             return this;
         }
 

@@ -64,15 +64,18 @@ class GraphQlHttpMethodTest {
         InvocationHandler delegate = InvocationHandler.create(schema(mutations));
         InvocationHandler handler = new RecordingInvocationHandler(delegate, invocations);
         GraphQlSupport support = GraphQlSupport.builder()
+                .permitAll(true)
                 .executor(executor)
                 .invocationHandler(handler)
                 .build();
         GraphQlSupport directSupport = GraphQlSupport.builder()
+                .permitAll(true)
                 .executor(executor)
                 .invocationHandler(delegate)
                 .webContext("/direct-graphql")
                 .build();
         GraphQlSupport cachingSupport = GraphQlSupport.builder()
+                .permitAll(true)
                 .executor(executor)
                 .invocationHandler(new RecordingInvocationHandler(delegate, invocations, true))
                 .webContext("/cached-graphql")

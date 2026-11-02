@@ -57,8 +57,8 @@ An instance of `GraphQlSupport` must be registered in the Helidon WebServer rout
 GraphQL support in your application. In addition, a GraphQL schema needs to be specified
 to verify and execute queries.
 
-The following code fragment creates an instance of `GraphQlSupport` and registers it in the
-Helidon WebServer.
+The following code fragment creates an instance of `GraphQlSupport`, disables authentication for
+the public example endpoint, and registers it in the Helidon WebServer.
 
 [source,java]
 ----
@@ -72,13 +72,19 @@ Helidon WebServer.
             .routing(Routing.builder()
                             .register(GraphQlSupport.builder()
                                               .config(graphQlConfig)
+                                              .permitAll(true)
                                               .invocationHandler(invocationHandler)
                                               .build())
                             .build())
             .build();
 ----
 
-By default, `GraphQlSupport` will reserve  `/graphql` as the URI path to process queries.
+By default, `GraphQlSupport` reserves `/graphql` as the URI path to process queries and requires
+authentication for GET, POST and schema requests. Register `WebSecurity` and authentication or role-based
+security handlers before `GraphQlSupport` so that requests are authenticated before reaching these routes.
+Requests without an authenticated user receive HTTP `401 Unauthorized`, including when security is not configured.
+Set `permitAll(true)` or `graphql.permit-all=true` only for endpoints intended to be public; this does not
+bypass security handlers registered by the application.
 The `buildSchema` method creates the schema and defines 2 types of queries for this
 application:
 

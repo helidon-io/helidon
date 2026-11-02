@@ -53,7 +53,10 @@ class GraphQlSupportTest {
     void testHelloWorld() {
         WebServer server = WebServer.builder()
                 .host("localhost")
-                .routing(r -> r.register(GraphQlSupport.create(buildSchema())))
+                .routing(r -> r.register(GraphQlSupport.builder()
+                                                .invocationHandler(InvocationHandler.create(buildSchema()))
+                                                .permitAll(true)
+                                                .build()))
                 .build()
                 .start()
                 .await(10, TimeUnit.SECONDS);
@@ -96,6 +99,7 @@ class GraphQlSupportTest {
                 .host("localhost")
                 .routing(Routing.builder()
                                  .register(GraphQlSupport.builder()
+                                                   .permitAll(true)
                                                    .executor(executor)
                                                    .invocationHandler(new ThrowingInvocationHandler(executeStarted))
                                                    .build())
