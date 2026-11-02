@@ -16,7 +16,6 @@
 
 package io.helidon.webserver.http;
 
-import java.io.FilterInputStream;
 import java.io.InputStream;
 import java.util.function.Consumer;
 import java.util.function.Function;
@@ -203,13 +202,7 @@ public final class ServerRequestEntity extends ReadableEntityBase implements Rea
         if (bufferedEntityAvailable()) {
             return stream;
         }
-        var transportStream = new FilterInputStream(stream) {
-            @Override
-            public void close() {
-                // The HTTP transport owns raw cleanup; closing the raw stream can request more body bytes.
-            }
-        };
-        var decoded = decoder.apply(transportStream);
+        var decoded = RequestContentDecoder.decode(stream, decoder);
         return streamFilter.apply(DecodedLimiter.limit(decoded, maxPayloadSize));
     }
 

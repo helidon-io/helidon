@@ -19,7 +19,6 @@ package io.helidon.webserver.tests.http2;
 import java.io.ByteArrayOutputStream;
 import java.io.IOException;
 import java.io.InputStream;
-import java.io.UncheckedIOException;
 import java.util.Arrays;
 import java.util.Random;
 import java.util.concurrent.atomic.AtomicInteger;
@@ -44,6 +43,7 @@ import org.junit.jupiter.params.provider.Arguments;
 import org.junit.jupiter.params.provider.MethodSource;
 
 import static org.hamcrest.MatcherAssert.assertThat;
+import static org.hamcrest.Matchers.instanceOf;
 import static org.hamcrest.Matchers.is;
 import static org.hamcrest.Matchers.lessThan;
 import static org.hamcrest.Matchers.lessThanOrEqualTo;
@@ -82,7 +82,9 @@ class EntityDecoderCloseTest {
     void ioFailureClosesDecoder(boolean http2, String encodingName, ContentEncoding encoding) throws IOException {
         var fixture = new EntityFixture(http2, encoding, -1, true);
         try {
-            assertThrows(UncheckedIOException.class, () -> fixture.entity.as(byte[].class));
+            var failure = assertThrows(HttpException.class, () -> fixture.entity.as(byte[].class));
+            assertThat(failure.status(), is(Status.BAD_REQUEST_400));
+            assertThat(failure.getCause(), instanceOf(IOException.class));
             fixture.assertDecoderClosed();
         } finally {
             fixture.closeDecoder();
