@@ -107,6 +107,9 @@ import static org.junit.jupiter.api.Assertions.assertThrows;
 @AddBean(CoordinatorHeaderPropagationTest.TestResourceLeave.class)
 @AddBean(CoordinatorHeaderPropagationTest.TestResourceJaxRsCompensate.class)
 @AddBean(CoordinatorHeaderPropagationTest.TestResourceNonJaxRsCompensate.class)
+@AddConfig(key = NonJaxRsCallbackAuthenticator.CONFIG_SECRET_KEY,
+           value = "MDEyMzQ1Njc4OWFiY2RlZjAxMjM0NTY3ODlhYmNkZWY=")
+@AddConfig(key = ParticipantService.CONFIG_PARTICIPANT_URL_KEY, value = "http://localhost:0")
 // Override context
 @AddConfig(key = CoordinatorClient.CONF_KEY_COORDINATOR_HEADERS_PROPAGATION_PREFIX + ".0", value = "Xxx-tmm-")
 @AddConfig(key = CoordinatorClient.CONF_KEY_COORDINATOR_HEADERS_PROPAGATION_PREFIX + ".1", value = "xbb-tmm-")

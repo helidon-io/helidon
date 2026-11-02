@@ -286,7 +286,7 @@ class Participant {
             if (!compensateCalled.compareAndSet(CompensateStatus.NOT_SENT, CompensateStatus.SENDING)) return false;
             LOGGER.log(Level.FINE, () -> "Sending compensate, sync retry: " + i.get()
                     + ", status: " + status.get().name()
-                    + " statusUri: " + getStatusURI().map(URI::toASCIIString).orElse(null));
+                    + " statusUri: " + loggablePath(getStatusURI()));
             WebClientResponse response = null;
             try {
                 // call for client status only on retries and when status uri is known
@@ -336,7 +336,7 @@ class Participant {
                     case 200:
                     case 410:
                         LOGGER.log(Level.INFO, "Compensated participant of LRA {0} {1}",
-                                new Object[] {lra.lraId(), this.getCompensateURI()});
+                                new Object[] {lra.lraId(), loggablePath(this.getCompensateURI())});
                         status.set(Status.COMPENSATED);
                         compensateCalled.set(CompensateStatus.SENT);
                         return true;
@@ -355,11 +355,11 @@ class Participant {
 
             } catch (Exception e) {
                 LOGGER.log(Level.WARNING, e, () ->
-                        "Can't reach participant's compensate endpoint: " + endpointURI.map(URI::toASCIIString).orElse("unknown")
+                        "Can't reach participant's compensate endpoint: " + loggablePath(endpointURI)
                 );
                 if (remainingCloseAttempts.decrementAndGet() <= 0) {
                     LOGGER.log(Level.WARNING, "Failed to compensate participant of LRA {0} {1} {2}",
-                            new Object[] {lra.lraId(), this.getCompensateURI(), e.getMessage()});
+                            new Object[] {lra.lraId(), loggablePath(this.getCompensateURI()), e.getMessage()});
                     status.set(Status.FAILED_TO_COMPENSATE);
                 } else {
                     status.set(Status.COMPENSATING);
@@ -380,7 +380,7 @@ class Participant {
             if (!sendingStatus.compareAndSet(SendingStatus.NOT_SENDING, SendingStatus.SENDING)) return false;
             LOGGER.log(Level.FINE, () -> "Sending complete, sync retry: " + i.get()
                     + ", status: " + status.get().name()
-                    + " statusUri: " + getStatusURI().map(URI::toASCIIString).orElse(null));
+                    + " statusUri: " + loggablePath(getStatusURI()));
             WebClientResponse response = null;
             try {
                 if (status.get().isFinal()) {
@@ -444,11 +444,11 @@ class Participant {
 
             } catch (Exception e) {
                 LOGGER.log(Level.WARNING, e, () ->
-                        "Can't reach participant's complete endpoint: " + endpointURI.map(URI::toASCIIString).orElse("unknown")
+                        "Can't reach participant's complete endpoint: " + loggablePath(endpointURI)
                 );
                 if (remainingCloseAttempts.decrementAndGet() <= 0) {
                     LOGGER.log(Level.WARNING, "Failed to complete participant of LRA {0} {1} {2}",
-                            new Object[] {lra.lraId(), this.getCompleteURI(), e.getMessage()});
+                            new Object[] {lra.lraId(), loggablePath(this.getCompleteURI()), e.getMessage()});
                     status.set(Status.FAILED_TO_COMPLETE);
                 } else {
                     status.set(Status.COMPLETING);
@@ -532,7 +532,7 @@ class Participant {
                             response.content().as(String.class),
                             status.get(),
                             lra.lraId(),
-                            statusURI.toASCIIString()));
+                            loggablePath(statusURI)));
                 default:
                     ParticipantStatus reportedStatus = valueOf(response.content().as(String.class).await());
                     Status currentStatus = status.get();
@@ -544,12 +544,12 @@ class Participant {
                                         + "current participant state is {2}, "
                                         + "lra: {3} "
                                         + "status uri: {4}",
-                                new Object[] {code, reportedStatus, currentStatus, lra.lraId(), statusURI.toASCIIString()});
+                                new Object[] {code, reportedStatus, currentStatus, lra.lraId(), loggablePath(statusURI)});
                         return Optional.empty();
                     }
             }
         } catch (Exception e) {
-            LOGGER.log(Level.WARNING, "Error when getting participant status. " + statusURI, e);
+            LOGGER.log(Level.WARNING, "Error when getting participant status. " + loggablePath(statusURI), e);
             // skip dependent compensation call, another retry with status call might be luckier
             throw e;
         }
@@ -572,7 +572,7 @@ class Participant {
             }
         } catch (Throwable e) {
             LOGGER.log(Level.WARNING, "Unable to send forget of lra {0} to {1}",
-                    new Object[] {lra.lraId(), getForgetURI().get()});
+                    new Object[] {lra.lraId(), loggablePath(getForgetURI().get())});
             forgetCalled.set(ForgetStatus.NOT_SENT);
         }
         return forgetCalled.get() == ForgetStatus.SENT;
@@ -595,6 +595,29 @@ class Participant {
         }
 
         return false;
+    }
+
+    private static String loggablePath(Optional<URI> uri) {
+        return uri.map(Participant::loggablePath).orElse("unknown");
+    }
+
+    private static String loggablePath(URI uri) {
+        String rawPath = uri.getRawPath();
+        if (rawPath == null) {
+            return "unknown";
+        }
+        for (int index = 0; index < rawPath.length(); index++) {
+            if (Character.isISOControl(rawPath.charAt(index))) {
+                StringBuilder sanitized = new StringBuilder(rawPath);
+                for (int nextIndex = index; nextIndex < sanitized.length(); nextIndex++) {
+                    if (Character.isISOControl(sanitized.charAt(nextIndex))) {
+                        sanitized.setCharAt(nextIndex, '?');
+                    }
+                }
+                return sanitized.toString();
+            }
+        }
+        return rawPath;
     }
 
     private WebClient getWebClient(URI baseUri) {

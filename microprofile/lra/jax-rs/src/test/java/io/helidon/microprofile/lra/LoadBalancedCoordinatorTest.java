@@ -1,5 +1,5 @@
 /*
- * Copyright (c) 2021, 2023 Oracle and/or its affiliates.
+ * Copyright (c) 2021, 2026 Oracle and/or its affiliates.
  *
  * Licensed under the Apache License, Version 2.0 (the "License");
  * you may not use this file except in compliance with the License.
@@ -106,6 +106,9 @@ import static org.hamcrest.Matchers.not;
 @AddBean(RecoveryStatus.class)
 @AddBean(CdiNestedCompleteOrCompensate.class)
 @AddBean(JaxRsNestedCompleteOrCompensate.class)
+@AddConfig(key = NonJaxRsCallbackAuthenticator.CONFIG_SECRET_KEY,
+           value = "MDEyMzQ1Njc4OWFiY2RlZjAxMjM0NTY3ODlhYmNkZWY=")
+@AddConfig(key = ParticipantService.CONFIG_PARTICIPANT_URL_KEY, value = "http://localhost:0")
 
 // Coordinator cluster deployment
 @AddBean(CoordinatorClusterDeploymentService.class)

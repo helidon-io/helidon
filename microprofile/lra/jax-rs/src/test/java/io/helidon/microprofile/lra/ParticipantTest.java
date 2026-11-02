@@ -110,10 +110,14 @@ import static org.hamcrest.Matchers.startsWith;
 @AddBean(ParticipantTest.NestedStatusParticipantResource.class)
 // Override context
 @AddConfig(key = NonJaxRsResource.CONFIG_CONTEXT_PATH_KEY, value = ParticipantTest.CUSTOM_CONTEXT)
+@AddConfig(key = NonJaxRsCallbackAuthenticator.CONFIG_SECRET_KEY, value = ParticipantTest.TEST_CALLBACK_SECRET)
+@AddConfig(key = ParticipantService.CONFIG_PARTICIPANT_URL_KEY, value = "http://localhost:0")
 class ParticipantTest {
 
     private static final long TIMEOUT_SEC = 10L;
+    private static final URI CALLBACK_LRA_ID = URI.create("http://localhost/lra-coordinator/test-lra");
     static final String CUSTOM_CONTEXT = "custom-lra-context";
+    static final String TEST_CALLBACK_SECRET = "MDEyMzQ1Njc4OWFiY2RlZjAxMjM0NTY3ODlhYmNkZWY=";
     private static final AtomicBoolean JAX_RS_COMPENSATE_CALLED = new AtomicBoolean();
     private static final AtomicBoolean INHERITED_JAX_RS_COMPENSATE_CALLED = new AtomicBoolean();
     private static final AtomicBoolean TRANSITIVE_INTERFACE_JAX_RS_COMPENSATE_CALLED = new AtomicBoolean();
@@ -140,6 +144,12 @@ class ParticipantTest {
 
     @Inject
     CoordinatorLocatorService coordinatorLocatorService;
+
+    @Inject
+    NonJaxRsCallbackAuthenticator callbackAuthenticator;
+
+    @Inject
+    ParticipantService participantService;
 
     @Produces
     @ApplicationScoped
@@ -369,6 +379,43 @@ class ParticipantTest {
     }
 
     @Test
+    void rejectUnsignedNonJaxRsParticipantCallback(WebTarget target) throws Exception {
+        ParticipantDispatchResource.COMPENSATE_CALLED.set(false);
+
+        Response response = target.path(CUSTOM_CONTEXT)
+                .path("compensate")
+                .path(ParticipantDispatchResource.class.getName())
+                .path("compensate")
+                .request()
+                .header(LRA_HTTP_CONTEXT_HEADER, CALLBACK_LRA_ID)
+                .async()
+                .put(Entity.text(""))
+                .get(TIMEOUT_SEC, TimeUnit.SECONDS);
+
+        assertThat(response.getStatus(), is(Response.Status.FORBIDDEN.getStatusCode()));
+        assertThat(ParticipantDispatchResource.COMPENSATE_CALLED.get(), is(false));
+    }
+
+    @Test
+    void rejectInvalidNonJaxRsParticipantCallback(WebTarget target) throws Exception {
+        ParticipantDispatchResource.COMPENSATE_CALLED.set(false);
+
+        Response response = target.path(CUSTOM_CONTEXT)
+                .path("compensate")
+                .path(ParticipantDispatchResource.class.getName())
+                .path("compensate")
+                .queryParam(NonJaxRsCallbackAuthenticator.CAPABILITY_QUERY_PARAMETER, "invalid")
+                .request()
+                .header(LRA_HTTP_CONTEXT_HEADER, CALLBACK_LRA_ID)
+                .async()
+                .put(Entity.text(""))
+                .get(TIMEOUT_SEC, TimeUnit.SECONDS);
+
+        assertThat(response.getStatus(), is(Response.Status.FORBIDDEN.getStatusCode()));
+        assertThat(ParticipantDispatchResource.COMPENSATE_CALLED.get(), is(false));
+    }
+
+    @Test
     void invokeNonJaxRsParticipantMethodsWithNonCallbackJaxRsAnnotations(WebTarget target) throws Exception {
         CONSUMES_OVERRIDE_JAX_RS_COMPENSATE_CALLED.set(false);
         HEADER_PARAM_OVERRIDE_JAX_RS_COMPENSATE_CALLED.set(false);
@@ -483,64 +530,25 @@ class ParticipantTest {
 
     @Test
     void methodScan() throws NoSuchMethodException {
-        ParticipantImpl p = new ParticipantImpl(
-                URI.create("http://localhost:8888"),
-                NonJaxRsResource.CONTEXT_PATH_DEFAULT,
-                DontEnd.class);
+        ParticipantImpl p = participant(DontEnd.class);
         assertThat(p.isLraMethod(DontEnd.class.getMethod("startDontEndLRA", URI.class)), is(true));
         assertThat(p.isLraMethod(DontEnd.class.getMethod("endLRA", URI.class)), is(true));
     }
 
     @Test
     void inheritedJaxRsPathUsedForParticipantUri() {
-        ParticipantImpl directParticipant = new ParticipantImpl(
-                URI.create("http://localhost:8888"),
-                NonJaxRsResource.CONTEXT_PATH_DEFAULT,
-                JaxRsParticipantResource.class);
-        ParticipantImpl participant = new ParticipantImpl(
-                URI.create("http://localhost:8888"),
-                NonJaxRsResource.CONTEXT_PATH_DEFAULT,
-                InheritedJaxRsParticipantResource.class);
-        ParticipantImpl transitiveInterfaceParticipant = new ParticipantImpl(
-                URI.create("http://localhost:8888"),
-                NonJaxRsResource.CONTEXT_PATH_DEFAULT,
-                TransitiveInterfaceJaxRsParticipantResource.class);
-        ParticipantImpl genericInterfaceParticipant = new ParticipantImpl(
-                URI.create("http://localhost:8888"),
-                NonJaxRsResource.CONTEXT_PATH_DEFAULT,
-                GenericInterfaceJaxRsParticipantResource.class);
-        ParticipantImpl superclassParticipant = new ParticipantImpl(
-                URI.create("http://localhost:8888"),
-                NonJaxRsResource.CONTEXT_PATH_DEFAULT,
-                SuperclassJaxRsParticipantResource.class);
-        ParticipantImpl customHttpMethodParticipant = new ParticipantImpl(
-                URI.create("http://localhost:8888"),
-                NonJaxRsResource.CONTEXT_PATH_DEFAULT,
-                CustomHttpMethodParticipantResource.class);
-        ParticipantImpl consumesOverrideParticipant = new ParticipantImpl(
-                URI.create("http://localhost:8888"),
-                NonJaxRsResource.CONTEXT_PATH_DEFAULT,
-                ConsumesOverrideJaxRsParticipantResource.class);
-        ParticipantImpl headerParamOverrideParticipant = new ParticipantImpl(
-                URI.create("http://localhost:8888"),
-                NonJaxRsResource.CONTEXT_PATH_DEFAULT,
-                HeaderParamOverrideJaxRsParticipantResource.class);
-        ParticipantImpl inheritedNonJaxRsParticipant = new ParticipantImpl(
-                URI.create("http://localhost:8888"),
-                NonJaxRsResource.CONTEXT_PATH_DEFAULT,
-                InheritedNonJaxRsParticipantResource.class);
-        ParticipantImpl genericNonJaxRsParticipant = new ParticipantImpl(
-                URI.create("http://localhost:8888"),
-                NonJaxRsResource.CONTEXT_PATH_DEFAULT,
-                GenericNonJaxRsParticipantResource.class);
-        ParticipantImpl defaultNonJaxRsParticipant = new ParticipantImpl(
-                URI.create("http://localhost:8888"),
-                NonJaxRsResource.CONTEXT_PATH_DEFAULT,
-                DefaultNonJaxRsParticipantResource.class);
-        ParticipantImpl overrideDefaultNonJaxRsParticipant = new ParticipantImpl(
-                URI.create("http://localhost:8888"),
-                NonJaxRsResource.CONTEXT_PATH_DEFAULT,
-                OverrideDefaultNonJaxRsParticipantResource.class);
+        ParticipantImpl directParticipant = participant(JaxRsParticipantResource.class);
+        ParticipantImpl participant = participant(InheritedJaxRsParticipantResource.class);
+        ParticipantImpl transitiveInterfaceParticipant = participant(TransitiveInterfaceJaxRsParticipantResource.class);
+        ParticipantImpl genericInterfaceParticipant = participant(GenericInterfaceJaxRsParticipantResource.class);
+        ParticipantImpl superclassParticipant = participant(SuperclassJaxRsParticipantResource.class);
+        ParticipantImpl customHttpMethodParticipant = participant(CustomHttpMethodParticipantResource.class);
+        ParticipantImpl consumesOverrideParticipant = participant(ConsumesOverrideJaxRsParticipantResource.class);
+        ParticipantImpl headerParamOverrideParticipant = participant(HeaderParamOverrideJaxRsParticipantResource.class);
+        ParticipantImpl inheritedNonJaxRsParticipant = participant(InheritedNonJaxRsParticipantResource.class);
+        ParticipantImpl genericNonJaxRsParticipant = participant(GenericNonJaxRsParticipantResource.class);
+        ParticipantImpl defaultNonJaxRsParticipant = participant(DefaultNonJaxRsParticipantResource.class);
+        ParticipantImpl overrideDefaultNonJaxRsParticipant = participant(OverrideDefaultNonJaxRsParticipantResource.class);
 
         assertThat(directParticipant.compensate().orElseThrow().getPath(),
                    is("/jax-rs-participant-test/compensate"));
@@ -588,6 +596,36 @@ class ParticipantTest {
     }
 
     @Test
+    void canonicalParticipantUriAndLraSpecificCapabilities() {
+        URI untrustedBaseUri = URI.create("https://attacker.example");
+        URI secondLraId = URI.create("http://localhost/lra-coordinator/second");
+
+        var firstJaxRs = participantService.participant(untrustedBaseUri, JaxRsParticipantResource.class, CALLBACK_LRA_ID);
+        var secondJaxRs = participantService.participant(untrustedBaseUri, JaxRsParticipantResource.class, secondLraId);
+        var firstNonJaxRs = participantService.participant(untrustedBaseUri,
+                                                          InheritedNonJaxRsParticipantResource.class, CALLBACK_LRA_ID);
+        var secondNonJaxRs = participantService.participant(untrustedBaseUri,
+                                                           InheritedNonJaxRsParticipantResource.class, secondLraId);
+
+        assertThat(firstJaxRs == secondJaxRs, is(true));
+        assertThat(firstJaxRs.compensate().orElseThrow().getHost(), is("localhost"));
+        assertThat(firstJaxRs.compensate().orElseThrow().getPort(), is(port));
+        assertThat(firstNonJaxRs.compensate().orElseThrow().getHost(), is("localhost"));
+        assertThat(firstNonJaxRs.compensate().orElseThrow().getPort(), is(port));
+        assertThat(firstNonJaxRs.compensate().equals(secondNonJaxRs.compensate()), is(false));
+    }
+
+    @Test
+    void participantStringDoesNotExposeCapability() {
+        ParticipantImpl participant = new ParticipantImpl(
+                Map.of(Compensate.class,
+                       URI.create("https://participant.example/callback%0D%0Aforged?helidon-lra-capability=secret")),
+                Map.of());
+
+        assertThat(participant.toString(), is("ParticipantImpl{/callback%0D%0Aforged}"));
+    }
+
+    @Test
     void inheritedLraMethodAnnotationsAreScanned() {
         Map<Class<? extends java.lang.annotation.Annotation>, Set<Method>> interfaceMethods =
                 ParticipantImpl.scanForLRAMethods(InterfaceLraParticipantResource.class);
@@ -600,6 +638,13 @@ class ParticipantTest {
         assertThat(superclassMethods.get(Compensate.class).stream()
                            .anyMatch(method -> method.getName().equals("superclassCompensate")),
                    is(true));
+    }
+
+    private ParticipantImpl participant(Class<?> participantClass) {
+        return new ParticipantFactory(URI.create("http://localhost:8888"),
+                                      NonJaxRsResource.CONTEXT_PATH_DEFAULT,
+                                      participantClass)
+                .participant(CALLBACK_LRA_ID, callbackAuthenticator);
     }
 
     private Response participantCallback(WebTarget target,
@@ -627,8 +672,10 @@ class ParticipantTest {
                 .path(type)
                 .path(participantClass.getName())
                 .path(methodName)
+                .queryParam(NonJaxRsCallbackAuthenticator.CAPABILITY_QUERY_PARAMETER,
+                            callbackAuthenticator.capability(CALLBACK_LRA_ID, type, participantClass.getName(), methodName))
                 .request()
-                .header(LRA_HTTP_CONTEXT_HEADER, URI.create("http://localhost/lra-coordinator/test-lra"));
+                .header(LRA_HTTP_CONTEXT_HEADER, CALLBACK_LRA_ID);
         if (parentId != null) {
             request.header(LRA_HTTP_PARENT_CONTEXT_HEADER, parentId);
         }

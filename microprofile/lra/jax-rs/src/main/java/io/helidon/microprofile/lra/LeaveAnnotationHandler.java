@@ -49,7 +49,7 @@ class LeaveAnnotationHandler implements AnnotationHandler {
         getLraContext(reqCtx)
                 .ifPresent(lraId -> {
                     URI baseUri = reqCtx.getUriInfo().getBaseUri();
-                    Participant p = participantService.participant(baseUri, resourceInfo.getResourceClass());
+                    Participant p = participantService.participant(baseUri, resourceInfo.getResourceClass(), lraId);
                     awaitCoordinator(() -> coordinatorClient.leave(lraId, PropagatedHeaders.noop(), p), coordinatorTimeout);
                     reqCtx.getHeaders().add(LRA_HTTP_CONTEXT_HEADER, lraId.toASCIIString());
                     reqCtx.setProperty(LRA_HTTP_CONTEXT_HEADER, lraId);

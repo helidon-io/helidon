@@ -1,5 +1,5 @@
 /*
- * Copyright (c) 2019, 2022 Oracle and/or its affiliates.
+ * Copyright (c) 2019, 2026 Oracle and/or its affiliates.
  *
  * Licensed under the Apache License, Version 2.0 (the "License");
  * you may not use this file except in compliance with the License.
@@ -304,7 +304,7 @@ public abstract class WebTracingConfig {
                     .kind(Span.Kind.SERVER)
                     .tag(Tag.COMPONENT.create("helidon-webserver"))
                     .tag(Tag.HTTP_METHOD.create(req.method().name()))
-                    .tag(Tag.HTTP_URL.create(req.uri().toString()))
+                    .tag(Tag.HTTP_URL.create(traceUrl(req)))
                     .tag(Tag.HTTP_VERSION.create(req.version().value()));
 
             if (inboundSpanContext != null) {
@@ -337,6 +337,15 @@ public abstract class WebTracingConfig {
                         span.end(t);
                         return null;
                     });
+        }
+
+        private static String traceUrl(ServerRequest req) {
+            String uri = req.uri().toString();
+            if (req.queryParams().all("helidon-lra-capability").isEmpty()) {
+                return uri;
+            }
+            int queryStart = uri.indexOf('?');
+            return queryStart < 0 ? uri : uri.substring(0, queryStart);
         }
 
         private static class TracingHeaderProvider implements HeaderProvider {

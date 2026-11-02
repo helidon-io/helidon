@@ -79,14 +79,17 @@ class NonJaxRsResource {
 
     private final ParticipantService participantService;
     private final String contextPath;
+    private final NonJaxRsCallbackAuthenticator callbackAuthenticator;
 
     @Inject
     NonJaxRsResource(ParticipantService participantService,
                      @ConfigProperty(name = CONFIG_CONTEXT_PATH_KEY,
                              defaultValue = CONTEXT_PATH_DEFAULT) String contextPath,
+                     NonJaxRsCallbackAuthenticator callbackAuthenticator,
                      Config config) {
         this.participantService = participantService;
         this.contextPath = contextPath.startsWith("/") ? contextPath : "/" + contextPath;
+        this.callbackAuthenticator = callbackAuthenticator;
         exec = ThreadPoolSupplier.builder()
                 .name(LRA_PARTICIPANT)
                 .config(config.get(CONFIG_CONTEXT_KEY))
@@ -101,7 +104,8 @@ class NonJaxRsResource {
     Service createNonJaxRsParticipantResource() {
         return rules -> rules
                 .any("/{type}/{fqdn}/{methodName}", (req, res) -> {
-                    LOGGER.log(Level.FINE, () -> "Non JAX-RS LRA resource " + req.method().name() + " " + req.absoluteUri());
+                    LOGGER.log(Level.FINE, () -> "Non JAX-RS LRA resource " + req.method().name()
+                            + " " + req.uri().getRawPath());
                     RequestHeaders headers = req.headers();
                     HttpRequest.Path path = req.path();
 
@@ -120,11 +124,18 @@ class NonJaxRsResource {
                     String method = path.param("methodName");
                     String type = path.param("type");
 
+                    if (!callbackAuthenticator.authenticate(
+                            req.queryParams().all(NonJaxRsCallbackAuthenticator.CAPABILITY_QUERY_PARAMETER),
+                            lraId, type, fqdn, method)) {
+                        res.status(Response.Status.FORBIDDEN.getStatusCode()).send();
+                        return;
+                    }
+
                     Optional<Class<? extends Annotation>> callbackAnnotation =
                             Optional.ofNullable(ParticipantImpl.NON_JAX_RS_PARTICIPANT_CALLBACKS.get(type));
                     if (callbackAnnotation.isEmpty()) {
                         LOGGER.severe(() -> "Unexpected non Jax-Rs LRA compensation type "
-                                + type + ": " + req.absoluteUri());
+                                + type + ": " + req.uri().getRawPath());
                         res.status(Response.Status.NOT_FOUND.getStatusCode()).send();
                         return;
                     }
@@ -176,7 +187,7 @@ class NonJaxRsResource {
 
     private void sendError(URI lraId, ServerRequest req, ServerResponse res, Throwable t) {
         LOGGER.log(Level.FINE, t, () -> "Non Jax-Rs LRA participant resource "
-                + req.absoluteUri()
+                + req.uri().getRawPath()
                 + " responds with error."
                 + "LRA id: " + lraId);
         Throwable responseError = t;

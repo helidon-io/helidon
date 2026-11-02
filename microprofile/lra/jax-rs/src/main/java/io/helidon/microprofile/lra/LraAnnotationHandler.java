@@ -62,7 +62,6 @@ class LraAnnotationHandler implements AnnotationHandler {
         Method method = resourceInfo.getResourceMethod();
         URI baseUri = reqCtx.getUriInfo().getBaseUri();
         PropagatedHeaders propagatedHeaders = participantService.prepareCustomHeaderPropagation(reqCtx.getHeaders());
-        Participant participant = participantService.participant(baseUri, resourceInfo.getResourceClass());
         Optional<URI> existingLraId = getLraContext(reqCtx);
         long timeLimit = Duration.of(annotation.timeLimit(), annotation.timeUnit()).toMillis();
         String clientId = method.getDeclaringClass().getName() + "#" + method.getName();
@@ -80,7 +79,7 @@ class LraAnnotationHandler implements AnnotationHandler {
                     } else {
                         lraId = start(clientId, propagatedHeaders, timeLimit);
                     }
-                    join(reqCtx, lraId, propagatedHeaders, timeLimit, participant);
+                    join(reqCtx, lraId, propagatedHeaders, timeLimit, baseUri, resourceInfo.getResourceClass());
                     setLraContext(reqCtx, lraId);
                     break;
                 case NEVER:
@@ -97,7 +96,7 @@ class LraAnnotationHandler implements AnnotationHandler {
                 case SUPPORTS:
                     if (existingLraId.isPresent()) {
                         lraId = existingLraId.get();
-                        join(reqCtx, lraId, propagatedHeaders, timeLimit, participant);
+                        join(reqCtx, lraId, propagatedHeaders, timeLimit, baseUri, resourceInfo.getResourceClass());
                         setLraContext(reqCtx, lraId);
                     }
                     break;
@@ -112,14 +111,14 @@ class LraAnnotationHandler implements AnnotationHandler {
                 case REQUIRED:
                     if (existingLraId.isPresent()) {
                         lraId = existingLraId.get();
-                        join(reqCtx, lraId, propagatedHeaders, timeLimit, participant);
+                        join(reqCtx, lraId, propagatedHeaders, timeLimit, baseUri, resourceInfo.getResourceClass());
                         setLraContext(reqCtx, lraId);
                         break;
                     }
                     // non-existing lra, fall through to requires_new
                 case REQUIRES_NEW:
                     lraId = start(clientId, propagatedHeaders, timeLimit);
-                    join(reqCtx, lraId, propagatedHeaders, timeLimit, participant);
+                    join(reqCtx, lraId, propagatedHeaders, timeLimit, baseUri, resourceInfo.getResourceClass());
                     setLraContext(reqCtx, lraId);
                     break;
                 default:
@@ -176,7 +175,9 @@ class LraAnnotationHandler implements AnnotationHandler {
                       URI lraId,
                       PropagatedHeaders propagatedHeaders,
                       long timeLimit,
-                      Participant participant) {
+                      URI baseUri,
+                      Class<?> resourceClass) {
+        Participant participant = participantService.participant(baseUri, resourceClass, lraId);
         awaitCoordinator(() -> coordinatorClient.join(lraId, propagatedHeaders, timeLimit, participant), coordinatorTimeout)
                 .ifPresent(uri -> reqCtx.getHeaders().add(LRA_HTTP_RECOVERY_HEADER, uri.toASCIIString()));
     }

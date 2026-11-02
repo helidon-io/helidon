@@ -74,6 +74,11 @@ public class CoordinatorDeployer {
                             "true",
                             "helidon.lra.coordinator.recovery-interval", "100",
                             "helidon.lra.coordinator.timeout", "3000"
+                    )),
+                    MpConfigSources.create(Map.of(
+                            "lra.participant.non-jax-rs.callback-auth.secret",
+                            "MDEyMzQ1Njc4OWFiY2RlZjAxMjM0NTY3ODlhYmNkZWY=",
+                            "mp.lra.participant.url", "http://localhost:0"
                     )));
         });
 

@@ -64,6 +64,7 @@ import org.eclipse.microprofile.lra.annotation.Forget;
 import org.eclipse.microprofile.lra.annotation.LRAStatus;
 import org.eclipse.microprofile.lra.annotation.Status;
 import org.eclipse.microprofile.lra.annotation.ws.rs.LRA;
+import org.eclipse.microprofile.lra.annotation.ws.rs.Leave;
 import org.jboss.jandex.ClassInfo;
 import org.jboss.jandex.CompositeIndex;
 import org.jboss.jandex.DotName;
@@ -93,6 +94,8 @@ public class LraCdiExtension implements Extension {
     private final Indexer indexer;
     private final ClassLoader classLoader;
     private IndexView index;
+    private boolean hasNonJaxRsParticipantMethods;
+    private boolean hasLeaveParticipantMethods;
 
 
     /**
@@ -144,6 +147,7 @@ public class LraCdiExtension implements Extension {
                 CoordinatorLocatorService.class,
                 HandlerService.class,
                 InspectionService.class,
+                NonJaxRsCallbackAuthenticator.class,
                 NonJaxRsResource.class,
                 ParticipantService.class
         )
@@ -196,6 +200,16 @@ public class LraCdiExtension implements Extension {
                             }
                         }));
         lraCdiBeanReferences.put(javaClass, event.getBean());
+        if (!hasNonJaxRsParticipantMethods) {
+            hasNonJaxRsParticipantMethods = lraMethods.entrySet().stream()
+                    .filter(entry -> EXPECTED_ANNOTATIONS.contains(entry.getKey()))
+                    .flatMap(entry -> entry.getValue().stream())
+                    .anyMatch(method -> ParticipantImpl.isNonJaxRsParticipantMethod(javaClass, method));
+        }
+        if (!hasLeaveParticipantMethods) {
+            hasLeaveParticipantMethods = lraMethods.getOrDefault(Leave.class, Set.of()).stream()
+                    .anyMatch(method -> ParticipantImpl.jaxRsMethod(javaClass, method).isPresent());
+        }
     }
 
     private void beforeServerStart(
@@ -204,6 +218,15 @@ public class LraCdiExtension implements Extension {
             @Initialized(ApplicationScoped.class) Object event,
             BeanManager beanManager) {
 
+        if (hasNonJaxRsParticipantMethods) {
+            resolve(NonJaxRsCallbackAuthenticator.class, beanManager).validateConfiguration();
+        }
+        if (hasNonJaxRsParticipantMethods || hasLeaveParticipantMethods) {
+            resolve(ParticipantService.class, beanManager).validateConfiguration();
+        }
+        if (!hasNonJaxRsParticipantMethods) {
+            return;
+        }
         NonJaxRsResource nonJaxRsResource = resolve(NonJaxRsResource.class, beanManager);
         Service nonJaxRsParticipantService = nonJaxRsResource.createNonJaxRsParticipantResource();
         beanManager.getExtension(ServerCdiExtension.class)

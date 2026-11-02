@@ -337,12 +337,61 @@ include::{rootdir}/config/io_helidon_microprofile_lra_Coordinator.adoc[leveloffs
 mp.lra:
   coordinator.url: http://localhost:8070/lra-coordinator <1>
   propagation.active: true <2>
-  participant.url: http://coordinator.visible.host:80/awesomeapp <3>
+  participant.url: https://coordinator.visible.host:443/awesomeapp <3>
 ----
 <1> Url of coordinator
 <2> Propagate LRA headers LRA_HTTP_CONTEXT_HEADER and LRA_HTTP_PARENT_CONTEXT_HEADER through non-LRA endpoints
-<3> Url of the LRA enabled service overrides standard base uri,
-so coordinator can call load-balancer instead of the service
+<3> Canonical URL of the LRA enabled service; required for non-JAX-RS callbacks and `@Leave`.
+It overrides the request base URI so the coordinator can call a load balancer instead of the service.
+
+=== Non-JAX-RS Callback Authentication
+
+Non-JAX-RS participant callbacks use an authentication capability embedded in each callback URL.
+The capability binds the LRA identifier, callback type, participant class, and method.
+Applications with non-JAX-RS callbacks must configure both `mp.lra.participant.url` and
+`lra.participant.non-jax-rs.callback-auth.secret`.
+The participant URL must be an absolute HTTP or HTTPS URI with a host, without user info, query, or fragment.
+It may include a path and port; port `0` resolves to the default server listener's bound port for local tests.
+Use the public port when running behind a proxy or load balancer; callback URLs never use the incoming request authority.
+JAX-RS participants using `@Leave` also require `mp.lra.participant.url` to keep registration and removal links consistent.
+
+The signing secret must be Base64 URL encoded and decode to at least 32 bytes.
+Generate it with a cryptographically secure random number generator, protect it outside source control,
+and share it only between replicas serving the same application callbacks.
+Use TLS, or equivalently protected transport, for registration and callback requests.
+Treat callback URLs as credentials and do not record their query strings in application, proxy, or access logs.
+Do not change the secret until all LRAs registered with the old secret have finished.
+
+[source,yaml]
+.Non-JAX-RS callback authentication
+----
+mp.lra:
+  participant.url: "https://participant.example/application"
+lra.participant.non-jax-rs.callback-auth:
+  secret: "<base64-url-encoded-secret>"
+  compatibility-mode: false
+----
+
+The callback path defaults to `/lra-participant` and can be configured using
+`lra.participant.non-jax-rs.context-path`.
+The `compatibility-mode` setting defaults to `false`, rejecting unsigned callbacks.
+When temporarily enabled, the application emits unsigned callback URLs and accepts unsigned requests;
+requests with an invalid capability are still rejected.
+
+==== Rolling Upgrade
+
+If the previous deployment did not configure `mp.lra.participant.url`, or the original callback origin and
+path cannot be preserved, quiesce new LRA registrations and allow all existing LRAs to finish before the upgrade.
+Then configure the canonical URL and signing secret and upgrade all replicas.
+
+If the exact registered callback origin and path can be preserved:
+
+. Configure the same canonical participant URL and signing secret on every replica and enable `compatibility-mode`.
+. Upgrade replicas one at a time, retaining unsigned callback URLs for in-flight LRAs.
+. Quiesce new LRA registrations once every replica is upgraded, and let all existing LRAs finish.
+. Disable `compatibility-mode` on all replicas before resuming LRA registration.
+
+Keep callback, completion, compensation, and `@Leave` traffic available throughout the drain.
 
 For more information continue to {microprofile-lra-spec-url}[{spec-name}].
 
