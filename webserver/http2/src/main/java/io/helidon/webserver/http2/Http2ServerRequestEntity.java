@@ -16,7 +16,6 @@
 
 package io.helidon.webserver.http2;
 
-import java.io.FilterInputStream;
 import java.io.InputStream;
 import java.util.function.Function;
 import java.util.function.UnaryOperator;
@@ -32,6 +31,7 @@ import io.helidon.http.media.MediaContext;
 import io.helidon.http.media.ReadableEntity;
 import io.helidon.http.media.ReadableEntityBase;
 import io.helidon.webserver.http.DecodedLimiter;
+import io.helidon.webserver.http.RequestContentDecoder;
 
 /**
  * Server request entity.
@@ -149,13 +149,7 @@ public final class Http2ServerRequestEntity extends ReadableEntityBase implement
         if (bufferedEntityAvailable()) {
             return stream;
         }
-        var transportStream = new FilterInputStream(stream) {
-            @Override
-            public void close() {
-                // The HTTP transport owns raw cleanup; closing the raw stream can request more body bytes.
-            }
-        };
-        var decoded = decoder.apply(transportStream);
+        var decoded = RequestContentDecoder.decode(stream, decoder);
         return streamFilter.apply(DecodedLimiter.limit(decoded, maxPayloadSize));
     }
 
