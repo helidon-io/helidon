@@ -683,6 +683,7 @@ class Http1OutputStreamLifecycleTest {
                 .readTimeout(TIMEOUT)
                 .readContinueTimeout(TIMEOUT)
                 .sendExpectContinue(true)
+                .followCrossOriginRedirects(true)
                 .followCrossOriginEntityRedirects(followCrossOriginEntityRedirects)
                 .contentEncoding(ContentEncodingContext.builder().addContentEncoding(new GzipEncoding(decoders)))
                 .addService((chain, request) -> {

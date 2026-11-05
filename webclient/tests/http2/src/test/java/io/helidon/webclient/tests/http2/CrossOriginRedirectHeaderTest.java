@@ -63,6 +63,7 @@ import static org.hamcrest.MatcherAssert.assertThat;
 import static org.hamcrest.Matchers.is;
 import static org.hamcrest.Matchers.notNullValue;
 import static org.hamcrest.Matchers.nullValue;
+import static org.hamcrest.Matchers.startsWith;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 
 class CrossOriginRedirectHeaderTest {
@@ -73,6 +74,7 @@ class CrossOriginRedirectHeaderTest {
     private static final String API_KEY = "key-0xDEADBEEF";
     private static final String REQUEST_BODY = "sensitive-body";
     private static final String BLOCKED_REDIRECT_MESSAGE = "Cross-origin redirect with request entity is disabled.";
+    private static final String BLOCKED_ORIGIN_MESSAGE = "Cross-origin redirect is disabled.";
 
     private static final AtomicReference<CapturedHeaders> SAME_ORIGIN_CAPTURE = new AtomicReference<>();
     private static final AtomicReference<CapturedHeaders> CROSS_ORIGIN_CAPTURE = new AtomicReference<>();
@@ -142,6 +144,16 @@ class CrossOriginRedirectHeaderTest {
                                     .header(HeaderNames.LOCATION, "/capture")
                                     .send();
                         })
+                        .get("/redirect/same-then-cross", (_, res) -> {
+                            res.status(Status.FOUND_302)
+                                    .header(HeaderNames.LOCATION, "/redirect/cross-origin")
+                                    .send();
+                        })
+                        .get("/redirect/unsupported", (_, res) -> {
+                            res.status(Status.FOUND_302)
+                                    .header(HeaderNames.LOCATION, "file:///etc/passwd")
+                                    .send();
+                        })
                         .put("/redirect/cross-origin-round-trip", (req, res) -> {
                             res.status(Status.FOUND_302)
                                     .header(HeaderNames.LOCATION,
@@ -207,6 +219,102 @@ class CrossOriginRedirectHeaderTest {
         CROSS_ORIGIN_CONTENT_TYPE_CAPTURE.set(null);
         CROSS_ORIGIN_EXPECT_CAPTURE.set(null);
         CROSS_ORIGIN_AUTHORITY_CAPTURE.set(null);
+    }
+
+    @Test
+    void rejectsCrossOriginRedirectByDefault() {
+        Http2Client client = defaultClient(trustedServer.port(), true);
+        try {
+            IllegalStateException exception = assertThrows(IllegalStateException.class,
+                                                           () -> client.get("/redirect/cross-origin").request());
+            assertThat(exception.getMessage(), is(BLOCKED_ORIGIN_MESSAGE));
+            assertThat(CROSS_ORIGIN_CAPTURE.get(), is(nullValue()));
+        } finally {
+            client.closeResource();
+        }
+    }
+
+    @Test
+    void followsSameOriginRedirectByDefault() {
+        Http2Client client = defaultClient(trustedServer.port(), true);
+        try {
+            try (Http2ClientResponse response = client.get("/redirect/same-origin").request()) {
+                assertThat(response.status(), is(Status.OK_200));
+            }
+            assertThat(SAME_ORIGIN_CAPTURE.get(), is(notNullValue()));
+        } finally {
+            client.closeResource();
+        }
+    }
+
+    @Test
+    void rejectsCrossOriginRedirectAfterSameOriginHop() {
+        Http2Client client = defaultClient(trustedServer.port(), true);
+        try {
+            IllegalStateException exception = assertThrows(IllegalStateException.class,
+                                                           () -> client.get("/redirect/same-then-cross").request());
+            assertThat(exception.getMessage(), is(BLOCKED_ORIGIN_MESSAGE));
+            assertThat(CROSS_ORIGIN_CAPTURE.get(), is(nullValue()));
+        } finally {
+            client.closeResource();
+        }
+    }
+
+    @Test
+    void rejectsCrossOriginOutputStreamRedirectByDefault() {
+        Http2Client client = defaultClient(trustedServer.port(), true);
+        try {
+            IllegalStateException exception = assertThrows(IllegalStateException.class,
+                                                           () -> client.put("/redirect/cross-origin-change-method")
+                                                                   .outputStream(OutputStream::close));
+            assertThat(exception.getMessage(), is(BLOCKED_ORIGIN_MESSAGE));
+            assertThat(CROSS_ORIGIN_CAPTURE.get(), is(nullValue()));
+        } finally {
+            client.closeResource();
+        }
+    }
+
+    @Test
+    void rejectsH2cFallbackCrossOriginRedirectByDefault() throws Exception {
+        try (RedirectingHttp1Server firstHop = new RedirectingHttp1Server(302)) {
+            Http2Client client = defaultClient(firstHop.port(), false);
+            try {
+                IllegalStateException exception = assertThrows(IllegalStateException.class,
+                                                               () -> client.get("/token").request());
+                assertThat(exception.getMessage(), is(BLOCKED_ORIGIN_MESSAGE));
+            } finally {
+                client.closeResource();
+            }
+        }
+        assertThat(CROSS_ORIGIN_CAPTURE.get(), is(nullValue()));
+    }
+
+    @Test
+    void rejectsH2cFallbackOutputStreamCrossOriginRedirectByDefault() throws Exception {
+        try (RedirectingHttp1Server firstHop = new RedirectingHttp1Server(302)) {
+            Http2Client client = defaultClient(firstHop.port(), false);
+            try {
+                IllegalStateException exception = assertThrows(IllegalStateException.class,
+                                                               () -> client.put("/token")
+                                                                       .outputStream(OutputStream::close));
+                assertThat(exception.getMessage(), is(BLOCKED_ORIGIN_MESSAGE));
+            } finally {
+                client.closeResource();
+            }
+        }
+        assertThat(CROSS_ORIGIN_CAPTURE.get(), is(nullValue()));
+    }
+
+    @Test
+    void rejectsUnsupportedSchemeWhenCrossOriginRedirectsAreEnabled() {
+        Http2Client client = newClient();
+        try {
+            IllegalArgumentException exception = assertThrows(IllegalArgumentException.class,
+                                                              () -> client.get("/redirect/unsupported").request());
+            assertThat(exception.getMessage(), startsWith("Not supported scheme file"));
+        } finally {
+            client.closeResource();
+        }
     }
 
     @Test
@@ -580,6 +688,7 @@ class CrossOriginRedirectHeaderTest {
                     .protocolConfig(it -> it.priorKnowledge(false))
                     .shareConnectionCache(false)
                     .followRedirects(true)
+                    .followCrossOriginRedirects(true)
                     .followCrossOriginEntityRedirects(false)
                     .mediaContext(new TrackingMediaContext(writerInvocations))
                     .build();
@@ -954,6 +1063,7 @@ class CrossOriginRedirectHeaderTest {
         var builder = Http2Client.builder()
                 .servicesDiscoverServices(false)
                 .baseUri("http://127.0.0.1:" + port)
+                .followCrossOriginRedirects(true)
                 .protocolConfig(it -> it.priorKnowledge(priorKnowledge))
                 .shareConnectionCache(false)
                 .addHeader(API_KEY_HEADER, API_KEY)
@@ -969,6 +1079,15 @@ class CrossOriginRedirectHeaderTest {
             builder.addRedirectSensitiveHeader(API_KEY_HEADER_CONFIG_NAME);
         }
         return builder.build();
+    }
+
+    private static Http2Client defaultClient(int port, boolean priorKnowledge) {
+        return Http2Client.builder()
+                .servicesDiscoverServices(false)
+                .baseUri("http://127.0.0.1:" + port)
+                .protocolConfig(it -> it.priorKnowledge(priorKnowledge))
+                .shareConnectionCache(false)
+                .build();
     }
 
     private static byte[] requestBodyBytes() {

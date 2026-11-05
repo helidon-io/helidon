@@ -55,14 +55,18 @@ WebClient provides the following features:
 - **User-friendly**: Every client and request is created by a builder pattern,
   so it improves readability and code maintenance.
 - **Following redirects**: The WebClient is able to follow the redirect chain
-  and perform requests on the correct endpoint for you. You no longer have to
-  point your client to the correct/final endpoint. On a cross-origin redirect,
-  WebClient strips `Authorization`, `Cookie`, `Proxy-Authorization`, and any
-  configured redirect-sensitive headers by default, then selects stored cookies
-  for the target URI. It also rejects redirects that would preserve and replay a
-  non-empty request entity (`307`, `308`, and `301` or `302` for QUERY) unless
-  `follow-cross-origin-entity-redirects` is enabled. Enable it only when every
-  possible redirect target is trusted.
+  and perform requests on the correct endpoint for you. By default it follows
+  only same-origin redirects. A cross-origin redirect fails the request with
+  `IllegalStateException` rather than returning the 3xx response, including
+  for GET requests. To inspect the 3xx response, disable automatic following
+  with `follow-redirects: false` or `followRedirects(false)` on the request.
+  Set `follow-cross-origin-redirects` to `true` only
+  if redirect targets are trusted: it also permits HTTPS-to-HTTP downgrades.
+  On an enabled cross-origin redirect, WebClient strips `Authorization`,
+  `Cookie`, `Proxy-Authorization`, and any configured redirect-sensitive headers
+  by default, then selects stored cookies for the target URI. Replaying a
+  non-empty request entity additionally requires
+  `follow-cross-origin-entity-redirects` to be enabled.
 - **Tracing, metrics and security propagation**: When you configure the Helidon
   WebServer to use tracing, metrics and security, the settings are automatically
   propagated to the WebClient and used during request/response.

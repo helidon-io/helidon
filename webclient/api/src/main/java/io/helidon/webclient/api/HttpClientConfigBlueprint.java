@@ -166,11 +166,24 @@ interface HttpClientConfigBlueprint extends HttpConfigBaseBlueprint {
     boolean filterRedirectHeaders();
 
     /**
+     * Whether redirects to a different scheme, host, or port may be followed.
+     * <p>
+     * By default, only same-origin redirects are followed. Enabling this option also permits redirects from
+     * HTTPS to HTTP. Redirects with request entities are additionally governed by
+     * {@link #followCrossOriginEntityRedirects()}.
+     *
+     * @return whether cross-origin redirects may be followed
+     */
+    @Option.Configured
+    @Option.DefaultBoolean(false)
+    boolean followCrossOriginRedirects();
+
+    /**
      * Whether redirects that preserve request method and entity may be followed across origins.
      * <p>
      * When disabled, {@code 307} and {@code 308} redirects, and {@code 301} and {@code 302} redirects of a
      * {@link io.helidon.http.Method#QUERY QUERY} request, to a different origin fail instead of replaying the request
-     * entity to the redirect target.
+     * entity to the redirect target. Cross-origin redirects also require {@link #followCrossOriginRedirects()}.
      *
      * @return whether cross-origin redirects may replay request entities
      */

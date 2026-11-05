@@ -677,6 +677,38 @@ public abstract class ClientRequestBase<T extends ClientRequest<T>, R extends Ht
         return invokeServices(client, chain, whenSent, whenComplete, usedUri, null, chain);
     }
 
+    /**
+     * Resolve and validate a redirect target before opening a connection to it.
+     *
+     * @param location Location header value
+     * @return resolved redirect URI
+     * @throws IllegalArgumentException if the target scheme is not supported
+     * @throws IllegalStateException if a cross-origin redirect is not enabled
+     */
+    protected final ClientUri resolveRedirectUri(String location) {
+        URI locationUri = URI.create(Objects.requireNonNull(location));
+        ClientUri redirectUri = ClientUri.create(locationUri);
+        ClientUri sourceUri = resolvedUri();
+        if (locationUri.getScheme() == null) {
+            redirectUri.scheme(sourceUri.scheme());
+        }
+        if (locationUri.getRawAuthority() == null) {
+            redirectUri.host(sourceUri.host());
+            redirectUri.port(sourceUri.port());
+        }
+
+        String scheme = redirectUri.scheme();
+        if (!SUPPORTED_SCHEMES.contains(scheme)) {
+            throw new IllegalArgumentException("Not supported scheme " + scheme
+                                                       + ", client supported schemes are: "
+                                                       + String.join(", ", SUPPORTED_SCHEMES));
+        }
+        if (!clientConfig.followCrossOriginRedirects() && !sameOrigin(sourceUri, redirectUri)) {
+            throw new IllegalStateException("Cross-origin redirect is disabled.");
+        }
+        return redirectUri;
+    }
+
     private WebClientServiceResponse invokeServices(WebClient webClient,
                                                     WebClientService.Chain httpCallChain,
                                                     CompletableFuture<WebClientServiceRequest> whenSent,
@@ -804,26 +836,6 @@ public abstract class ClientRequestBase<T extends ClientRequest<T>, R extends Ht
             }
         }
         return toResolve;
-    }
-
-    /**
-     * Resolve a redirect target's scheme and authority against this request.
-     *
-     * @param location Location header value
-     * @return resolved redirect URI
-     */
-    protected final ClientUri resolveRedirectUri(String location) {
-        URI locationUri = URI.create(Objects.requireNonNull(location));
-        ClientUri redirectUri = ClientUri.create(locationUri);
-        ClientUri sourceUri = resolvedUri();
-        if (locationUri.getScheme() == null) {
-            redirectUri.scheme(sourceUri.scheme());
-        }
-        if (locationUri.getRawAuthority() == null) {
-            redirectUri.host(sourceUri.host());
-            redirectUri.port(sourceUri.port());
-        }
-        return redirectUri;
     }
 
     private static String nextRequestId(String protocolId) {

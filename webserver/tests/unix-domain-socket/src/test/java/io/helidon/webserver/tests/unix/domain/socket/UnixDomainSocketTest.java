@@ -263,6 +263,7 @@ public class UnixDomainSocketTest {
         Http1Client http1Client = Http1Client.builder()
                 .shareConnectionCache(false)
                 .baseUri(LOGICAL_PLAIN_BASE_URI)
+                .followCrossOriginRedirects(true)
                 .build();
         try {
             assertResponse(http1Client.get()
@@ -285,6 +286,7 @@ public class UnixDomainSocketTest {
         Http1Client http1Client = Http1Client.builder()
                 .shareConnectionCache(false)
                 .baseUri(LOGICAL_PLAIN_BASE_URI)
+                .followCrossOriginRedirects(true)
                 .baseAddress(address)
                 .build();
         try {
@@ -307,6 +309,7 @@ public class UnixDomainSocketTest {
         Http2Client http2Client = Http2Client.builder()
                 .shareConnectionCache(false)
                 .baseUri(LOGICAL_PLAIN_BASE_URI)
+                .followCrossOriginRedirects(true)
                 .baseAddress(address)
                 .protocolConfig(it -> it.priorKnowledge(true))
                 .build();
@@ -330,6 +333,7 @@ public class UnixDomainSocketTest {
         Http2Client http2Client = Http2Client.builder()
                 .shareConnectionCache(false)
                 .baseUri(LOGICAL_PLAIN_BASE_URI)
+                .followCrossOriginRedirects(true)
                 .protocolConfig(it -> it.priorKnowledge(true))
                 .build();
         try {
@@ -384,6 +388,7 @@ public class UnixDomainSocketTest {
                     Http2Client http2Client = Http2Client.builder()
                             .shareConnectionCache(false)
                             .baseUri(LOGICAL_PLAIN_BASE_URI)
+                            .followCrossOriginRedirects(true)
                             .proxy(Proxy.create())
                             .protocolConfig(it -> it.priorKnowledge(false))
                             .build();

@@ -157,10 +157,19 @@ the client default headers, invokes the configured client services, and
 selects stored cookies for the target URI.
 
 Two URIs have the same origin when their schemes and hosts match
-case-insensitively and their ports are equal. WebClient follows a same-origin
-redirect that preserves a non-empty entity, but rejects such a redirect across
-origins by default. Set `follow-cross-origin-entity-redirects` to `true` only
-when every possible redirect target is trusted.
+case-insensitively and their ports are equal. By default, WebClient follows
+only same-origin redirects, including those that preserve a non-empty entity.
+When automatic redirect following is enabled, a cross-origin redirect fails
+the request with `IllegalStateException` instead of returning the 3xx response,
+even for GET requests without an entity. To inspect the 3xx response, disable
+automatic redirect following with `follow-redirects: false` or
+`followRedirects(false)` on the request.
+Set `follow-cross-origin-redirects` to `true` (or call
+`followCrossOriginRedirects(true)` on the client builder) to allow cross-origin
+redirects. This also permits HTTPS-to-HTTP downgrades. Enable it only when
+every possible redirect target is trusted. A redirect that preserves and replays
+a non-empty entity across origins additionally requires
+`follow-cross-origin-entity-redirects` to be `true`.
 
 With redirect header filtering enabled, a cross-origin redirect removes the
 configured redirect-sensitive headers, including `Authorization`, `Cookie`,
@@ -495,6 +504,7 @@ client:
   connect-timeout-millis: 2000
   read-timeout-millis: 2000
   follow-redirects: true # <1>
+  follow-cross-origin-redirects: false
   max-redirects: 5
   cookie-manager: # <2>
     automatic-store-enabled: true

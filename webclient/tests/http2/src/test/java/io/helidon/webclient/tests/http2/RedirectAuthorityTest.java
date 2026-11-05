@@ -312,6 +312,7 @@ class RedirectAuthorityTest {
                             .proxy(Proxy.noProxy())
                             .connectTimeout(Duration.ofSeconds(5))
                             .readTimeout(Duration.ofSeconds(gate == null ? 5 : 30))
+                            .followCrossOriginRedirects(true)
                             .followCrossOriginEntityRedirects(true)
                             .build();
                 } else {
@@ -322,6 +323,7 @@ class RedirectAuthorityTest {
                             .proxy(Proxy.noProxy())
                             .connectTimeout(Duration.ofSeconds(5))
                             .readTimeout(Duration.ofSeconds(gate == null ? 5 : 30))
+                            .followCrossOriginRedirects(true)
                             .followCrossOriginEntityRedirects(true)
                             .protocolConfig(config -> config.priorKnowledge(protocol == Protocol.HTTP2))
                             .build();

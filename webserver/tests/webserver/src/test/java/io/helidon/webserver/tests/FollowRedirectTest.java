@@ -58,6 +58,7 @@ class FollowRedirectTest {
     FollowRedirectTest(WebServer server) {
         this.webClient = Http1Client.builder()
                 .baseUri("http://localhost:" + server.port())
+                .followCrossOriginRedirects(true)
                 .followCrossOriginEntityRedirects(true)
                 .build();
         otherPort = server.port("other");

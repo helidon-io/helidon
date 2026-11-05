@@ -64,6 +64,7 @@ class Http1CrossOriginRedirectEntityTest {
             "grant_type=authorization_code&code=live-code&redirect_uri=http%3A%2F%2F127.0.0.1%2Fcallback";
     private static final Duration REQUEST_TIMEOUT = Duration.ofSeconds(5);
     private static final String BLOCKED_REDIRECT_MESSAGE = "Cross-origin redirect with request entity is disabled.";
+    private static final String BLOCKED_ORIGIN_MESSAGE = "Cross-origin redirect is disabled.";
     private static final String CROSS_ORIGIN_REDIRECT_PROPERTY_PREFIX =
             ClientRequestBase.class.getName() + ".redirect.cross-origin.";
 
@@ -89,6 +90,33 @@ class Http1CrossOriginRedirectEntityTest {
                 CapturedRequest originRequest = firstHop.awaitRequest();
                 assertThat(originRequest.path(), is("/token"));
                 assertThat(originRequest.body(), is(REQUEST_BODY));
+                secondHop.assertNoRequest();
+            } finally {
+                client.closeResource();
+            }
+        }
+    }
+
+    @Test
+    @Timeout(20)
+    void entityReplayOptInDoesNotEnableCrossOriginRedirects() throws Exception {
+        try (SecondHopServer secondHop = new SecondHopServer(InetAddress.getByName(SECOND_HOP_HOST));
+             FirstHopServer firstHop = new FirstHopServer(InetAddress.getByName(FIRST_HOP_HOST),
+                                                          secondHop.port(),
+                                                          true,
+                                                          307)) {
+            Http1Client client = Http1Client.builder()
+                    .servicesDiscoverServices(false)
+                    .baseUri("http://" + FIRST_HOP_HOST + ":" + firstHop.port())
+                    .followCrossOriginEntityRedirects(true)
+                    .build();
+            try {
+                IllegalStateException exception = assertThrows(IllegalStateException.class,
+                                                               () -> client.post("/token")
+                                                                       .readTimeout(REQUEST_TIMEOUT)
+                                                                       .submit(requestBodyBytes()));
+                assertThat(exception.getMessage(), is(BLOCKED_ORIGIN_MESSAGE));
+                assertThat(firstHop.awaitRequest().body(), is(REQUEST_BODY));
                 secondHop.assertNoRequest();
             } finally {
                 client.closeResource();
@@ -659,7 +687,8 @@ class Http1CrossOriginRedirectEntityTest {
         var builder = Http1Client.builder()
                 .servicesDiscoverServices(false)
                 .addService(new AuthorizationService())
-                .baseUri("http://" + FIRST_HOP_HOST + ":" + firstHopPort);
+                .baseUri("http://" + FIRST_HOP_HOST + ":" + firstHopPort)
+                .followCrossOriginRedirects(true);
         if (followCrossOriginEntityRedirects != null) {
             builder.followCrossOriginEntityRedirects(followCrossOriginEntityRedirects);
         }

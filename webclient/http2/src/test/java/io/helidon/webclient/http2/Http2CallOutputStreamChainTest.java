@@ -63,6 +63,7 @@ class Http2CallOutputStreamChainTest {
         Http2ClientImpl client = (Http2ClientImpl) Http2Client.create(builder -> builder
                 .baseUri("http://127.0.0.1:8080")
                 .followRedirects(true)
+                .followCrossOriginRedirects(true)
                 .followCrossOriginEntityRedirects(false));
         Http2ClientRequestImpl request = (Http2ClientRequestImpl) client.method(Method.PUT)
                 .path("/token");

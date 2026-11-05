@@ -550,6 +550,7 @@ class Http1LegacyEntityWriterTest {
                 .readTimeout(TIMEOUT)
                 .readContinueTimeout(TIMEOUT)
                 .sendExpectContinue(expectContinue)
+                .followCrossOriginRedirects(true)
                 .followCrossOriginEntityRedirects(crossOriginReplay)
                 .addMediaSupport(new LegacyMediaSupport())
                 .build();

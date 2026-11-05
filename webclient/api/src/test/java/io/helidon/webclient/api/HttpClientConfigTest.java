@@ -37,6 +37,19 @@ class HttpClientConfigTest {
     }
 
     @Test
+    void crossOriginRedirectsRequireExplicitOptIn() {
+        HttpClientConfig defaults = HttpClientConfig.create();
+        assertThat(defaults.followRedirects(), is(true));
+        assertThat(defaults.followCrossOriginRedirects(), is(false));
+
+        HttpClientConfig programmatic = HttpClientConfig.builder().followCrossOriginRedirects(true).build();
+        assertThat(programmatic.followCrossOriginRedirects(), is(true));
+
+        Config config = Config.just(ConfigSources.create(Map.of("follow-cross-origin-redirects", "true")));
+        assertThat(HttpClientConfig.create(config).followCrossOriginRedirects(), is(true));
+    }
+
+    @Test
     void testUnixBaseAddressKeepsConfiguredPath() {
         Config config = Config.just(ConfigSources.create(Map.of("base-address", "unix:/tmp/client.sock")));
 
