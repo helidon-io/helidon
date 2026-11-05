@@ -1,6 +1,6 @@
 ///////////////////////////////////////////////////////////////////////////////
 
-    Copyright (c) 2020, 2024 Oracle and/or its affiliates.
+    Copyright (c) 2020, 2026 Oracle and/or its affiliates.
 
     Licensed under the Apache License, Version 2.0 (the "License");
     you may not use this file except in compliance with the License.
@@ -163,14 +163,14 @@ public class AbacResource {
 ----
 
 ==== Interaction with JAX-RS Sub-Resource Locators
-When using sub-resource locators in JAX-RS, the roles allowed are collected from each "level" of
-execution:
-- Application class annotations
-- Resource class annotations + resource method annotations
-- Sub-resource class annotations + sub-resource method annotations
-- Sub-resource class annotations + sub-resource method annotations (for every sub-resource on the path)
+When using sub-resource locators in JAX-RS, Jakarta `@RolesAllowed` constraints
+are collected from each resource class and resource method on the path. The
+Helidon-specific `@RoleValidator.Roles` annotation can also be declared on the
+application class and is processed before the resource levels.
 
-The `RolesAllowed` or `Roles` annotation to be used is the last one in the path as defined above.
+The `RolesAllowed` or `Roles` annotation to be used is the last one in the path
+as defined above. See the MicroProfile _Adding Security_ guide for Jakarta
+annotation ownership and Helidon extension ordering.
 
 _Example 1:_
 There is a `RolesAllowed("admin")` defined on a sub-resource locator resource class.

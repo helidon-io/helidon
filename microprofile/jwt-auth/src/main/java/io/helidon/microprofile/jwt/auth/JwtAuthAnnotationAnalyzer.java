@@ -1,5 +1,5 @@
 /*
- * Copyright (c) 2018, 2022 Oracle and/or its affiliates.
+ * Copyright (c) 2018, 2026 Oracle and/or its affiliates.
  *
  * Licensed under the Apache License, Version 2.0 (the "License");
  * you may not use this file except in compliance with the License.
@@ -15,8 +15,12 @@
  */
 package io.helidon.microprofile.jwt.auth;
 
+import java.lang.annotation.Annotation;
 import java.lang.reflect.AnnotatedElement;
 import java.lang.reflect.Method;
+import java.util.Arrays;
+import java.util.List;
+import java.util.Objects;
 
 import io.helidon.common.Prioritized;
 import io.helidon.config.Config;
@@ -42,6 +46,11 @@ public class JwtAuthAnnotationAnalyzer implements AnnotationAnalyzer {
 
     static boolean isMpJwt(LoginConfig config) {
         return LOGIN_CONFIG_METHOD.equals(config.authMethod());
+    }
+
+    @Override
+    public boolean supportsExpandedEndpointAnalysis() {
+        return true;
     }
 
     @Override
@@ -108,7 +117,17 @@ public class JwtAuthAnnotationAnalyzer implements AnnotationAnalyzer {
     // resource method analysis
     @Override
     public AnalyzerResponse analyze(Method maybeAnnotated, AnalyzerResponse previousResponse) {
-        if (isRolesAllowed(maybeAnnotated)) {
+        return analyze(maybeAnnotated, Arrays.asList(maybeAnnotated.getAnnotations()), previousResponse);
+    }
+
+    @Override
+    public AnalyzerResponse analyze(Method maybeAnnotated,
+                                    List<Annotation> annotations,
+                                    AnalyzerResponse previousResponse) {
+        Objects.requireNonNull(maybeAnnotated);
+        Objects.requireNonNull(annotations);
+        Objects.requireNonNull(previousResponse);
+        if (annotations.stream().anyMatch(RolesAllowed.class::isInstance)) {
             return AnalyzerResponse.builder(previousResponse)
                     .authenticationResponse(Flag.REQUIRED)
                     .build();

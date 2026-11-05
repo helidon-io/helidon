@@ -1,5 +1,5 @@
 /*
- * Copyright (c) 2018, 2021 Oracle and/or its affiliates.
+ * Copyright (c) 2018, 2026 Oracle and/or its affiliates.
  *
  * Licensed under the Apache License, Version 2.0 (the "License");
  * you may not use this file except in compliance with the License.
@@ -15,7 +15,10 @@
  */
 package io.helidon.security.providers.common.spi;
 
+import java.lang.annotation.Annotation;
 import java.lang.reflect.Method;
+import java.util.List;
+import java.util.Objects;
 import java.util.Optional;
 
 import io.helidon.config.Config;
@@ -39,6 +42,28 @@ public interface AnnotationAnalyzer {
     }
 
     /**
+     * Whether this analyzer accepts separate callbacks for the resource definition and its implementation.
+     * The default preserves the application, resource class, and resource method callback sequence.
+     *
+     * @return {@code true} to analyze the concrete handling class and method as well
+     */
+    default boolean supportsExpandedEndpointAnalysis() {
+        return false;
+    }
+
+    /**
+     * Whether this analyzer can process only the inherited annotations selected for a resource class.
+     * Expanded analyzers which return {@code false} do not receive the inherited-only callback.
+     * Implementations returning {@code true} must use the supplied annotations in
+     * {@link #analyze(Class, List, AnalyzerResponse)} instead of inspecting all class annotations.
+     *
+     * @return {@code true} if filtered inherited class annotations can be analyzed
+     */
+    default boolean supportsFilteredClassAnalysis() {
+        return false;
+    }
+
+    /**
      * Analyze an application class.
      *
      * @param maybeAnnotated class of the JAX-RS application
@@ -59,6 +84,26 @@ public interface AnnotationAnalyzer {
     }
 
     /**
+     * Analyze a resource class using the annotations selected for this stage.
+     * An analyzer which needs to honor filtered annotation inheritance can override this method
+     * and {@link #supportsFilteredClassAnalysis()}; the default preserves the reflective callback
+     * for existing implementations.
+     *
+     * @param maybeAnnotated class analyzed at this stage
+     * @param annotations annotations applicable at this stage
+     * @param previousResponse result of the preceding stage
+     * @return response describing authentication and authorization requirements
+     */
+    default AnalyzerResponse analyze(Class<?> maybeAnnotated,
+                                     List<Annotation> annotations,
+                                     AnalyzerResponse previousResponse) {
+        Objects.requireNonNull(maybeAnnotated);
+        Objects.requireNonNull(annotations);
+        Objects.requireNonNull(previousResponse);
+        return analyze(maybeAnnotated, previousResponse);
+    }
+
+    /**
      * Analyze a resource method.
      * By default returns an abstain response.
      *
@@ -68,6 +113,24 @@ public interface AnnotationAnalyzer {
      */
     default AnalyzerResponse analyze(Method maybeAnnotated, AnalyzerResponse previousResponse) {
         return AnalyzerResponse.abstain(previousResponse);
+    }
+
+    /**
+     * Analyze a resource method using the annotations selected for this stage.
+     * The default preserves the reflective callback for existing implementations.
+     *
+     * @param maybeAnnotated method analyzed at this stage
+     * @param annotations annotations applicable at this stage
+     * @param previousResponse result of the preceding stage
+     * @return response describing authentication and authorization requirements
+     */
+    default AnalyzerResponse analyze(Method maybeAnnotated,
+                                     List<Annotation> annotations,
+                                     AnalyzerResponse previousResponse) {
+        Objects.requireNonNull(maybeAnnotated);
+        Objects.requireNonNull(annotations);
+        Objects.requireNonNull(previousResponse);
+        return analyze(maybeAnnotated, previousResponse);
     }
 
     /**

@@ -1,5 +1,5 @@
 /*
- * Copyright (c) 2018, 2022 Oracle and/or its affiliates.
+ * Copyright (c) 2018, 2026 Oracle and/or its affiliates.
  *
  * Licensed under the Apache License, Version 2.0 (the "License");
  * you may not use this file except in compliance with the License.
@@ -103,9 +103,10 @@ public final class RoleValidator implements AbacValidator<RoleValidator.RoleConf
                 for (Annotation annotation : annotations) {
                     if (annotation instanceof RolesAllowed) {
                         // these are user roles by default
-                        roles.addAll(Arrays.asList(((RolesAllowed) annotation).value()));
+                        List<String> annotationRoles = Arrays.asList(((RolesAllowed) annotation).value());
+                        roles.addAll(annotationRoles);
                         builder.permitAll(false);
-                        builder.denyAll(false);
+                        builder.denyAll(annotationRoles.isEmpty());
                     } else if (annotation instanceof Roles) {
                         // these are configured
                         Roles r = (Roles) annotation;

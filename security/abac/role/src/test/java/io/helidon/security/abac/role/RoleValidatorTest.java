@@ -1,5 +1,5 @@
 /*
- * Copyright (c) 2018, 2021 Oracle and/or its affiliates.
+ * Copyright (c) 2018, 2026 Oracle and/or its affiliates.
  *
  * Licensed under the Apache License, Version 2.0 (the "License");
  * you may not use this file except in compliance with the License.
@@ -36,6 +36,7 @@ import jakarta.annotation.security.RolesAllowed;
 import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.Test;
 
+import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.fail;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.when;
@@ -83,6 +84,31 @@ class RoleValidatorTest {
         validator.validate(rConfig, collector, request);
 
         collector.collect().checkValid();
+    }
+
+    @Test
+    void testEmptyRolesAllowedDeniesAdmin() {
+        RoleValidator validator = RoleValidator.create();
+        RolesAllowed annotation = mock(RolesAllowed.class);
+        when(annotation.value()).thenReturn(new String[0]);
+
+        SecurityLevel securityLevel = mock(SecurityLevel.class);
+        EndpointConfig endpoint = mock(EndpointConfig.class);
+        when(endpoint.securityLevels()).thenReturn(List.of(securityLevel));
+        when(securityLevel.filterAnnotations(RolesAllowed.class, EndpointConfig.AnnotationScope.METHOD))
+                .thenReturn(List.of(annotation));
+
+        RoleValidator.RoleConfig roleConfig = validator.fromAnnotations(endpoint);
+        ProviderRequest request = mock(ProviderRequest.class);
+        when(request.subject()).thenReturn(Optional.of(Subject.builder()
+                                                                  .principal(Principal.create("admin"))
+                                                                  .addGrant(Role.create("admin"))
+                                                                  .build()));
+        when(request.service()).thenReturn(Optional.empty());
+        Errors.Collector collector = Errors.collector();
+        validator.validate(roleConfig, collector, request);
+
+        assertThrows(Errors.ErrorMessagesException.class, () -> collector.collect().checkValid());
     }
 
     @Test

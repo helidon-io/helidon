@@ -1,5 +1,5 @@
 /*
- * Copyright (c) 2018, 2022 Oracle and/or its affiliates.
+ * Copyright (c) 2018, 2026 Oracle and/or its affiliates.
  *
  * Licensed under the Apache License, Version 2.0 (the "License");
  * you may not use this file except in compliance with the License.
@@ -52,6 +52,7 @@ class SecurityDefinition {
     private AuditEvent.AuditSeverity auditOkSeverity;
     private AuditEvent.AuditSeverity auditErrorSeverity;
     private Boolean requiresAuthorization;
+    private AnnotationAnalyzer authorizationAnalyzer;
 
     private SecurityDefinition() {
     }
@@ -63,7 +64,10 @@ class SecurityDefinition {
 
     SecurityDefinition copyMe() {
         SecurityDefinition result = new SecurityDefinition();
+        result.analyzerResponses.putAll(this.analyzerResponses);
         result.requiresAuthentication = this.requiresAuthentication;
+        result.requiresAuthorization = this.requiresAuthorization;
+        result.authorizationAnalyzer = this.authorizationAnalyzer;
         result.failOnFailureIfOptional = this.failOnFailureIfOptional;
         result.authnOptional = this.authnOptional;
         result.authenticator = this.authenticator;
@@ -71,6 +75,11 @@ class SecurityDefinition {
         result.securityLevels.addAll(this.securityLevels);
         result.authorizeByDefault = this.authorizeByDefault;
         result.atzExplicit = this.atzExplicit;
+        result.audited = this.audited;
+        result.auditEventType = this.auditEventType;
+        result.auditMessageFormat = this.auditMessageFormat;
+        result.auditOkSeverity = this.auditOkSeverity;
+        result.auditErrorSeverity = this.auditErrorSeverity;
 
         return result;
     }
@@ -89,6 +98,7 @@ class SecurityDefinition {
             return;
         }
         this.requiresAuthorization = atz.value();
+        this.authorizationAnalyzer = null;
         this.authorizer = "".equals(atz.provider()) ? null : atz.provider();
         this.atzExplicit = atz.explicit();
     }
@@ -110,6 +120,7 @@ class SecurityDefinition {
 
     void setRequiresAuthorization(boolean atz) {
         this.requiresAuthorization = atz;
+        this.authorizationAnalyzer = null;
     }
 
     private <T> T checkDefault(T currentValue, T annotValue, T defaultValue) {
@@ -210,19 +221,11 @@ class SecurityDefinition {
             break;
         }
 
-        switch (analyzerResponse.authorizationResponse()) {
-        case REQUIRED:
-            requiresAuthorization = true;
-            break;
-        case OPTIONAL:
-            requiresAuthorization = true;
-            break;
-        case FORBIDDEN:
-            requiresAuthorization = false;
-            break;
-        case ABSTAIN:
-        default:
-            break;
+        AnnotationAnalyzer.Flag authorizationResponse = analyzerResponse.authorizationResponse();
+        if (authorizationResponse != AnnotationAnalyzer.Flag.ABSTAIN
+                && (requiresAuthorization == null || authorizationAnalyzer == analyzer)) {
+            requiresAuthorization = authorizationResponse != AnnotationAnalyzer.Flag.FORBIDDEN;
+            authorizationAnalyzer = analyzer;
         }
 
         this.authenticator = analyzerResponse.authenticator().orElse(this.authenticator);
