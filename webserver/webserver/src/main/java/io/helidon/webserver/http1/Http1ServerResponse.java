@@ -74,6 +74,7 @@ class Http1ServerResponse extends ServerResponseBase<Http1ServerResponse> implem
     private final ServerResponseTrailers trailers;
     private final boolean keepAlive;
     private final boolean validateHeaders;
+    private final boolean expectContinue;
 
     private boolean keepConnectionOpen;
     private boolean streamingEntity;
@@ -100,6 +101,7 @@ class Http1ServerResponse extends ServerResponseBase<Http1ServerResponse> implem
         this.keepAlive = keepAlive;
         this.keepConnectionOpen = keepAlive;
         this.validateHeaders = validateHeaders;
+        this.expectContinue = request.headers().containsToken(HeaderValues.EXPECT_100);
     }
 
     static void nonEntityBytes(ServerResponseHeaders headers,
@@ -279,6 +281,7 @@ class Http1ServerResponse extends ServerResponseBase<Http1ServerResponse> implem
         headers.remove(HeaderNames.CONTENT_LENGTH);
         headers.remove(HeaderNames.TRANSFER_ENCODING);
         beforeSend();
+        closeIfUnconsumedExpectedBody();
         headers.from(requiredHeaders);
         headers.remove(HeaderNames.CONTENT_LENGTH);
         headers.remove(HeaderNames.TRANSFER_ENCODING);
@@ -486,6 +489,7 @@ class Http1ServerResponse extends ServerResponseBase<Http1ServerResponse> implem
             headers.contentLength(length);
         }
 
+        closeIfUnconsumedExpectedBody();
         sendListener.status(ctx, usedStatus);
         sendListener.headers(ctx, headers);
 
@@ -528,6 +532,7 @@ class Http1ServerResponse extends ServerResponseBase<Http1ServerResponse> implem
                                                             this::status,
                                                             () -> streamResult,
                                                             dataWriter,
+                                                            this::closeIfUnconsumedExpectedBody,
                                                             () -> this.isSent = true,
                                                             () -> {
                                                                 this.isSent = true;
@@ -590,11 +595,21 @@ class Http1ServerResponse extends ServerResponseBase<Http1ServerResponse> implem
         return keepAlive && !headers.containsToken(HeaderValues.CONNECTION_CLOSE);
     }
 
+    private void closeIfUnconsumedExpectedBody() {
+        if (expectContinue
+                && !request.continueSent()
+                && !request.content().consumed()) {
+            headers.set(HeaderValues.CONNECTION_CLOSE);
+            keepConnectionOpen = false;
+        }
+    }
+
     static class BlockingOutputStream extends OutputStream {
         private final ServerResponseHeaders headers;
         private final WritableHeaders<?> trailers;
         private final Supplier<Status> status;
         private final DataWriter dataWriter;
+        private final Runnable beforeResponseHeaders;
         private final Runnable responseSentRunnable;
         private final Runnable responseCloseRunnable;
         private final ConnectionContext ctx;
@@ -626,6 +641,7 @@ class Http1ServerResponse extends ServerResponseBase<Http1ServerResponse> implem
                                      Supplier<Status> status,
                                      Supplier<String> streamResult,
                                      DataWriter dataWriter,
+                                     Runnable beforeResponseHeaders,
                                      Runnable responseSentRunnable,
                                      Runnable responseCloseRunnable,
                                      ConnectionContext ctx,
@@ -639,6 +655,7 @@ class Http1ServerResponse extends ServerResponseBase<Http1ServerResponse> implem
             this.status = status;
             this.streamResult = streamResult;
             this.dataWriter = dataWriter;
+            this.beforeResponseHeaders = beforeResponseHeaders;
             this.responseSentRunnable = responseSentRunnable;
             this.responseCloseRunnable = responseCloseRunnable;
             this.ctx = ctx;
@@ -838,8 +855,7 @@ class Http1ServerResponse extends ServerResponseBase<Http1ServerResponse> implem
         }
 
         private void sendNoEntityResponse(Status usedStatus) {
-            sendListener.status(ctx, usedStatus);
-            sendListener.headers(ctx, headers);
+            sendResponseHeaders(usedStatus);
             BufferData bufferData = BufferData.growing(256);
             nonEntityBytes(headers, usedStatus, bufferData, keepAlive, validateHeaders);
             sendListener.data(ctx, bufferData);
@@ -900,8 +916,7 @@ class Http1ServerResponse extends ServerResponseBase<Http1ServerResponse> implem
                 if (firstByte) {
                     firstByte = false;
                     Status usedStatus = status.get();
-                    sendListener.status(ctx, usedStatus);
-                    sendListener.headers(ctx, headers);
+                    sendResponseHeaders(usedStatus);
                     // write headers and payload part in one buffer to avoid TCP/ACK delay problems
                     BufferData growing = BufferData.growing(256 + buffer.available());
                     nonEntityBytes(headers, usedStatus, growing, keepAlive, validateHeaders);
@@ -964,8 +979,7 @@ class Http1ServerResponse extends ServerResponseBase<Http1ServerResponse> implem
             // at this moment, we must send headers
             Status usedStatus = status.get();
             normalizeNoEntityHeaders(headers, usedStatus);
-            sendListener.status(ctx, usedStatus);
-            sendListener.headers(ctx, headers);
+            sendResponseHeaders(usedStatus);
             BufferData bufferData = BufferData.growing(contentLength + 256);
             nonEntityBytes(headers, usedStatus, bufferData, keepAlive, validateHeaders);
 
@@ -997,8 +1011,7 @@ class Http1ServerResponse extends ServerResponseBase<Http1ServerResponse> implem
 
             // at this moment, we must send headers
             Status usedStatus = status.get();
-            sendListener.status(ctx, usedStatus);
-            sendListener.headers(ctx, headers);
+            sendResponseHeaders(usedStatus);
             BufferData bufferData = BufferData.growing(256);
             nonEntityBytes(headers, usedStatus, bufferData, keepAlive, validateHeaders);
             sendListener.data(ctx, bufferData);
@@ -1024,8 +1037,7 @@ class Http1ServerResponse extends ServerResponseBase<Http1ServerResponse> implem
                 headers.contentLength(bytesWritten);
             }
 
-            sendListener.status(ctx, usedStatus);
-            sendListener.headers(ctx, headers);
+            sendResponseHeaders(usedStatus);
             BufferData bufferData = BufferData.growing(256);
             nonEntityBytes(headers, usedStatus, bufferData, keepAlive, validateHeaders);
             sendListener.data(ctx, bufferData);
@@ -1033,6 +1045,12 @@ class Http1ServerResponse extends ServerResponseBase<Http1ServerResponse> implem
             writeResponse(dataWriter, bufferData, "Failed to write response");
             headResponseSent = true;
             responseSentRunnable.run();
+        }
+
+        private void sendResponseHeaders(Status usedStatus) {
+            beforeResponseHeaders.run();
+            sendListener.status(ctx, usedStatus);
+            sendListener.headers(ctx, headers);
         }
 
         private void checkWriteAllowed(int length) throws IOException {

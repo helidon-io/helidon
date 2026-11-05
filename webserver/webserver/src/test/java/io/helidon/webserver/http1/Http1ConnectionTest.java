@@ -16,7 +16,12 @@
 
 package io.helidon.webserver.http1;
 
+import java.io.ByteArrayOutputStream;
+import java.io.IOException;
+import java.io.OutputStream;
 import java.io.UncheckedIOException;
+import java.net.InetAddress;
+import java.net.Socket;
 import java.net.SocketException;
 import java.nio.charset.StandardCharsets;
 import java.util.Map;
@@ -40,6 +45,7 @@ import io.helidon.common.socket.SocketWriter;
 import io.helidon.common.socket.SocketWriterException;
 import io.helidon.http.DirectHandler;
 import io.helidon.http.HeaderNames;
+import io.helidon.http.HeaderValues;
 import io.helidon.http.Method;
 import io.helidon.http.Status;
 import io.helidon.http.encoding.ContentEncodingContext;
@@ -59,6 +65,8 @@ import static org.hamcrest.CoreMatchers.containsString;
 import static org.hamcrest.CoreMatchers.endsWith;
 import static org.hamcrest.CoreMatchers.instanceOf;
 import static org.hamcrest.CoreMatchers.is;
+import static org.hamcrest.CoreMatchers.not;
+import static org.hamcrest.CoreMatchers.startsWith;
 import static org.hamcrest.MatcherAssert.assertThat;
 import static org.junit.jupiter.api.Assertions.assertAll;
 import static org.junit.jupiter.api.Assertions.assertThrows;
@@ -75,6 +83,72 @@ class Http1ConnectionTest {
             Connection: close\r
             \r
             """).getBytes(StandardCharsets.UTF_8);
+
+    @Test
+    void earlyErrorClosesWhenExpectBodyHasArrived() throws IOException {
+        String response = expectResponse("/missing", true);
+
+        assertAll(
+                () -> assertThat(response, startsWith("HTTP/1.1 404 Not Found\r\n")),
+                () -> assertThat(response, containsString("Connection: close\r\n")),
+                () -> assertThat(response, not(containsString("embedded")))
+        );
+    }
+
+    @Test
+    void earlySuccessClosesWhenExpectBodyHasArrived() throws IOException {
+        String response = expectResponse("/handled", true);
+
+        assertAll(
+                () -> assertThat(response, startsWith("HTTP/1.1 200 OK\r\n")),
+                () -> assertThat(response, containsString("Connection: close\r\n")),
+                () -> assertThat(response, not(containsString("embedded")))
+        );
+    }
+
+    @Test
+    void rewrittenExpectHeaderStillClosesConnection() throws IOException {
+        String response = expectResponse("/rewritten", true);
+
+        assertAll(
+                () -> assertThat(response, startsWith("HTTP/1.1 200 OK\r\n")),
+                () -> assertThat(response, containsString("Connection: close\r\n")),
+                () -> assertThat(response, not(containsString("embedded")))
+        );
+    }
+
+    @Test
+    void earlyErrorClosesWhenExpectBodyIsPending() throws IOException {
+        String response = expectResponse("/missing", false);
+
+        assertAll(
+                () -> assertThat(response, startsWith("HTTP/1.1 404 Not Found\r\n")),
+                () -> assertThat(response, containsString("Connection: close\r\n"))
+        );
+    }
+
+    @Test
+    void earlyStreamingResponseClosesWhenExpectBodyHasArrived() throws IOException {
+        String response = expectResponse("/streamed", true);
+
+        assertAll(
+                () -> assertThat(response, startsWith("HTTP/1.1 200 OK\r\n")),
+                () -> assertThat(response, containsString("Connection: close\r\n")),
+                () -> assertThat(response, not(containsString("embedded")))
+        );
+    }
+
+    @Test
+    void streamingResponseKeepsConnectionOpenAfterConsumingExpectedBody() throws IOException {
+        String followingRequest = "GET /embedded HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n";
+        String response = expectResponse("/streamed-consumed", true, followingRequest);
+
+        assertAll(
+                () -> assertThat(response, startsWith("HTTP/1.1 100 Continue\r\n")),
+                () -> assertThat(response, containsString("HTTP/1.1 200 OK\r\n")),
+                () -> assertThat(response, endsWith("embedded"))
+        );
+    }
 
     @Test
     void rejectedHeadUsesParsedRequestMethod() throws InterruptedException {
@@ -270,6 +344,69 @@ class Http1ConnectionTest {
 
     private static Http1Connection createConnection(DataWriter dataWriter) {
         return createConnection(mock(DataReader.class), dataWriter, DirectHandlers.create(), Router.empty());
+    }
+
+    private static String expectResponse(String path, boolean sendBody) throws IOException {
+        return expectResponse(path, sendBody, "");
+    }
+
+    private static String expectResponse(String path, boolean sendBody, String followingRequest) throws IOException {
+        WebServer server = WebServer.builder()
+                .address(InetAddress.getLoopbackAddress())
+                .port(0)
+                .routing(routing -> {
+                    routing.post("/handled", (_, response) -> response.send("handled"));
+                    routing.post("/streamed", (_, response) -> {
+                        try (OutputStream stream = response.outputStream()) {
+                            stream.write("handled".getBytes(StandardCharsets.US_ASCII));
+                        } catch (IOException e) {
+                            throw new UncheckedIOException(e);
+                        }
+                    });
+                    routing.post("/streamed-consumed", (request, response) -> {
+                        try (OutputStream stream = response.outputStream()) {
+                            request.content().inputStream().readAllBytes();
+                            stream.write("handled".getBytes(StandardCharsets.US_ASCII));
+                        } catch (IOException e) {
+                            throw new UncheckedIOException(e);
+                        }
+                    });
+                    routing.post("/rewritten", (request, response) -> {
+                        request.header(HeaderValues.create(HeaderNames.EXPECT, "ignored"));
+                        response.send("handled");
+                    });
+                    routing.get("/embedded", (_, response) -> response.send("embedded"));
+                })
+                .build()
+                .start();
+        try {
+            try (Socket socket = new Socket(InetAddress.getLoopbackAddress(), server.port())) {
+                socket.setSoTimeout(5_000);
+                String embeddedRequest = "GET /embedded HTTP/1.1\r\nHost: localhost\r\n\r\n";
+                String request = "POST " + path + " HTTP/1.1\r\n"
+                        + "Host: localhost\r\n"
+                        + "Expect: 100-continue\r\n"
+                        + "Content-Length: " + embeddedRequest.length() + "\r\n\r\n"
+                        + (sendBody ? embeddedRequest : "")
+                        + followingRequest;
+                socket.getOutputStream().write(request.getBytes(StandardCharsets.US_ASCII));
+                ByteArrayOutputStream response = new ByteArrayOutputStream();
+                byte[] buffer = new byte[1024];
+                try {
+                    int count;
+                    while ((count = socket.getInputStream().read(buffer)) != -1) {
+                        response.write(buffer, 0, count);
+                    }
+                } catch (SocketException exception) {
+                    if (!sendBody) {
+                        throw exception;
+                    }
+                }
+                return response.toString(StandardCharsets.US_ASCII);
+            }
+        } finally {
+            server.stop();
+        }
     }
 
     private static Http1Connection createConnection(DataReader dataReader,

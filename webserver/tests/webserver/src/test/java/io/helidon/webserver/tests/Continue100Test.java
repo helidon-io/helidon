@@ -42,6 +42,7 @@ import io.helidon.webserver.testing.junit5.SetUpServer;
 
 import org.junit.jupiter.api.Test;
 
+import static org.hamcrest.CoreMatchers.containsString;
 import static org.hamcrest.CoreMatchers.startsWith;
 import static org.hamcrest.MatcherAssert.assertThat;
 import static org.hamcrest.Matchers.endsWith;
@@ -188,26 +189,10 @@ class Continue100Test {
                             Content-Length: %d
                             Content-Type: application/x-www-form-urlencoded
                                                              
-                            """, defaultPort, content.length())
-                    .awaitResponse("HTTP/1.1 301 Moved Permanently\n", "\n\n");
-            socketHttpClient
-                    .manualRequest("""                            
-                            POST / HTTP/1.1
-                            Host: localhost:%d
-                            Expect: 100-continue
-                            Accept: */*
-                            Content-Length: %d
-                            Content-Type: application/x-www-form-urlencoded
-                                                             
-                            """, defaultPort, content.length())
-                    .awaitResponse("HTTP/1.1 100 Continue", "\n\n")
-                    .continuePayload(content);
-
+                            """, defaultPort, content.length());
             String received = socketHttpClient.receive();
-            assertThat(received, startsWith("HTTP/1.1 200 OK"));
-            assertThat(received, endsWith("Got 19 bytes of data"));
-
-            checkKeepAlive(socketHttpClient);
+            assertThat(received, startsWith("HTTP/1.1 301 Moved Permanently"));
+            assertThat(received, containsString("Connection: close"));
         }
     }
 
@@ -293,7 +278,7 @@ class Continue100Test {
             assertThat(received, startsWith("HTTP/1.1 500"));
             assertThat(received, endsWith("BOOM!!!"));
 
-            checkKeepAlive(socketHttpClient);
+            assertThat(received, containsString("Connection: close"));
         }
     }
 
@@ -316,7 +301,7 @@ class Continue100Test {
             String received = socketHttpClient.receive();
             assertThat(received, startsWith("HTTP/1.1 417"));
 
-            checkKeepAlive(socketHttpClient);
+            assertThat(received, containsString("Connection: close"));
         }
     }
 
@@ -364,7 +349,7 @@ class Continue100Test {
             String received = socketHttpClient.receive();
             assertThat(received, startsWith("HTTP/1.1 404"));
 
-            checkKeepAlive(socketHttpClient);
+            assertThat(received, containsString("Connection: close"));
         }
     }
 
