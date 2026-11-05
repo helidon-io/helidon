@@ -19,3 +19,4 @@ client:
     default-cookies:
       session: redteam-token
   follow-redirects: true
+  follow-cross-origin-redirects: true

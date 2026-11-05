@@ -355,6 +355,7 @@ class Http2WireProtocolTest {
                 .servicesDiscoverServices(false)
                 .shareConnectionCache(false)
                 .followRedirects(true)
+                .followCrossOriginRedirects(true)
                 .addService(observations)
                 .build();
         try (Http2ClientResponse response = client.post("/redirect")
@@ -384,6 +385,7 @@ class Http2WireProtocolTest {
                 .servicesDiscoverServices(false)
                 .shareConnectionCache(false)
                 .followRedirects(true)
+                .followCrossOriginRedirects(true)
                 .addService(observations)
                 .build();
         try (Http2ClientResponse response = client.post("/expect-redirect")

@@ -18,3 +18,4 @@ client:
   cookie-manager:
     automatic-store-enabled: true
   follow-redirects: true
+  follow-cross-origin-redirects: true

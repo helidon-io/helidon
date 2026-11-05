@@ -132,6 +132,11 @@ class Http2CallOutputStreamChain extends Http2CallChainBase {
         if (clientRequest().followRedirects()
                 && RedirectionProcessor.redirectionStatusCode(responseHeaders.status())) {
             publishProtocolResponse();
+            try {
+                outputStream.stream.cancel();
+            } finally {
+                outputStream.stream.close();
+            }
             checkRedirectHeaders(responseHeaders);
             ClientUri redirectUri = outputStream.lastRequest.redirectUri(
                     responseHeaders.httpHeaders().get(HeaderNames.LOCATION).get());
@@ -141,11 +146,6 @@ class Http2CallOutputStreamChain extends Http2CallChainBase {
             if (sendEntity && !outputStream.lastRequest.canReplayEntityTo(redirectUri)) {
                 // Replaying a method-preserving output-stream body to a new origin can leak credentials or form data.
                 if (outputStream.hasEntity()) {
-                    try {
-                        outputStream.stream.cancel();
-                    } finally {
-                        outputStream.stream.close();
-                    }
                     throw new IllegalStateException("Cross-origin redirect with request entity is disabled.");
                 }
                 handler = OutputStream::close;
@@ -159,11 +159,6 @@ class Http2CallOutputStreamChain extends Http2CallChainBase {
             request.outputStreamRedirect(false);
             request.readTimeout(outputStream.originalRequest.readTimeout());
             int numberOfRedirects = outputStream.numberOfRedirects() + 1;
-            try {
-                outputStream.stream.cancel();
-            } finally {
-                outputStream.stream.close();
-            }
             if (numberOfRedirects > outputStream.lastRequest.maxRedirects()) {
                 throw RedirectionProcessor.maxRedirectsReached(outputStream.lastRequest.maxRedirects());
             }
@@ -487,7 +482,6 @@ class Http2CallOutputStreamChain extends Http2CallChainBase {
             }
             while (numberOfRedirects < originalRequest.maxRedirects()) {
                 numberOfRedirects++;
-                ClientUri redirectUri = lastRequest.redirectUri(redirectedUri);
                 // Queue RST_STREAM before releasing this stream's reservation, so redirected HEADERS
                 // are serialized after the abandoned upload is reset for max-concurrent-streams peers.
                 try {
@@ -495,6 +489,7 @@ class Http2CallOutputStreamChain extends Http2CallChainBase {
                 } finally {
                     stream.close();
                 }
+                ClientUri redirectUri = lastRequest.redirectUri(redirectedUri);
                 boolean sendEmptyEntity = false;
                 if (sendEntity && !lastRequest.canReplayEntityTo(redirectUri)) {
                     // User code already provided bytes for the original origin; do not replay them across origins.
