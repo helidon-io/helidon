@@ -17,6 +17,8 @@
 package io.helidon.security.integration.jersey;
 
 import java.net.URI;
+import java.util.ArrayList;
+import java.util.Collections;
 import java.util.List;
 import java.util.Optional;
 import java.util.Set;
@@ -26,17 +28,20 @@ import io.helidon.common.http.HttpRequest;
 import io.helidon.common.http.UriInfo;
 import io.helidon.security.AuthenticationResponse;
 import io.helidon.security.AuthorizationResponse;
+import io.helidon.security.QueryParamMapping;
 import io.helidon.security.Security;
 import io.helidon.security.SecurityClientBuilder;
 import io.helidon.security.SecurityContext;
 import io.helidon.security.SecurityResponse;
 import io.helidon.security.integration.common.SecurityTracing;
+import io.helidon.security.util.TokenHandler;
 import io.helidon.webserver.ServerRequest;
 
 import jakarta.ws.rs.WebApplicationException;
 import jakarta.ws.rs.container.ContainerRequestContext;
 import jakarta.ws.rs.core.Application;
 import jakarta.ws.rs.core.MultivaluedHashMap;
+import jakarta.ws.rs.core.MultivaluedMap;
 import jakarta.ws.rs.core.Response;
 import org.glassfish.jersey.server.ContainerRequest;
 import org.glassfish.jersey.server.ExtendedUriInfo;
@@ -47,7 +52,10 @@ import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.Test;
 
 import static org.hamcrest.CoreMatchers.is;
+import static org.hamcrest.CoreMatchers.not;
+import static org.hamcrest.CoreMatchers.sameInstance;
 import static org.hamcrest.MatcherAssert.assertThat;
+import static org.hamcrest.Matchers.hasKey;
 import static org.mockito.ArgumentMatchers.argThat;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.verify;
@@ -70,6 +78,68 @@ class SecurityFilterTest {
 
         serverConfig = ResourceConfig.forApplication(getApplication());
         tracing = SecurityTracing.get();
+    }
+
+    @Test
+    void configureContextWithoutQueryMappingsDoesNotCopyHeaders() {
+        SecurityFeature feature = SecurityFeature.builder(security).build();
+        SecurityFilter filter = new SecurityFilter(feature.featureConfig(), security, serverConfig,
+                                                   security.createContext("no-query-mappings"));
+        List<String> values = new ArrayList<>(List.of("bearer header-user"));
+        MultivaluedMap<String, String> headers = new MultivaluedHashMap<>();
+        headers.put("Authorization", values);
+        MultivaluedMap<String, String> query = new MultivaluedHashMap<>();
+        query.putSingle("accessToken", "query-user");
+        ContainerRequest request = mock(ContainerRequest.class);
+        ExtendedUriInfo uriInfo = mock(ExtendedUriInfo.class);
+        URI requestUri = URI.create("http://localhost/test?accessToken=query-user");
+        when(request.getMethod()).thenReturn("GET");
+        when(request.getHeaders()).thenReturn(headers);
+        when(request.getUriInfo()).thenReturn(uriInfo);
+        when(uriInfo.getRequestUri()).thenReturn(requestUri);
+        when(uriInfo.getQueryParameters()).thenReturn(query);
+        SecurityFilter.FilterContext context = new SecurityFilter.FilterContext();
+
+        filter.configureContext(context, request, uriInfo);
+
+        assertThat(context.getHeaders(), sameInstance(headers));
+        List<String> configuredValues = context.getHeaders().get("Authorization");
+        assertThat(configuredValues, sameInstance(values));
+        assertThat(configuredValues, is(List.of("bearer header-user")));
+        assertThat(context.getQueryParams().all("accessToken"), is(List.of("query-user")));
+        assertThat(context.getMethod(), is("GET"));
+        assertThat(context.getTargetUri(), is(requestUri));
+        assertThat(context.getResourcePath(), is("/test"));
+    }
+
+    @Test
+    void configureContextWithQueryMappingsKeepsPrivateHeaderValues() {
+        SecurityFeature feature = SecurityFeature.builder(security)
+                .addQueryParamHandler(QueryParamHandler.create(QueryParamMapping.create("user",
+                                                                                         TokenHandler.forHeader("X-Identity"))))
+                .build();
+        SecurityFilter filter = new SecurityFilter(feature.featureConfig(), security, serverConfig,
+                                                   security.createContext("query-mappings"));
+        MultivaluedMap<String, String> headers = new MultivaluedHashMap<>();
+        headers.put("X-Other", new ArrayList<>(Collections.singletonList("original")));
+        MultivaluedMap<String, String> query = new MultivaluedHashMap<>();
+        query.putSingle("user", "query-user");
+        ContainerRequest request = mock(ContainerRequest.class);
+        ExtendedUriInfo uriInfo = mock(ExtendedUriInfo.class);
+        when(request.getMethod()).thenReturn("GET");
+        when(request.getHeaders()).thenReturn(headers);
+        when(request.getUriInfo()).thenReturn(uriInfo);
+        when(uriInfo.getRequestUri()).thenReturn(URI.create("http://localhost/test?user=query-user"));
+        when(uriInfo.getQueryParameters()).thenReturn(query);
+        SecurityFilter.FilterContext context = new SecurityFilter.FilterContext();
+
+        filter.configureContext(context, request, uriInfo);
+        context.getHeaders().get("X-Other").add("security-only");
+
+        assertThat(context.getHeaders().get("X-Identity"), is(Collections.singletonList("query-user")));
+        assertThat(headers.get("X-Other"), is(Collections.singletonList("original")));
+        assertThat(headers, not(hasKey("X-Identity")));
+        assertThat(context.getQueryParams().all("user"), is(List.of("query-user")));
     }
 
     @Test

@@ -1,6 +1,6 @@
 ///////////////////////////////////////////////////////////////////////////////
 
-    Copyright (c) 2018, 2025 Oracle and/or its affiliates.
+    Copyright (c) 2018, 2026 Oracle and/or its affiliates.
 
     Licensed under the Apache License, Version 2.0 (the "License");
     you may not use this file except in compliance with the License.
@@ -122,6 +122,25 @@ ResourceConfig resourceConfig = new ResourceConfig()
     // integrate security
     .register(new io.helidon.security.jersey.SecurityFeature(security));
 ----
+
+==== Query-parameter tokens
+
+Jersey query-parameter token extraction is opt-in through `security.jersey.defaults.query-params`
+or `SecurityFeature.Builder.addQueryParamHandler`. Mapped values are available as headers to security
+providers only; they are not added to the request headers seen by application resources or other Jersey filters.
+
+An incoming request header always takes precedence over a query parameter mapped to the same header name.
+Header-name comparison is case-insensitive. The conflicting query parameter is ignored without parsing,
+including when the incoming header value is empty or malformed; normal provider validation still applies.
+This prevents a query token from overriding or rescuing an incoming credential header.
+
+When the mapped header is absent from the incoming request, query-only extraction continues to work,
+including the existing processing order for repeated values and multiple mappings. This behavior is the same
+for pre-matching and post-matching authentication. It does not change token parsing or validation in the
+authentication provider, or the shared `TokenHandler` behavior for other callers.
+
+Prefer request headers for credentials when possible: URL query parameters can appear in access logs and
+browser history.
 
 === Secure a Resource Method
 

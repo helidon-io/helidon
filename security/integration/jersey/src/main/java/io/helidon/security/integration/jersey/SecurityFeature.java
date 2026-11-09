@@ -1,5 +1,5 @@
 /*
- * Copyright (c) 2018, 2022 Oracle and/or its affiliates.
+ * Copyright (c) 2018, 2026 Oracle and/or its affiliates.
  *
  * Licensed under the Apache License, Version 2.0 (the "License");
  * you may not use this file except in compliance with the License.
@@ -171,6 +171,9 @@ public final class SecurityFeature implements Feature {
 
         /**
          * Add a new handler to extract query parameter and store it in security request header.
+         * Query-derived values are not added to application request headers. If the incoming request already
+         * contains the mapped header name (case-insensitive), the query parameter is ignored without parsing,
+         * even when the header value is empty or malformed. Otherwise, query-only extraction is unchanged.
          *
          * @param handler handler to extract data
          * @return updated builder instance
@@ -182,6 +185,7 @@ public final class SecurityFeature implements Feature {
 
         /**
          * Add handlers to extract query parameters and store them in security request header.
+         * The header isolation and precedence rules of {@link #addQueryParamHandler(QueryParamHandler)} apply.
          *
          * @param handlers handlers to extract data
          * @return updated builder instance
@@ -284,6 +288,8 @@ public final class SecurityFeature implements Feature {
          *      # and sent to authentication and authorization providers
          *      # as headers. These will NOT be available to application
          *      # as headers.
+         *      # An existing request header takes precedence, regardless of its value.
+         *      # Header names are compared case-insensitively; conflicting query parameters are ignored.
          *      query-params:
          *        - name: "basicAuth"
          *          header: "Authorization"

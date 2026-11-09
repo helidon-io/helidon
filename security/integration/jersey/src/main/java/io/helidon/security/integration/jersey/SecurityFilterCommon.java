@@ -16,10 +16,12 @@
 package io.helidon.security.integration.jersey;
 
 import java.net.URI;
+import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.ServiceLoader;
+import java.util.TreeMap;
 import java.util.logging.Logger;
 
 import io.helidon.common.http.HashParameters;
@@ -424,16 +426,24 @@ abstract class SecurityFilterCommon {
                                              ContainerRequestContext requestContext,
                                              UriInfo uriInfo) {
         context.setMethod(requestContext.getMethod());
-        context.setHeaders(requestContext.getHeaders());
+        Map<String, List<String>> requestHeaders = requestContext.getHeaders();
+        List<QueryParamHandler> queryParamHandlers = featureConfig().getQueryParamHandlers();
+        Map<String, List<String>> securityHeaders;
+        if (queryParamHandlers.isEmpty()) {
+            securityHeaders = requestHeaders;
+        } else {
+            securityHeaders = new TreeMap<>(String.CASE_INSENSITIVE_ORDER);
+            requestHeaders.forEach((name, values) -> securityHeaders.put(name, new ArrayList<>(values)));
+        }
+        context.setHeaders(securityHeaders);
         context.setTargetUri(requestContext.getUriInfo().getRequestUri());
         context.setResourcePath(context.getTargetUri().getPath());
         context.setQueryParams(HashParameters.create(uriInfo.getQueryParameters()));
 
         context.setJerseyRequest((ContainerRequest) requestContext);
 
-        // now extract headers
-        featureConfig().getQueryParamHandlers()
-                .forEach(handler -> handler.extract(uriInfo, context.getHeaders()));
+        // Query-derived headers are private to security and cannot override incoming headers.
+        queryParamHandlers.forEach(handler -> handler.extract(uriInfo, requestHeaders, securityHeaders));
 
         return context;
     }
