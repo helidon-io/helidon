@@ -121,6 +121,10 @@ class ClassPathContentHandler extends FileBasedContentHandler {
     boolean doHandle(Http.RequestMethod method, String requestedPath, ServerRequest request, ServerResponse response)
             throws IOException, URISyntaxException {
 
+        if (requestedPath.indexOf('\\') >= 0) {
+            return false;
+        }
+
         String resource = requestedPath.isEmpty() ? root : (rootWithTrailingSlash + requestedPath);
 
         LOGGER.finest(() -> "Requested class path resource: " + resource);

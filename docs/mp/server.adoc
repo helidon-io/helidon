@@ -1,6 +1,6 @@
 ///////////////////////////////////////////////////////////////////////////////
 
-    Copyright (c) 2022, 2025 Oracle and/or its affiliates.
+    Copyright (c) 2022, 2026 Oracle and/or its affiliates.
 
     Licensed under the Apache License, Version 2.0 (the "License");
     you may not use this file except in compliance with the License.
@@ -326,6 +326,24 @@ server.static.path.welcome=resource.html
 # static content path - default is "/"
 # server.static.path.context=/static-file
 ----
+
+Filesystem static content permits the hidden directory `.well-known/` at the configured root by default.
+To replace this default, configure `server.static.path.hidden-paths` using the `AllowList` `allow` and `deny` settings:
+
+[source,properties]
+----
+server.static.path.hidden-paths.allow.exact.0=.well-known/
+server.static.path.hidden-paths.allow.prefix.0=.public/
+server.static.path.hidden-paths.deny.exact.0=.public/.private/
+----
+
+Only components reported hidden by `Files.isHidden` are evaluated. Every hidden component of both the requested
+and resolved path must pass independently. Matching uses normalized root-relative paths, `/` separators and a
+trailing `/` for directories. The configured root itself is exempt. An exact directory entry allows visible
+descendants but does not allow another hidden component; a prefix entry grants that subtree explicitly.
+Deny entries override allow entries, but do not filter visible files. Explicit configuration replaces the default;
+`server.static.path.hidden-paths.allow.all=false` with no other allow entries denies all hidden paths.
+Filesystem confinement still applies. This policy does not apply to classpath static content.
 
 [source,properties]
 .META-INF/microprofile-config.properties - Classpath static content

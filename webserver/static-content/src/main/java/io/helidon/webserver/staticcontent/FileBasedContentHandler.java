@@ -145,9 +145,8 @@ abstract class FileBasedContentHandler extends StaticContentHandler {
             String rawFullPath = request.uri().getRawPath();
             if (rawFullPath.endsWith("/")) {
                 // Try to found welcome file
-                path = resolveWelcomeFile(path, welcomePage);
-                fileNamePath = path;
-                path = resolveFilePath(path);
+                fileNamePath = resolveWelcomeFile(fileNamePath, welcomePage);
+                path = resolveFilePath(fileNamePath);
             } else {
                 // Or redirect to slash ended
                 redirect(request, response, rawFullPath + "/");
@@ -156,7 +155,7 @@ abstract class FileBasedContentHandler extends StaticContentHandler {
         }
 
         // now it exists and is a file
-        if (!Files.isRegularFile(path) || !Files.isReadable(path) || Files.isHidden(path)) {
+        if (!Files.isRegularFile(path) || !Files.isReadable(path) || isHidden(path)) {
             throw new HttpException("File is not accessible", Http.Status.FORBIDDEN_403);
         }
 
@@ -183,6 +182,10 @@ abstract class FileBasedContentHandler extends StaticContentHandler {
 
     Path resolveFilePath(Path path) {
         return path;
+    }
+
+    boolean isHidden(Path path) throws IOException {
+        return Files.isHidden(path);
     }
 
 }

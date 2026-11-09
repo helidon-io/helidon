@@ -22,6 +22,7 @@ import java.nio.file.InvalidPathException;
 import java.nio.file.Path;
 import java.util.logging.Logger;
 
+import io.helidon.common.configurable.AllowList;
 import io.helidon.common.http.Http;
 import io.helidon.webserver.HttpException;
 import io.helidon.webserver.ServerRequest;
@@ -34,11 +35,13 @@ class FileSystemContentHandler extends FileBasedContentHandler {
 
     private final Path root;
     private final Path realRoot;
+    private final AllowList hiddenPaths;
 
     FileSystemContentHandler(StaticContentSupport.FileSystemBuilder builder) {
         super(builder);
 
         this.root = builder.root();
+        this.hiddenPaths = builder.hiddenPaths();
         try {
             this.realRoot = this.root.toRealPath();
         } catch (IOException e) {
@@ -74,12 +77,19 @@ class FileSystemContentHandler extends FileBasedContentHandler {
         try {
             Path realPath = path.toRealPath();
             if (realPath.startsWith(realRoot)) {
+                checkHidden(root, path);
+                checkHidden(realRoot, realPath);
                 return realPath;
             }
         } catch (IOException | SecurityException e) {
             LOGGER.finest(() -> "Requested file cannot be resolved: " + path.toAbsolutePath());
         }
         throw new HttpException("File not found", Http.Status.NOT_FOUND_404);
+    }
+
+    @Override
+    boolean isHidden(Path path) throws IOException {
+        return Files.isHidden(path) && !hiddenPaths.test(hiddenPath(realRoot, path));
     }
 
     boolean doHandle(Http.RequestMethod method, Path path, ServerRequest request, ServerResponse response) throws IOException {
@@ -91,6 +101,27 @@ class FileSystemContentHandler extends FileBasedContentHandler {
         sendFile(method, path, request, response, welcomePageName());
 
         return true;
+    }
+
+    private static String hiddenPath(Path root, Path path) {
+        String relative = root.relativize(path).toString().replace(path.getFileSystem().getSeparator(), "/");
+        return Files.isDirectory(path) ? relative + "/" : relative;
+    }
+
+    private void checkHidden(Path root, Path path) {
+        Path current = path.toAbsolutePath().normalize();
+        throwNotFoundIf(!current.startsWith(root));
+        try {
+            while (current != null && !current.equals(root)) {
+                if (Files.isHidden(current) && !hiddenPaths.test(hiddenPath(root, current))) {
+                    throw new HttpException("File is not accessible", Http.Status.FORBIDDEN_403);
+                }
+                current = current.getParent();
+            }
+            throwNotFoundIf(current == null);
+        } catch (IOException e) {
+            throw new HttpException("File is not accessible", Http.Status.FORBIDDEN_403, e);
+        }
     }
 
 }

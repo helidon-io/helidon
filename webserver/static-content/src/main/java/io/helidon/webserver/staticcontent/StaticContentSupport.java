@@ -1,5 +1,5 @@
 /*
- * Copyright (c) 2017, 2021 Oracle and/or its affiliates.
+ * Copyright (c) 2017, 2026 Oracle and/or its affiliates.
  *
  * Licensed under the Apache License, Version 2.0 (the "License");
  * you may not use this file except in compliance with the License.
@@ -23,6 +23,7 @@ import java.util.Objects;
 import java.util.TreeMap;
 import java.util.function.Function;
 
+import io.helidon.common.configurable.AllowList;
 import io.helidon.common.http.MediaType;
 import io.helidon.webserver.Service;
 
@@ -291,6 +292,7 @@ public interface StaticContentSupport extends Service {
      */
     class FileSystemBuilder extends StaticContentSupport.FileBasedBuilder<FileSystemBuilder> {
         private Path root;
+        private AllowList hiddenPaths = AllowList.builder().addAllowed(".well-known/").build();
 
         protected FileSystemBuilder() {
         }
@@ -298,6 +300,26 @@ public interface StaticContentSupport extends Service {
         @Override
         protected StaticContentSupport doBuild() {
             return new FileSystemContentHandler(this);
+        }
+
+        /**
+         * Sets the policy for sharing hidden filesystem paths, replacing the default which permits {@code .well-known/}.
+         * Each hidden component of both the requested and resolved path must be allowed independently. Identifiers are
+         * normalized paths relative to the corresponding content root, use {@code /} separators, and end with {@code /}
+         * for directories. Visible components are not evaluated. Configured roots are exempt.
+         * An empty allow-list denies all hidden paths; deny rules take precedence over allow rules.
+         *
+         * @param hiddenPaths hidden path policy
+         * @return updated builder
+         * @throws NullPointerException if the policy is {@code null}
+         */
+        public FileSystemBuilder hiddenPaths(AllowList hiddenPaths) {
+            this.hiddenPaths = Objects.requireNonNull(hiddenPaths, "Hidden paths allow-list cannot be null");
+            return this;
+        }
+
+        AllowList hiddenPaths() {
+            return hiddenPaths;
         }
 
         FileSystemBuilder root(Path root) {

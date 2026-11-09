@@ -559,6 +559,34 @@ A `StaticContentSupport` object can be created using `create(...)` factory metho
 `builder`. The `builder` lets you provide more configuration values, including _welcome file-name_
 and mappings of filename extensions to media types.
 
+=== Hidden Filesystem Paths
+
+Filesystem static content checks hidden components in both the requested path and the resolved target path.
+Hidden status follows `Files.isHidden` and the filesystem provider's rules. The configured root itself is exempt.
+By default, the hidden-path allow-list permits the exact root-relative directory `.well-known/`.
+Visible files below that directory can be served; another hidden component below it needs its own permission.
+
+Use `hiddenPaths(AllowList)` on the filesystem builder to replace this default:
+
+[source,java]
+----
+StaticContentSupport.builder(Paths.get("/var/www/html"))
+        .hiddenPaths(AllowList.builder()
+                .addAllowed(".well-known/")
+                .addAllowedPrefix(".public/")
+                .addDenied(".public/.private/")
+                .build())
+        .welcomeFileName("index.html")
+        .build();
+----
+
+`AllowList` is `io.helidon.common.configurable.AllowList`. Each hidden component is matched independently using its
+normalized path relative to the corresponding requested or resolved root, with `/` separators and a trailing `/`
+only for directories. An exact directory rule permits its visible descendants; a prefix rule explicitly permits
+hidden descendants as well. Deny rules override allow rules. Only hidden components are evaluated, so a deny rule
+does not filter visible files. An empty allow-list denies all hidden paths, including `.well-known/`.
+The policy never permits content outside the configured root and does not change classpath static content.
+
 == Jersey (JAX-RS) Support
 
 === Maven Coordinates
