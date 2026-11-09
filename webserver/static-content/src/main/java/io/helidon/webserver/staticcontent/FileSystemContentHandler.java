@@ -29,6 +29,8 @@ import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicReference;
 
+import io.helidon.common.configurable.AllowList;
+import io.helidon.http.ForbiddenException;
 import io.helidon.http.Method;
 import io.helidon.webserver.http.HttpService;
 import io.helidon.webserver.http.ServerRequest;
@@ -42,6 +44,7 @@ class FileSystemContentHandler extends FileBasedContentHandler {
 
     private final AtomicBoolean populatedInMemoryCache = new AtomicBoolean();
     private final Path root;
+    private final AllowList hiddenPaths;
     // The configured location is pinned for the handler instance lifetime, including stop/start cycles.
     private final AtomicReference<Path> realRoot = new AtomicReference<>();
     private final Set<String> cacheInMemory;
@@ -51,6 +54,7 @@ class FileSystemContentHandler extends FileBasedContentHandler {
         super(config);
 
         this.root = config.location().toAbsolutePath().normalize();
+        this.hiddenPaths = config.hiddenPaths();
         this.cacheInMemory = config.cachedFiles();
     }
 
@@ -194,7 +198,9 @@ class FileSystemContentHandler extends FileBasedContentHandler {
                                                          resolvedPath,
                                                          detectType(fileName(path)),
                                                          false,
-                                                         realRoot.get());
+                                                         realRoot.get(),
+                                                         root,
+                                                         hiddenPaths);
         cacheHandler(requestedResource, handler);
         CachedHandler selected = selectFileSystemHandler(handler, req, path);
         return selected.handle(handlerCache(), method, req, res, requestedResource);
@@ -224,7 +230,7 @@ class FileSystemContentHandler extends FileBasedContentHandler {
                         String childResource = root.relativize(child).toString().replace('\\', '/');
                         try {
                             addToInMemoryCache(childResource);
-                        } catch (IOException e) {
+                        } catch (IOException | ForbiddenException e) {
                             LOGGER.log(Level.WARNING, "File " + child + " cannot be added to in memory cache", e);
                         }
                     }
@@ -278,7 +284,9 @@ class FileSystemContentHandler extends FileBasedContentHandler {
                                                             resolvedSidecar.get(),
                                                             detectType(logicalFileName),
                                                             false,
-                                                            realRoot.get()));
+                                                            realRoot.get(),
+                                                            root,
+                                                            hiddenPaths));
             });
         } catch (URISyntaxException e) {
             throw new IOException(e);
@@ -300,6 +308,9 @@ class FileSystemContentHandler extends FileBasedContentHandler {
             Path expectedRealPath = expectedPath.toRealPath();
             Path realPath = path.toRealPath();
             if (expectedRealPath.startsWith(currentRealRoot) && realPath.equals(expectedRealPath)) {
+                if (isHiddenPathDenied(root, path, currentRealRoot, realPath, hiddenPaths)) {
+                    throw new ForbiddenException("File is not accessible");
+                }
                 return Optional.of(realPath);
             }
             return Optional.empty();

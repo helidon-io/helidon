@@ -27,6 +27,7 @@ import java.util.Optional;
 import java.util.function.Consumer;
 
 import io.helidon.common.LruCache;
+import io.helidon.common.configurable.AllowList;
 import io.helidon.common.media.type.MediaType;
 import io.helidon.http.ForbiddenException;
 
@@ -35,15 +36,28 @@ record CachedHandlerPath(Path sourcePath,
                          StaticContentMetadata metadata,
                          boolean followLinks,
                          Path secureRoot,
+                         Path sourceRoot,
+                         AllowList hiddenPaths,
                          Object fileKey,
                          SidecarCache sidecarCache) implements CachedHandler {
     private static final System.Logger LOGGER = System.getLogger(CachedHandlerPath.class.getName());
+    private static final AllowList NO_HIDDEN_PATHS = AllowList.builder().build();
 
     static CachedHandlerPath create(Path path,
                                     Path resolvedPath,
                                     MediaType mediaType,
                                     boolean followLinks,
                                     Path secureRoot) throws IOException {
+        return create(path, resolvedPath, mediaType, followLinks, secureRoot, null, NO_HIDDEN_PATHS);
+    }
+
+    static CachedHandlerPath create(Path path,
+                                    Path resolvedPath,
+                                    MediaType mediaType,
+                                    boolean followLinks,
+                                    Path secureRoot,
+                                    Path sourceRoot,
+                                    AllowList hiddenPaths) throws IOException {
         BasicFileAttributes attributes;
         try {
             attributes = FileBasedContentHandler.attributes(resolvedPath, followLinks, secureRoot);
@@ -52,8 +66,7 @@ record CachedHandlerPath(Path sourcePath,
         }
         if (!attributes.isRegularFile()
                 || !Files.isReadable(resolvedPath)
-                || Files.isHidden(path)
-                || Files.isHidden(resolvedPath)) {
+                || isHiddenPathDenied(path, resolvedPath, sourceRoot, secureRoot, hiddenPaths)) {
             throw new ForbiddenException("File is not accessible");
         }
 
@@ -63,6 +76,8 @@ record CachedHandlerPath(Path sourcePath,
                                      StaticContentMetadata.create(mediaType, modified, attributes.size()),
                                      followLinks,
                                      secureRoot,
+                                     sourceRoot,
+                                     hiddenPaths,
                                      attributes.fileKey(),
                                      SidecarCache.create());
     }
@@ -90,8 +105,7 @@ record CachedHandlerPath(Path sourcePath,
             BasicFileAttributes attributes = FileBasedContentHandler.attributes(path, followLinks, secureRoot);
             if (!attributes.isRegularFile()
                     || !Files.isReadable(path)
-                    || Files.isHidden(sourcePath)
-                    || Files.isHidden(path)) {
+                    || isHiddenPathDenied(sourcePath, path, sourceRoot, secureRoot, hiddenPaths)) {
                 throw new ForbiddenException("File is not accessible");
             }
             return true;
@@ -103,6 +117,17 @@ record CachedHandlerPath(Path sourcePath,
     @Override
     public SidecarCache sidecarCache() {
         return sidecarCache;
+    }
+
+    private static boolean isHiddenPathDenied(Path sourcePath,
+                                              Path path,
+                                              Path sourceRoot,
+                                              Path secureRoot,
+                                              AllowList hiddenPaths) throws IOException {
+        if (sourceRoot == null) {
+            return Files.isHidden(sourcePath) || Files.isHidden(path);
+        }
+        return FileBasedContentHandler.isHiddenPathDenied(sourceRoot, sourcePath, secureRoot, path, hiddenPaths);
     }
 
     private Optional<PreparedContent> prepare(Consumer<String> invalidate,
@@ -121,8 +146,7 @@ record CachedHandlerPath(Path sourcePath,
             BasicFileAttributes attributes = FileBasedContentHandler.attributes(path, followLinks, secureRoot);
             if (!attributes.isRegularFile()
                     || !Files.isReadable(path)
-                    || Files.isHidden(sourcePath)
-                    || Files.isHidden(path)) {
+                    || isHiddenPathDenied(sourcePath, path, sourceRoot, secureRoot, hiddenPaths)) {
                 invalidate.accept(requestedResource);
                 throw new ForbiddenException("File is not accessible");
             }

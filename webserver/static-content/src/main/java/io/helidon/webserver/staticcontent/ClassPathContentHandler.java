@@ -132,6 +132,9 @@ class ClassPathContentHandler extends FileBasedContentHandler {
     @Override
     boolean doHandle(Method method, String requestedPath, ServerRequest request, ServerResponse response, boolean mapped)
             throws IOException, URISyntaxException {
+        if (requestedPath.indexOf('\\') >= 0) {
+            return false;
+        }
 
         String rawPath = request.prologue().uriPath().rawPath();
         String requestedResource = requestedResource(rawPath, requestedPath, mapped);
