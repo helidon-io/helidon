@@ -28,6 +28,9 @@ import jakarta.ws.rs.core.UriInfo;
 /**
  * Handler of query parameters - extracts them and stores
  * them in a security header, so security can access them.
+ * An incoming request header takes precedence over a mapped query parameter,
+ * using a case-insensitive header-name comparison. Query-derived values are
+ * available only to security providers, not as application request headers.
  */
 public final class QueryParamHandler {
     private final String paramName;
@@ -71,7 +74,13 @@ public final class QueryParamHandler {
         return new QueryParamHandler(mapping);
     }
 
-    void extract(UriInfo uriInfo, Map<String, List<String>> headers) {
+    void extract(UriInfo uriInfo,
+                 Map<String, List<String>> requestHeaders,
+                 Map<String, List<String>> securityHeaders) {
+        if (requestHeaders.keySet().stream().anyMatch(tokenHandler.tokenHeader()::equalsIgnoreCase)) {
+            return;
+        }
+
         List<String> values = uriInfo.getQueryParameters().get(paramName);
         if (null == values) {
             return;
@@ -79,9 +88,8 @@ public final class QueryParamHandler {
 
         values.forEach(token -> {
             String tokenValue = tokenHandler.extractToken(token);
-            tokenHandler.addHeader(headers, tokenValue);
-                       }
-        );
+            tokenHandler.addHeader(securityHeaders, tokenValue);
+        });
     }
 
 }

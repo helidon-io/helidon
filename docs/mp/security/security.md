@@ -94,6 +94,25 @@ cannot observe metadata filtering.
 Security in Helidon MicroProfile is built on top of Jersey’s and can be
 enabled/disabled using the property `security.jersey.enabled=[true|false]`.
 
+### Query-parameter tokens
+
+Jersey query-parameter token extraction is opt-in through `security.jersey.defaults.query-params`
+or `JerseySecurityFeature.Builder.addQueryParamHandler`. Mapped values are available as headers to security
+providers only; they are not added to the request headers seen by application resources or other Jersey filters.
+
+An incoming request header always takes precedence over a query parameter mapped to the same header name.
+Header-name comparison is case-insensitive. The conflicting query parameter is ignored without parsing,
+including when the incoming header value is empty or malformed; normal provider validation still applies.
+This prevents a query token from overriding or rescuing an incoming credential header.
+
+When the mapped header is absent from the incoming request, query-only extraction continues to work,
+including the existing processing order for repeated values and multiple mappings. This behavior is the same
+for pre-matching and post-matching authentication. It does not change token parsing or validation in the
+security provider, or the shared `TokenHandler` behavior for other callers.
+
+Prefer request headers for credentials when possible: URL query parameters can appear in access logs and
+browser history.
+
 ### Protecting Helidon endpoints
 
 There are several endpoints provided by Helidon services, such as:
