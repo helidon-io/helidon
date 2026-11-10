@@ -54,6 +54,32 @@ class IncludeTest {
     Path tempDir;
 
     @Test
+    void testClasspathIncludesStayInsideRoot() throws IOException {
+        Path root = Files.createDirectories(tempDir.resolve("classpath"));
+        Path configDir = Files.createDirectories(root.resolve("config"));
+        Files.writeString(configDir.resolve("application.conf"), """
+                include "../shared.conf"
+                include "../../outside.conf"
+                """);
+        Files.writeString(root.resolve("shared.conf"), "inside=value");
+        Files.writeString(tempDir.resolve("outside.conf"), "outside=leaked");
+        ClassLoader original = Thread.currentThread().getContextClassLoader();
+        try (var loader = new URLClassLoader(new URL[] {root.toUri().toURL()}, null)) {
+            Thread.currentThread().setContextClassLoader(loader);
+            var source = ClasspathConfigSource.builder()
+                    .resource("config/application.conf")
+                    .parser(HoconConfigParser.create())
+                    .build();
+            Thread.currentThread().setContextClassLoader(original);
+            Config config = Config.just(source);
+            assertThat(config.get("inside").asString().get(), is("value"));
+            assertThat(config.get("outside").exists(), is(false));
+        } finally {
+            Thread.currentThread().setContextClassLoader(original);
+        }
+    }
+
+    @Test
     void testClasspathIncludesSelectMultiReleaseSibling() throws IOException {
         Path jar = tempDir.resolve("multi-release-config.jar");
         var manifest = new Manifest();

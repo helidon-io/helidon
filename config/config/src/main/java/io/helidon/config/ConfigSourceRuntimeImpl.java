@@ -509,8 +509,10 @@ class ConfigSourceRuntimeImpl implements ConfigSourceRuntime {
                     .map(content -> {
                         Throwable failure = null;
                         ObjectNode node;
+                        Object stamp;
                         try {
                             node = parse(content);
+                            stamp = content.stamp().orElse(null);
                         } catch (RuntimeException | Error e) {
                             failure = e;
                             throw e;
@@ -525,7 +527,7 @@ class ConfigSourceRuntimeImpl implements ConfigSourceRuntime {
                                 }
                             }
                         }
-                        lastStamp.set(content.stamp().orElse(null));
+                        lastStamp.set(stamp);
                         return node;
                     });
         }

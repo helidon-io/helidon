@@ -25,6 +25,7 @@ import java.net.URI;
 import java.net.URISyntaxException;
 import java.net.URL;
 import java.net.URLConnection;
+import java.nio.charset.StandardCharsets;
 import java.util.Collection;
 import java.util.Collections;
 import java.util.Enumeration;
@@ -205,17 +206,27 @@ public class ClasspathConfigSource extends AbstractConfigSource implements Confi
             if (resourceUrl == null) {
                 return Optional.empty();
             }
+            String resourceToFind = resource.substring(0, resource.lastIndexOf('/') + 1) + it;
+            String normalized;
             try {
-                var connection = relativeConnection(it);
+                // Anchor the logical name so a colon or leading slashes cannot become a scheme or authority.
+                normalized = new URI(null, null, "/./" + resourceToFind, null).normalize().getPath();
+            } catch (URISyntaxException e) {
+                throw new ConfigException("Failed to read configuration from classpath, resource: " + resourceToFind, e);
+            }
+            if (normalized.startsWith("/../") || normalized.equals("/..")) {
+                return Optional.empty();
+            }
+            String cleaned = normalized.substring(1);
+            try {
+                var connection = relativeConnection(it, cleaned);
                 connection.setUseCaches(false);
                 return Optional.of(connection.getInputStream());
             } catch (IOException | UncheckedIOException e) {
                 IOException cause = e instanceof UncheckedIOException unchecked ? unchecked.getCause() : (IOException) e;
-                String resourceToFind = resource.substring(0, resource.lastIndexOf('/') + 1) + it;
                 if (!(cause instanceof FileNotFoundException)) {
                     throw new ConfigException("Failed to read configuration from classpath, resource: " + resourceToFind, cause);
                 }
-                String cleaned = resourceToFind.startsWith("/") ? resourceToFind.substring(1) : resourceToFind;
                 URL fallbackUrl = sharedResources == null ? classLoader.getResource(cleaned) : sharedResources.fallback(cleaned);
                 if (fallbackUrl == null) {
                     return Optional.empty();
@@ -261,36 +272,70 @@ public class ClasspathConfigSource extends AbstractConfigSource implements Confi
         return classLoader == null ? ClasspathConfigSource.class.getClassLoader() : classLoader;
     }
 
-    @SuppressWarnings("deprecation") // URL context resolution also supports opaque jar URLs.
-    private URLConnection relativeConnection(String relativeResource) {
-        try {
-            String relativePath = new URI(null, null, "./" + relativeResource, null).getRawPath();
-            var connection = new URL(resourceUrl, relativePath).openConnection();
-            if (!(connection instanceof JarURLConnection sourceConnection)) {
-                return connection;
+    private static OriginKey originKey(URL url, boolean archive) {
+        String external = url.toExternalForm();
+        // Preserve existing archive identity and unusual custom URL syntax.
+        if (archive || !StandardCharsets.UTF_8.newEncoder().canEncode(external)) {
+            return new OriginKey(archive, null, external, 0);
+        }
+        StringBuilder ascii = new StringBuilder(external.length());
+        for (byte octet : external.getBytes(StandardCharsets.UTF_8)) {
+            int value = octet & 0xff;
+            if (value < 0x80) {
+                ascii.append((char) value);
+            } else {
+                ascii.append('%')
+                        .append(Character.forDigit(value >>> 4, 16))
+                        .append(Character.forDigit(value & 0xf, 16));
             }
+        }
+        try {
+            URI uri = new URI(ascii.toString());
+            int leadingSlashes = 0;
+            if ("file".equals(uri.getScheme()) && !uri.isOpaque()) {
+                // URI normalization collapses leading slashes, which can distinguish UNC paths.
+                String path = uri.getRawPath();
+                while (leadingSlashes < path.length() && path.charAt(leadingSlashes) == '/') {
+                    leadingSlashes++;
+                }
+                uri = uri.normalize();
+            }
+            return new OriginKey(false, uri, null, leadingSlashes);
+        } catch (URISyntaxException _) {
+            return new OriginKey(false, null, external, 0);
+        }
+    }
 
+    @SuppressWarnings("deprecation") // URL context resolution also supports opaque jar URLs.
+    private URLConnection relativeConnection(String relativeResource, String cleaned) {
+        try {
+            var connection = resourceUrl.openConnection();
             // Resolve the logical resource name through the original loader for multi-release JAR selection,
             // but keep the sibling in the same JAR when createAll() finds resources in several classpath roots.
-            String resourceToFind = resource.substring(0, resource.lastIndexOf('/') + 1) + relativeResource;
-            // Anchor the name as a path so neither a colon nor leading slashes can become a URI scheme or authority.
-            String resourcePath = "/./" + resourceToFind;
-            String normalized = new URI(null, null, resourcePath, null).normalize().getPath();
-            String cleaned = normalized.substring(1);
-            String sourceJar = sourceConnection.getJarFileURL().toExternalForm();
-            if (sharedResources != null) {
-                URL sibling = sharedResources.inJar(cleaned, sourceJar);
-                return sibling == null ? connection : sibling.openConnection();
-            }
-            Enumeration<URL> resources = classLoader.getResources(cleaned);
-            while (resources.hasMoreElements()) {
-                var candidate = resources.nextElement().openConnection();
-                if (candidate instanceof JarURLConnection candidateConnection
-                        && sourceJar.equals(candidateConnection.getJarFileURL().toExternalForm())) {
-                    return candidateConnection;
+            OriginKey origin = connection instanceof JarURLConnection jar
+                    ? originKey(jar.getJarFileURL(), true)
+                    : originKey(new URL(resourceUrl,
+                                        new URI(null, null, "./" + relativeResource, null).normalize().getRawPath()), false);
+            URLConnection sibling = findInOrigin(cleaned, origin);
+            if (sibling == null && !(connection instanceof JarURLConnection)) {
+                int colon = cleaned.indexOf(':');
+                int slash = cleaned.indexOf('/');
+                if (colon >= 0 && (slash < 0 || colon < slash)) {
+                    // URLClassLoader needs a path anchor for a literal colon in the first directory-root segment.
+                    sibling = findInOrigin("./" + cleaned, origin);
                 }
             }
-            return connection;
+            if (sibling != null) {
+                return sibling;
+            }
+            if (connection instanceof JarURLConnection) {
+                // A literal colon at the JAR root is not discoverable through URLClassLoader lookup.
+                // Retain the archive-relative fallback, after the logical classpath-root check.
+                String relativePath = new URI(null, null, "./" + relativeResource, null).getRawPath();
+                return new URL(resourceUrl, relativePath).openConnection();
+            }
+            // A synthesized file URL can escape its classpath root or bypass the original loader's policy.
+            throw new FileNotFoundException(cleaned);
         } catch (IOException e) {
             throw new UncheckedIOException(e);
         } catch (URISyntaxException e) {
@@ -299,10 +344,30 @@ public class ClasspathConfigSource extends AbstractConfigSource implements Confi
         }
     }
 
+    private URLConnection findInOrigin(String resource, OriginKey origin) throws IOException {
+        if (sharedResources != null) {
+            URL sibling = sharedResources.inOrigin(resource, origin);
+            return sibling == null ? null : sibling.openConnection();
+        }
+        Enumeration<URL> resources = classLoader.getResources(resource);
+        while (resources.hasMoreElements()) {
+            var candidate = resources.nextElement().openConnection();
+            OriginKey candidateOrigin = candidate instanceof JarURLConnection jar
+                    ? originKey(jar.getJarFileURL(), true) : originKey(candidate.getURL(), false);
+            if (origin.equals(candidateOrigin)) {
+                return candidate;
+            }
+        }
+        return null;
+    }
+
+    private record OriginKey(boolean archive, URI uri, String raw, int leadingSlashes) {
+    }
+
     // Classpath sources do not watch for changes. Share resource selection only within one createAll source group.
     private static final class ResourceLookup {
         private final ClassLoader classLoader;
-        private final Map<String, Map<String, URL>> jarResources = new HashMap<>();
+        private final Map<String, Map<OriginKey, URL>> originResources = new HashMap<>();
         private final Map<String, Optional<URL>> fallbackResources = new HashMap<>();
         private final ReentrantLock lock = new ReentrantLock();
 
@@ -310,22 +375,23 @@ public class ClasspathConfigSource extends AbstractConfigSource implements Confi
             this.classLoader = classLoader;
         }
 
-        private URL inJar(String resource, String origin) {
+        private URL inOrigin(String resource, OriginKey origin) {
             lock.lock();
             try {
-                Map<String, URL> byJar = jarResources.get(resource);
-                if (byJar == null) {
-                    byJar = new HashMap<>();
+                Map<OriginKey, URL> byOrigin = originResources.get(resource);
+                if (byOrigin == null) {
+                    byOrigin = new HashMap<>();
                     Enumeration<URL> resources = classLoader.getResources(resource);
                     while (resources.hasMoreElements()) {
                         URL candidate = resources.nextElement();
-                        if (candidate.openConnection() instanceof JarURLConnection connection) {
-                            byJar.putIfAbsent(connection.getJarFileURL().toExternalForm(), candidate);
-                        }
+                        var connection = candidate.openConnection();
+                        OriginKey candidateOrigin = connection instanceof JarURLConnection jar
+                                ? originKey(jar.getJarFileURL(), true) : originKey(candidate, false);
+                        byOrigin.putIfAbsent(candidateOrigin, candidate);
                     }
-                    jarResources.put(resource, byJar);
+                    originResources.put(resource, byOrigin);
                 }
-                return byJar.get(origin);
+                return byOrigin.get(origin);
             } catch (IOException e) {
                 throw new UncheckedIOException(e);
             } finally {

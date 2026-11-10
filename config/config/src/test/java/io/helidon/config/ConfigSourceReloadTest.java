@@ -17,6 +17,8 @@
 package io.helidon.config;
 
 import java.io.ByteArrayInputStream;
+import java.io.InputStream;
+import java.nio.charset.Charset;
 import java.nio.charset.StandardCharsets;
 import java.time.Instant;
 import java.util.Optional;
@@ -87,6 +89,61 @@ class ConfigSourceReloadTest {
         }
     }
 
+    @Test
+    void testCloseFailureIsRetriedWithUnchangedStamp() {
+        var source = new ReloadSource(Optional.of(ConfigParsers.properties()), Optional.empty());
+        Config config = createConfig(source);
+
+        try {
+            source.revision++;
+            source.closeFailure = new IllegalStateException("Cannot close content");
+            assertThat(assertThrows(IllegalStateException.class, () -> source.polled.poll(Instant.EPOCH)),
+                       sameInstance(source.closeFailure));
+            assertThat(source.closed, is(2));
+            assertThat(config.context().last().get("value").asInt().get(), is(1));
+
+            source.closeFailure = null;
+            assertThat(source.polled.poll(Instant.EPOCH), is(ChangeEventType.CHANGED));
+            assertThat(source.closed, is(3));
+            assertThat(config.context().last().get("value").asInt().get(), is(2));
+            assertThat(source.polled.poll(Instant.EPOCH), is(ChangeEventType.UNCHANGED));
+        } finally {
+            config.context().stopChangeSupport();
+        }
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void testStampFailureIsRetriedWithUnchangedStamp(boolean failingClose) {
+        var source = new ReloadSource(Optional.of(ConfigParsers.properties()), Optional.empty());
+        Config config = createConfig(source);
+
+        try {
+            source.revision++;
+            source.stampFailure = new ConfigException("Cannot read content stamp");
+            if (failingClose) {
+                source.closeFailure = new IllegalStateException("Cannot close content");
+            }
+            var failure = assertThrows(ConfigException.class, () -> source.polled.poll(Instant.EPOCH));
+            assertThat(failure, sameInstance(source.stampFailure));
+            assertThat(failure.getSuppressed().length, is(failingClose ? 1 : 0));
+            if (failingClose) {
+                assertThat(failure.getSuppressed()[0], sameInstance(source.closeFailure));
+            }
+            assertThat(source.closed, is(2));
+            assertThat(config.context().last().get("value").asInt().get(), is(1));
+
+            source.stampFailure = null;
+            source.closeFailure = null;
+            assertThat(source.polled.poll(Instant.EPOCH), is(ChangeEventType.CHANGED));
+            assertThat(source.closed, is(3));
+            assertThat(config.context().last().get("value").asInt().get(), is(2));
+            assertThat(source.polled.poll(Instant.EPOCH), is(ChangeEventType.UNCHANGED));
+        } finally {
+            config.context().stopChangeSupport();
+        }
+    }
+
     @ParameterizedTest
     @ValueSource(booleans = {false, true})
     void testClosesContentWhenParserCannotBeSelected(boolean missingMediaType) {
@@ -128,6 +185,7 @@ class ConfigSourceReloadTest {
         private int closed;
         private PollingStrategy.Polled polled;
         private RuntimeException closeFailure;
+        private RuntimeException stampFailure;
 
         private ReloadSource(Optional<ConfigParser> parser, Optional<MediaType> mediaType) {
             this.parser = parser;
@@ -145,7 +203,42 @@ class ConfigSourceReloadTest {
                     }
                 }
             };
-            return Optional.of(ConfigParser.Content.builder().data(stream).stamp(revision).build());
+            int loadedRevision = revision;
+            return Optional.of(new ConfigParser.Content() {
+                private boolean contentClosed;
+
+                @Override
+                public InputStream data() {
+                    return stream;
+                }
+
+                @Override
+                public Charset charset() {
+                    return StandardCharsets.UTF_8;
+                }
+
+                @Override
+                public Optional<MediaType> mediaType() {
+                    return mediaType;
+                }
+
+                @Override
+                public Optional<Object> stamp() {
+                    if (contentClosed) {
+                        throw new IllegalStateException("Stamp accessed after content closed");
+                    }
+                    if (stampFailure != null) {
+                        throw stampFailure;
+                    }
+                    return Optional.of(loadedRevision);
+                }
+
+                @Override
+                public void close() {
+                    contentClosed = true;
+                    stream.close();
+                }
+            });
         }
 
         @Override
