@@ -39,7 +39,7 @@ security:
       client-id: "client-id-of-this-service"
       client-secret: "${CLEAR=client-secret-of-this-service}"
       identity-uri: "http://your-tenant.identity-server.com"
-      frontend-uri: "http://my-service:8080"
+      frontend-uri: "https://my-service"
       audience: "http://my-service"
       cors:
         allow-origins: ["http://foo.com", "http://there.com"]
@@ -50,6 +50,9 @@ security:
           outbound-token:
             header: "X-Internal-Auth"
 ----
+
+This example requires an HTTPS browser-facing frontend, served either by Helidon or by a TLS-terminating proxy.
+Browsers can then return the default `Secure` OIDC cookies on the callback.
 
 === Selecting the Frontend URI
 
@@ -110,6 +113,13 @@ endpoint of the identity server. If set to false, `401` is returned
 for a JWT
 5. The JWT is stored in a cookie (if cookie support is enabled, which it is by default)
 6. Helidon service redirects to original endpoint (on itself)
+
+==== Secure Cookies
+
+OIDC token, tenant, and nonce cookies have the `Secure` attribute by default (`cookie-secure: true`),
+so browsers send them only over HTTPS. For local HTTP development, explicitly set `cookie-secure: false`
+or call `OidcConfig.Builder.cookieSecure(false)`; do not disable this setting for a production endpoint.
+Behind a TLS terminator, the browser-facing connection must still use HTTPS.
 
 ==== Cookie Encryption Secret
 

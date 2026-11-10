@@ -176,8 +176,9 @@ import jakarta.ws.rs.client.WebTarget;
  * </tr>
  * <tr>
  *     <td>cookie-secure</td>
- *     <td>false</td>
- *     <td>When using cookie, if set to true, the Secure attribute will be configured.</td>
+ *     <td>true</td>
+ *     <td>When using cookie, if set to true, the Secure attribute will be configured.
+ *         Set to false only for local HTTP development.</td>
  * </tr>
  * <tr>
  *     <td>cookie-same-site</td>
@@ -1817,12 +1818,12 @@ public final class OidcConfig extends TenantConfigImpl {
 
         /**
          * When using cookie, if set to true, the Secure attribute will be configured.
-         * Defaults to false.
+         * Defaults to true. Set to false only for local HTTP development.
          *
          * @param secure whether the cookie should be secure (true) or not (false)
          * @return updated builder instance
          */
-        @ConfiguredOption("false")
+        @ConfiguredOption("true")
         public Builder cookieSecure(Boolean secure) {
             this.tokenCookieBuilder.secure(secure);
             this.idTokenCookieBuilder.secure(secure);

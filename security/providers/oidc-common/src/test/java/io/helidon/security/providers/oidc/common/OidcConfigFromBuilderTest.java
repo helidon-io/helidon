@@ -125,7 +125,7 @@ class OidcConfigFromBuilderTest extends OidcConfigAbstractTest {
                 () -> assertThat("Fallback to default tenant", config.fallbackToDefaultTenantEnabled(), is(false)),
                 () -> assertThat("Token Refresh Skew", config.tokenRefreshSkew(), is(OidcConfig.DEFAULT_TOKEN_REFRESH_SKEW)),
                 // cookie options should be separated by space as defined by the specification
-                () -> assertThat("Cookie options", config.cookieOptions(), is("; Path=/; HttpOnly; SameSite=Lax")),
+                () -> assertThat("Cookie options", config.cookieOptions(), is("; Path=/; Secure; HttpOnly; SameSite=Lax")),
                 () -> assertThat("Audience", config.audience(), is("https://identity.oracle.com")),
                 () -> assertThat("Parameter name", config.paramName(), is("accessToken")),
                 () -> assertThat("Issuer", config.issuer(), nullValue()),

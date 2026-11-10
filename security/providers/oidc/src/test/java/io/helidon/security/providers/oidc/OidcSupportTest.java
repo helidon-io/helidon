@@ -275,7 +275,11 @@ class OidcSupportTest {
         assertThat(result.location, is("/index.html?h_ra=1"));
         assertThat(queryParam(result.location, "accessToken"), is(Optional.empty()));
         assertThat(result.queryResultNonce, is(Optional.empty()));
-        assertThat(result.setCookies.stream().anyMatch(it -> it.startsWith("JSESSIONID=")), is(true));
+        String tokenCookie = result.setCookies.stream()
+                .filter(it -> it.startsWith("JSESSIONID="))
+                .findFirst()
+                .orElseThrow();
+        assertThat(tokenCookie, containsString("; Secure"));
         assertThat(result.setCookies.stream().anyMatch(it -> it.startsWith("HELIDON_TENANT=")), is(true));
         assertThat(result.setCookies.stream()
                            .anyMatch(it -> it.startsWith(OidcState.loginStateNonceCookieName("JSESSIONID") + "=;")),
@@ -669,7 +673,6 @@ class OidcSupportTest {
                 .cookiePath("/protected")
                 .cookieSameSite("Strict")
                 .cookieMaxAgeSeconds(1000)
-                .cookieSecure(true)
                 .signJwk(JwkKeys.builder().build())
                 .oidcMetadataWellKnown(false)
                 .build();

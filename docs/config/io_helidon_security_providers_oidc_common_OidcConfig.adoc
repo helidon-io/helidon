@@ -74,8 +74,8 @@ Type: link:{javadoc-base-url}/io.helidon.security.providers.oidc.common/io/helid
  Defaults to "/".
 |`cookie-same-site` |SameSite (LAX, STRICT, NONE) |`LAX` |When using cookie, used to set the SameSite cookie value. Can be
  "Strict" or "Lax".
-|`cookie-secure` |boolean |`false` |When using cookie, if set to true, the Secure attribute will be configured.
- Defaults to false.
+|`cookie-secure` |boolean |`true` |When using cookie, if set to true, the Secure attribute will be configured.
+ Defaults to true. Set to false only for local HTTP development.
 |`cookie-use` |boolean |`true` |Whether to use cookie to store JWT between requests.
  Defaults to `DEFAULT_COOKIE_USE`.
 |`cors` |xref:{rootdir}/config/io_helidon_webserver_cors_CrossOriginConfig.adoc[CrossOriginConfig] |{nbsp} |Assign cross-origin resource sharing settings.
