@@ -358,9 +358,9 @@ Open ID Connect configuration
 <code>Boolean</code>
 </td>
 <td>
-<code>false</code>
+<code>true</code>
 </td>
-<td>When using cookie, if set to true, the Secure attribute will be configured</td>
+<td>When using cookie, if set to true, the Secure attribute will be configured. Set to false only for local HTTP development.</td>
 </tr>
 <tr>
 <td>
