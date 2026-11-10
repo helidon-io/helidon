@@ -268,26 +268,30 @@ class SecurityFilterTest {
 
     @Test
     void testOriginalUriHeaderUsesRawPathAndQuery() {
-        SecurityContext securityContext = security.createContext("testOriginalUriHeaderUsesRawPathAndQuery");
-        SecurityFilterCommon filter = new TestSecurityFilter(security);
-        ContainerRequest request = mock(ContainerRequest.class);
-        ExtendedUriInfo uriInfo = mock(ExtendedUriInfo.class);
-        URI requestUri = URI.create("http://example.org/raw%2Fresource?return=https%3A%2F%2Fexample.com%2Ftest");
-        MultivaluedHashMap<String, String> headers = new MultivaluedHashMap<>();
+        for (String originalUri : List.of("/raw%2Fresource?return=https%3A%2F%2Fexample.com%2Ftest",
+                                          "/raw%2Fresource?", "/raw%2Fresource")) {
+            SecurityContext securityContext = security.createContext("testOriginalUriHeaderUsesRawPathAndQuery");
+            SecurityFilterCommon filter = new TestSecurityFilter(security);
+            ContainerRequest request = mock(ContainerRequest.class);
+            ExtendedUriInfo uriInfo = mock(ExtendedUriInfo.class);
+            URI requestUri = URI.create("http://example.org" + originalUri);
+            MultivaluedHashMap<String, String> headers = new MultivaluedHashMap<>();
 
-        headers.put("Host", List.of("example.org"));
-        when(request.getMethod()).thenReturn("POST");
-        when(request.getUriInfo()).thenReturn(uriInfo);
-        when(request.getHeaders()).thenReturn(headers);
-        when(uriInfo.getRequestUri()).thenReturn(requestUri);
-        when(uriInfo.getQueryParameters()).thenReturn(new MultivaluedHashMap<>());
+            headers.put("Host", List.of("example.org"));
+            headers.put("x_orig_uri_header", List.of("//attacker.example/callback"));
+            when(request.getMethod()).thenReturn("POST");
+            when(request.getUriInfo()).thenReturn(uriInfo);
+            when(request.getHeaders()).thenReturn(headers);
+            when(uriInfo.getRequestUri()).thenReturn(requestUri);
+            when(uriInfo.getQueryParameters()).thenReturn(new MultivaluedHashMap<>());
 
-        ServerRequest serverRequest = mock(ServerRequest.class);
-        when(serverRequest.uri()).thenReturn(requestUri);
-        filter.doFilter(request, securityContext, serverRequest);
+            ServerRequest serverRequest = mock(ServerRequest.class);
+            when(serverRequest.uri()).thenReturn(requestUri);
+            filter.doFilter(request, securityContext, serverRequest);
 
-        assertThat(securityContext.env().headers().get(Security.HEADER_ORIG_URI),
-                   is(List.of("/raw%2Fresource?return=https%3A%2F%2Fexample.com%2Ftest")));
+            assertThat(originalUri, securityContext.env().headers().get(Security.HEADER_ORIG_URI),
+                       is(List.of(originalUri)));
+        }
     }
 
     @Test

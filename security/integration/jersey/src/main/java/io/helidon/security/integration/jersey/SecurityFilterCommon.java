@@ -111,12 +111,13 @@ abstract class SecurityFilterCommon {
             }
         }
         String origRequest;
-        if ((null == query) || query.isEmpty()) {
+        if (query == null) {
             origRequest = rawPath;
         } else {
             origRequest = rawPath + "?" + query;
         }
         Map<String, List<String>> allHeaders = new HashMap<>(filterContext.getHeaders());
+        allHeaders.keySet().removeIf(Security.HEADER_ORIG_URI::equalsIgnoreCase);
         allHeaders.put(Security.HEADER_ORIG_URI, List.of(origRequest));
 
         String requestedTarget = query == null ? rawPath : rawPath + "?" + query;

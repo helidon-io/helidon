@@ -71,6 +71,9 @@ import static io.helidon.security.providers.oidc.common.spi.TenantConfigFinder.D
  * This registers the endpoint to which OIDC redirects browser after successful login.
  *
  * This incorporates the "response_type=code" approach.
+ * By default, the callback requires an authenticated {@code state} containing a local root-relative return URI.
+ * Missing or invalid state returns an unauthorized response before the authorization code is exchanged, rather than
+ * redirecting to a fallback page. Rolling-update compatibility is configurable through the legacy state options.
  *
  * When passing configuration to this class, you should pass the root of configuration
  * (that contains security.providers). This class then reads the configuration for provider
@@ -411,7 +414,7 @@ public final class OidcSupport implements Service {
         String query = req.query();
         String path = req.uri().getRawPath();
         path = path == null || path.isEmpty() ? "/" : path;
-        if ((null == query) || query.isEmpty()) {
+        if (query == null) {
             newHeaders.put(Security.HEADER_ORIG_URI,
                            List.of(path));
         } else {

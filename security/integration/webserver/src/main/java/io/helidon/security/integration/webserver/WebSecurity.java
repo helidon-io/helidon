@@ -94,6 +94,8 @@ public final class WebSecurity implements Service {
      * Security can accept additional headers to be added to security request.
      * This will be used to obtain multivalue string map (a map of string to list of strings) from context (appropriate
      * to the integration).
+     * Client-supplied values of the internal {@link Security#HEADER_ORIG_URI} header are ignored. The original URI is
+     * derived from the request unless this trusted context map supplies it.
      */
     public static final String CONTEXT_ADD_HEADERS = "security.addHeaders";
 
@@ -340,6 +342,7 @@ public final class WebSecurity implements Service {
 
     private void registerContext(ServerRequest req, ServerResponse res) {
         Map<String, List<String>> allHeaders = new HashMap<>(req.headers().toMap());
+        allHeaders.keySet().removeIf(Security.HEADER_ORIG_URI::equalsIgnoreCase);
 
         Optional<Map> newHeaders = req.context().get(CONTEXT_ADD_HEADERS, Map.class);
         newHeaders.ifPresent(allHeaders::putAll);
@@ -348,6 +351,13 @@ public final class WebSecurity implements Service {
         if (!req.context().get(SecurityContext.class).isPresent()) {
             URI transportTarget = req.uri();
             String requestedTarget = transportTarget.toString();
+            String originalUri = transportTarget.getRawPath();
+            if (originalUri == null || originalUri.isEmpty()) {
+                originalUri = "/";
+            }
+            if (transportTarget.getRawQuery() != null) {
+                originalUri += "?" + transportTarget.getRawQuery();
+            }
             String serverPath = req.path().absolute().toString();
             String requestedPath;
             String requestedOrigin;
@@ -396,6 +406,7 @@ public final class WebSecurity implements Service {
                     .addAttribute("userIp", req.remoteAddress())
                     .addAttribute("userPort", req.remotePort())
                     .transport(req.isSecure() ? "https" : "http")
+                    .header(Security.HEADER_ORIG_URI, originalUri)
                     .headers(allHeaders)
                     .queryParams(req.queryParams())
                     .build();

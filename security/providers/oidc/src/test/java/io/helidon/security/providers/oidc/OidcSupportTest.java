@@ -284,7 +284,8 @@ class OidcSupportTest {
 
     @Test
     void testPostLoginRedirectRejectsInvalidStateVariants() throws Exception {
-        for (String state : List.of("//example.com/test",
+        for (String state : List.of("", "plain-state", "relative/page", "/home",
+                                    "//example.com/test",
                                     "/\\example.com/test",
                                     "/%2f%2fexample.com/test",
                                     "/%5cexample.com/test",

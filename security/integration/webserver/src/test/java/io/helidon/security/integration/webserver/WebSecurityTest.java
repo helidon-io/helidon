@@ -17,7 +17,9 @@
 package io.helidon.security.integration.webserver;
 
 import java.util.List;
+import java.util.Map;
 import java.util.concurrent.ForkJoinPool;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
@@ -28,6 +30,7 @@ import io.helidon.security.Principal;
 import io.helidon.security.ProviderRequest;
 import io.helidon.security.Security;
 import io.helidon.security.SecurityContext;
+import io.helidon.security.SecurityEnvironment;
 import io.helidon.security.spi.AuthenticationProvider;
 import io.helidon.security.spi.SynchronousProvider;
 import io.helidon.webserver.Routing;
@@ -40,11 +43,59 @@ import static org.hamcrest.CoreMatchers.is;
 import static org.hamcrest.CoreMatchers.not;
 import static org.hamcrest.CoreMatchers.notNullValue;
 import static org.hamcrest.MatcherAssert.assertThat;
+import static org.junit.jupiter.api.Assertions.assertAll;
 
 /**
  * Unit test for {@link WebSecurity}.
  */
 public class WebSecurityTest {
+    @Test
+    void testOriginalUriComesFromRequest() throws Exception {
+        String path = "/unit%20test?value=a%26b%3Dc&next=%2Fhome";
+        AtomicReference<SecurityEnvironment> environment = new AtomicReference<>();
+        Routing routing = Routing.builder()
+                .register(WebSecurity.create(Security.builder().build()))
+                .any((req, res) -> {
+                    environment.set(req.context().get(SecurityContext.class).get().env());
+                    res.send("done");
+                })
+                .build();
+
+        for (String header : new String[] {Security.HEADER_ORIG_URI, "x_orig_uri_header", "X_Orig_Uri_Header"}) {
+            TestResponse response = TestClient.create(routing)
+                    .path("/unit%20test")
+                    .queryParameter("value", "a&b=c")
+                    .queryParameter("next", "/home")
+                    .header(header, "//example.com/untrusted")
+                    .header(header, "https://example.com/another")
+                    .header("X-Custom", "preserved")
+                    .get();
+            assertThat(response.asString().get(10, TimeUnit.SECONDS), is("done"));
+            assertAll(() -> assertThat(header, environment.get().headers().get(Security.HEADER_ORIG_URI), is(List.of(path))),
+                      () -> assertThat(environment.get().headers().get("X-Custom").get(0), is("preserved")));
+        }
+    }
+
+    @Test
+    void testTrustedOriginalUriOverrideIsPreserved() throws Exception {
+        String originalUri = "/trusted%20original?value=a%26b";
+        Routing routing = Routing.builder()
+                // Rule 1.5 compatibility exception: Java 17 requires a named unused response parameter.
+                .any((req, res) -> {
+                    req.context().register(WebSecurity.CONTEXT_ADD_HEADERS,
+                                           Map.of(Security.HEADER_ORIG_URI, List.of(originalUri)));
+                    req.next();
+                })
+                .register(WebSecurity.create(Security.builder().build()))
+                .any((req, res) -> res.send(req.context().get(SecurityContext.class).get()
+                                                   .env().headers().get(Security.HEADER_ORIG_URI).get(0)))
+                .build();
+        TestResponse response = TestClient.create(routing).path("/original")
+                .header("x_orig_uri_header", "//example.com/untrusted")
+                .get();
+        assertThat(response.asString().get(10, TimeUnit.SECONDS), is(originalUri));
+    }
+
     @Test
     public void testExecutorService() throws TimeoutException, InterruptedException {
         Security security = Security.builder().build();

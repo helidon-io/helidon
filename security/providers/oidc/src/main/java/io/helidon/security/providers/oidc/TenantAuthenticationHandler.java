@@ -504,7 +504,7 @@ class TenantAuthenticationHandler {
         String query = targetUri.getRawQuery();
         String path = targetUri.getRawPath();
         path = path == null || path.isEmpty() ? "/" : path;
-        if (query == null || query.isEmpty()) {
+        if (query == null) {
             return OidcUtil.localRedirectUri(path).orElse(DEFAULT_REDIRECT);
         } else {
             return OidcUtil.localRedirectUri(path + "?" + query).orElse(DEFAULT_REDIRECT);

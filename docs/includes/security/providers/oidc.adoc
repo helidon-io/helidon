@@ -140,6 +140,12 @@ These flags only affect password-based OIDC cookie encryption; named Security en
 ==== OIDC Redirect State Rolling Updates
 
 OIDC redirects use encrypted state by default.
+The callback requires authenticated state containing a local root-relative return URI. Missing or invalid state returns
+HTTP 401 before the authorization code is exchanged; the callback does not redirect to a fallback page.
+If the original-URI header is not local when login starts, login uses the request target URI instead;
+if that too is unsafe, login uses `/index.html`. The path and query retain their percent encoding, so `/a%2Fb` is not
+rewritten to `/a/b`. Applications comparing a decoded request path with the original-URI header must decode it explicitly.
+
 For rolling updates from nodes that still use the older raw state format or encrypted state without nonce binding,
 the following temporary flags are available:
 
