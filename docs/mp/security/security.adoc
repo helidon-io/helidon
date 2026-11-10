@@ -113,8 +113,10 @@ handling method remains last.
 Each security annotation or provider applies its own merge rules to these
 levels. Among `@Authenticated` or `@Authorized` annotations, a value later in
 the sequence replaces an earlier value. `@Audited` on any level enables
-auditing; for each audit metadata field, the first non-default value is retained
-and a later value fills it only while it remains at its default. Metadata-based
+auditing. An explicit `@Audited` later in the sequence replaces all inherited
+audit metadata: event type, message format, and success and error severities.
+Members omitted from that annotation use the annotation defaults. Unannotated
+levels inherit the existing audit settings. Metadata-based
 annotation analyzers that opt in receive the levels in the same order and define
 their own conflict behavior. Analyzers that do not opt in retain the application,
 selected resource class, and selected resource method sequence. Analyzers using

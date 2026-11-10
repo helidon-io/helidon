@@ -164,6 +164,17 @@ public String getHelloName(@PathParam("name") String name) {
 }
 ----
 
+=== Auditing Requests
+
+With the default post-matching security integration, `@Audited` on a JAX-RS
+application class, resource class, or resource method enables request auditing.
+Unannotated child resources and methods inherit the audit settings, including
+through subresource locators. A more specific `@Audited` replaces all inherited
+settings, including the event type, message format, and success and error
+severities. Members omitted from that annotation use the annotation defaults,
+not the parent values. Requests without an applicable `@Audited` do not emit
+these request audit events; other security audit events are independent.
+
 === Access Context
 
 [source,java]
