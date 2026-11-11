@@ -246,7 +246,7 @@ public class HttpBasicAuthProvider extends SynchronousProvider implements Authen
 
         Matcher matcher = CREDENTIAL_PATTERN.matcher(usernameAndPassword);
         if (!matcher.matches()) {
-            LOGGER.finest(() -> "Basic authentication header with invalid content: " + usernameAndPassword);
+            LOGGER.finest("Basic authentication header with invalid content");
             return failOrAbstain("Basic authentication header with invalid content");
         }
 
