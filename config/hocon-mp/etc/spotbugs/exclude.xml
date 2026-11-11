@@ -1,7 +1,7 @@
 <?xml version="1.0" encoding="UTF-8"?>
 <!--
 
-    Copyright (c) 2022 Oracle and/or its affiliates.
+    Copyright (c) 2022, 2026 Oracle and/or its affiliates.
 
     Licensed under the Apache License, Version 2.0 (the "License");
     you may not use this file except in compliance with the License.
@@ -32,6 +32,19 @@
         <!-- URL.openconnection() will use paths that come from config/code -->
         <Class name="io.helidon.config.hocon.mp.HoconMpConfigIncluder"/>
         <Method name="parseHoconFromUrl"/>
+        <Bug pattern="URLCONNECTION_SSRF_FD"/>
+    </Match>
+
+    <Match>
+        <!-- Classpath origins and include names come from application configuration and its original classloader. -->
+        <Class name="io.helidon.config.hocon.mp.HoconMpConfigIncluder"/>
+        <Method name="relativeConnection"/>
+        <Bug pattern="URLCONNECTION_SSRF_FD"/>
+    </Match>
+    <Match>
+        <!-- The URL is a resource enumerated by the application's classloader; only its classpath root is inspected. -->
+        <Class name="io.helidon.config.hocon.mp.HoconMpConfigSource"/>
+        <Method name="classpathRoot"/>
         <Bug pattern="URLCONNECTION_SSRF_FD"/>
     </Match>
 

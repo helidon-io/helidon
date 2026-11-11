@@ -443,8 +443,9 @@ class ConfigSourceRuntimeImpl implements ConfigSourceRuntime {
         public Optional<ObjectNode> get() {
             return configSource.load()
                     .map(content -> {
+                        ObjectNode node = content.data();
                         lastStamp.set(content.stamp().orElse(null));
-                        return content.data();
+                        return node;
                     });
         }
     }
@@ -467,27 +468,50 @@ class ConfigSourceRuntimeImpl implements ConfigSourceRuntime {
         public Optional<ObjectNode> get() {
             return configSource.load()
                     .map(content -> {
-                        lastStamp.set(content.stamp().orElse(null));
-                        Optional<ConfigParser> parser = configSource.parser();
-
-                        if (parser.isPresent()) {
-                            return parser.get().parse(content, configSource.relativeResolver());
-                        }
-
-                        // media type should either be configured on config source, or in content
-                        Optional<MediaType> mediaType = configSource.mediaType().or(content::mediaType);
-
-                        if (mediaType.isPresent()) {
-                            parser = configContext.findParser(mediaType.get());
-                            if (parser.isEmpty()) {
-                                throw new ConfigException("Cannot find suitable parser for '" + mediaType
-                                        .get() + "' media type for config source " + configSource.description());
+                        Throwable failure = null;
+                        ObjectNode node;
+                        Object stamp;
+                        try {
+                            node = parse(content);
+                            stamp = content.stamp().orElse(null);
+                        } catch (RuntimeException | Error e) {
+                            failure = e;
+                            throw e;
+                        } finally {
+                            if (failure == null) {
+                                content.close();
+                            } else {
+                                try {
+                                    content.close();
+                                } catch (RuntimeException | Error e) {
+                                    failure.addSuppressed(e);
+                                }
                             }
-                            return parser.get().parse(content, configSource.relativeResolver());
                         }
-
-                        throw new ConfigException("Could not find media type of config source " + configSource.description());
+                        lastStamp.set(stamp);
+                        return node;
                     });
+        }
+
+        private ObjectNode parse(ConfigParser.Content content) {
+            Optional<ConfigParser> parser = configSource.parser();
+
+            if (parser.isPresent()) {
+                return parser.get().parse(content, configSource.relativeResolver());
+            }
+
+            // media type should either be configured on config source, or in content
+            Optional<MediaType> mediaType = configSource.mediaType().or(content::mediaType);
+            if (mediaType.isPresent()) {
+                parser = configContext.findParser(mediaType.get());
+                if (parser.isEmpty()) {
+                    throw new ConfigException("Cannot find suitable parser for '" + mediaType
+                            .get() + "' media type for config source " + configSource.description());
+                }
+                return parser.get().parse(content, configSource.relativeResolver());
+            }
+
+            throw new ConfigException("Could not find media type of config source " + configSource.description());
         }
     }
 }

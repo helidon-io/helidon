@@ -20,7 +20,9 @@ import java.io.BufferedReader;
 import java.io.IOException;
 import java.io.InputStreamReader;
 import java.io.Reader;
+import java.net.JarURLConnection;
 import java.net.URL;
+import java.net.URLDecoder;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
@@ -28,6 +30,7 @@ import java.util.Collections;
 import java.util.Enumeration;
 import java.util.HashMap;
 import java.util.HashSet;
+import java.util.HexFormat;
 import java.util.LinkedList;
 import java.util.List;
 import java.util.Map;
@@ -187,10 +190,11 @@ public class HoconMpConfigSource implements ConfigSource {
      */
     public static List<ConfigSource> classPath(String resource) {
         List<ConfigSource> sources = new LinkedList<>();
+        ClassLoader classLoader = contextClassLoader();
         try {
-            contextClassLoader().getResources(resource)
+            classLoader.getResources(resource)
                     .asIterator()
-                    .forEachRemaining(it -> sources.add(create(it)));
+                    .forEachRemaining(it -> sources.add(create(it, resource, classLoader)));
         } catch (IOException e) {
             throw new IllegalStateException("Failed to read HOCON/JSON \"" + resource + "\" from classpath", e);
         }
@@ -213,7 +217,8 @@ public class HoconMpConfigSource implements ConfigSource {
 
         try {
             Enumeration<URL> baseResources = classLoader.getResources(resource);
-            Enumeration<URL> profileResources = classLoader.getResources(toProfileResource(resource, profile));
+            String profileResource = toProfileResource(resource, profile);
+            Enumeration<URL> profileResources = classLoader.getResources(profileResource);
 
             if (profileResources.hasMoreElements()) {
                 List<URL> profileResourceList = new LinkedList<>();
@@ -222,22 +227,23 @@ public class HoconMpConfigSource implements ConfigSource {
 
                 baseResources.asIterator()
                         .forEachRemaining(it -> {
-                            String pathBase = pathBase(it.toString());
+                            String pathBase = classpathRoot(it, resource);
                             // we need to find profile that belongs to this
                             for (URL url : profileResourceList) {
-                                String profilePathBase = pathBase(url.toString());
+                                String profilePathBase = classpathRoot(url, profileResource);
                                 if (pathBase.equals(profilePathBase)) {
                                     // Main is the profile config file and fallback is the original config file
-                                    sources.add(create(create(url), create(it)));
-                                } else {
-                                    sources.add(create(it));
+                                    sources.add(create(create(url, profileResource, classLoader),
+                                                       create(it, resource, classLoader)));
+                                    return;
                                 }
                             }
+                            sources.add(create(it, resource, classLoader));
                         });
             } else {
                 baseResources
                         .asIterator()
-                        .forEachRemaining(it -> sources.add(create(it)));
+                        .forEachRemaining(it -> sources.add(create(it, resource, classLoader)));
             }
         } catch (IOException e) {
             throw new IllegalStateException("Failed to read HOCON/JSON \"" + resource + "\" from classpath", e);
@@ -338,21 +344,83 @@ public class HoconMpConfigSource implements ConfigSource {
         return prefix + "." + stringKey;
     }
 
-    private static String pathBase(String path) {
-        int i = path.lastIndexOf('/');
-        int y = path.lastIndexOf('!');
-        int z = path.lastIndexOf(':');
-        int b = path.lastIndexOf('\\');
-
-        // we need the last index before the file name - so the highest number of all of the above
-        int max = Math.max(i, y);
-        max = Math.max(max, z);
-        max = Math.max(max, b);
-
-        if (max > -1) {
-            return path.substring(0, max);
+    private static String classpathRoot(URL url, String resource) {
+        try {
+            if (url.openConnection() instanceof JarURLConnection connection) {
+                return connection.getJarFileURL().toExternalForm();
+            }
+        } catch (IOException e) {
+            throw new ConfigException("Failed to identify classpath source: " + url, e);
         }
-        return path;
+        String path = url.toExternalForm();
+        // Remove URL metadata without decoding or reconstructing the resource origin.
+        String fragment = url.getRef();
+        if (fragment != null && path.endsWith("#" + fragment)) {
+            path = path.substring(0, path.length() - fragment.length() - 1);
+        }
+        String query = url.getQuery();
+        if (query != null && path.endsWith("?" + query)) {
+            path = path.substring(0, path.length() - query.length() - 1);
+        }
+        String filename = resource.substring(resource.lastIndexOf('/') + 1);
+        int start = resourceStart(path, filename);
+        if (start > 0 && "/:!\\".indexOf(path.charAt(start - 1)) >= 0) {
+            return path.substring(0, start - 1);
+        }
+        // Custom loaders may expose a URL whose filename differs from the requested resource.
+        int separator = Math.max(path.lastIndexOf('/'), path.lastIndexOf(':'));
+        separator = Math.max(separator, Math.max(path.lastIndexOf('!'), path.lastIndexOf('\\')));
+        return path.substring(0, separator);
+    }
+
+    private static int resourceStart(String path, String filename) {
+        if (path.endsWith(filename)) {
+            return path.length() - filename.length();
+        }
+        // Locate the raw suffix by its UTF-8 byte length before decoding only that filename.
+        int remaining = filename.getBytes(StandardCharsets.UTF_8).length;
+        int start = path.length();
+        while (remaining > 0 && start > 0) {
+            if (start >= 3 && path.charAt(start - 3) == '%'
+                    && HexFormat.isHexDigit(path.charAt(start - 2))
+                    && HexFormat.isHexDigit(path.charAt(start - 1))) {
+                start -= 3;
+                remaining--;
+            } else {
+                int codePoint = path.codePointBefore(start);
+                start -= Character.charCount(codePoint);
+                remaining -= codePoint <= 0x7f ? 1 : codePoint <= 0x7ff ? 2 : codePoint <= 0xffff ? 3 : 4;
+            }
+        }
+        if (remaining == 0) {
+            try {
+                String suffix = URLDecoder.decode(path.substring(start).replace("+", "%2B"), StandardCharsets.UTF_8);
+                if (filename.equals(suffix)) {
+                    return start;
+                }
+            } catch (IllegalArgumentException ignored) {
+                // An unmapped or malformed URL retains the legacy origin heuristic.
+            }
+        }
+        return -1;
+    }
+
+    private static ConfigSource create(URL url, String resource, ClassLoader classLoader) {
+        try {
+            var connection = url.openConnection();
+            connection.setUseCaches(false);
+            try (InputStreamReader reader = new InputStreamReader(connection.getInputStream(), StandardCharsets.UTF_8)) {
+                HoconMpConfigIncluder includer = new HoconMpConfigIncluder();
+                ConfigParseOptions options = ConfigParseOptions.defaults().appendIncluder(includer);
+                includer.parseOptions(options);
+                includer.relativeUrl(getParentResourcePath(url.toString()));
+                includer.classpath(resource, classLoader, url);
+                includer.charset(StandardCharsets.UTF_8);
+                return create(url.toString(), reader, options);
+            }
+        } catch (Exception e) {
+            throw new ConfigException("Failed to configure HOCON/JSON config source", e);
+        }
     }
 
     private static String toProfileResource(String resource, String profile) {
