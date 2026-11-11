@@ -1,5 +1,5 @@
 /*
- * Copyright (c) 2022 Oracle and/or its affiliates.
+ * Copyright (c) 2022, 2026 Oracle and/or its affiliates.
  *
  * Licensed under the Apache License, Version 2.0 (the "License");
  * you may not use this file except in compliance with the License.
@@ -16,7 +16,20 @@
 
 package io.helidon.config.hocon;
 
+import java.io.IOException;
+import java.net.JarURLConnection;
+import java.net.URL;
+import java.net.URLClassLoader;
+import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
+import java.nio.file.Path;
 import java.nio.file.Paths;
+import java.util.List;
+import java.util.Map;
+import java.util.jar.Attributes;
+import java.util.jar.JarEntry;
+import java.util.jar.JarOutputStream;
+import java.util.jar.Manifest;
 
 import io.helidon.config.ClasspathConfigSource;
 import io.helidon.config.Config;
@@ -24,6 +37,7 @@ import io.helidon.config.FileConfigSource;
 import io.helidon.config.spi.ConfigParserException;
 
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.io.TempDir;
 
 import static org.hamcrest.CoreMatchers.is;
 import static org.hamcrest.CoreMatchers.notNullValue;
@@ -33,6 +47,117 @@ import static org.junit.jupiter.api.Assertions.assertThrows;
 class IncludeTest {
 
     private static final String RELATIVE_PATH_TO_RESOURCE = "./src/test/resources/";
+
+    @TempDir
+    Path tempDir;
+
+    @Test
+    void testClasspathIncludesStayInsideRoot() throws IOException {
+        Path root = Files.createDirectories(tempDir.resolve("classpath"));
+        Path configDir = Files.createDirectories(root.resolve("config"));
+        Files.writeString(configDir.resolve("application.conf"), """
+                include "../shared.conf"
+                include "../../outside.conf"
+                """);
+        Files.writeString(root.resolve("shared.conf"), "inside=value");
+        Files.writeString(tempDir.resolve("outside.conf"), "outside=leaked");
+        ClassLoader original = Thread.currentThread().getContextClassLoader();
+        try (var loader = new URLClassLoader(new URL[] {root.toUri().toURL()}, null)) {
+            Thread.currentThread().setContextClassLoader(loader);
+            var source = ClasspathConfigSource.builder()
+                    .resource("config/application.conf")
+                    .parser(HoconConfigParser.create())
+                    .build();
+            Thread.currentThread().setContextClassLoader(original);
+            Config config = Config.just(source);
+            assertThat(config.get("inside").asString().get(), is("value"));
+            assertThat(config.get("outside").exists(), is(false));
+        } finally {
+            Thread.currentThread().setContextClassLoader(original);
+        }
+    }
+
+    @Test
+    void testClasspathIncludesSelectMultiReleaseSibling() throws IOException {
+        Path jar = tempDir.resolve("multi-release-config.jar");
+        var manifest = new Manifest();
+        manifest.getMainAttributes().put(Attributes.Name.MANIFEST_VERSION, "1.0");
+        manifest.getMainAttributes().put(Attributes.Name.MULTI_RELEASE, "true");
+        try (var output = new JarOutputStream(Files.newOutputStream(jar), manifest)) {
+            var entries = Map.of("config/application.conf", "include \"sibling.conf\"",
+                                 "config/sibling.conf", "selected=base",
+                                 "META-INF/versions/9/config/sibling.conf", "selected=versioned");
+            for (var entry : entries.entrySet()) {
+                output.putNextEntry(new JarEntry(entry.getKey()));
+                output.write(entry.getValue().getBytes(StandardCharsets.UTF_8));
+                output.closeEntry();
+            }
+        }
+        ClassLoader original = Thread.currentThread().getContextClassLoader();
+        // Close the cached root-content JAR explicitly so temporary-file cleanup also works on Windows.
+        try (var loader = new URLClassLoader(new URL[] {jar.toUri().toURL()}, null);
+             var cachedJar = ((JarURLConnection) loader.getResource("config/application.conf").openConnection()).getJarFile()) {
+            Thread.currentThread().setContextClassLoader(loader);
+            ClasspathConfigSource source = ClasspathConfigSource.builder()
+                    .resource("config/application.conf")
+                    .parser(HoconConfigParser.create())
+                    .build();
+            Thread.currentThread().setContextClassLoader(original);
+
+            Config config = Config.just(source);
+            assertThat(config.get("selected").asString().get(), is("versioned"));
+        } finally {
+            Thread.currentThread().setContextClassLoader(original);
+        }
+    }
+
+    @Test
+    void testClasspathOptionalIncludeWithColonAbsent() throws IOException {
+        assertClasspathIncludesAtJarRoot(Map.of("application.conf", """
+                selected=main-value
+                include "env:production.conf"
+                """), "main-value");
+    }
+
+    @Test
+    void testClasspathOptionalIncludeWithColonPresent() throws IOException {
+        assertClasspathIncludesAtJarRoot(Map.of("application.conf", """
+                selected=main-value
+                include "env:production.conf"
+                """, "env:production.conf", "selected=included-value"), "included-value");
+    }
+
+    @Test
+    void testClasspathOptionalIncludeWithLeadingSlashAbsent() throws IOException {
+        assertClasspathIncludesAtJarRoot(Map.of("application.conf", """
+                selected=main-value
+                include "/missing.conf"
+                """), "main-value");
+    }
+
+    @Test
+    void testClasspathOptionalIncludeWithLeadingSlashPresent() throws IOException {
+        assertClasspathIncludesAtJarRoot(Map.of("application.conf", """
+                selected=main-value
+                include "/included.conf"
+                """, "included.conf", "selected=included-value"), "included-value");
+    }
+
+    @Test
+    void testClasspathOptionalIncludeWithRepeatedLeadingSlashesAbsent() throws IOException {
+        assertClasspathIncludesAtJarRoot(Map.of("application.conf", """
+                selected=main-value
+                include "//missing.conf"
+                """), "main-value");
+    }
+
+    @Test
+    void testClasspathOptionalIncludeWithRepeatedLeadingSlashesPresent() throws IOException {
+        assertClasspathIncludesAtJarRoot(Map.of("application.conf", """
+                selected=main-value
+                include "//included.conf"
+                """, "included.conf", "selected=included-value"), "included-value");
+    }
 
     @Test
     void testClasspathIncludes() {
@@ -91,5 +216,34 @@ class IncludeTest {
 
         assertThat("server.port should be loaded from sub/included.conf", value, notNullValue());
         assertThat(value, is("8080"));
+    }
+
+    private void assertClasspathIncludesAtJarRoot(Map<String, String> entries, String expectedValue) throws IOException {
+        Path jar = tempDir.resolve("root-config.jar");
+        try (var output = new JarOutputStream(Files.newOutputStream(jar))) {
+            for (var entry : entries.entrySet()) {
+                output.putNextEntry(new JarEntry(entry.getKey()));
+                output.write(entry.getValue().getBytes(StandardCharsets.UTF_8));
+                output.closeEntry();
+            }
+        }
+        ClassLoader original = Thread.currentThread().getContextClassLoader();
+        // Close the cached root-content JAR explicitly so temporary-file cleanup also works on Windows.
+        try (var loader = new URLClassLoader(new URL[] {jar.toUri().toURL()}, null);
+             var cachedJar = ((JarURLConnection) loader.getResource("application.conf").openConnection()).getJarFile()) {
+            for (String resource : List.of("application.conf", "/application.conf")) {
+                Thread.currentThread().setContextClassLoader(loader);
+                ClasspathConfigSource source = ClasspathConfigSource.builder()
+                        .resource(resource)
+                        .parser(HoconConfigParser.create())
+                        .build();
+                Thread.currentThread().setContextClassLoader(original);
+
+                Config config = Config.just(source);
+                assertThat("Included value from " + resource, config.get("selected").asString().get(), is(expectedValue));
+            }
+        } finally {
+            Thread.currentThread().setContextClassLoader(original);
+        }
     }
 }

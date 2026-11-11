@@ -1,5 +1,5 @@
 /*
- * Copyright (c) 2017, 2023 Oracle and/or its affiliates.
+ * Copyright (c) 2017, 2026 Oracle and/or its affiliates.
  *
  * Licensed under the Apache License, Version 2.0 (the "License");
  * you may not use this file except in compliance with the License.
@@ -20,12 +20,12 @@ import java.time.Instant;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
-import java.util.LinkedList;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ConcurrentMap;
+import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.Executor;
 import java.util.function.Consumer;
 import java.util.function.Function;
@@ -44,7 +44,7 @@ class ProviderImpl implements Config.Context {
 
     private static final Logger LOGGER = Logger.getLogger(ConfigFactory.class.getName());
 
-    private final List<Consumer<ConfigDiff>> listeners = new LinkedList<>();
+    private final List<Consumer<ConfigDiff>> listeners = new CopyOnWriteArrayList<>();
 
     private final ConfigMapperManager configMapperManager;
     private final ConfigSourcesRuntime configSource;
@@ -91,9 +91,9 @@ class ProviderImpl implements Config.Context {
 
         if (!listening) {
             // only start listening for changes once the first config is built
-            configSource.changeListener(objectNode -> rebuild(objectNode, false));
+            configSource.changeListener(() -> rebuild(false));
             configSource.startChanges();
-            overrideSource.changeListener(() -> rebuild(configSource.latest(), false));
+            overrideSource.changeListener(() -> rebuild(false));
             overrideSource.startChanges();
             listening = true;
         }
@@ -102,9 +102,9 @@ class ProviderImpl implements Config.Context {
     }
 
     @Override
-    public synchronized Config reload() {
-        rebuild(configSource.latest(), true);
-        return lastConfig;
+    public Config reload() {
+        rebuild(true);
+        return last();
     }
 
     @Override
@@ -122,7 +122,6 @@ class ProviderImpl implements Config.Context {
     }
 
     private synchronized AbstractConfigImpl build(Optional<ObjectNode> rootNode) {
-
         // resolve tokens
         rootNode = rootNode.map(this::resolveKeys);
         // filtering
@@ -222,12 +221,24 @@ class ProviderImpl implements Config.Context {
         return token;
     }
 
-    private synchronized void rebuild(Optional<ObjectNode> objectNode, boolean force) {
+    private void rebuild(boolean force) {
+        // Custom merging code may read the provider; merge before acquiring its monitor.
+        while (!rebuild(configSource.latest(), force)) {
+        }
+    }
+
+    private synchronized boolean rebuild(ConfigSourcesRuntime.Snapshot snapshot, boolean force) {
+        if (!configSource.isCurrent(snapshot)) {
+            return false;
+        }
         // 1. build new Config
-        AbstractConfigImpl newConfig = build(objectNode);
+        AbstractConfigImpl newConfig = build(snapshot.rootNode());
         // 2. for each subscriber fire event on specific node/key - see AbstractConfigImpl.FilteringConfigChangeEventSubscriber
         // 3. fire event
         ConfigDiff configsDiff = ConfigDiff.from(lastConfig, newConfig);
+        if (!configSource.isCurrentVersion(snapshot)) {
+            return false;
+        }
         if (!configsDiff.isEmpty()) {
             lastConfig = newConfig;
             lastConfigsDiff = configsDiff;
@@ -240,6 +251,7 @@ class ProviderImpl implements Config.Context {
 
             LOGGER.log(Level.FINER, "Change event is not fired, there is no change from the last load.");
         }
+        return true;
     }
 
     private void fireLastChangeEvent() {
@@ -252,8 +264,9 @@ class ProviderImpl implements Config.Context {
         if (configDiffs != null) {
             LOGGER.log(Level.FINER, String.format("Firing last event %s (again)", configDiffs));
 
+            List<Consumer<ConfigDiff>> currentListeners = List.copyOf(listeners);
             changesExecutor.execute(() -> {
-                for (Consumer<ConfigDiff> listener : listeners) {
+                for (Consumer<ConfigDiff> listener : currentListeners) {
                     listener.accept(configDiffs);
                 }
             });

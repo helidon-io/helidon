@@ -1,5 +1,5 @@
 /*
- * Copyright (c) 2020, 2022 Oracle and/or its affiliates.
+ * Copyright (c) 2020, 2026 Oracle and/or its affiliates.
  *
  * Licensed under the Apache License, Version 2.0 (the "License");
  * you may not use this file except in compliance with the License.
@@ -79,6 +79,26 @@ final class MpHelidonSource {
             }
             ConfigParser.Content content = load.get();
 
+            Throwable failure = null;
+            try {
+                return parse(source, content);
+            } catch (RuntimeException | Error e) {
+                failure = e;
+                throw e;
+            } finally {
+                if (failure == null) {
+                    content.close();
+                } else {
+                    try {
+                        content.close();
+                    } catch (RuntimeException | Error e) {
+                        failure.addSuppressed(e);
+                    }
+                }
+            }
+        }
+
+        private static ConfigSource parse(ParsableSource source, ConfigParser.Content content) {
             String mediaType = content.mediaType()
                     .or(source::mediaType)
                     .orElseThrow(() -> new ConfigException("Source " + source + " does not provide media type, cannot use it."));
