@@ -66,7 +66,7 @@ security:
       client-id: "client-id-of-this-service"
       client-secret: "${CLEAR=changeit}"
       identity-uri: "https://your-tenant.identity-server.com"
-      frontend-uri: "http://my-service:8080"
+      frontend-uri: "https://my-service"
       audience: "http://my-service"
       outbound:
         - name: "internal-services"
@@ -74,6 +74,9 @@ security:
           outbound-token:
             header: "X-Internal-Auth"
 ```
+
+This example requires an HTTPS browser-facing frontend, served either by Helidon or by a TLS-terminating proxy.
+Browsers can then return the default `Secure` OIDC cookies on the callback.
 
 ### Selecting the Frontend URI
 
@@ -183,6 +186,15 @@ cookie instead. Set it to `NONE` to disable redirect attempt counting and
 `max-redirects` loop protection. The `redirect-attempt-param` value is used as
 the cookie name prefix when the `COOKIE` strategy is used; the full cookie name
 also includes a tenant and original URI hash.
+
+#### Secure Cookies
+
+OIDC access-token, ID-token, tenant, refresh-token, and state cookies have the `Secure`
+attribute by default (`cookie-secure: true`), including removal headers. Browsers send
+these cookies only over HTTPS. For local HTTP development, explicitly set
+`cookie-secure: false` or call `OidcConfig.Builder.cookieSecure(false)`; do not disable
+this setting for a production endpoint. Behind a TLS terminator, the browser-facing
+connection must still use HTTPS.
 
 #### Cookie Encryption Secret
 
