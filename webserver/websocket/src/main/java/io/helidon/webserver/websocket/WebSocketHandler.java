@@ -1,5 +1,5 @@
 /*
- * Copyright (c) 2022, 2024 Oracle and/or its affiliates.
+ * Copyright (c) 2022, 2026 Oracle and/or its affiliates.
  *
  * Licensed under the Apache License, Version 2.0 (the "License");
  * you may not use this file except in compliance with the License.
@@ -58,6 +58,7 @@ class WebSocketHandler extends SimpleChannelInboundHandler<Object> {
 
     private static final Logger LOGGER = Logger.getLogger(WebSocketHandler.class.getName());
 
+    private static final int DEFAULT_MAX_MESSAGE_BUFFER_SIZE = 1024 * 1024;
     private static final int MAX_RETRIES = 5;
 
     private final WebSocketEngine engine;
@@ -117,6 +118,8 @@ class WebSocketHandler extends SimpleChannelInboundHandler<Object> {
                 return engine;
             }
         };
+        tyrusServerContainer.setDefaultMaxTextMessageBufferSize(DEFAULT_MAX_MESSAGE_BUFFER_SIZE);
+        tyrusServerContainer.setDefaultMaxBinaryMessageBufferSize(DEFAULT_MAX_MESSAGE_BUFFER_SIZE);
 
         // Register classes with context path "/"
         WebSocketEngine engine = tyrusServerContainer.getWebSocketEngine();
