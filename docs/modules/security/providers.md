@@ -236,6 +236,21 @@ Rolling back after compression has been re-enabled therefore requires
 invalidating affected sessions or waiting for the compressed cookies to expire
 and users to authenticate again.
 
+#### Inbound JWT Clock Skew
+
+The OIDC provider allows five seconds of clock skew by default when validating
+`iat` (issue time), `nbf` (not-before), and `exp` (expiration) in inbound ID and
+access tokens, including refreshed access tokens. Set `jwt-time-skew` on the
+`oidc` configuration node to an ISO-8601 duration such as `PT30S` if the identity
+provider and application need a different allowance. An entry under `tenants`
+can override the provider setting; this also works for programmatic tenants.
+Values from `PT0S` through `PT5M` are accepted; `PT0S` disables the allowance,
+and negative or larger values fail configuration.
+
+Increasing the allowance can accept a token before its `nbf` or after its `exp`.
+Keep the identity provider and application clocks synchronized; use this setting
+only for small, measured differences.
+
 Helidon obtains a token from request (from cookie, header, or query parameter):
 
 1.  Token is parsed as a singed JWT

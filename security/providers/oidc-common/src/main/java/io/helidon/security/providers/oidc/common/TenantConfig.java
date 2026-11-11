@@ -73,6 +73,16 @@ public interface TenantConfig {
     boolean validateJwtWithJwk();
 
     /**
+     * Clock-skew allowance for validating inbound JWT issue time, not-before time, and expiration time.
+     * If empty, the OIDC provider setting is used, or five seconds when the provider has no setting.
+     *
+     * @return configured tenant clock-skew allowance, or empty to inherit the provider setting
+     */
+    default Optional<Duration> jwtTimeSkew() {
+        return Optional.empty();
+    }
+
+    /**
      * Introspection endpoint URI.
      * Empty if no introspection endpoint has been provided via configuration.
      *
