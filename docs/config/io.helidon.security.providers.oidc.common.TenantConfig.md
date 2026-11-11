@@ -158,6 +158,18 @@ Open ID Connect tenant configuration
 </tr>
 <tr>
 <td>
+<code>jwt-<wbr>time-<wbr>skew</code>
+</td>
+<td>
+<code>Duration</code>
+</td>
+<td>
+
+</td>
+<td>Allowed clock skew for inbound JWT issue time, not-before time, and expiration time (PT0S to PT5M). Tenants inherit the provider value unless overridden; the default is PT5S. Increasing it can accept tokens before their not-before time or after their expiration time.</td>
+</tr>
+<tr>
+<td>
 <code>name</code>
 </td>
 <td>
