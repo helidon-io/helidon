@@ -23,7 +23,7 @@ import java.util.Map;
 import java.util.Objects;
 import java.util.Optional;
 import java.util.Set;
-import java.util.function.Consumer;
+import java.util.concurrent.atomic.AtomicReference;
 import java.util.stream.Collectors;
 import java.util.stream.Stream;
 
@@ -39,7 +39,7 @@ final class ConfigSourcesRuntime {
 
     private final List<ConfigSourceRuntimeImpl> allSources;
     private final MergingStrategy mergingStrategy;
-    private volatile Consumer<Optional<ObjectNode>> changeListener;
+    private volatile Runnable changeListener;
 
     ConfigSourcesRuntime(List<ConfigSourceRuntimeImpl> allSources,
                          MergingStrategy mergingStrategy) {
@@ -81,11 +81,8 @@ final class ConfigSourcesRuntime {
             if (source.isLazy()) {
                 Optional<ConfigNode> node = source.node(key);
                 if (node.isPresent()) {
-                    var data = runtimeWithData.data;
                     ObjectNode newNode = toRootNode(key, node.get());
-                    data = Optional.of(data.map(objectNode -> mergingStrategy.merge(List.of(newNode, objectNode)))
-                            .orElse(newNode));
-                    runtimeWithData.data = data;
+                    runtimeWithData.merge(newNode, mergingStrategy, false);
                     return node;
                 }
             }
@@ -93,7 +90,7 @@ final class ConfigSourcesRuntime {
         return Optional.empty();
     }
 
-    void changeListener(Consumer<Optional<ObjectNode>> changeListener) {
+    void changeListener(Runnable changeListener) {
         this.changeListener = changeListener;
     }
 
@@ -103,7 +100,7 @@ final class ConfigSourcesRuntime {
                 .forEach(loaded -> loaded.runtime()
                         .onChange((key, configNode) -> {
                             processChange(loaded, key, configNode);
-                            changeListener.accept(latest());
+                            changeListener.run();
                         }));
     }
 
@@ -113,26 +110,39 @@ final class ConfigSourcesRuntime {
                 .forEach(loaded -> loaded.runtime().stopChanges());
     }
 
+    boolean isCurrent(Snapshot snapshot) {
+        var sourceStates = snapshot.sourceStates().iterator();
+        for (RuntimeWithData runtimeWithData : loadedData) {
+            if (runtimeWithData.state() != sourceStates.next()) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    boolean isCurrentVersion(Snapshot snapshot) {
+        var sourceStates = snapshot.sourceStates().iterator();
+        for (RuntimeWithData runtimeWithData : loadedData) {
+            if (runtimeWithData.state().version() != sourceStates.next().version()) {
+                return false;
+            }
+        }
+        return true;
+    }
+
     // update the runtime with the new data set
     private void processChange(RuntimeWithData runtimeWithData, String changedKey, ConfigNode changeNode) {
         ConfigKeyImpl key = ConfigKeyImpl.of(changedKey);
-        ObjectNode changeObjectNode = toObjectNode(changeNode);
 
         if (key.isRoot()) {
             // we have a root, no merging with original data, just set it
-            runtimeWithData.data = Optional.of(changeObjectNode);
+            runtimeWithData.data(Optional.of(toObjectNode(changeNode)));
             return;
         }
 
         ObjectNode newRootNode = toRootNode(changedKey, changeNode);
 
-        // old data was empty, this is the only data we have
-        if (runtimeWithData.data.isEmpty()) {
-            runtimeWithData.data = Optional.of(newRootNode);
-        }
-
-        // we had data, now we have new data (not on root), let's merge
-        runtimeWithData.data = Optional.of(mergingStrategy.merge(List.of(newRootNode, runtimeWithData.data.get())));
+        runtimeWithData.merge(newRootNode, mergingStrategy, true);
     }
 
     private ObjectNode toRootNode(String key, ConfigNode configNode) {
@@ -180,13 +190,17 @@ final class ConfigSourcesRuntime {
         }
     }
 
-    synchronized Optional<ObjectNode> latest() {
-        List<ObjectNode> objectNodes = loadedData.stream()
-                .map(RuntimeWithData::data)
+    Snapshot latest() {
+        List<SourceState> sourceStates = loadedData.stream()
+                .map(RuntimeWithData::state)
+                .toList();
+        List<ObjectNode> objectNodes = sourceStates.stream()
+                .map(SourceState::rootNode)
                 .flatMap(Optional::stream)
                 .collect(Collectors.toList());
 
-        return Optional.of(mergingStrategy.merge(objectNodes));
+        // Custom merging code can read the config context, so do not acquire the source monitor here.
+        return new Snapshot(sourceStates, Optional.of(mergingStrategy.merge(objectNodes)));
     }
 
     synchronized Optional<ObjectNode> load() {
@@ -246,17 +260,43 @@ final class ConfigSourcesRuntime {
                 .map(ConfigKeyImpl::toString);
     }
 
+    record Snapshot(List<SourceState> sourceStates, Optional<ObjectNode> rootNode) {
+    }
+
+    // The source-change version and cached data must be captured and updated atomically.
+    private record SourceState(Optional<ObjectNode> rootNode, long version) {
+    }
+
     private static final class RuntimeWithData {
         private final ConfigSourceRuntimeImpl runtime;
-        private Optional<ObjectNode> data;
+        private final AtomicReference<SourceState> state;
 
         private RuntimeWithData(ConfigSourceRuntimeImpl runtime, Optional<ObjectNode> data) {
             this.runtime = runtime;
-            this.data = data;
+            this.state = new AtomicReference<>(new SourceState(data, 0));
+        }
+
+        @Override
+        public String toString() {
+            return runtime.toString();
         }
 
         private void data(Optional<ObjectNode> data) {
-            this.data = data;
+            state.updateAndGet(current -> new SourceState(data, current.version() + 1));
+        }
+
+        private void merge(ObjectNode node, MergingStrategy mergingStrategy, boolean sourceChange) {
+            SourceState current;
+            SourceState updated;
+            do {
+                current = state.get();
+                // Custom merging code may call back into the config context, so do not hold a lock here.
+                ObjectNode rootNode = current.rootNode()
+                        .map(value -> mergingStrategy.merge(List.of(node, value)))
+                        .orElse(node);
+                // Lazy lookups populate the cache without publishing a new source change.
+                updated = new SourceState(Optional.of(rootNode), current.version() + (sourceChange ? 1 : 0));
+            } while (!state.compareAndSet(current, updated));
         }
 
         private ConfigSourceRuntimeImpl runtime() {
@@ -264,12 +304,11 @@ final class ConfigSourcesRuntime {
         }
 
         private Optional<ObjectNode> data() {
-            return data;
+            return state.get().rootNode();
         }
 
-        @Override
-        public String toString() {
-            return runtime.toString();
+        private SourceState state() {
+            return state.get();
         }
     }
 }
