@@ -23,7 +23,6 @@ import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
-import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.Consumer;
 
 import io.helidon.builder.api.RuntimeType;
@@ -90,9 +89,6 @@ public final class SecurityHandler implements Handler, ProtocolUpgradeHandler, R
     private final List<QueryParamHandler> queryParamHandlers = new LinkedList<>();
     private final boolean combined;
     private final Map<String, io.helidon.common.config.Config> configMap = new HashMap<>();
-
-    // lazily initialized (as it requires a context value to first create it)
-    private final AtomicReference<SecurityHandler> combinedHandler = new AtomicReference<>();
 
     private SecurityHandler(SecurityHandlerConfig config) {
         this.config = config;
@@ -243,31 +239,17 @@ public final class SecurityHandler implements Handler, ProtocolUpgradeHandler, R
                 .orElseThrow(() -> new SecurityException(
                         "Security context not present. The security feature must be applied on this socket."));
 
-        if (combined) {
-            processSecurity(securityContext, req, res);
-        } else {
-            // the following condition may be met for multiple threads - and we don't really care
-            // as the result is exactly the same in all cases and doesn't have side effects
-            if (null == combinedHandler.get()) {
-                // we may have a default handler configured
-                SecurityHandler defaultHandler = context.get(SecurityHandler.class).orElse(DEFAULT_INSTANCE);
-
-                // intentional same instance comparison, as I want to prevent endless loop
-                //noinspection ObjectEquality
-                if (defaultHandler == DEFAULT_INSTANCE) {
-                    combinedHandler.set(this);
-                } else {
-                    combinedHandler.compareAndSet(null,
-                                                  builder().from(defaultHandler.prototype())
-                                                          .from(this.prototype())
-                                                          .combined(true)
-                                                          .build());
-                }
+        SecurityHandler handler = this;
+        if (!combined) {
+            SecurityHandler defaultHandler = context.get(SecurityHandler.class).orElse(DEFAULT_INSTANCE);
+            if (defaultHandler != DEFAULT_INSTANCE) {
+                handler = builder().from(defaultHandler.prototype())
+                        .from(prototype())
+                        .combined(true)
+                        .build();
             }
-
-            combinedHandler.get().processSecurity(securityContext, req, res);
         }
-
+        handler.processSecurity(securityContext, req, res);
     }
 
     @Api.Internal
