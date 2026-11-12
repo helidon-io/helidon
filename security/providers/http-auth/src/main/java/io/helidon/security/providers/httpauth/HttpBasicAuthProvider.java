@@ -225,7 +225,7 @@ public class HttpBasicAuthProvider implements AuthenticationProvider, OutboundSe
 
         Matcher matcher = CREDENTIAL_PATTERN.matcher(usernameAndPassword);
         if (!matcher.matches()) {
-            LOGGER.log(Level.TRACE, () -> "Basic authentication header with invalid content: " + usernameAndPassword);
+            LOGGER.log(Level.TRACE, "Basic authentication header with invalid content");
             return failOrAbstain("Basic authentication header with invalid content");
         }
 
