@@ -23,6 +23,8 @@ import java.util.TreeMap;
 import java.util.concurrent.atomic.AtomicInteger;
 
 import io.helidon.common.context.Context;
+import io.helidon.common.uri.UriEncoding;
+import io.helidon.common.uri.UriInfo;
 import io.helidon.security.EndpointConfig;
 import io.helidon.security.Security;
 import io.helidon.security.SecurityContext;
@@ -53,6 +55,7 @@ class SecurityContextFilter implements Filter {
     public void filter(FilterChain chain, RoutingRequest req, RoutingResponse res) {
         Map<String, List<String>> allHeaders = new TreeMap<>(String::compareToIgnoreCase);
         allHeaders.putAll(headers(req));
+        allHeaders.keySet().removeIf(Security.HEADER_ORIG_URI::equalsIgnoreCase);
 
         Context context = req.context();
         Optional<Map> newHeaders = context.get(SecurityHttpFeature.CONTEXT_ADD_HEADERS, Map.class);
@@ -60,8 +63,29 @@ class SecurityContextFilter implements Filter {
 
         //make sure there is no context
         if (context.get(SecurityContext.class).isEmpty()) {
+            String originalUri = req.prologue().uriPath().rawPath();
+            if (originalUri.regionMatches(true, 0, "http://", 0, 7)
+                    || originalUri.regionMatches(true, 0, "https://", 0, 8)) {
+                // Absolute-form request targets include the scheme and authority in rawPath().
+                int pathStart = originalUri.indexOf('/', originalUri.indexOf(':') + 3);
+                originalUri = pathStart < 0 ? "/" : originalUri.substring(pathStart);
+            }
+            if (originalUri.isEmpty()) {
+                originalUri = "/";
+            }
+            UriInfo requestedUri = req.requestedUri();
+            String requestPath = req.prologue().uriPath().path();
+            String encodedPath = UriEncoding.encodeUri(requestPath.isEmpty() ? "/" : requestPath);
+            String discoveredPath = requestedUri.path().rawPath();
+            if (discoveredPath.endsWith(encodedPath)) {
+                // Keep the trusted discovery prefix without decoding and re-encoding the original request path.
+                originalUri = discoveredPath.substring(0, discoveredPath.length() - encodedPath.length()) + originalUri;
+            }
+            if (req.prologue().hasQuery()) {
+                originalUri += "?" + req.query().rawValue();
+            }
             SecurityEnvironment env = security.environmentBuilder()
-                    .targetUri(req.requestedUri().toUri())
+                    .targetUri(requestedUri.toUri())
                     .path(req.path().path())
                     .method(req.prologue().method().text())
                     .requestedMethod(req.prologue().method().text())
@@ -71,6 +95,7 @@ class SecurityContextFilter implements Filter {
                     .addAttribute("userIp", req.remotePeer().host())
                     .addAttribute("userPort", req.remotePeer().port())
                     .transport(req.isSecure() ? "https" : "http")
+                    .header(Security.HEADER_ORIG_URI, originalUri)
                     .headers(allHeaders)
                     .queryParams(req.query())
                     .build();

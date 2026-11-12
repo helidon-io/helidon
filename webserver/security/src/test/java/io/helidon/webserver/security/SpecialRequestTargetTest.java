@@ -17,8 +17,10 @@
 package io.helidon.webserver.security;
 
 import java.util.List;
+import java.util.Map;
 
 import io.helidon.common.testing.http.junit5.SocketHttpClient;
+import io.helidon.http.HeaderNames;
 import io.helidon.http.Method;
 import io.helidon.http.Status;
 import io.helidon.security.Security;
@@ -53,6 +55,7 @@ class SpecialRequestTargetTest {
                     ? Status.NOT_IMPLEMENTED_501
                     : Status.OK_200;
             res.status(status)
+                    .header(Security.HEADER_ORIG_URI, securityContext.env().headers().get(Security.HEADER_ORIG_URI).getFirst())
                     .send(path.rawPath()
                                   + '|' + path.path()
                                   + '|' + path.absolute().path()
@@ -67,6 +70,29 @@ class SpecialRequestTargetTest {
                                     .security(Security.builder().build())
                                     .build())
                 .routing(routing -> routing.any(handler));
+    }
+
+    @Test
+    void originalUriPreservesRawPathAndQuery() {
+        var targets = Map.of("http://example.com/a%2Fb?", "/a%2Fb?",
+                             "http://example.com/a%2Fb", "/a%2Fb",
+                             "http://example.com/a%2Fb?value=a%26b", "/a%2Fb?value=a%26b",
+                             "HTTP://example.com/a%2Fb;param=a%2Fb?", "/a%2Fb;param=a%2Fb?",
+                             "http://[::1]:8080/a%2Fb?", "/a%2Fb?",
+                             "http://example.com", "/",
+                             "http://example.com?", "/?",
+                             "http://example.com?value=a%26b", "/?value=a%26b",
+                             "/a%2Fb?", "/a%2Fb?",
+                             "//example.com/a%2Fb?", "//example.com/a%2Fb?");
+        for (var target : targets.entrySet()) {
+            String response = client.sendAndReceive(Method.GET, target.getKey(), null,
+                                                    List.of(Security.HEADER_ORIG_URI + ": /untrusted"));
+
+            assertThat(target.getKey(), SocketHttpClient.statusFromResponse(response), is(Status.OK_200));
+            assertThat(target.getKey(),
+                       SocketHttpClient.headersFromResponse(response).get(HeaderNames.create(Security.HEADER_ORIG_URI)).get(),
+                       is(target.getValue()));
+        }
     }
 
     @Test
