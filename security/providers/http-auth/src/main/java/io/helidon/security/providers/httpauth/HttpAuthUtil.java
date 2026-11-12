@@ -1,5 +1,5 @@
 /*
- * Copyright (c) 2018, 2021 Oracle and/or its affiliates.
+ * Copyright (c) 2018, 2026 Oracle and/or its affiliates.
  *
  * Licensed under the Apache License, Version 2.0 (the "License");
  * you may not use this file except in compliance with the License.
@@ -16,9 +16,13 @@
 
 package io.helidon.security.providers.httpauth;
 
-import java.security.spec.KeySpec;
+import java.nio.charset.StandardCharsets;
+import java.security.GeneralSecurityException;
+import java.util.Arrays;
 
 import javax.crypto.Cipher;
+import javax.crypto.Mac;
+import javax.crypto.SecretKey;
 import javax.crypto.SecretKeyFactory;
 import javax.crypto.spec.GCMParameterSpec;
 import javax.crypto.spec.PBEKeySpec;
@@ -28,6 +32,10 @@ import javax.crypto.spec.SecretKeySpec;
  * Utilities needed by Digest authentication.
  */
 final class HttpAuthUtil {
+    static final int GCM_TAG_LENGTH = 128;
+
+    // A shared context keeps providers with the same server secret interoperable.
+    private static final byte[] NONCE_KEY_CONTEXT = "helidon-http-digest-nonce".getBytes(StandardCharsets.UTF_8);
     private static final int SIZEOF_LONG = Long.SIZE / Byte.SIZE;
 
     private HttpAuthUtil() {
@@ -55,17 +63,59 @@ final class HttpAuthUtil {
         return b;
     }
 
-    static Cipher cipher(char[] masterPassword, byte[] salt, byte[] nonce, int cipherMode) throws HttpAuthException {
+    static SecretKey nonceKey(char[] serverSecret) {
+        PBEKeySpec keySpec = new PBEKeySpec(serverSecret, NONCE_KEY_CONTEXT, 10000, 256);
         try {
             SecretKeyFactory secretKeyFactory = SecretKeyFactory.getInstance("PBKDF2WithHmacSHA256");
-            KeySpec keySpec = new PBEKeySpec(masterPassword, salt, 10000, 256);
-            SecretKeySpec spec = new SecretKeySpec(secretKeyFactory.generateSecret(keySpec).getEncoded(), "AES");
-            Cipher cipher = Cipher.getInstance("AES/GCM/NoPadding");
-            cipher.init(cipherMode, spec, new GCMParameterSpec(128, nonce));
+            byte[] keyBytes = secretKeyFactory.generateSecret(keySpec).getEncoded();
+            try {
+                return new SecretKeySpec(keyBytes, "HmacSHA256");
+            } finally {
+                Arrays.fill(keyBytes, (byte) 0);
+            }
+        } catch (GeneralSecurityException e) {
+            throw new HttpAuthException("Failed to derive nonce key", e);
+        } finally {
+            keySpec.clearPassword();
+        }
+    }
 
-            return cipher;
-        } catch (Exception e) {
+    static Cipher cipher(SecretKey nonceKey, byte[] salt, byte[] nonce, int cipherMode) {
+        try {
+            // Preserve per-nonce key separation without running a password KDF on untrusted input.
+            Mac mac = Mac.getInstance("HmacSHA256");
+            mac.init(nonceKey);
+            byte[] keyBytes = mac.doFinal(salt);
+            try {
+                SecretKeySpec spec = new SecretKeySpec(keyBytes, "AES");
+                Cipher cipher = Cipher.getInstance("AES/GCM/NoPadding");
+                cipher.init(cipherMode, spec, new GCMParameterSpec(GCM_TAG_LENGTH, nonce));
+                return cipher;
+            } finally {
+                Arrays.fill(keyBytes, (byte) 0);
+            }
+        } catch (GeneralSecurityException e) {
             throw new HttpAuthException("Failed to prepare a cipher instance", e);
+        }
+    }
+
+    static Cipher legacyCipher(char[] serverSecret, byte[] salt, byte[] nonce, int cipherMode) {
+        PBEKeySpec keySpec = new PBEKeySpec(serverSecret, salt, 10000, 256);
+        try {
+            SecretKeyFactory secretKeyFactory = SecretKeyFactory.getInstance("PBKDF2WithHmacSHA256");
+            byte[] keyBytes = secretKeyFactory.generateSecret(keySpec).getEncoded();
+            try {
+                SecretKeySpec spec = new SecretKeySpec(keyBytes, "AES");
+                Cipher cipher = Cipher.getInstance("AES/GCM/NoPadding");
+                cipher.init(cipherMode, spec, new GCMParameterSpec(GCM_TAG_LENGTH, nonce));
+                return cipher;
+            } finally {
+                Arrays.fill(keyBytes, (byte) 0);
+            }
+        } catch (GeneralSecurityException e) {
+            throw new HttpAuthException("Failed to prepare a legacy cipher instance", e);
+        } finally {
+            keySpec.clearPassword();
         }
     }
 

@@ -508,14 +508,49 @@ See https://tools.ietf.org/html/rfc7616.
 **Authentication of request**
 
 When a request is received without the `Authorization: digest ...` header, a
-challenge is returned to provide such authentication using `WWW-Authenticate`
-header.
+required provider returns a challenge using the `WWW-Authenticate` header. An
+optional provider abstains without a challenge.
 
 When a request is received with the `Authorization: digest ...` header, the
 request is validated against configured users (and users obtained from custom
 service if any provided).
 
 Subject is created based on the username and roles provided by the user store.
+
+**Nonce processing and upgrades**
+
+By default, the provider derives a root key from `server-secret` once during
+construction. Each nonce uses a fresh random salt and AES-GCM IV, with
+HMAC-SHA256 deriving its encryption key. Challenge generation and nonce
+validation do not run PBKDF2. Updated instances configured with the same
+`server-secret` accept each other's nonces. Both rollout options default to
+`false`:
+
+- `legacy-nonce-encryption`: issue and validate challenges using the older
+  per-nonce PBKDF2 format. Enable temporarily while older instances must validate
+  challenges from updated instances.
+- `legacy-nonce-fallback`: after validation fails using the selected write
+  format, retry using the other format. Enable temporarily when instances must
+  accept challenges issued under both formats.
+
+These options control nonce encryption, independently of the `qop` setting for
+the older Digest protocol variant.
+
+For a mixed-version rollout without sticky routing, deploy updated instances
+with **both** options enabled while older instances remain. After all older
+instances are gone, disable `legacy-nonce-encryption` so new challenges use the
+fast format. Keep `legacy-nonce-fallback` enabled for at least one nonce timeout
+(24 hours by default) after the last legacy-writing instance is gone, then
+disable it too. All instances must use the same `server-secret`. Alternatively,
+leave both options disabled and use sticky routing for the challenge-response
+exchange or a coordinated cutover.
+
+Legacy support restores unauthenticated PBKDF2 work. Legacy challenges are
+expensive, and correctly sized forged nonces can trigger legacy validation.
+Even with fast writes, fallback runs PBKDF2 after an invalid fast-format nonce.
+Disable both options after migration. With both disabled, legacy nonces are
+rejected: a required provider returns a fresh challenge, while an optional
+provider abstains without a challenge.
 
 **Custom user store**
 

@@ -18,6 +18,7 @@ package io.helidon.security.providers.httpauth;
 
 import java.lang.System.Logger.Level;
 import java.math.BigInteger;
+import java.security.GeneralSecurityException;
 import java.security.SecureRandom;
 import java.util.Arrays;
 import java.util.Base64;
@@ -31,6 +32,7 @@ import java.util.concurrent.TimeUnit;
 import java.util.stream.Collectors;
 
 import javax.crypto.Cipher;
+import javax.crypto.SecretKey;
 
 import io.helidon.config.Config;
 import io.helidon.config.metadata.Configured;
@@ -61,6 +63,9 @@ public final class HttpDigestAuthProvider implements AuthenticationProvider {
     private static final int UNAUTHORIZED_STATUS_CODE = 401;
     private static final int SALT_LENGTH = 16;
     private static final int AES_NONCE_LENGTH = 12;
+    private static final int NONCE_LENGTH = SALT_LENGTH + AES_NONCE_LENGTH + Long.BYTES
+            + HttpAuthUtil.GCM_TAG_LENGTH / Byte.SIZE;
+    private static final int MAX_ENCODED_NONCE_LENGTH = ((NONCE_LENGTH + 2) / 3) * 4;
     private static final System.Logger LOGGER = System.getLogger(HttpDigestAuthProvider.class.getName());
 
     private final List<HttpDigest.Qop> digestQopOptions = new LinkedList<>();
@@ -72,8 +77,11 @@ public final class HttpDigestAuthProvider implements AuthenticationProvider {
     private final SecureRandom random;
     // Nonce validity - basically how often should we re-request authentication from the browser
     private final long digestNonceTimeoutMillis;
-    // secret to encrypt nonce with, so only we can create it, otherwise others may be able to create a nonce we accept
-    private final char[] digestServerSecret;
+    // Derive the root key once; the default nonce format does not perform PBKDF2 per request.
+    private final SecretKey nonceKey;
+    private final char[] legacyNonceSecret;
+    private final boolean legacyNonceEncryption;
+    private final boolean legacyNonceFallback;
 
     private HttpDigestAuthProvider(Builder builder) {
         this.userStore = builder.userStore;
@@ -83,9 +91,18 @@ public final class HttpDigestAuthProvider implements AuthenticationProvider {
         this.digestAlgorithm = builder.digestAlgorithm;
         this.digestQopOptions.addAll(builder.digestQopOptions);
         this.digestNonceTimeoutMillis = builder.digestNonceTimeoutMillis;
-        this.digestServerSecret = builder.digestServerSecret;
+        this.nonceKey = HttpAuthUtil.nonceKey(builder.digestServerSecret);
+        this.legacyNonceEncryption = builder.legacyNonceEncryption;
+        this.legacyNonceFallback = builder.legacyNonceFallback;
+        this.legacyNonceSecret = legacyNonceEncryption || legacyNonceFallback
+                ? Arrays.copyOf(builder.digestServerSecret, builder.digestServerSecret.length)
+                : null;
 
         this.random = new SecureRandom();
+        if (legacyNonceEncryption || legacyNonceFallback) {
+            LOGGER.log(Level.WARNING, "HTTP Digest legacy nonce compatibility can run PBKDF2 on unauthenticated requests. "
+                    + "Disable it after the rolling upgrade.");
+        }
     }
 
     /**
@@ -122,31 +139,6 @@ public final class HttpDigestAuthProvider implements AuthenticationProvider {
         return builder().config(config).build();
     }
 
-    static String nonce(long timeInMillis, Random random, char[] serverSecret) {
-        // nonce is:  encrypt(salt(random(16bytes)) + timestamp (currentTimeInMillis))
-        byte[] salt = new byte[SALT_LENGTH];
-        random.nextBytes(salt);
-        byte[] aesNonce = new byte[AES_NONCE_LENGTH];
-        random.nextBytes(aesNonce);
-        byte[] timestamp = HttpAuthUtil.toBytes(timeInMillis);
-
-        Cipher cipher = HttpAuthUtil.cipher(serverSecret, salt, aesNonce, Cipher.ENCRYPT_MODE);
-        try {
-            timestamp = cipher.doFinal(timestamp);
-
-            byte[] result = new byte[salt.length + aesNonce.length + timestamp.length];
-            System.arraycopy(salt, 0, result, 0, salt.length);
-            System.arraycopy(aesNonce, 0, result, salt.length, aesNonce.length);
-            System.arraycopy(timestamp, 0, result, aesNonce.length + salt.length, timestamp.length);
-
-            return Base64.getEncoder().encodeToString(result);
-        } catch (Exception e) {
-            LOGGER.log(Level.ERROR, "Encryption failed, though this should not happen. This is a bug.", e);
-            //returning an invalid nonce...
-            return "failed_nonce_value";
-        }
-    }
-
     @Override
     public AuthenticationResponse authenticate(ProviderRequest providerRequest) {
         Map<String, List<String>> headers = providerRequest.env().headers();
@@ -164,6 +156,33 @@ public final class HttpDigestAuthProvider implements AuthenticationProvider {
 
     }
 
+    private static String nonce(long timeInMillis, Random random, SecretKey nonceKey, char[] legacyNonceSecret) {
+        // Nonce contains a random salt, a random AES-GCM IV, and the encrypted timestamp with its tag.
+        byte[] salt = new byte[SALT_LENGTH];
+        random.nextBytes(salt);
+        byte[] aesNonce = new byte[AES_NONCE_LENGTH];
+        random.nextBytes(aesNonce);
+        byte[] timestamp = HttpAuthUtil.toBytes(timeInMillis);
+
+        Cipher cipher = legacyNonceSecret == null
+                ? HttpAuthUtil.cipher(nonceKey, salt, aesNonce, Cipher.ENCRYPT_MODE)
+                : HttpAuthUtil.legacyCipher(legacyNonceSecret, salt, aesNonce, Cipher.ENCRYPT_MODE);
+        try {
+            timestamp = cipher.doFinal(timestamp);
+
+            byte[] result = new byte[salt.length + aesNonce.length + timestamp.length];
+            System.arraycopy(salt, 0, result, 0, salt.length);
+            System.arraycopy(aesNonce, 0, result, salt.length, aesNonce.length);
+            System.arraycopy(timestamp, 0, result, aesNonce.length + salt.length, timestamp.length);
+
+            return Base64.getEncoder().encodeToString(result);
+        } catch (Exception e) {
+            LOGGER.log(Level.ERROR, "Encryption failed, though this should not happen. This is a bug.", e);
+            //returning an invalid nonce...
+            return "failed_nonce_value";
+        }
+    }
+
     private AuthenticationResponse validateDigestAuth(String headerValue, SecurityEnvironment env) {
         DigestToken token;
         try {
@@ -173,6 +192,10 @@ public final class HttpDigestAuthProvider implements AuthenticationProvider {
             LOGGER.log(Level.TRACE, "Failed to process digest token", e);
             return failOrAbstain(e.getMessage());
         }
+        if (token.getNonce().length() > MAX_ENCODED_NONCE_LENGTH) {
+            return failOrAbstain("Invalid nonce length");
+        }
+
         // decrypt
         byte[] bytes;
         try {
@@ -182,7 +205,7 @@ public final class HttpDigestAuthProvider implements AuthenticationProvider {
             // not base 64
             return failOrAbstain("Nonce must be base64 encoded");
         }
-        if (bytes.length < 17) {
+        if (bytes.length != NONCE_LENGTH) {
             return failOrAbstain("Invalid nonce length");
         }
         byte[] salt = new byte[SALT_LENGTH];
@@ -192,18 +215,24 @@ public final class HttpDigestAuthProvider implements AuthenticationProvider {
         System.arraycopy(bytes, 0, salt, 0, salt.length);
         System.arraycopy(bytes, SALT_LENGTH, aesNonce, 0, aesNonce.length);
         System.arraycopy(bytes, SALT_LENGTH + AES_NONCE_LENGTH, encryptedBytes, 0, encryptedBytes.length);
-        Cipher cipher = HttpAuthUtil.cipher(digestServerSecret, salt, aesNonce, Cipher.DECRYPT_MODE);
-
+        long nonceTimestamp;
         try {
-            byte[] timestampBytes = cipher.doFinal(encryptedBytes);
-            long nonceTimestamp = HttpAuthUtil.toLong(timestampBytes, 0, timestampBytes.length);
-            //validate nonce
-            if ((System.currentTimeMillis() - nonceTimestamp) > digestNonceTimeoutMillis) {
-                return failOrAbstain("Nonce timeout");
-            }
+            nonceTimestamp = decryptNonceTimestamp(salt, aesNonce, encryptedBytes, legacyNonceEncryption);
         } catch (Exception e) {
-            LOGGER.log(Level.TRACE, "Failed to validate nonce", e);
-            return failOrAbstain("Invalid nonce value");
+            if (!legacyNonceFallback) {
+                LOGGER.log(Level.TRACE, "Failed to validate nonce", e);
+                return failOrAbstain("Invalid nonce value");
+            }
+            try {
+                nonceTimestamp = decryptNonceTimestamp(salt, aesNonce, encryptedBytes, !legacyNonceEncryption);
+            } catch (Exception fallbackException) {
+                e.addSuppressed(fallbackException);
+                LOGGER.log(Level.TRACE, "Failed to validate nonce", e);
+                return failOrAbstain("Invalid nonce value");
+            }
+        }
+        if ((System.currentTimeMillis() - nonceTimestamp) > digestNonceTimeoutMillis) {
+            return failOrAbstain("Nonce timeout");
         }
 
         // validate realm
@@ -227,7 +256,19 @@ public final class HttpDigestAuthProvider implements AuthenticationProvider {
                         return failOrAbstain("Invalid username or password");
                     }
                 })
-                .orElse(failOrAbstain("Invalid username or password"));
+                .orElseGet(() -> failOrAbstain("Invalid username or password"));
+    }
+
+    private long decryptNonceTimestamp(byte[] salt, byte[] aesNonce, byte[] encryptedBytes, boolean legacy) {
+        Cipher cipher = legacy
+                ? HttpAuthUtil.legacyCipher(legacyNonceSecret, salt, aesNonce, Cipher.DECRYPT_MODE)
+                : HttpAuthUtil.cipher(nonceKey, salt, aesNonce, Cipher.DECRYPT_MODE);
+        try {
+            byte[] timestampBytes = cipher.doFinal(encryptedBytes);
+            return HttpAuthUtil.toLong(timestampBytes, 0, timestampBytes.length);
+        } catch (GeneralSecurityException e) {
+            throw new HttpAuthException("Failed to decrypt nonce", e);
+        }
     }
 
     private AuthenticationResponse failOrAbstain(String message) {
@@ -255,7 +296,10 @@ public final class HttpDigestAuthProvider implements AuthenticationProvider {
             challenge.append(", qop=\"").append(join(digestQopOptions)).append("\"");
         }
         challenge.append(", algorithm=\"").append(digestAlgorithm.getAlgorithm()).append("\"");
-        challenge.append(", nonce=\"").append(nonce(System.currentTimeMillis(), random, digestServerSecret)).append("\"");
+        challenge.append(", nonce=\"")
+                .append(nonce(System.currentTimeMillis(), random, nonceKey,
+                              legacyNonceEncryption ? legacyNonceSecret : null))
+                .append("\"");
         challenge.append(", opaque=\"").append(opaque()).append("\"");
 
         String challengeString = challenge.toString();
@@ -319,6 +363,8 @@ public final class HttpDigestAuthProvider implements AuthenticationProvider {
         private boolean noDigestQop = false;
         private long digestNonceTimeoutMillis = DEFAULT_DIGEST_NONCE_TIMEOUT;
         private char[] digestServerSecret;
+        private boolean legacyNonceEncryption;
+        private boolean legacyNonceFallback;
 
         private Builder() {
         }
@@ -355,6 +401,8 @@ public final class HttpDigestAuthProvider implements AuthenticationProvider {
                     .asString()
                     .map(String::toCharArray)
                     .ifPresent(this::digestServerSecret);
+            config.get("legacy-nonce-encryption").asBoolean().ifPresent(this::legacyNonceEncryption);
+            config.get("legacy-nonce-fallback").asBoolean().ifPresent(this::legacyNonceFallback);
 
             config.get("qop").asList(HttpDigest.Qop::create).ifPresent(qop -> {
                 if (qop.isEmpty()) {
@@ -424,7 +472,7 @@ public final class HttpDigestAuthProvider implements AuthenticationProvider {
         /**
          * Whether authentication is required.
          * By default, request will fail if the authentication cannot be verified.
-         * If set to false, request will process and this provider will abstain.
+         * If set to true, this provider will abstain when authentication cannot be verified.
          *
          * @param optional whether authentication is optional (true) or required (false)
          * @return updated builder instance
@@ -480,9 +528,14 @@ public final class HttpDigestAuthProvider implements AuthenticationProvider {
         /**
          * The nonce is encrypted using this secret - to make sure the nonce we get back was generated by us and to
          * make sure we can safely time-out nonce values.
+         * PBKDF2 derives a nonce root key once when the provider is built. Individual nonce encryption keys are
+         * derived from that root key and a fresh salt using HMAC-SHA256.
          * This secret must be the same for all service instances (or all services that want to share the same authentication).
          * Defaults to a random password - e.g. if deployed to multiple servers, the authentication WILL NOT WORK. You MUST
          * provide your own password to work in a distributed environment with non-sticky load balancing.
+         * By default, legacy per-nonce PBKDF2 nonces require a fresh challenge. During a rolling upgrade, the
+         * temporary {@link #legacyNonceEncryption(boolean)} and {@link #legacyNonceFallback(boolean)} options
+         * allow both nonce formats to coexist at the cost of unauthenticated PBKDF2 work.
          *
          * @param serverSecret a password to encrypt our nonce values with
          * @return updated builder instance
@@ -491,6 +544,37 @@ public final class HttpDigestAuthProvider implements AuthenticationProvider {
         public Builder digestServerSecret(char[] serverSecret) {
             this.digestServerSecret = Arrays.copyOf(serverSecret, serverSecret.length);
 
+            return this;
+        }
+
+        /**
+         * Write and validate legacy per-nonce PBKDF2 nonces so older nodes can read challenges from upgraded nodes.
+         * When disabled, new challenges use the fast nonce format. If enabled, each legacy challenge and validation
+         * of a correctly sized nonce runs PBKDF2; this is a temporary rolling-upgrade option, not a steady-state setting.
+         * Defaults to {@code false}.
+         *
+         * @param legacyNonceEncryption whether to issue legacy Digest challenges
+         * @return updated builder instance
+         */
+        @ConfiguredOption("false")
+        public Builder legacyNonceEncryption(boolean legacyNonceEncryption) {
+            this.legacyNonceEncryption = legacyNonceEncryption;
+            return this;
+        }
+
+        /**
+         * Retry nonce validation with the alternate format after primary validation fails.
+         * If {@link #legacyNonceEncryption(boolean)} is disabled, this accepts legacy nonces; otherwise it accepts
+         * fast-format nonces as well. An unauthenticated client can trigger PBKDF2 by sending a malformed nonce of
+         * the expected length while this option is enabled. Disable it after legacy challenges expire.
+         * Defaults to {@code false}.
+         *
+         * @param legacyNonceFallback whether to retry with the alternate nonce format
+         * @return updated builder instance
+         */
+        @ConfiguredOption("false")
+        public Builder legacyNonceFallback(boolean legacyNonceFallback) {
+            this.legacyNonceFallback = legacyNonceFallback;
             return this;
         }
 
