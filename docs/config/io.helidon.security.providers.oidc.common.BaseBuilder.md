@@ -188,6 +188,17 @@ Base builder of the OIDC config components
 </tr>
 <tr>
 <td>
+<code>jwt-<wbr>time-<wbr>skew</code>
+</td>
+<td>
+<code>Duration</code>
+</td>
+<td>
+</td>
+<td>Allowed clock skew for inbound JWT iat, nbf, and exp claims (PT0S to PT5M). Tenants inherit the provider value; the default is PT5S. Larger values can accept tokens before nbf or after exp</td>
+</tr>
+<tr>
+<td>
 <code>oidc-<wbr>metadata-<wbr>well-<wbr>known</code>
 </td>
 <td>

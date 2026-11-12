@@ -100,6 +100,7 @@ public abstract class BaseBuilder<B extends BaseBuilder<B, T>, T> implements Bui
     private URI identityUri;
     private URI tokenEndpointUri;
     private Duration clientTimeout = Duration.ofSeconds(DEFAULT_TIMEOUT_SECONDS);
+    private Duration jwtTimeSkew;
     private JwkKeys signJwk;
     private ResourceConfig signJwkResource;
     private RetryConfig jwkRetryConfig = DEFAULT_JWK_RETRY_CONFIG;
@@ -213,6 +214,7 @@ public abstract class BaseBuilder<B extends BaseBuilder<B, T>, T> implements Bui
                 .asBoolean().ifPresent(this::validateJwtWithJwk);
         config.get("issuer").asString().ifPresent(this::issuer);
         config.get("audience").asString().ifPresent(this::audience);
+        config.get("jwt-time-skew").as(Duration.class).ifPresent(this::jwtTimeSkew);
 
         // type of the identity server
         // now uses hardcoded switch - should change to service loader eventually
@@ -294,6 +296,29 @@ public abstract class BaseBuilder<B extends BaseBuilder<B, T>, T> implements Bui
     @ConfiguredOption
     public B issuer(String issuer) {
         this.issuer = issuer;
+        return identity();
+    }
+
+    /**
+     * Allowed clock skew for validating the issue time, not-before time, and expiration time of inbound JWTs.
+     * A tenant inherits the OIDC provider value unless it configures its own. The default is five seconds when neither is
+     * configured. Values from zero through five minutes are accepted; zero disables the clock-skew allowance.
+     * A larger allowance can accept tokens before their not-before time or after their expiration time.
+     *
+     * @param jwtTimeSkew allowed clock skew
+     * @return updated builder instance
+     * @throws IllegalArgumentException if the duration is negative or greater than five minutes
+     */
+    @ConfiguredOption(key = "jwt-time-skew",
+                      description = "Allowed clock skew for inbound JWT iat, nbf, and exp claims (PT0S to PT5M). "
+                              + "Tenants inherit the provider value; the default is PT5S. Larger values can accept tokens "
+                              + "before nbf or after exp.")
+    public B jwtTimeSkew(Duration jwtTimeSkew) {
+        Duration skew = Objects.requireNonNull(jwtTimeSkew, "jwtTimeSkew");
+        if (skew.isNegative() || skew.compareTo(OidcConfig.MAX_JWT_TIME_SKEW) > 0) {
+            throw new IllegalArgumentException("jwt-time-skew must be between PT0S and PT5M");
+        }
+        this.jwtTimeSkew = skew;
         return identity();
     }
 
@@ -803,6 +828,14 @@ public abstract class BaseBuilder<B extends BaseBuilder<B, T>, T> implements Bui
     public B decryptionKeys(JwkKeys contentKeyDecryptionKeys) {
         this.contentKeyDecryptionKeys = contentKeyDecryptionKeys;
         return identity();
+    }
+
+    Duration jwtTimeSkew() {
+        return jwtTimeSkew;
+    }
+
+    void inheritJwtTimeSkew() {
+        this.jwtTimeSkew = null;
     }
 
     OidcConfig.ClientAuthentication tokenEndpointAuthentication() {

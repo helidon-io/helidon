@@ -127,21 +127,9 @@ import io.helidon.webclient.tracing.WebClientTracing;
  *     <td>Whether to use cookie to store JWT. If used, redirects happen only in case the user
  *              is not authenticated or has insufficient scopes</td>
  * </tr>
- * <tr>
- *     <td>cookie-name</td>
- *     <td>JSESSIONID</td>
- *     <td>Name of the cookie</td>
- * </tr>
- * <tr>
- *     <td>cookie-domain</td>
- *     <td>null</td>
- *     <td>Domain the cookie is valid for. Not used by default</td>
- * </tr>
- * <tr>
- *     <td>cookie-path</td>
- *     <td>/</td>
- *     <td>Path the cookie is valid for.</td>
- * </tr>
+ * <tr><td>cookie-name</td><td>JSESSIONID</td><td>Name of the cookie</td></tr>
+ * <tr><td>cookie-domain</td><td>null</td><td>Domain the cookie is valid for. Not used by default</td></tr>
+ * <tr><td>cookie-path</td><td>/</td><td>Path the cookie is valid for.</td></tr>
  * <tr>
  *     <td>cookie-max-age-seconds</td>
  *     <td>null</td>
@@ -165,21 +153,13 @@ import io.helidon.webclient.tracing.WebClientTracing;
  *     Setting this to "Strict" will result in infinite redirects when calling OIDC on a different host.
  *     </td>
  * </tr>
- * <tr>
- *     <td>query-param-use</td>
- *     <td>false</td>
- *     <td>Whether to expect JWT in a query parameter</td>
- * </tr>
+ * <tr><td>query-param-use</td><td>false</td><td>Whether to expect JWT in a query parameter</td></tr>
  * <tr>
  *     <td>query-param-name</td>
  *     <td>accessToken</td>
  *     <td>Name of a query parameter that contains the JWT token when parameter is used.</td>
  * </tr>
- * <tr>
- *     <td>header-use</td>
- *     <td>true</td>
- *     <td>Whether to expect JWT in a header field.</td>
- * </tr>
+ * <tr><td>header-use</td><td>true</td><td>Whether to expect JWT in a header field.</td></tr>
  * <tr>
  *     <td>header-token</td>
  *     <td>"Authorization" header with prefix "bearer "</td>
@@ -201,6 +181,14 @@ import io.helidon.webclient.tracing.WebClientTracing;
  * <tr><td>validate-jwt-with-jwk</td><td>true</td>
  *     <td>When true - validate against jwk defined by "sign-jwk", when false validate JWT through OIDC Server endpoint
  *         "validation-endpoint-uri"</td></tr>
+ * <tr>
+ *     <td>jwt-time-skew</td>
+ *     <td>PT5S</td>
+ *     <td>Allowed clock skew for validating the issue time, not-before time, and expiration time of inbound OIDC JWTs.
+ *         Accepts durations from PT0S through PT5M; zero disables the allowance. A tenant can override this value.
+ *         Increasing it can accept tokens before their not-before time or after their expiration time.
+ *         Keep the issuer and application clocks synchronized instead of relying on a large allowance.</td>
+ * </tr>
  * <tr><td>sign-jwk.resource</td>
  *     <td>"jwks-uri" in OIDC metadata, or identity-uri/admin/v1/SigningCert/jwk if not available, only needed when jwt
  *         validation is done by us</td>
@@ -368,6 +356,14 @@ public final class OidcConfig extends TenantConfigImpl {
      * Default state cookie name.
      */
     public static final String DEFAULT_STATE_COOKIE_NAME = "OIDC_STATE";
+    /**
+     * Default clock-skew allowance for validating inbound JWT time claims.
+     */
+    public static final Duration DEFAULT_JWT_TIME_SKEW = Duration.ofSeconds(5);
+    /**
+     * Maximum clock-skew allowance for validating inbound JWT time claims.
+     */
+    public static final Duration MAX_JWT_TIME_SKEW = Duration.ofMinutes(5);
     static final String DEFAULT_REDIRECT_URI = "/oidc/redirect";
     static final String DEFAULT_LOGOUT_URI = "/oidc/logout";
     static final boolean DEFAULT_REDIRECT = true;
@@ -1263,7 +1259,11 @@ public final class OidcConfig extends TenantConfigImpl {
         }
 
         private void tenantFromConfig(Config defaultConfig, Config tenantConfig) {
-            addTenantConfig(TenantConfig.tenantBuilder().config(defaultConfig).config(tenantConfig).build());
+            TenantConfig.Builder tenantBuilder = TenantConfig.tenantBuilder().config(defaultConfig).config(tenantConfig);
+            if (!tenantConfig.get("jwt-time-skew").exists()) {
+                tenantBuilder.inheritJwtTimeSkew();
+            }
+            addTenantConfig(tenantBuilder.build());
         }
 
         /**

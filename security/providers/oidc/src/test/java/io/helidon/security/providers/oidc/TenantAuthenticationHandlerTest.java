@@ -18,16 +18,24 @@ package io.helidon.security.providers.oidc;
 
 import java.net.URI;
 import java.nio.charset.StandardCharsets;
+import java.time.Duration;
 import java.time.Instant;
+import java.time.ZoneOffset;
+import java.time.temporal.ChronoField;
 import java.time.temporal.ChronoUnit;
 import java.util.Base64;
 import java.util.List;
 import java.util.Map;
+import java.util.Optional;
+import java.util.OptionalInt;
 
 import io.helidon.common.configurable.AllowList;
+import io.helidon.common.parameters.Parameters;
 import io.helidon.common.uri.UriQuery;
 import io.helidon.config.Config;
+import io.helidon.config.ConfigSources;
 import io.helidon.http.HeaderNames;
+import io.helidon.http.HeaderValues;
 import io.helidon.http.SetCookie;
 import io.helidon.http.Status;
 import io.helidon.json.JsonArray;
@@ -38,17 +46,23 @@ import io.helidon.security.EndpointConfig;
 import io.helidon.security.ProviderRequest;
 import io.helidon.security.Role;
 import io.helidon.security.Security;
+import io.helidon.security.SecurityContext;
 import io.helidon.security.SecurityEnvironment;
 import io.helidon.security.SecurityResponse;
+import io.helidon.security.SecurityTime;
 import io.helidon.security.Subject;
 import io.helidon.security.jwt.Jwt;
 import io.helidon.security.jwt.SignedJwt;
 import io.helidon.security.jwt.jwk.Jwk;
 import io.helidon.security.jwt.jwk.JwkKeys;
+import io.helidon.security.jwt.jwk.JwkOctet;
 import io.helidon.security.providers.oidc.common.OidcConfig;
 import io.helidon.security.providers.oidc.common.RedirectAttemptCounterStrategy;
 import io.helidon.security.providers.oidc.common.Tenant;
 import io.helidon.security.providers.oidc.common.TenantConfig;
+import io.helidon.webclient.api.HttpClientRequest;
+import io.helidon.webclient.api.HttpClientResponse;
+import io.helidon.webclient.api.WebClient;
 
 import org.junit.jupiter.api.Test;
 
@@ -62,7 +76,11 @@ import static org.hamcrest.CoreMatchers.is;
 import static org.hamcrest.CoreMatchers.not;
 import static org.hamcrest.CoreMatchers.startsWith;
 import static org.hamcrest.MatcherAssert.assertThat;
+import static org.junit.jupiter.api.Assertions.assertThrows;
+import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.never;
+import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
 /**
@@ -72,6 +90,12 @@ class TenantAuthenticationHandlerTest {
     private static final String ATTEMPT_PARAM = "h_ra";
     private static final JwkKeys TEST_KEYS = JwkKeys.builder()
             .addKey(Jwk.NONE_JWK)
+            .build();
+    private static final Instant JWT_TIME = Instant.parse("2020-01-01T12:00:00Z");
+    private static final SecurityTime JWT_CLOCK = SecurityTime.builder()
+            .timeZone(ZoneOffset.UTC)
+            .value(ChronoField.INSTANT_SECONDS, JWT_TIME.getEpochSecond())
+            .value(ChronoField.NANO_OF_SECOND, 0)
             .build();
 
     @Test
@@ -735,6 +759,317 @@ class TenantAuthenticationHandlerTest {
         assertThat(cookie.sameSite().orElseThrow(), is(SetCookie.SameSite.STRICT));
     }
 
+    @Test
+    void testInboundJwtSkewUsesGlobalDefaultAndTenantOverride() {
+        JwkKeys keys = signingKeys();
+        String futureToken = futureToken(keys, "http://localhost:1234", "trusted");
+        OidcConfig defaultConfig = oidcConfigForJwt(keys).build();
+        OidcConfig globalConfig = oidcConfigForJwt(keys).jwtTimeSkew(Duration.ofMinutes(2)).build();
+        TenantConfig inheritedTenant = tenantConfigForJwt("inherited").build();
+        TenantConfig strictTenant = tenantConfigForJwt("strict").jwtTimeSkew(Duration.ofSeconds(5)).build();
+        TenantConfig relaxedTenant = tenantConfigForJwt("relaxed").jwtTimeSkew(Duration.ofMinutes(2)).build();
+
+        assertThat(authenticateToken(defaultConfig, defaultConfig, keys, futureToken).status(),
+                   is(SecurityResponse.SecurityStatus.FAILURE));
+        assertThat(authenticateToken(globalConfig, inheritedTenant, keys, futureToken).status(),
+                   is(SecurityResponse.SecurityStatus.SUCCESS));
+        assertThat(authenticateToken(globalConfig, strictTenant, keys, futureToken).status(),
+                   is(SecurityResponse.SecurityStatus.FAILURE));
+        assertThat(authenticateToken(defaultConfig, relaxedTenant, keys, futureToken).status(),
+                   is(SecurityResponse.SecurityStatus.SUCCESS));
+        assertThat(authenticateToken(defaultConfig, relaxedTenant, keys,
+                                     futureToken(keys, "wrong-audience", "trusted")).status(),
+                   is(SecurityResponse.SecurityStatus.FAILURE));
+        assertThat(authenticateToken(defaultConfig, relaxedTenant, keys,
+                                     futureToken(keys, "http://localhost:1234", "wrong-issuer")).status(),
+                   is(SecurityResponse.SecurityStatus.FAILURE));
+    }
+
+    @Test
+    void testConfiguredTenantInheritsFinalProviderJwtTimeSkew() {
+        JwkKeys keys = signingKeys();
+        Config source = Config.create(ConfigSources.create(Map.of(
+                "client-id", "test",
+                "client-secret", "secret",
+                "identity-uri", "http://localhost:1234",
+                "oidc-metadata-well-known", "false",
+                "cookie-use", "false",
+                "header-use", "true",
+                "jwt-time-skew", "PT35S",
+                "tenants.0.name", "inherited",
+                "tenants.1.name", "overridden",
+                "tenants.1.jwt-time-skew", "PT1M")));
+        OidcConfig configured = OidcConfig.builder()
+                .config(source)
+                .frontendUri("http://localhost:1234")
+                .redirect(false)
+                .build();
+        OidcConfig config = OidcConfig.builder()
+                .config(source)
+                .frontendUri("http://localhost:1234")
+                .redirect(false)
+                .jwtTimeSkew(Duration.ofMinutes(2))
+                .build();
+        Instant now = JWT_TIME;
+        Jwt jwt = Jwt.builder()
+                .subject("user")
+                .preferredUsername("user")
+                .issuer("trusted")
+                .addAudience("http://localhost:1234")
+                .algorithm(JwkOctet.ALG_HS256)
+                .keyId("test-key")
+                .issueTime(now.plusSeconds(90))
+                .expirationTime(now.plusSeconds(3600))
+                .build();
+        String futureToken = SignedJwt.sign(jwt, keys).tokenContent();
+
+        AuthenticationResponse configuredResponse = authenticateToken(configured,
+                                                                      configured.tenantConfig("inherited"),
+                                                                      keys,
+                                                                      futureToken);
+        assertThat(configuredResponse.status(), is(SecurityResponse.SecurityStatus.FAILURE));
+        assertThat(configuredResponse.statusCode(), is(OptionalInt.of(401)));
+        assertThat(configuredResponse.description(), is(Optional.of("Token not valid")));
+        assertThat(configuredResponse.throwable(), is(Optional.empty()));
+
+        AuthenticationResponse inheritedResponse = authenticateToken(config, config.tenantConfig("inherited"), keys, futureToken);
+        assertThat(inheritedResponse.status(), is(SecurityResponse.SecurityStatus.SUCCESS));
+        assertThat(inheritedResponse.user().orElseThrow().principal().getName(), is("user"));
+
+        AuthenticationResponse overriddenResponse = authenticateToken(config,
+                                                                      config.tenantConfig("overridden"),
+                                                                      keys,
+                                                                      futureToken);
+        assertThat(overriddenResponse.status(), is(SecurityResponse.SecurityStatus.FAILURE));
+        assertThat(overriddenResponse.statusCode(), is(OptionalInt.of(401)));
+        assertThat(overriddenResponse.description(), is(Optional.of("Token not valid")));
+        assertThat(overriddenResponse.throwable(), is(Optional.empty()));
+    }
+
+    @Test
+    void testAccessTokenValidationUsesCurrentSecurityClock() {
+        JwkKeys keys = signingKeys();
+        OidcConfig config = oidcConfigForJwt(keys).jwtTimeSkew(Duration.ofMinutes(1)).build();
+        SecurityTime clock = mock(SecurityTime.class);
+        when(clock.get()).thenReturn(JWT_TIME.atZone(ZoneOffset.UTC));
+        Jwt jwt = Jwt.builder()
+                .subject("user")
+                .preferredUsername("user")
+                .issuer("trusted")
+                .addAudience("http://localhost:1234")
+                .algorithm(JwkOctet.ALG_HS256)
+                .keyId("test-key")
+                .issueTime(JWT_TIME.plusSeconds(90))
+                .expirationTime(JWT_TIME.plusSeconds(3600))
+                .build();
+        String token = SignedJwt.sign(jwt, keys).tokenContent();
+        TenantAuthenticationHandler handler = new TenantAuthenticationHandler(config, jwtTenant(config, keys), false, false);
+
+        assertThat(handler.authenticate(DEFAULT_TENANT_ID, jwtRequest(clock, token)).status(),
+                   is(SecurityResponse.SecurityStatus.FAILURE));
+        when(clock.get()).thenReturn(JWT_TIME.plusSeconds(31).atZone(ZoneOffset.UTC));
+        assertThat(handler.authenticate(DEFAULT_TENANT_ID, jwtRequest(clock, token)).status(),
+                   is(SecurityResponse.SecurityStatus.SUCCESS));
+    }
+
+    @Test
+    void testCustomTenantCannotExceedInboundJwtTimeSkewLimit() {
+        JwkKeys keys = signingKeys();
+        TenantConfig tenantConfig = mock(TenantConfig.class);
+        when(tenantConfig.jwtTimeSkew()).thenReturn(Optional.of(Duration.ofMinutes(6)));
+        Tenant tenant = mock(Tenant.class);
+        when(tenant.tenantConfig()).thenReturn(tenantConfig);
+
+        assertThrows(IllegalArgumentException.class,
+                     () -> new TenantAuthenticationHandler(oidcConfigForJwt(keys).build(), tenant, false, false));
+    }
+
+    @Test
+    void testIdTokenClockSkewUsesProviderSetting() {
+        JwkKeys keys = signingKeys();
+        OidcConfig defaults = oidcConfigForJwt(keys).useCookie(true).build();
+        OidcConfig relaxed = oidcConfigForJwt(keys).useCookie(true).jwtTimeSkew(Duration.ofMinutes(2)).build();
+        Instant now = JWT_TIME;
+        Jwt accessJwt = Jwt.builder()
+                .subject("user")
+                .preferredUsername("user")
+                .issuer("trusted")
+                .addAudience("http://localhost:1234")
+                .algorithm(JwkOctet.ALG_HS256)
+                .keyId("test-key")
+                .issueTime(now)
+                .expirationTime(now.plusSeconds(3600))
+                .build();
+        String accessToken = SignedJwt.sign(accessJwt, keys).tokenContent();
+        String idToken = futureToken(keys, "test", "trusted");
+        String defaultCookie = defaults.idTokenCookieHandler().createCookie(idToken).build().toString().split(";", 2)[0];
+        String relaxedCookie = relaxed.idTokenCookieHandler().createCookie(idToken).build().toString().split(";", 2)[0];
+        TenantAuthenticationHandler defaultHandler = new TenantAuthenticationHandler(defaults,
+                                                                                      jwtTenant(defaults, keys),
+                                                                                      false,
+                                                                                      false);
+        TenantAuthenticationHandler relaxedHandler = new TenantAuthenticationHandler(relaxed,
+                                                                                      jwtTenant(relaxed, keys),
+                                                                                      false,
+                                                                                      false);
+
+        assertThat(defaultHandler.authenticate(DEFAULT_TENANT_ID, jwtRequest(JWT_CLOCK, accessToken, defaultCookie)).status(),
+                   is(SecurityResponse.SecurityStatus.FAILURE));
+        assertThat(relaxedHandler.authenticate(DEFAULT_TENANT_ID, jwtRequest(JWT_CLOCK, accessToken, relaxedCookie)).status(),
+                   is(SecurityResponse.SecurityStatus.SUCCESS));
+    }
+
+    @Test
+    void testConfiguredClockSkewAvoidsPrematureRefresh() {
+        JwkKeys keys = signingKeys();
+        OidcConfig config = oidcConfigForJwt(keys).jwtTimeSkew(Duration.ofMinutes(2)).build();
+        Tenant tenant = jwtTenant(config, keys);
+        TenantAuthenticationHandler handler = new TenantAuthenticationHandler(config, tenant, false, false);
+        String accessToken = futureToken(keys, "http://localhost:1234", "trusted");
+        String refreshCookie = config.refreshTokenCookieHandler().createCookie("refresh").build().toString().split(";", 2)[0];
+
+        AuthenticationResponse response = handler.authenticate(DEFAULT_TENANT_ID,
+                                                               jwtRequest(JWT_CLOCK, accessToken, refreshCookie));
+
+        assertThat(response.status(), is(SecurityResponse.SecurityStatus.SUCCESS));
+        verify(tenant, never()).appWebClient();
+    }
+
+    @Test
+    void testRefreshedAccessTokenUsesConfiguredClockSkew() {
+        JwkKeys keys = signingKeys();
+        OidcConfig config = oidcConfigForJwt(keys).jwtTimeSkew(Duration.ofMinutes(2)).build();
+        Tenant tenant = jwtTenant(config, keys);
+        SecurityTime clock = mock(SecurityTime.class);
+        when(clock.get()).thenReturn(JWT_TIME.atZone(ZoneOffset.UTC));
+        Instant refreshedAt = JWT_TIME.plusSeconds(300);
+        String refreshedToken = futureToken(keys, "http://localhost:1234", "trusted", refreshedAt);
+        WebClient client = mock(WebClient.class);
+        HttpClientRequest refreshRequest = mock(HttpClientRequest.class);
+        HttpClientResponse refreshResponse = mock(HttpClientResponse.class);
+        URI tokenEndpoint = URI.create("http://localhost:1234/token");
+        when(tenant.appWebClient()).thenReturn(client);
+        when(tenant.tokenEndpointUri()).thenReturn(tokenEndpoint);
+        when(client.post()).thenReturn(refreshRequest);
+        when(refreshRequest.uri(tokenEndpoint)).thenReturn(refreshRequest);
+        when(refreshRequest.header(HeaderValues.ACCEPT_JSON)).thenReturn(refreshRequest);
+        when(refreshRequest.submit(any(Parameters.class))).thenReturn(refreshResponse);
+        when(refreshResponse.status()).thenReturn(Status.OK_200);
+        when(refreshResponse.as(JsonObject.class)).thenAnswer(_ -> {
+            when(clock.get()).thenReturn(refreshedAt.atZone(ZoneOffset.UTC));
+            return JsonObject.builder().set("access_token", refreshedToken).build();
+        });
+        Instant now = JWT_TIME;
+        Jwt expiredJwt = Jwt.builder()
+                .subject("user")
+                .preferredUsername("user")
+                .issuer("trusted")
+                .addAudience("http://localhost:1234")
+                .algorithm(JwkOctet.ALG_HS256)
+                .keyId("test-key")
+                .issueTime(now.minusSeconds(7200))
+                .expirationTime(now.minusSeconds(3600))
+                .build();
+        String accessToken = SignedJwt.sign(expiredJwt, keys).tokenContent();
+        String refreshCookie = config.refreshTokenCookieHandler().createCookie("refresh").build().toString().split(";", 2)[0];
+        TenantAuthenticationHandler handler = new TenantAuthenticationHandler(config, tenant, false, false);
+
+        AuthenticationResponse response = handler.authenticate(DEFAULT_TENANT_ID, jwtRequest(clock, accessToken, refreshCookie));
+
+        assertThat(response.status(), is(SecurityResponse.SecurityStatus.SUCCESS));
+        verify(refreshRequest).submit(any(Parameters.class));
+        verify(refreshResponse).close();
+    }
+
+    private static JwkKeys signingKeys() {
+        return JwkKeys.builder()
+                .addKey(JwkOctet.create(JsonObject.builder()
+                                               .set(Jwk.PARAM_KEY_TYPE, Jwk.KEY_TYPE_OCT)
+                                               .set(Jwk.PARAM_KEY_ID, "test-key")
+                                               .set(Jwk.PARAM_ALGORITHM, JwkOctet.ALG_HS256)
+                                               .set(JwkOctet.PARAM_OCTET_KEY,
+                                                    Base64.getUrlEncoder()
+                                                            .encodeToString("test-secret".getBytes(StandardCharsets.UTF_8)))
+                                               .build()))
+                .build();
+    }
+
+    private static OidcConfig.Builder oidcConfigForJwt(JwkKeys keys) {
+        return OidcConfig.builder()
+                .clientId("test")
+                .clientSecret("secret")
+                .identityUri(URI.create("http://localhost:1234"))
+                .oidcMetadataWellKnown(false)
+                .frontendUri("http://localhost:1234")
+                .useCookie(false)
+                .useHeader(true)
+                .redirect(false)
+                .cookieEncryptionPassword("test-password".toCharArray())
+                .signJwk(keys);
+    }
+
+    private static TenantConfig.Builder tenantConfigForJwt(String name) {
+        return TenantConfig.tenantBuilder()
+                .name(name)
+                .clientId("test")
+                .clientSecret("secret")
+                .identityUri(URI.create("http://localhost:1234"))
+                .oidcMetadataWellKnown(false);
+    }
+
+    private static AuthenticationResponse authenticateToken(OidcConfig oidcConfig,
+                                                            TenantConfig tenantConfig,
+                                                            JwkKeys keys,
+                                                            String token) {
+        Tenant tenant = jwtTenant(tenantConfig, keys);
+        TenantAuthenticationHandler handler = new TenantAuthenticationHandler(oidcConfig, tenant, false, false);
+        return handler.authenticate(DEFAULT_TENANT_ID, jwtRequest(JWT_CLOCK, token));
+    }
+
+    private static Tenant jwtTenant(TenantConfig tenantConfig, JwkKeys keys) {
+        Tenant tenant = mock(Tenant.class);
+        when(tenant.tenantConfig()).thenReturn(tenantConfig);
+        when(tenant.signJwk()).thenReturn(keys);
+        when(tenant.issuer()).thenReturn("trusted");
+        return tenant;
+    }
+
+    private static ProviderRequest jwtRequest(SecurityTime clock, String accessToken, String... cookies) {
+        SecurityEnvironment.Builder environment = SecurityEnvironment.builder(clock)
+                .targetUri(URI.create("http://localhost:1234/protected"))
+                .header("Authorization", "bearer " + accessToken)
+                .addAttribute("userIp", "127.0.0.1");
+        if (cookies.length != 0) {
+            environment.header(HeaderNames.COOKIE.defaultCase(), String.join("; ", cookies));
+        }
+        SecurityEnvironment env = environment.build();
+        SecurityContext context = Security.builder().serverTime(clock).build().createContext("jwt-test");
+        ProviderRequest request = mock(ProviderRequest.class);
+        when(request.env()).thenReturn(env);
+        when(request.securityContext()).thenReturn(context);
+        when(request.endpointConfig()).thenReturn(EndpointConfig.builder().build());
+        return request;
+    }
+
+    private static String futureToken(JwkKeys signingKeys, String audience, String issuer) {
+        return futureToken(signingKeys, audience, issuer, JWT_TIME);
+    }
+
+    private static String futureToken(JwkKeys signingKeys, String audience, String issuer, Instant now) {
+        Jwt jwt = Jwt.builder()
+                .subject("user")
+                .preferredUsername("user")
+                .issuer(issuer)
+                .addAudience(audience)
+                .algorithm(JwkOctet.ALG_HS256)
+                .keyId("test-key")
+                .issueTime(now.plusSeconds(45))
+                .expirationTime(now.plusSeconds(3600))
+                .build();
+
+        return SignedJwt.sign(jwt, signingKeys).tokenContent();
+    }
+
     private static OidcConfig oidcConfig(RedirectAttemptCounterStrategy strategy) {
         return oidcConfig(strategy, false);
     }
@@ -770,6 +1105,7 @@ class TenantAuthenticationHandlerTest {
                 .targetUri(URI.create("http://localhost:1234/test"))
                 .build();
         when(providerRequest.env()).thenReturn(securityEnvironment);
+        when(providerRequest.securityContext()).thenReturn(Security.builder().build().createContext("test"));
 
         EndpointConfig endpointConfig = mock(EndpointConfig.class);
         when(endpointConfig.securityLevels()).thenReturn(List.of());

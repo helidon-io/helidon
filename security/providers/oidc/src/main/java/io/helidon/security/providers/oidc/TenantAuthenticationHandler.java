@@ -20,6 +20,7 @@ import java.net.URI;
 import java.net.URLEncoder;
 import java.nio.charset.StandardCharsets;
 import java.security.SecureRandom;
+import java.time.Duration;
 import java.util.ArrayList;
 import java.util.Base64;
 import java.util.HashSet;
@@ -91,13 +92,11 @@ class TenantAuthenticationHandler {
     private static final TokenHandler PARAM_HEADER_HANDLER = TokenHandler.forHeader(OidcConfig.PARAM_HEADER_NAME);
     private static final TokenHandler PARAM_ID_HEADER_HANDLER = TokenHandler.forHeader(OidcConfig.PARAM_ID_HEADER_NAME);
     private static final LazyValue<SecureRandom> RANDOM = LazyValue.create(SecureRandom::new);
-    private static final JwtValidator TIME_VALIDATORS = JwtValidator.builder()
-            .addDefaultTimeValidators()
-            .build();
 
     private final boolean optional;
     private final OidcConfig oidcConfig;
     private final TenantConfig tenantConfig;
+    private final Duration jwtTimeSkew;
     private final Tenant tenant;
     private final boolean useJwtGroups;
     private final String jwtGroupsPath;
@@ -119,6 +118,13 @@ class TenantAuthenticationHandler {
         this.oidcConfig = oidcConfig;
         this.tenant = tenant;
         this.tenantConfig = tenant.tenantConfig();
+        Duration effectiveTimeSkew = tenantConfig.jwtTimeSkew()
+                .or(() -> oidcConfig.jwtTimeSkew())
+                .orElse(OidcConfig.DEFAULT_JWT_TIME_SKEW);
+        if (effectiveTimeSkew.isNegative() || effectiveTimeSkew.compareTo(OidcConfig.MAX_JWT_TIME_SKEW) > 0) {
+            throw new IllegalArgumentException("jwt-time-skew must be between PT0S and PT5M");
+        }
+        this.jwtTimeSkew = effectiveTimeSkew;
         this.useJwtGroups = useJwtGroups;
         this.jwtGroupsPath = jwtGroupsPath;
         this.jwtGroupsSeparator = jwtGroupsSeparator;
@@ -649,7 +655,9 @@ class TenantAuthenticationHandler {
             Jwt jwt = signedJwt.getJwt();
 
             JwtValidator.Builder jwtValidatorBuilder = JwtValidator.builder()
-                    .addDefaultTimeValidators()
+                    .addDefaultTimeValidators(providerRequest.securityContext().serverTime().get().toInstant(),
+                                              jwtTimeSkew,
+                                              false)
                     .addCriticalValidator()
                     .addUserPrincipalValidator()
                     .addAudienceValidator(tenantConfig.clientId());
@@ -719,7 +727,12 @@ class TenantAuthenticationHandler {
             } else {
                 collector = Errors.collector();
             }
-            Errors timeErrors = TIME_VALIDATORS.validate(signedJwt.getJwt());
+            Errors timeErrors = JwtValidator.builder()
+                    .addDefaultTimeValidators(providerRequest.securityContext().serverTime().get().toInstant(),
+                                              jwtTimeSkew,
+                                              false)
+                    .build()
+                    .validate(signedJwt.getJwt());
             if (timeErrors.isValid()) {
                 return processValidationResult(providerRequest, signedJwt, idToken, tenantId, collector);
             } else {
@@ -856,7 +869,9 @@ class TenantAuthenticationHandler {
         Jwt jwt = signedJwt.getJwt();
         Errors errors = collector.collect();
         JwtValidator.Builder jwtValidatorBuilder = JwtValidator.builder()
-                .addDefaultTimeValidators()
+                .addDefaultTimeValidators(providerRequest.securityContext().serverTime().get().toInstant(),
+                                          jwtTimeSkew,
+                                          false)
                 .addCriticalValidator()
                 .addUserPrincipalValidator();
         if (tenant.issuer() != null) {
