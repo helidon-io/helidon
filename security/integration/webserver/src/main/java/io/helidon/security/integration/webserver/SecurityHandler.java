@@ -28,7 +28,6 @@ import java.util.Optional;
 import java.util.Set;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CompletionStage;
-import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.Consumer;
 import java.util.logging.Level;
 import java.util.logging.Logger;
@@ -102,9 +101,6 @@ public final class SecurityHandler implements Handler, ProtocolUpgradeHandler {
     private final List<QueryParamHandler> queryParamHandlers = new LinkedList<>();
     private final boolean combined;
     private final Map<String, Config> configMap = new HashMap<>();
-
-    // lazily initialized (as it requires a context value to first create it)
-    private final AtomicReference<SecurityHandler> combinedHandler = new AtomicReference<>();
 
     private SecurityHandler(Builder builder) {
         // must copy values to be safely immutable
@@ -305,28 +301,14 @@ public final class SecurityHandler implements Handler, ProtocolUpgradeHandler {
                         "Security context not present. Maybe you forgot to Routing.builder().register(WebSecurity.from"
                                 + "(security))..."));
 
-        if (combined) {
-            processSecurity(securityContext, req, res);
-        } else {
-            // the following condition may be met for multiple threads - and we don't really care
-            // as the result is exactly the same in all cases and doesn't have side effects
-            if (null == combinedHandler.get()) {
-                // we may have a default handler configured
-                SecurityHandler defaultHandler = req.context().get(SecurityHandler.class).orElse(DEFAULT_INSTANCE);
-
-                // intentional same instance comparison, as I want to prevent endless loop
-                //noinspection ObjectEquality
-                if (defaultHandler == DEFAULT_INSTANCE) {
-                    combinedHandler.set(this);
-                } else {
-                    combinedHandler.compareAndSet(null,
-                                                  builder(defaultHandler).configureFrom(this).combined().build());
-                }
+        SecurityHandler handler = this;
+        if (!combined) {
+            SecurityHandler defaultHandler = req.context().get(SecurityHandler.class).orElse(DEFAULT_INSTANCE);
+            if (defaultHandler != DEFAULT_INSTANCE) {
+                handler = builder(defaultHandler).configureFrom(this).combined().build();
             }
-
-            combinedHandler.get().processSecurity(securityContext, req, res);
         }
-
+        handler.processSecurity(securityContext, req, res);
     }
 
     private void processSecurity(SecurityContext securityContext, ServerRequest req, ServerResponse res) {
