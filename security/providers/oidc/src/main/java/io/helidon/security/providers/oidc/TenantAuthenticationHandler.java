@@ -608,7 +608,7 @@ class TenantAuthenticationHandler {
         URI targetUri = providerRequest.env().targetUri();
         String query = targetUri.getRawQuery();
         String path = targetUri.getRawPath();
-        if (query == null || query.isEmpty()) {
+        if (query == null) {
             return path;
         } else {
             return path + "?" + query;

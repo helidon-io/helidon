@@ -73,7 +73,10 @@ public interface Security {
      * Integration should add a special header to each request. The value will contain the original
      * URI as was issued - for HTTP this is the root-relative URI path, starting with {@code /}, optionally followed by
      * query parameters.
+     * The path and query retain their raw percent encoding: {@code /a%2Fb} remains {@code /a%2Fb}, not {@code /a/b}.
+     * Providers comparing this header with decoded request paths must decode it explicitly.
      * <p>
+     * Integrations should supply the server-derived URI, rather than trusting a client-supplied value.
      * Integrations should not include a scheme, authority, or backslash in this value. Providers that use this value as a
      * redirect target may ignore values that are not local root-relative paths and fall back to the request target URI.
      */
