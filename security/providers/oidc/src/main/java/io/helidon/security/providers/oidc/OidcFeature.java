@@ -425,7 +425,7 @@ public final class OidcFeature implements HttpFeature {
                 });
 
         String query = req.query().rawValue();
-        if (query.isEmpty()) {
+        if (!req.prologue().hasQuery()) {
             newHeaders.put(Security.HEADER_ORIG_URI,
                            List.of(req.path().rawPath()));
         } else {

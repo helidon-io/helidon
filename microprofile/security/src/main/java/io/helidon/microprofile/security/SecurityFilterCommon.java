@@ -130,12 +130,13 @@ abstract class SecurityFilterCommon {
         String path = requestUri.getRawPath();
         path = path == null || path.isEmpty() ? "/" : path;
         String origRequest;
-        if ((null == query) || query.isEmpty()) {
+        if (query == null) {
             origRequest = path;
         } else {
             origRequest = path + "?" + query;
         }
         Map<String, List<String>> allHeaders = new HashMap<>(filterContext.headers());
+        allHeaders.keySet().removeIf(Security.HEADER_ORIG_URI::equalsIgnoreCase);
         allHeaders.put(Security.HEADER_ORIG_URI, List.of(origRequest));
 
         SecurityEnvironment currentEnvironment = securityContext.env();

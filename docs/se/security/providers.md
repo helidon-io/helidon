@@ -54,6 +54,19 @@ WebServer.builder()
     .build();
 ```
 
+### Original request URI
+
+OIDC login uses the server-derived original request URI rather than a client-supplied
+`X_ORIG_URI_HEADER`. Trusted `SecurityHttpFeature.CONTEXT_ADD_HEADERS` overrides remain supported.
+Path prefixes accepted by trusted requested URI discovery are retained in the original URI.
+The original URI preserves raw percent encoding and an explicitly empty query: `/a%2Fb?`
+remains `/a%2Fb?`, rather than `/a/b`. Applications comparing the original-URI header with a
+decoded request path must decode it explicitly.
+
+The callback requires the state cookie from login and a matching returned state value
+before the authorization code is exchanged.
+The existing local redirect validation and token delivery behavior are unchanged.
+
 ### Configuration options
 
 <!--@include ../../config/io.helidon.security.providers.oidc.OidcProvider.md#configuration-options delim=--- offset=2 collapseTables=10 -->

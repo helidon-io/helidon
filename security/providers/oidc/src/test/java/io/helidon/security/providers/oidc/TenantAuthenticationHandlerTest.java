@@ -264,6 +264,13 @@ class TenantAuthenticationHandlerTest {
         when(providerRequest.env()).thenReturn(securityEnvironment);
 
         assertThat(authenticationHandler.origUri(providerRequest), is("/noQuery"));
+
+        securityEnvironment = SecurityEnvironment.builder()
+                .targetUri(URI.create("http://localhost:1234/noQuery?"))
+                .build();
+        when(providerRequest.env()).thenReturn(securityEnvironment);
+
+        assertThat(authenticationHandler.origUri(providerRequest), is("/noQuery?"));
     }
 
     @Test

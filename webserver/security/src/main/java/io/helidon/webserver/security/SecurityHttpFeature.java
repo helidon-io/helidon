@@ -90,6 +90,8 @@ public final class SecurityHttpFeature implements HttpSecurity, HttpFeature, Wei
      * Security can accept additional headers to be added to security request.
      * This will be used to obtain multivalue string map (a map of string to list of strings) from context (appropriate
      * to the integration).
+     * Client-supplied values of the internal {@link Security#HEADER_ORIG_URI} header are ignored. The original URI is
+     * derived from the request unless this trusted context map supplies it.
      */
     public static final String CONTEXT_ADD_HEADERS = "security.addHeaders";
     /**
