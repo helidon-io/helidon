@@ -180,7 +180,8 @@ class AdminTest {
     @Test
     void testImplementationClassWithDefinitionMethodMetadata(WebTarget target) {
         String endpoint = "/interface-class-security/class-overrides-method";
-        String eventType = "definition-method-resource";
+        // Implementation-class annotations follow definition-method annotations in expanded analysis.
+        String eventType = "implementation-resource";
 
         testAuditFailure(target, endpoint, eventType, AuditSeverity.AUDIT_FAILURE);
         TestAuditProvider.clear();
@@ -189,7 +190,7 @@ class AdminTest {
                            "implementation class with definition method metadata");
         TracedAuditEvent event = TestAuditProvider.event(eventType);
         assertThat(event.messageFormat(), is("Implementation resource request"));
-        assertThat(event.severity(), is(AuditSeverity.INFO));
+        assertThat(event.severity(), is(AuditSeverity.WARN));
     }
 
     @Test

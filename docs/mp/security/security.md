@@ -82,9 +82,13 @@ handling method remains last.
 
 Each security annotation or provider applies its own merge rules to these
 levels. Among `@Authenticated` or `@Authorized` annotations, a value later in
-the sequence replaces an earlier value. `@Audited` on any level enables
-auditing; for each audit metadata field, the first non-default value is retained
-and a later value fills it only while it remains at its default. Metadata-based
+the sequence replaces an earlier value. For annotation-based auditing,
+`@Audited` on any level enables request audit events. An explicit `@Audited`
+later in the sequence replaces all inherited
+audit metadata: event type, message format, and success and error severities.
+Members omitted from that annotation use the annotation defaults. Unannotated
+levels inherit the existing audit settings. Matching endpoint configuration
+takes precedence over method annotations as described in [Auditing Requests](#auditing-requests). Metadata-based
 annotation analyzers that opt in receive the levels in the same order and define
 their own conflict behavior. Analyzers that do not opt in retain the application,
 selected resource class, and selected resource method sequence. Deprecated
@@ -112,6 +116,46 @@ security provider, or the shared `TokenHandler` behavior for other callers.
 
 Prefer request headers for credentials when possible: URL query parameters can appear in access logs and
 browser history.
+
+### Auditing Requests
+
+With the default post-matching security integration, request auditing can be
+enabled through annotations or endpoint configuration.
+
+For annotation-based configuration, `@Audited` on a JAX-RS application class,
+resource class, or resource method enables request auditing. Unannotated child
+resources and methods inherit the audit settings, including through subresource
+locators. A more specific `@Audited` replaces all inherited audit metadata:
+event type, message format, and success and error severities. Members omitted
+from that annotation use the annotation defaults.
+
+A matching `server.features.security.endpoints` entry with a `config` node
+applies that configuration to the inherited settings instead of processing
+method-level `@Audited`. The node can set `audit`, `audit-event-type`,
+`audit-message-format`, `audit-ok-severity`, and `audit-error-severity`.
+Configured values replace inherited values; omitted properties retain them.
+When no audit metadata is inherited, setting `config.audit=true` also requires
+explicit values for all four metadata properties. The configuration-only path
+does not supply the annotation defaults. For example, auditing an entirely
+unannotated resource requires a complete configuration such as:
+
+```yaml [application.yaml]
+server:
+  features:
+    security:
+      endpoints:
+        - path: "/audited"
+          config:
+            audit: true
+            audit-event-type: "request"
+            audit-message-format: "%1$s %2$s returned %3$s"
+            audit-ok-severity: "SUCCESS"
+            audit-error-severity: "FAILURE"
+```
+
+The message parameters above are the HTTP method, request path, and response
+status, respectively. Setting `config.audit=false` disables inherited auditing.
+Other security audit events are independent of these request audit settings.
 
 ### Protecting Helidon endpoints
 
