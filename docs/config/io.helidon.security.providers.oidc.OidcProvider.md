@@ -278,7 +278,7 @@ Open ID Connect security provider
 <code>Boolean</code>
 </td>
 <td>
-<code>false</code>
+<code>true</code>
 </td>
 <td>When using cookie, if set to true, the Secure attribute will be configured</td>
 </tr>

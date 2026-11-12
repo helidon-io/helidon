@@ -329,7 +329,7 @@ public class OidcCookieHandler {
     static class Builder implements io.helidon.common.Builder<Builder, OidcCookieHandler> {
         static final String DEFAULT_PATH = "/";
         static final boolean DEFAULT_HTTP_ONLY = true;
-        static final boolean DEFAULT_SECURE = false;
+        static final boolean DEFAULT_SECURE = true;
         static final SetCookie.SameSite DEFAULT_SAME_SITE = SetCookie.SameSite.LAX;
 
         private String path = DEFAULT_PATH;
