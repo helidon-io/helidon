@@ -19,11 +19,15 @@ package io.helidon.common.uri;
 import java.net.URI;
 
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 
 import static io.helidon.common.uri.UriValidator.validateFragment;
 import static io.helidon.common.uri.UriValidator.validateHost;
 import static io.helidon.common.uri.UriValidator.validateIpLiteral;
+import static io.helidon.common.uri.UriValidator.validateNonIpLiteral;
 import static io.helidon.common.uri.UriValidator.validateScheme;
+import static org.hamcrest.CoreMatchers.containsString;
 import static org.hamcrest.CoreMatchers.is;
 import static org.hamcrest.MatcherAssert.assertThat;
 import static org.junit.jupiter.api.Assertions.assertThrows;
@@ -144,6 +148,44 @@ class UriValidatorTest {
     void testGoodIp4() {
         // IPv4
         validateHost("192.167.1.1");
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"localhost", "EXAMPLE.com", "127.0.0.1", "555.555.555.555", "001.002.003.004",
+            "1234.1.2.3", "host_name.example", "aA9-._~!$&'()*+,;=", "%65xample.com", "%00%7f%ff"})
+    void testNonIpLiteralRange(String host) {
+        String authority = "user@" + host + ":443";
+
+        validateNonIpLiteral(host);
+        validateNonIpLiteral(authority, 5, 5 + host.length());
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"", " ", "a\0b", "a\r\nb", "a\u007fb", "a\u0080b", "a\u00ffb", "a\u0100b",
+            "a@b", "a:b", "a/b", "a?b", "a#b", "a\\b", "[::1]", "%", "%2", "a%2x", "a%x2"})
+    void testInvalidNonIpLiteralRange(String host) {
+        String value = "user@" + host + "AF";
+
+        assertThrows(UriValidationException.class, () -> validateNonIpLiteral(value, 5, 5 + host.length()));
+    }
+
+    @Test
+    void testNonIpLiteralRangeBounds() {
+        String host = "example.com";
+
+        assertThrows(NullPointerException.class, () -> validateNonIpLiteral(null, 0, 0));
+        assertThrows(IndexOutOfBoundsException.class, () -> validateNonIpLiteral(host, -1, host.length()));
+        assertThrows(IndexOutOfBoundsException.class, () -> validateNonIpLiteral(host, 1, 0));
+        assertThrows(IndexOutOfBoundsException.class, () -> validateNonIpLiteral(host, 0, host.length() + 1));
+        assertThrows(UriValidationException.class, () -> validateNonIpLiteral(host, host.length(), host.length()));
+    }
+
+    @Test
+    void testNonIpLiteralRangeErrorIndex() {
+        UriValidationException exception = assertThrows(UriValidationException.class,
+                                                       () -> validateNonIpLiteral("user@host%GG:443", 5, 12));
+
+        assertThat(exception.getMessage(), containsString("index: 10"));
     }
 
     @Test

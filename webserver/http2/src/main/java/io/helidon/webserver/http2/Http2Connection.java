@@ -1077,17 +1077,6 @@ public class Http2Connection implements ServerConnection, InterruptableTask<Void
         if (!validateRequestHeaders(headers, stream, streamId, newStream, endOfStream)) {
             return;
         }
-        if (http2Config.validateRequestHeaders()) {
-            for (var header : headers.httpHeaders()) {
-                if (!SERVER_CONTROLLED_REQUEST_HEADERS.contains(header.headerName())) {
-                    try {
-                        header.validate();
-                    } catch (IllegalArgumentException e) {
-                        throw new Http2Exception(Http2ErrorCode.PROTOCOL, e.getMessage(), e);
-                    }
-                }
-            }
-        }
         ProxyProtocolData proxyProtocolData = ctx.proxyProtocolData().orElse(null);
         if (proxyProtocolData != null) {
             Http2Headers originalHeaders = headers;
@@ -1169,10 +1158,20 @@ public class Http2Connection implements ServerConnection, InterruptableTask<Void
                                            boolean endOfStream) {
         try {
             headers.validateRequest();
+            if (http2Config.validateRequestHeaders()) {
+                for (var header : headers.httpHeaders()) {
+                    if (!SERVER_CONTROLLED_REQUEST_HEADERS.contains(header.headerName())) {
+                        try {
+                            header.validate();
+                        } catch (IllegalArgumentException e) {
+                            throw new Http2Exception(Http2ErrorCode.PROTOCOL, e.getMessage(), e);
+                        }
+                    }
+                }
+            }
             return true;
         } catch (Http2Exception e) {
-            boolean connect = Method.CONNECT.equals(headers.method());
-            if (e.code() != Http2ErrorCode.PROTOCOL || (!connect && !e.requestTarget())) {
+            if (e.code() != Http2ErrorCode.PROTOCOL) {
                 throw e;
             }
             if (newStream) {

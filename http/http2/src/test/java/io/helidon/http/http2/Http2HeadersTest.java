@@ -416,7 +416,8 @@ class Http2HeadersTest {
         DynamicTable outboundTable = DynamicTable.create(Http2Settings.create());
         Http2HuffmanEncoder encoder = Http2HuffmanEncoder.create();
         Http2Headers rejected = Http2Headers.create(WritableHeaders.create()
-                                                            .add(HeaderNames.HOST, "invalid-\u0100.example")
+                                                            .add(HeaderNames.HOST, "example.com")
+                                                            .add(CUSTOM_HEADER_NAME, "invalid-\u0100")
                                                             .add(HeaderNames.CONTENT_TYPE, "text/plain"))
                 .method(CUSTOM_METHOD)
                 .scheme("https")
@@ -523,6 +524,18 @@ class Http2HeadersTest {
     }
 
     @ParameterizedTest
+    @ValueSource(strings = {"proxy.example\r\ninjected:443", "proxy.example\0injected:443", "admin@proxy.example:443"})
+    void testRequestRejectsMalformedConnectAuthority(String authority) {
+        Http2Headers http2Headers = Http2Headers.create(WritableHeaders.create())
+                .method(Method.CONNECT)
+                .authority(authority);
+
+        Http2Exception exception = assertThrows(Http2Exception.class, http2Headers::validateRequest);
+
+        assertThat(exception.code(), is(Http2ErrorCode.PROTOCOL));
+    }
+
+    @ParameterizedTest
     @CsvSource({
             "'[Vf.foo-bar]:443', '[Vf.foo-bar]:443'",
             "service+name:443, service+name:443",
@@ -623,6 +636,225 @@ class Http2HeadersTest {
         Http2Headers http2Headers = headers(hexEncoded, dynamicTable);
 
         http2Headers.validateRequest();
+    }
+
+    @ParameterizedTest
+    @CsvSource({
+            "http, example.org:, example.org:",
+            "http, example.org:, example.org",
+            "http, example.org, example.org:",
+            "http, example.org:, example.org:80",
+            "http, example.org:80, example.org:",
+            "https, example.org:, example.org:443",
+            "https, example.org:443, example.org:",
+            "http, xn--9ca.example:, xn--9ca.example",
+            "https, xn--9ca.example:, xn--9ca.example:443",
+            "http, [::1]:, [::1]:",
+            "http, [::1]:, [::1]",
+            "http, [::1], [::1]:",
+            "https, [::1]:, [::1]:443"
+    })
+    void testRequestAcceptsMatchingEmptyAuthorityPorts(String scheme, String authority, String host) {
+        DynamicTable dynamicTable = DynamicTable.create(Http2Settings.create());
+        Http2Headers http2Headers = headers(requestHeaders(authority, host), dynamicTable).scheme(scheme);
+
+        http2Headers.validateRequest();
+
+        assertThat(http2Headers.httpHeaders().get(HeaderNames.HOST).get(), is(host));
+    }
+
+    @ParameterizedTest
+    @CsvSource({
+            "http, example.org:, example.org:81",
+            "http, example.org:81, example.org:",
+            "https, example.org:, example.org:80",
+            "http, example.org:, other.example:",
+            "http, example.org:, example.org::",
+            "http, example.org:80, example.org:80:",
+            "http, [::1]:80, [::1]:80:",
+            "http, [::1]:, [::1]:81"
+    })
+    void testRequestRejectsMismatchedEmptyAuthorityPorts(String scheme, String authority, String host) {
+        DynamicTable dynamicTable = DynamicTable.create(Http2Settings.create());
+        Http2Headers http2Headers = headers(requestHeaders(authority, host), dynamicTable).scheme(scheme);
+
+        Http2Exception exception = assertThrows(Http2Exception.class, http2Headers::validateRequest);
+
+        assertThat(exception.code(), is(Http2ErrorCode.PROTOCOL));
+    }
+
+    @ParameterizedTest
+    @CsvSource({
+            "http, xn--9ca.example:, é.example",
+            "http, xn--9ca.example, é.example",
+            "http, xn--9ca.example:80, é.example",
+            "http, xn--9ca.example:, é.example:80",
+            "https, xn--9ca.example:, é.example:443",
+            "http, xn--9ca.example:, é.example:",
+            "ftp, xn--9ca.example:, é.example"
+    })
+    void testRequestRejectsNonAsciiHostWithAuthority(String scheme, String authority, String host) {
+        DynamicTable dynamicTable = DynamicTable.create(Http2Settings.create());
+        Http2Headers http2Headers = headers(requestHeaders(authority, host), dynamicTable).scheme(scheme);
+
+        assertThat(http2Headers.httpHeaders().get(HeaderNames.HOST).get(), is(host));
+        Http2Exception exception = assertThrows(Http2Exception.class, http2Headers::validateRequest);
+
+        assertThat(exception.code(), is(Http2ErrorCode.PROTOCOL));
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"signed.example", "signed.example:8080", "[2001:db8::1]", "[2001:db8::1]:8443", "[::1]:",
+            "host_name.example", "%65xample.com", "[v1.address]", "signed.example:", "127.0.0.1:8080",
+            "555.555.555.555:443", "%65xample.com:443", "signed.example:00080"})
+    void testRequestAcceptsValidAuthority(String authority) {
+        String hexEncoded = requestHeaders(authority);
+        DynamicTable dynamicTable = DynamicTable.create(Http2Settings.create());
+        Http2Headers http2Headers = headers(hexEncoded, dynamicTable);
+
+        http2Headers.validateRequest();
+
+        assertThat(http2Headers.authority(), is(authority));
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"victim.example\r\nx-injected", "victim.example\0x-injected",
+            "admin@victim.example", "victim.example/path", "victim.example x", "victim.example:not-a-port",
+            "[2001:db8::1]bad", ":443", "victim.example%:443", "victim.example%2:443", "victim.example:80:90",
+            "victim.example:+80", "victim.example:-1", "victim.example\u0080:443",
+            "victim.example:2147483648"})
+    void testRequestRejectsInvalidAuthority(String authority) {
+        String hexEncoded = requestHeaders(authority);
+        DynamicTable dynamicTable = DynamicTable.create(Http2Settings.create());
+        Http2Headers http2Headers = headers(hexEncoded, dynamicTable);
+
+        Http2Exception exception = assertThrows(Http2Exception.class, http2Headers::validateRequest);
+
+        assertThat(exception.code(), is(Http2ErrorCode.PROTOCOL));
+    }
+
+    @Test
+    void testRequestRejectsNonLatinPortDigit() {
+        Http2Headers headers = Http2Headers.create(WritableHeaders.create())
+                .method(Method.GET)
+                .scheme("http")
+                .path("/")
+                .authority("victim.example:\u0661");
+
+        Http2Exception exception = assertThrows(Http2Exception.class, headers::validateRequest);
+
+        assertThat(exception.code(), is(Http2ErrorCode.PROTOCOL));
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"anonymous@files.example", "user:password@files.example:21", "@files.example",
+            "user%40name@files.example", "user!$&'()*+,;=:-._~@files.example", "user@[2001:db8::1]:21",
+            "user@[v1.address]:21"})
+    void testRequestAcceptsUserInfoForNonHttpScheme(String authority) {
+        DynamicTable dynamicTable = DynamicTable.create(Http2Settings.create());
+        Http2Headers http2Headers = headers(requestHeaders(authority), dynamicTable).scheme("ftp");
+
+        http2Headers.validateRequest();
+
+        assertThat(http2Headers.authority(), is(authority));
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"http", "https", "HTTP", "hTtPs"})
+    void testRequestRejectsUserInfoForHttpSchemes(String scheme) {
+        DynamicTable dynamicTable = DynamicTable.create(Http2Settings.create());
+        Http2Headers http2Headers = headers(requestHeaders("anonymous@files.example"), dynamicTable).scheme(scheme);
+
+        Http2Exception exception = assertThrows(Http2Exception.class, http2Headers::validateRequest);
+
+        assertThat(exception.code(), is(Http2ErrorCode.PROTOCOL));
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"user\r\ninjected@files.example", "user\0injected@files.example", "user name@files.example",
+            "user/name@files.example", "user?name@files.example", "user#name@files.example", "user\\name@files.example",
+            "user@name@files.example", "user%GG@files.example", "user%@files.example", "user@[::1]bad",
+            "user@files.example:not-a-port", "user@files.example/path", "user@files.example\r\ninjected", "user@"})
+    void testRequestRejectsMalformedAuthorityForNonHttpScheme(String authority) {
+        DynamicTable dynamicTable = DynamicTable.create(Http2Settings.create());
+        Http2Headers http2Headers = headers(requestHeaders(authority), dynamicTable).scheme("ftp");
+
+        Http2Exception exception = assertThrows(Http2Exception.class, http2Headers::validateRequest);
+
+        assertThat(exception.code(), is(Http2ErrorCode.PROTOCOL));
+    }
+
+    @Test
+    void testRequestAcceptsLongUserInfoForNonHttpScheme() {
+        String authority = "user".repeat(4096) + "@files.example";
+        Http2Headers http2Headers = Http2Headers.create(WritableHeaders.create())
+                .method(Method.GET)
+                .scheme("ftp")
+                .path("/")
+                .authority(authority);
+
+        http2Headers.validateRequest();
+
+        assertThat(http2Headers.authority(), is(authority));
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"http", "https", "HTTP", "ftp", "custom+v1.2-transport"})
+    void testRequestAcceptsValidScheme(String scheme) {
+        DynamicTable dynamicTable = DynamicTable.create(Http2Settings.create());
+        Http2Headers http2Headers = headers(requestHeaders("victim.example"), dynamicTable).scheme(scheme);
+
+        http2Headers.validateRequest();
+
+        assertThat(http2Headers.scheme(), is(scheme));
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"", "1http", "+http", "http:", "http\r\ninjected", "http\0injected",
+            "http injected", "http\t", "http\u007f", "http\u00e9", "\u00e9http"})
+    void testRequestRejectsInvalidScheme(String scheme) {
+        DynamicTable dynamicTable = DynamicTable.create(Http2Settings.create());
+        Http2Headers http2Headers = headers(requestHeaders("victim.example"), dynamicTable).scheme(scheme);
+
+        Http2Exception exception = assertThrows(Http2Exception.class, http2Headers::validateRequest);
+
+        assertThat(exception.code(), is(Http2ErrorCode.PROTOCOL));
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"http\r\ninjected", "http\u00e9", "\u00e9http"})
+    void testRequestRejectsMalformedSchemeWithUserInfo(String scheme) {
+        DynamicTable dynamicTable = DynamicTable.create(Http2Settings.create());
+        Http2Headers http2Headers = headers(requestHeaders("admin@victim.example"), dynamicTable)
+                .scheme(scheme);
+
+        Http2Exception exception = assertThrows(Http2Exception.class, http2Headers::validateRequest);
+
+        assertThat(exception.code(), is(Http2ErrorCode.PROTOCOL));
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"signed.example", "signed.example:", "signed.example:443", "[::1]:", "127.0.0.1:8080",
+            "%65xample.com:443"})
+    void testRequestAcceptsValidHostWithoutAuthority(String host) {
+        DynamicTable dynamicTable = DynamicTable.create(Http2Settings.create());
+        Http2Headers http2Headers = headers("82 86 84 " + literalWithNewName("host", host), dynamicTable);
+
+        http2Headers.validateRequest();
+
+        assertThat(http2Headers.httpHeaders().get(HeaderNames.HOST).get(), is(host));
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"victim.example\r\ninjected", "victim.example\0injected", "admin@victim.example",
+            "victim.example/path", "victim.example:not-a-port", "[::1]bad"})
+    void testRequestRejectsInvalidHostWithoutAuthority(String host) {
+        DynamicTable dynamicTable = DynamicTable.create(Http2Settings.create());
+        Http2Headers http2Headers = headers("82 86 84 " + literalWithNewName("host", host), dynamicTable);
+
+        Http2Exception exception = assertThrows(Http2Exception.class, http2Headers::validateRequest);
+
+        assertThat(exception.code(), is(Http2ErrorCode.PROTOCOL));
     }
 
     @Test
@@ -914,7 +1146,7 @@ class Http2HeadersTest {
     }
 
     private static String lengthAndValue(String value) {
-        byte[] bytes = value.getBytes(StandardCharsets.US_ASCII);
+        byte[] bytes = value.getBytes(StandardCharsets.ISO_8859_1);
         return String.format("%02x %s", bytes.length, HexFormat.of().formatHex(bytes));
     }
 }

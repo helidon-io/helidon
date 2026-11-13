@@ -401,26 +401,28 @@ public final class UriValidator {
     public static void validateNonIpLiteral(String host) {
         Objects.requireNonNull(host);
         checkNotBlank(Segment.HOST, "Host", host, host);
+        validateNonIpLiteral(host, 0, host.length());
+    }
 
-        // Ipv4 address: 127.0.0.1
-        Matcher matcher = IP_V4_PATTERN.matcher(host);
-        if (matcher.matches()) {
-            /*
-              IPv4address = dec-octet "." dec-octet "." dec-octet "." dec-octet
-              dec-octet   = DIGIT                 ; 0-9
-                  / %x31-39 DIGIT         ; 10-99
-                  / "1" 2DIGIT            ; 100-199
-                  / "2" %x30-34 DIGIT     ; 200-249
-                  / "25" %x30-35          ; 250-255
-            */
-
-            // we have found an IPv4 address, or a valid registered name (555.555.555.555 is a valid name...)
-            return;
+    /**
+     * Validate a region of a string as an IPv4 address or a registered name.
+     * This allows validating a host within an authority without creating a substring.
+     * Validation error indices refer to the original string.
+     *
+     * @param host       string containing the host to validate
+     * @param beginIndex inclusive start of the host
+     * @param endIndex   exclusive end of the host
+     * @throws io.helidon.common.uri.UriValidationException if the region is empty or contains an invalid host
+     * @throws java.lang.IndexOutOfBoundsException if the indices do not identify a region of the string
+     * @throws java.lang.NullPointerException if the string is {@code null}
+     */
+    public static void validateNonIpLiteral(String host, int beginIndex, int endIndex) {
+        Objects.requireNonNull(host);
+        Objects.checkFromToIndex(beginIndex, endIndex, host.length());
+        if (beginIndex == endIndex) {
+            throw new UriValidationException(Segment.HOST, host.toCharArray(), "Host cannot be blank");
         }
 
-        // everything else is a registered name
-
-        // registered name
         /*
         reg-name    = *( unreserved / pct-encoded / sub-delims )
         pct-encoded = "%" HEXDIG HEXDIG
@@ -428,10 +430,9 @@ public final class UriValidator {
         sub-delims  = "!" / "$" / "&" / "'" / "(" / ")"
                   / "*" / "+" / "," / ";" / "="
         */
-        char[] chars = host.toCharArray();
-        for (int i = 0; i < chars.length; i++) {
-            char c = chars[i];
-            validateAscii(Segment.HOST, chars, i, c);
+        for (int i = beginIndex; i < endIndex; i++) {
+            char c = host.charAt(i);
+            validateAscii(Segment.HOST, host, i, c);
 
             if (UNRESERVED[c]) {
                 continue;
@@ -441,11 +442,11 @@ public final class UriValidator {
             }
             if (c == '%') {
                 // percent encoding
-                validatePercentEncoding(Segment.HOST, host, chars, i);
+                validatePercentEncoding(Segment.HOST, host, i, endIndex);
                 i += 2;
                 continue;
             }
-            failInvalidChar(Segment.HOST, chars, i, c);
+            failInvalidChar(Segment.HOST, host, i, c);
         }
     }
 
@@ -576,7 +577,11 @@ public final class UriValidator {
     }
 
     private static void validatePercentEncoding(Segment segment, String value, int i) {
-        if (i + 2 >= value.length()) {
+        validatePercentEncoding(segment, value, i, value.length());
+    }
+
+    private static void validatePercentEncoding(Segment segment, String value, int i, int endIndex) {
+        if (endIndex - i < 3) {
             throw new UriValidationException(segment,
                                              value.toCharArray(),
                                              segment.text()
