@@ -360,7 +360,7 @@ Open ID Connect configuration
 <td>
 <code>true</code>
 </td>
-<td>When using cookie, if set to true, the Secure attribute will be configured. Set to false only for local HTTP development.</td>
+<td>When using cookie, if set to true, the Secure attribute will be configured</td>
 </tr>
 <tr>
 <td>
@@ -529,9 +529,8 @@ Open ID Connect configuration
 <code>Duration</code>
 </td>
 <td>
-<code>PT5S</code>
 </td>
-<td>Allowed clock skew for inbound JWT issue time, not-before time, and expiration time (PT0S to PT5M). Tenants inherit the provider value unless overridden; the default is PT5S. Increasing it can accept tokens before their not-before time or after their expiration time.</td>
+<td>Allowed clock skew for inbound JWT iat, nbf, and exp claims (PT0S to PT5M). Tenants inherit the provider value; the default is PT5S. Larger values can accept tokens before nbf or after exp</td>
 </tr>
 <tr>
 <td>

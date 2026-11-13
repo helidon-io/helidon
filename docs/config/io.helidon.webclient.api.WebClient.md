@@ -42,6 +42,18 @@ WebClient configuration
 </tr>
 <tr>
 <td>
+<code>follow-<wbr>cross-<wbr>origin-<wbr>redirects</code>
+</td>
+<td>
+<code>Boolean</code>
+</td>
+<td>
+<code>false</code>
+</td>
+<td>Whether redirects to a different scheme, host, or port may be followed</td>
+</tr>
+<tr>
+<td>
 <code>read-<wbr>timeout</code>
 </td>
 <td>

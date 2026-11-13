@@ -30,6 +30,18 @@ Configuration of a grpc client
 </tr>
 <tr>
 <td>
+<code>follow-<wbr>cross-<wbr>origin-<wbr>redirects</code>
+</td>
+<td>
+<code>Boolean</code>
+</td>
+<td>
+<code>false</code>
+</td>
+<td>Whether redirects to a different scheme, host, or port may be followed</td>
+</tr>
+<tr>
+<td>
 <a id="content-encoding"></a>
 <a href="io.helidon.http.encoding.ContentEncodingContext.md">
 <code>content-<wbr>encoding</code>
