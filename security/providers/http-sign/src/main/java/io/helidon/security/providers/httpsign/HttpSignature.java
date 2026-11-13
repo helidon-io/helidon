@@ -43,7 +43,7 @@ import javax.crypto.Mac;
 import javax.crypto.spec.SecretKeySpec;
 
 import io.helidon.common.pki.Keys;
-import io.helidon.common.uri.UriQuery;
+import io.helidon.common.uri.UriInfo;
 import io.helidon.http.DateTime;
 import io.helidon.security.SecurityEnvironment;
 
@@ -330,6 +330,29 @@ class HttpSignature {
             }
         }
 
+        String target = requestTarget(env);
+        URI requestTarget;
+        try {
+            // Origin-form targets remain paths even when they start with a double slash.
+            requestTarget = URI.create("CONNECT".equals(env.requestedMethod()) ? "//" + target
+                                              : target.startsWith("/") ? "." + target : target);
+        } catch (IllegalArgumentException ignored) {
+            return Optional.of("Invalid request target");
+        }
+        if (requestTarget.isAbsolute() && requestTarget.getRawAuthority() != null) {
+            if (headers.stream().noneMatch("host"::equalsIgnoreCase)) {
+                return Optional.of("Host must be signed for an absolute request target");
+            }
+            List<String> hostHeaders = env.headers().get("host");
+            if (requestTarget.getRawUserInfo() != null
+                    || requestTarget.getRawFragment() != null
+                    || hostHeaders == null
+                    || hostHeaders.size() != 1
+                    || !matchesAuthority(requestTarget, hostHeaders.get(0))) {
+                return Optional.of("Host does not match the absolute request target");
+            }
+        }
+
         if (!dateValidity.isZero() && headers.stream().anyMatch("date"::equalsIgnoreCase)) {
             List<String> dateHeaderValues = env.headers().get("date");
             if (dateHeaderValues == null) {
@@ -371,6 +394,152 @@ class HttpSignature {
         default:
             return Optional.of("Unsupported algorithm: " + algorithm);
         }
+    }
+
+    String getSignedString(Map<String, List<String>> newHeaders, SecurityEnvironment env) {
+        Map<String, List<String>> requestHeaders = env.headers();
+        List<String> linesToSign = new LinkedList<>();
+
+        for (String header : this.headers) {
+            if ("(request-target)".equalsIgnoreCase(header)) {
+                //special case
+                linesToSign.add(header
+                                        + ": " + env.requestedMethod().toLowerCase()
+                                        + " " + signatureRequestTarget(requestTarget(env), env.requestedMethod()));
+            } else {
+                List<String> headerValues = requestHeaders.get(header);
+                if (null == headerValues && null == newHeaders) {
+                    // we do not support creation of new headers, just throw an exception
+                    throw new HttpSignatureException("Header " + header + " is required for signature, yet not defined in "
+                                                             + "request");
+                }
+                if (null == headerValues) {
+                    // there are two headers we understand and may want to add to request
+                    if ("date".equalsIgnoreCase(header)) {
+                        String date = ZonedDateTime.now(GMT).format(DATE_FORMATTER);
+                        headerValues = List.of(date);
+                        newHeaders.put("date", headerValues);
+
+                        LOGGER.log(Level.TRACE, () -> "Added date header to request: " + date);
+                    } else if ("host".equalsIgnoreCase(header)) {
+                        URI uri = env.targetUri();
+
+                        String host = uri.getHost();
+                        if (uri.getPort() != -1) {
+                            host = host + ":" + uri.getPort();
+                        }
+                        String finalHost = host;
+                        headerValues = List.of(host);
+                        newHeaders.put("host", headerValues);
+
+                        LOGGER.log(Level.TRACE, () -> "Added host header to request: " + finalHost);
+                    } else {
+                        throw new HttpSignatureException("Header " + header + " is required for signature, yet not defined in "
+                                                                 + "request");
+                    }
+                }
+
+                linesToSign.add(header + ": " + String.join(" ", headerValues));
+            }
+        }
+
+        // 2.3.  Signature String Construction
+        // If value is not the last value then append an ASCII newline `\n`.
+        String toSign = String.join("\n", linesToSign);
+
+        if (backwardCompatibleEol) {
+            toSign = toSign + "\n";
+        }
+
+        if (LOGGER.isLoggable(Level.TRACE)) {
+            LOGGER.log(Level.TRACE, "Data to sign: " + toSign);
+        }
+
+        return toSign;
+    }
+
+    private static String requestTarget(SecurityEnvironment env) {
+        String path = env.requestedPath().rawPath();
+        return (path.isEmpty() ? "/" : path) + env.requestedQuery().map(query -> "?" + query.rawValue()).orElse("");
+    }
+
+    private static String signatureRequestTarget(String requestTarget, String method) {
+        // Prefix authority-form and origin-form targets only for validation; sign the original target verbatim.
+        URI.create("CONNECT".equals(method) ? "//" + requestTarget
+                           : requestTarget.startsWith("/") ? "." + requestTarget : requestTarget);
+        return requestTarget;
+    }
+
+    private static boolean matchesAuthority(URI requestTarget, String hostHeader) {
+        try {
+            URI hostUri = URI.create(requestTarget.getScheme() + "://" + hostHeader);
+            String headerHost = authorityHost(hostUri);
+            if (headerHost == null
+                    || hostUri.getRawUserInfo() != null
+                    || hostUri.getRawPath() == null
+                    || !hostUri.getRawPath().isEmpty()
+                    || hostUri.getRawQuery() != null
+                    || hostUri.getRawFragment() != null) {
+                return false;
+            }
+            String targetHost = authorityHost(requestTarget);
+            int zone = headerHost.startsWith("[") ? headerHost.indexOf('%') : -1;
+            return targetHost != null
+                    && targetHost.equalsIgnoreCase(headerHost)
+                    && (zone < 0 || headerHost.regionMatches(zone, targetHost, zone, headerHost.length() - zone))
+                    && effectivePort(requestTarget) == effectivePort(hostUri);
+        } catch (IllegalArgumentException ignored) {
+            return false;
+        }
+    }
+
+    private static String authorityHost(URI uri) {
+        String authority = uri.getRawAuthority();
+        if (authority == null || authority.isEmpty() || authority.indexOf('@') >= 0) {
+            return null;
+        }
+        String host = uri.getHost();
+        if (host != null) {
+            return host;
+        }
+        int colon = authority.lastIndexOf(':');
+        String registeredName = colon < 0 ? authority : authority.substring(0, colon);
+        if (registeredName.isEmpty() || registeredName.indexOf(':') >= 0
+                || registeredName.indexOf('[') >= 0 || registeredName.indexOf(']') >= 0) {
+            return null;
+        }
+        for (int i = 0; i < registeredName.length(); i++) {
+            if (registeredName.charAt(i) > 0x7f) {
+                return null;
+            }
+        }
+        return UriInfo.builder().authority(authority).build().host();
+    }
+
+    private static int effectivePort(URI uri) {
+        if (uri.getPort() != -1) {
+            return uri.getPort();
+        }
+        if (uri.getHost() == null) {
+            String authority = uri.getRawAuthority();
+            int colon = authority.lastIndexOf(':');
+            if (colon > authority.lastIndexOf(']') && colon < authority.length() - 1) {
+                for (int i = colon + 1; i < authority.length(); i++) {
+                    char digit = authority.charAt(i);
+                    if (digit < '0' || digit > '9') {
+                        throw new IllegalArgumentException("Invalid authority port");
+                    }
+                }
+                return Integer.parseInt(authority.substring(colon + 1));
+            }
+        }
+        if ("http".equalsIgnoreCase(uri.getScheme())) {
+            return 80;
+        }
+        if ("https".equalsIgnoreCase(uri.getScheme())) {
+            return 443;
+        }
+        return -1;
     }
 
     private byte[] signRsaSha256(SecurityEnvironment env, Keys keyConfig, Map<String, List<String>> newHeaders) {
@@ -455,73 +624,5 @@ class HttpSignature {
 
     private byte[] getBytesToValidate(SecurityEnvironment env, Map<String, List<String>> newHeaders) {
         return getSignedString(newHeaders, env).getBytes(StandardCharsets.UTF_8);
-    }
-
-    String getSignedString(Map<String, List<String>> newHeaders, SecurityEnvironment env) {
-        Map<String, List<String>> requestHeaders = env.headers();
-        List<String> linesToSign = new LinkedList<>();
-
-        for (String header : this.headers) {
-            if ("(request-target)".equalsIgnoreCase(header)) {
-                //special case
-                String path = env.requestedPath().rawPath();
-                if (path.isEmpty()) {
-                    path = "/";
-                }
-                Optional<UriQuery> requestedQuery = env.requestedQuery();
-                String target = requestedQuery.isPresent() ? path + "?" + requestedQuery.get().rawValue() : path;
-                linesToSign.add(header
-                                        + ": " + env.requestedMethod().toLowerCase()
-                                        + " " + target);
-            } else {
-                List<String> headerValues = requestHeaders.get(header);
-                if (null == headerValues && null == newHeaders) {
-                    // we do not support creation of new headers, just throw an exception
-                    throw new HttpSignatureException("Header " + header + " is required for signature, yet not defined in "
-                                                             + "request");
-                }
-                if (null == headerValues) {
-                    // there are two headers we understand and may want to add to request
-                    if ("date".equalsIgnoreCase(header)) {
-                        String date = ZonedDateTime.now(GMT).format(DATE_FORMATTER);
-                        headerValues = List.of(date);
-                        newHeaders.put("date", headerValues);
-
-                        LOGGER.log(Level.TRACE, () -> "Added date header to request: " + date);
-                    } else if ("host".equalsIgnoreCase(header)) {
-                        URI uri = env.targetUri();
-
-                        String host = uri.getHost();
-                        if (uri.getPort() != -1) {
-                            host = host + ":" + uri.getPort();
-                        }
-                        String finalHost = host;
-                        headerValues = List.of(host);
-                        newHeaders.put("host", headerValues);
-
-                        LOGGER.log(Level.TRACE, () -> "Added host header to request: " + finalHost);
-                    } else {
-                        throw new HttpSignatureException("Header " + header + " is required for signature, yet not defined in "
-                                                                 + "request");
-                    }
-                }
-
-                linesToSign.add(header + ": " + String.join(" ", headerValues));
-            }
-        }
-
-        // 2.3.  Signature String Construction
-        // If value is not the last value then append an ASCII newline `\n`.
-        String toSign = String.join("\n", linesToSign);
-
-        if (backwardCompatibleEol) {
-            toSign = toSign + "\n";
-        }
-
-        if (LOGGER.isLoggable(Level.TRACE)) {
-            LOGGER.log(Level.TRACE, "Data to sign: " + toSign);
-        }
-
-        return toSign;
     }
 }

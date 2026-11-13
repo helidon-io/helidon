@@ -703,6 +703,15 @@ case-sensitive method parsing does not change this signature format.
 Use `sign-headers` to require additional signed fields such as `digest`,
 `content-length`, or `content-type` for selected methods.
 
+For an absolute-form request target, such as `http://example.org/path`,
+`(request-target)` retains the complete raw target, including its scheme and
+authority, to preserve scheme binding and compatibility with existing signatures.
+This differs from the draft's path-only form; signatures for origin-form and
+absolute-form targets are not interchangeable. The `host` field must also be
+present, signed and match the target authority. This requirement applies even
+when `sign-headers` or `inboundRequiredHeaders` omits `host`, including
+method-specific overrides.
+
 If a request carries the signature in the `Authorization` header, that header
 value cannot be combined with any other authorization scheme. Use the standalone
 `Signature` header when another `Authorization` value must be sent with the same

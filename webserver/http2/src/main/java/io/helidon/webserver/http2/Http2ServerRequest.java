@@ -310,6 +310,7 @@ class Http2ServerRequest implements RoutingRequest {
                 .uriInfo(remotePeer().address(),
                          localPeer().address(),
                          path.absolute().path(),
+                         http2Headers.scheme(),
                          headers,
                          query(),
                          isSecure());

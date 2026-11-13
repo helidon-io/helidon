@@ -116,8 +116,8 @@ class HttpSecurityInterceptor implements HttpEntryPoint.Interceptor {
         SecurityEnvironment currentEnvironment = securityContext.env();
 
         String resourceType = ctx.serviceInfo().serviceType().fqName();
-        var securityEnvironment = SecurityEnvironment.builder(security.serverTime())
-                .transport(requestedUri.scheme())
+        var environmentBuilder = SecurityEnvironment.builder(security.serverTime())
+                .transport(currentEnvironment.transport())
                 .path(requestedUri.path().path())
                 .targetUri(requestedUri.toUri())
                 .method(prologue.method().text())
@@ -128,8 +128,12 @@ class HttpSecurityInterceptor implements HttpEntryPoint.Interceptor {
                 .headers(SecurityContextFilter.headers(req))
                 .addAttribute("resourceType", resourceType)
                 .addAttribute("userIp", req.remotePeer().host())
-                .addAttribute("userPort", req.remotePeer().port())
-                .build();
+                .addAttribute("userPort", req.remotePeer().port());
+        Object requestedOrigin = currentEnvironment.abacAttributeRaw("io.helidon.security.requested-origin");
+        if (requestedOrigin != null) {
+            environmentBuilder.addAttribute("io.helidon.security.requested-origin", requestedOrigin);
+        }
+        var securityEnvironment = environmentBuilder.build();
 
         var ec = EndpointConfig.builder()
                 .securityLevels(definition.securityLevels())

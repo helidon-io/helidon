@@ -69,6 +69,10 @@ public final class UriEncoding {
     }
 
     static String decodeHost(String host) {
+        // A percent in a bracketed IP literal introduces its scope identifier, not a registered-name escape.
+        if (host.startsWith("[") && host.endsWith("]")) {
+            return host;
+        }
         int firstPercent = host.indexOf('%');
         if (host.isEmpty() || firstPercent == -1) {
             return host;

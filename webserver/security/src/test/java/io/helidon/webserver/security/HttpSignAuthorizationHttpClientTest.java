@@ -17,12 +17,22 @@
 package io.helidon.webserver.security;
 
 import java.net.URI;
+import java.nio.charset.StandardCharsets;
 import java.time.Duration;
+import java.util.ArrayList;
+import java.util.Base64;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 import java.util.TreeMap;
 
+import javax.crypto.Mac;
+import javax.crypto.spec.SecretKeySpec;
+
+import io.helidon.common.configurable.AllowList;
+import io.helidon.common.testing.http.junit5.SocketHttpClient;
 import io.helidon.http.HeaderNames;
+import io.helidon.http.RequestedUriDiscoveryContext;
 import io.helidon.http.Status;
 import io.helidon.security.EndpointConfig;
 import io.helidon.security.OutboundSecurityResponse;
@@ -47,9 +57,12 @@ import io.helidon.webserver.testing.junit5.ServerTest;
 import io.helidon.webserver.testing.junit5.SetUpServer;
 
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.CsvSource;
 
 import static io.helidon.security.providers.httpsign.SignedHeadersConfig.REQUEST_TARGET;
 import static org.hamcrest.CoreMatchers.is;
+import static org.hamcrest.CoreMatchers.startsWith;
 import static org.hamcrest.MatcherAssert.assertThat;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.when;
@@ -74,12 +87,20 @@ class HttpSignAuthorizationHttpClientTest {
     @SetUpServer
     static void setup(WebServerConfig.Builder server) {
         server.featuresDiscoverServices(false)
+                .requestedUriDiscoveryContext(RequestedUriDiscoveryContext.builder()
+                                                      .enabled(true)
+                                                      .addDiscoveryType(
+                                                              RequestedUriDiscoveryContext.RequestedUriDiscoveryType.X_FORWARDED)
+                                                      .trustedProxies(AllowList.builder().allowAll(true).build())
+                                                      .build())
                 .addFeature(ContextFeature.create())
                 .addFeature(SecurityFeature.builder()
                                     .security(Security.builder().addProvider(httpSignProvider()).build())
                                     .defaults(SecurityFeature.authenticate())
                                     .build())
-                .routing(r -> r.get("/secured", SecurityFeature.authenticate(), (req, res) -> res.send("ok")));
+                .routing(r -> r.get("/secured", SecurityFeature.authenticate(), (req, res) -> res.send("ok"))
+                        .any(SecurityFeature.authenticate())
+                        .any((req, res) -> res.status(Status.NOT_IMPLEMENTED_501).send("ok")));
     }
 
     @Test
@@ -104,7 +125,91 @@ class HttpSignAuthorizationHttpClientTest {
         }
     }
 
+    @ParameterizedTest
+    @CsvSource({"http, example.org, example.org, ''", "http, %65xample.org, example.org, ''",
+                "http, service_name:, service_name, ''", "http, [::1]:80, [::1]:80, ''",
+                "http, example.org, example.org, /external", "http, %65xample.org, example.org, /external",
+                "http, service_name:, service_name, /external", "http, [::1]:80, [::1]:80, /external",
+                "ftp, example.org, example.org, ''", "ftp, example.org, example.org, /external",
+                "custom, example.org, example.org, /external"})
+    void absoluteFormSignatureBindsRawTargetAndNativeHost(String scheme,
+                                                        String authority,
+                                                        String host,
+                                                        String prefix,
+                                                        SocketHttpClient rawClient)
+            throws Exception {
+        String date = "date: " + DATE;
+        String signedString = date + "\nhost: " + host + "\n(request-target): get "
+                + scheme + "://" + authority + prefix + "/secured?";
+        Mac mac = Mac.getInstance("HmacSHA256");
+        mac.init(new SecretKeySpec(HMAC_SECRET.getBytes(StandardCharsets.UTF_8), "HmacSHA256"));
+        String signature = Base64.getEncoder().encodeToString(mac.doFinal(signedString.getBytes(StandardCharsets.UTF_8)));
+        String authorization = "Authorization: Signature keyId=\"" + KEY_ID
+                + "\",algorithm=\"hmac-sha256\",headers=\"date host (request-target)\",signature=\"" + signature + "\"";
+        List<String> headers = new ArrayList<>(List.of(date, authorization));
+        if (!prefix.isEmpty()) {
+            headers.add("X-Forwarded-For: client.example, proxy.example");
+            headers.add("X-Forwarded-Prefix: " + prefix);
+        }
+        rawClient.request("GET", scheme + "://" + authority + "/secured?", "HTTP/1.1", "ignored.example", headers, null);
+        assertThat(rawClient.receive(), startsWith("HTTP/1.1 200 "));
+        rawClient.request("GET", scheme + "://" + authority + "/secured", "HTTP/1.1", "ignored.example", headers, null);
+        assertThat(rawClient.receive(), startsWith("HTTP/1.1 401 "));
+        rawClient.request("GET", scheme + "://other.example/secured?", "HTTP/1.1", "ignored.example", headers, null);
+        assertThat(rawClient.receive(), startsWith("HTTP/1.1 401 "));
+    }
+
+    @Test
+    void absoluteFormRequiresSignedHostWithCustomRequiredHeaders(SocketHttpClient rawClient) {
+        rawClient.request("GET", "http://localhost/secured", "HTTP/1.1", "ignored.example",
+                          List.of("Date: " + DATE, "Authorization: " + signedAuthorizationHeader()), null);
+        assertThat(rawClient.receive(), startsWith("HTTP/1.1 401 "));
+    }
+
+    @Test
+    void forwardedPrefixPreservesAbsoluteFormHostRequirement(SocketHttpClient rawClient) {
+        List<String> headers = List.of("Date: " + DATE,
+                                       "Authorization: " + signedAuthorizationHeader("/external/secured"),
+                                       "X-Forwarded-For: client.example, proxy.example",
+                                       "X-Forwarded-Prefix: /external");
+        rawClient.request("GET", "/secured", "HTTP/1.1", "one.example", headers, null);
+        assertThat(rawClient.receive(), startsWith("HTTP/1.1 200 "));
+        for (String authority : List.of("one.example", "two.example")) {
+            rawClient.request("GET", "http://" + authority + "/secured", "HTTP/1.1", "ignored.example", headers, null);
+            assertThat(rawClient.receive(), startsWith("HTTP/1.1 401 "));
+        }
+    }
+
+    @ParameterizedTest
+    @CsvSource({"CONNECT, example.org:443, ''", "CONNECT, 192.0.2.1:443, ''", "CONNECT, [2001:db8::1]:443, ''",
+                "CONNECT, example.org:443, /external", "CONNECT, 192.0.2.1:443, /external",
+                "CONNECT, [2001:db8::1]:443, /external", "OPTIONS, *, ''", "OPTIONS, *, /external"})
+    void specialTargetSignaturesIgnoreForwardedPrefix(String method, String target, String prefix, SocketHttpClient rawClient)
+            throws Exception {
+        String signedString = "date: " + DATE + "\n(request-target): " + method.toLowerCase(Locale.ROOT) + " " + target;
+        Mac mac = Mac.getInstance("HmacSHA256");
+        mac.init(new SecretKeySpec(HMAC_SECRET.getBytes(StandardCharsets.UTF_8), "HmacSHA256"));
+        String signature = Base64.getEncoder().encodeToString(mac.doFinal(signedString.getBytes(StandardCharsets.UTF_8)));
+        String authorization = "Authorization: Signature keyId=\"" + KEY_ID
+                + "\",algorithm=\"hmac-sha256\",headers=\"date (request-target)\",signature=\"" + signature + "\"";
+        List<String> headers = new ArrayList<>(List.of("Date: " + DATE, authorization));
+        if (!prefix.isEmpty()) {
+            headers.add("X-Forwarded-For: client.example, proxy.example");
+            headers.add("X-Forwarded-Prefix: " + prefix);
+        }
+        String host = method.equals("CONNECT") ? target : "example.org";
+        rawClient.request(method, target, "HTTP/1.1", host, headers, null);
+        assertThat(rawClient.receive(), startsWith("HTTP/1.1 501 "));
+        String other = method.equals("CONNECT") ? target.replace(":443", ":8443") : "/secured";
+        rawClient.request(method, other, "HTTP/1.1", host, headers, null);
+        assertThat(rawClient.receive(), startsWith("HTTP/1.1 401 "));
+    }
+
     private static String signedAuthorizationHeader() {
+        return signedAuthorizationHeader("/secured");
+    }
+
+    private static String signedAuthorizationHeader(String path) {
         Map<String, List<String>> headers = new TreeMap<>(String.CASE_INSENSITIVE_ORDER);
         headers.put("date", List.of(DATE));
 
@@ -115,8 +220,8 @@ class HttpSignAuthorizationHttpClientTest {
                 request,
                 SecurityEnvironment.builder()
                         .method("GET")
-                        .path("/secured")
-                        .targetUri(URI.create("http://localhost/secured"))
+                        .path(path)
+                        .targetUri(URI.create("http://localhost" + path))
                         .headers(headers)
                         .build(),
                 EndpointConfig.create());

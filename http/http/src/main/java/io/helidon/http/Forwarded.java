@@ -164,7 +164,7 @@ public class Forwarded {
         return proto;
     }
 
-    private static void validateHost(String authority) {
+    static void validateHost(String authority) {
         int portDelimiter = hostPortDelimiter(authority);
         String host = portDelimiter < 0 ? authority : authority.substring(0, portDelimiter);
 

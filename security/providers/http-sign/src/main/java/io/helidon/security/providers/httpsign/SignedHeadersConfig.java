@@ -148,9 +148,11 @@ public final class SignedHeadersConfig {
         /**
          * Default configuration is used by methods that do not have an explicit configuration.
          * <p>
-         * <strong>Configuration is not cumulative - e.g. if you configure default to require
-         * "date" and "host" headers and method "get" to require "(request-target)", get will NOT require "date" and
-         * "host"</strong>
+         * Configuration is not cumulative. For example, a method configuration requiring only {@code (request-target)}
+         * does not inherit {@code date} or {@code host} from the default configuration.
+         * When verifying an absolute-form request target, such as {@code http://example.org/path}, {@code host} must
+         * nevertheless be present, signed and match the target authority, regardless of this configuration or a
+         * method-specific override.
          *
          * @param config configuration of method (e.g. headers that must always be signed and headers
          *               to be signed when available in request)

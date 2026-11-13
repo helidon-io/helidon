@@ -25,6 +25,7 @@ import java.net.UnknownHostException;
 import java.util.stream.Stream;
 
 import io.helidon.common.configurable.AllowList;
+import io.helidon.common.uri.UriInfo;
 import io.helidon.common.uri.UriQuery;
 
 import org.junit.jupiter.api.Assumptions;
@@ -41,6 +42,33 @@ import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.params.provider.Arguments.arguments;
 
 public class RequestedUriDiscoveryContextTest {
+
+    @ParameterizedTest
+    @ValueSource(strings = {"external.example:443", "external.example:", "[2001:db8::1]:443", "service_name:443"})
+    void explicitSchemeTakesPrecedenceOverForwardedPort(String host) {
+        RequestedUriDiscoveryContext discovery = RequestedUriDiscoveryContext.builder()
+                .enabled(true)
+                .addDiscoveryType(RequestedUriDiscoveryContext.RequestedUriDiscoveryType.X_FORWARDED)
+                .trustedProxies(AllowList.builder().allowAll(true).build())
+                .build();
+        ServerRequestHeaders headers = ServerRequestHeaders.create(WritableHeaders.create()
+                                                                          .add(HeaderNames.HOST, "backend.example")
+                                                                          .add(HeaderNames.X_FORWARDED_FOR, "client, proxy")
+                                                                          .add(HeaderNames.X_FORWARDED_HOST, host)
+                                                                          .add(HeaderNames.X_FORWARDED_PORT, "443"));
+        UriInfo uri = discovery.uriInfo(new InetSocketAddress("127.0.0.1", 1234),
+                                        new InetSocketAddress("127.0.0.1", 8080), "/digest", "http", headers,
+                                        UriQuery.empty(), false);
+        assertThat(uri.scheme(), is("http"));
+        assertThat(uri.port(), is(443));
+        assertThat(uri.host(), is(host.endsWith(":443") ? host.substring(0, host.length() - 4)
+                                         : host.substring(0, host.length() - 1)));
+        // The overload without an explicit request scheme retains its existing inference behavior.
+        UriInfo inferred = discovery.uriInfo(new InetSocketAddress("127.0.0.1", 1234),
+                                             new InetSocketAddress("127.0.0.1", 8080), "/digest", headers,
+                                             UriQuery.empty(), false);
+        assertThat(inferred.scheme(), is("https"));
+    }
 
     @Test
     void pathDoesNotProvideSchemeOrAuthority() {

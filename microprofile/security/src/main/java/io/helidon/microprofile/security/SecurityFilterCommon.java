@@ -169,6 +169,11 @@ abstract class SecurityFilterCommon {
                 .headers(allHeaders)
                 .addAttribute("resourceType", filterContext.resourceName());
 
+        Object requestedOrigin = currentEnvironment.abacAttributeRaw("io.helidon.security.requested-origin");
+        if (requestedOrigin != null) {
+            envBuilder.addAttribute("io.helidon.security.requested-origin", requestedOrigin);
+        }
+
         // The following two lines are not possible in JAX-RS or Jersey - we would have to touch
         // underlying web server's request...
         String remoteHost = (String) request.getProperty("io.helidon.jaxrs.remote-host");

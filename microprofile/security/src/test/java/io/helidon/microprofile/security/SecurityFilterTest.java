@@ -485,6 +485,7 @@ class SecurityFilterTest {
         URI discoveredUri = URI.create("https://frontend.example:8443/raw%2Fresource?");
         securityContext.env(SecurityEnvironment.builder()
                                     .targetUri(discoveredUri)
+                                    .addAttribute("io.helidon.security.requested-origin", "https://frontend.example:8443")
                                     .method("POST")
                                     .path("/raw/resource")
                                     .requestedMethod("POST")
@@ -507,6 +508,7 @@ class SecurityFilterTest {
 
         SecurityEnvironment env = securityContext.env();
         assertThat(env.targetUri(), is(discoveredUri));
+        assertThat(env.abacAttributeRaw("io.helidon.security.requested-origin"), is("https://frontend.example:8443"));
         assertThat(env.method(), is("PUT"));
         assertThat(env.path().orElseThrow(), is("/rerouted"));
         assertThat(env.queryParams().rawValue(), is("changed=true"));
