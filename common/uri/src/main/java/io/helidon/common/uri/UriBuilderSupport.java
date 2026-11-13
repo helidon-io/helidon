@@ -71,7 +71,7 @@ final class UriBuilderSupport {
             }
             String host = portDelimiter < 1 ? authority : authority.substring(0, portDelimiter);
             builder.host(UriEncoding.decodeHost(host));
-            if (portDelimiter >= 1) {
+            if (portDelimiter >= 1 && portDelimiter + 1 < authority.length()) {
                 builder.port(Integer.parseInt(authority.substring(portDelimiter + 1)));
             }
         }

@@ -166,6 +166,25 @@ public class Http1Connection implements ServerConnection, InterruptableTask<Void
         this.lastRequestTimestamp = DateTime.timestamp();
     }
 
+    static void validateHostHeader(HttpPrologue prologue, WritableHeaders<?> headers, boolean fullValidation) {
+        if (fullValidation) {
+            try {
+                doValidateHostHeader(prologue, headers);
+            } catch (IllegalArgumentException e) {
+                throw RequestException.builder()
+                        .type(EventType.BAD_REQUEST)
+                        .status(Status.BAD_REQUEST_400)
+                        .request(DirectTransportRequest.create(prologue, headers))
+                        .setKeepAlive(false)
+                        .message("Invalid Host header: " + e.getMessage())
+                        .cause(e)
+                        .build();
+            }
+        } else {
+            simpleHostHeaderValidation(prologue, headers);
+        }
+    }
+
     @Override
     public boolean canInterrupt() {
         if (upgradeConnection == null) {
@@ -403,6 +422,19 @@ public class Http1Connection implements ServerConnection, InterruptableTask<Void
         }
     }
 
+    private static void validateHostPort(String port) {
+        if (port.isEmpty()) {
+            return;
+        }
+        for (int i = 0; i < port.length(); i++) {
+            char c = port.charAt(i);
+            if (c < '0' || c > '9') {
+                throw new NumberFormatException("Port is not numeric");
+            }
+        }
+        Integer.parseInt(port);
+    }
+
     private void handleUpgradeConnection(Limit limit, ServerConnection upgradeConnection) throws InterruptedException {
         clearCurrentRequest();
         if (LOGGER.isLoggable(TRACE)) {
@@ -422,25 +454,6 @@ public class Http1Connection implements ServerConnection, InterruptableTask<Void
                 .request(DirectTransportRequest.create(prologue, headers))
                 .message("Too Many Concurrent Requests")
                 .build();
-    }
-
-    static void validateHostHeader(HttpPrologue prologue, WritableHeaders<?> headers, boolean fullValidation) {
-        if (fullValidation) {
-            try {
-                doValidateHostHeader(prologue, headers);
-            } catch (IllegalArgumentException e) {
-                throw RequestException.builder()
-                        .type(EventType.BAD_REQUEST)
-                        .status(Status.BAD_REQUEST_400)
-                        .request(DirectTransportRequest.create(prologue, headers))
-                        .setKeepAlive(false)
-                        .message("Invalid Host header: " + e.getMessage())
-                        .cause(e)
-                        .build();
-            }
-        } else {
-            simpleHostHeaderValidation(prologue, headers);
-        }
     }
 
     private void validatePrologue(HttpPrologue prologue) {
@@ -545,8 +558,7 @@ public class Http1Connection implements ServerConnection, InterruptableTask<Void
             }
 
             try {
-                // port must be parseable to int
-                Integer.parseInt(host.substring(index + 1));
+                validateHostPort(host.substring(index + 1));
             } catch (NumberFormatException e) {
                 throw RequestException.builder()
                         .type(EventType.BAD_REQUEST)
@@ -612,7 +624,7 @@ public class Http1Connection implements ServerConnection, InterruptableTask<Void
 
         String portString = host.substring(colon + 1);
         try {
-            Integer.parseInt(portString);
+            validateHostPort(portString);
         } catch (NumberFormatException e) {
             throw RequestException.builder()
                     .type(EventType.BAD_REQUEST)
