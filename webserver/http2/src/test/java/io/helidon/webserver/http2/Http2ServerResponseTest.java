@@ -19,6 +19,7 @@ package io.helidon.webserver.http2;
 import java.io.FilterOutputStream;
 import java.io.IOException;
 import java.io.OutputStream;
+import java.io.UncheckedIOException;
 import java.nio.charset.StandardCharsets;
 import java.util.List;
 import java.util.concurrent.atomic.AtomicBoolean;
@@ -46,6 +47,7 @@ import io.helidon.http.media.MediaContext;
 import io.helidon.webserver.ConnectionContext;
 import io.helidon.webserver.ListenerConfig;
 import io.helidon.webserver.ListenerContext;
+import io.helidon.webserver.ServerConnectionException;
 import io.helidon.webserver.WebServer;
 import io.helidon.webserver.http.DirectHandlers;
 
@@ -75,6 +77,21 @@ class Http2ServerResponseTest {
     private static final List<Status> NO_ENTITY_STATUSES = List.of(Status.NO_CONTENT_204,
                                                                   Status.RESET_CONTENT_205,
                                                                   Status.NOT_MODIFIED_304);
+
+    @Test
+    void bufferedEntityPreservesOrdinaryIoFailure() {
+        Http2ServerStream stream = mock(Http2ServerStream.class);
+        Http2ServerResponse response = createResponse(stream, Method.GET, ContentEncodingContext.create());
+        UncheckedIOException ioFailure = new UncheckedIOException(new IOException("ordinary transport failure"));
+        when(stream.writeHeadersWithData(any(Http2Headers.class), anyInt(), any(BufferData.class), eq(true)))
+                .thenThrow(ioFailure);
+
+        ServerConnectionException failure = assertThrows(ServerConnectionException.class,
+                                                         () -> response.send(new byte[] {1, 2}));
+
+        assertThat(failure.getClass(), sameInstance(ServerConnectionException.class));
+        assertThat(failure.getCause(), sameInstance(ioFailure));
+    }
 
     @ParameterizedTest(name = "transientStatus={0}, status={1}, intermediate304={2}, explicitLength={3}")
     @MethodSource("entityStatusTransitions")

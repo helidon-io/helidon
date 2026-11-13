@@ -35,6 +35,7 @@ import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicReference;
+import java.util.concurrent.locks.LockSupport;
 
 import io.helidon.common.buffers.BufferData;
 import io.helidon.common.buffers.DataReader;
@@ -77,32 +78,129 @@ class GrpcClientCallTest {
 
     @Test
     void peerResetClosesConnectionWithoutInterruptingListener() throws Exception {
-        peerResetClosesConnection(false, Http2ErrorCode.INTERNAL);
+        peerResetClosesConnection(Http2ErrorCode.INTERNAL);
     }
 
     @Test
-    void peerResetClosesTransportWhenGoAwayWriteFails() throws Exception {
-        peerResetClosesConnection(true, Http2ErrorCode.INTERNAL);
+    void successfulCompletionClosesTransportWhenGoAwayWriteFails() throws Exception {
+        var accepted = new CompletableFuture<Socket>();
+        var requestEnded = new CompletableFuture<Void>();
+        var sendTrailers = new CompletableFuture<Void>();
+        var received = new CompletableFuture<String>();
+        var status = new CompletableFuture<Status>();
+        var closeCount = new AtomicInteger();
+        var closeInterrupted = new AtomicBoolean();
+        var failingConnection = new AtomicReference<FailingGoAwayConnection>();
+        try (var executor = Executors.newVirtualThreadPerTaskExecutor();
+             var listening = new ServerSocket(0, 1, InetAddress.getByName("127.0.0.1"))) {
+            listening.setSoTimeout(5000);
+            var peer = executor.submit(() -> {
+                try (Socket socket = listening.accept()) {
+                    accepted.complete(socket);
+                    socket.setSoTimeout(10000);
+                    int streamId = sendStreamingResponse(socket);
+                    var input = socket.getInputStream();
+                    while (true) {
+                        byte[] bytes = input.readNBytes(Http2FrameHeader.LENGTH);
+                        assertThat("complete HTTP/2 frame header", bytes.length, is(Http2FrameHeader.LENGTH));
+                        Http2FrameHeader frame = Http2FrameHeader.create(BufferData.create(bytes));
+                        assertThat("complete HTTP/2 frame payload", input.readNBytes(frame.length()).length, is(frame.length()));
+                        if (frame.streamId() == streamId && frame.type() == Http2FrameType.DATA
+                                && frame.flags(Http2FrameTypes.DATA).endOfStream()) {
+                            requestEnded.complete(null);
+                            break;
+                        }
+                    }
+                    sendTrailers.get(5, TimeUnit.SECONDS);
+                    // HPACK literal without indexing: grpc-status: 0.
+                    byte[] trailers = {0, 11, 'g', 'r', 'p', 'c', '-', 's', 't', 'a', 't', 'u', 's', 1, '0'};
+                    var output = socket.getOutputStream();
+                    Http2FrameHeader.create(trailers.length, Http2FrameTypes.HEADERS,
+                                           Http2Flag.HeaderFlags.create(Http2Flag.END_OF_HEADERS | Http2Flag.END_OF_STREAM),
+                                           streamId)
+                            .write().writeTo(output);
+                    output.write(trailers);
+                    output.flush();
+                    return readUntilEof(socket);
+                }
+            });
+            var client = GrpcClient.builder()
+                    .baseUri("http://127.0.0.1:" + listening.getLocalPort())
+                    .tls(tls -> tls.enabled(false))
+                    .readTimeout(Duration.ofSeconds(10))
+                    .protocolConfig(GrpcClientProtocolConfig.builder().heartbeatPeriod(Duration.ZERO).build())
+                    .build();
+            var call = new GrpcClientCall<String, String>((GrpcChannel) client.channel(), descriptor(), CallOptions.DEFAULT) {
+                @Override
+                protected ClientConnection clientConnection(ClientUri uri, String authority) {
+                    var connection = new FailingGoAwayConnection(super.clientConnection(uri, authority));
+                    failingConnection.set(connection);
+                    return connection;
+                }
+            };
+            try {
+                call.start(new ClientCall.Listener<>() {
+                    @Override
+                    public void onMessage(String message) {
+                        received.complete(message);
+                    }
+
+                    @Override
+                    public void onClose(Status result, Metadata trailers) {
+                        closeCount.incrementAndGet();
+                        closeInterrupted.set(Thread.currentThread().isInterrupted());
+                        status.complete(result);
+                    }
+                }, new Metadata());
+                call.request(1);
+                assertThat(received.get(5, TimeUnit.SECONDS), is("response"));
+                call.sendMessage("request");
+                call.halfClose();
+                requestEnded.get(5, TimeUnit.SECONDS);
+                // END_STREAM can reach the peer before the writer publishes completion and releases its task.
+                // With heartbeats disabled and no more requests, graceful readiness remains true once observed.
+                long waitStarted = System.nanoTime();
+                while (!call.canCloseGracefully() && System.nanoTime() - waitStarted < TimeUnit.SECONDS.toNanos(5)) {
+                    LockSupport.parkNanos(TimeUnit.MILLISECONDS.toNanos(1));
+                }
+                assertThat("request writes completed and no writer remains scheduled", call.canCloseGracefully(), is(true));
+                sendTrailers.complete(null);
+
+                assertThat(status.get(5, TimeUnit.SECONDS).getCode(), is(Status.Code.OK));
+                assertThat("cleanup does not interrupt the listener thread", closeInterrupted.get(), is(false));
+                List<Http2FrameType> frames = peer.get(5, TimeUnit.SECONDS);
+                assertThat("the graceful close write failed", failingConnection.get().failedWrites.get(), is(1));
+                assertThat(frames, not(hasItem(Http2FrameType.GO_AWAY)));
+                call.cancel("repeated close", null);
+                assertThat(closeCount.get(), is(1));
+            } finally {
+                sendTrailers.complete(null);
+                if (accepted.isDone()) {
+                    accepted.join().close();
+                }
+                call.cancel("test cleanup", null);
+            }
+        }
     }
 
     @Test
     void peerCancelAbortsConnectionWithoutInterruptingListener() throws Exception {
-        peerResetClosesConnection(false, Http2ErrorCode.CANCEL);
+        peerResetClosesConnection(Http2ErrorCode.CANCEL);
     }
 
     @Test
     void peerCancelAfterDeadlineExpiryReportsDeadlineExceeded() throws Exception {
-        peerResetClosesConnection(false, Http2ErrorCode.CANCEL, true, true);
+        peerResetClosesConnection(Http2ErrorCode.CANCEL, true, true);
     }
 
     @Test
     void peerCancelBeforeDeadlineExpiryReportsCancelled() throws Exception {
-        peerResetClosesConnection(false, Http2ErrorCode.CANCEL, true, false);
+        peerResetClosesConnection(Http2ErrorCode.CANCEL, true, false);
     }
 
     @Test
     void peerInternalResetAfterDeadlineExpiryRetainsInternalStatus() throws Exception {
-        peerResetClosesConnection(false, Http2ErrorCode.INTERNAL, true, true);
+        peerResetClosesConnection(Http2ErrorCode.INTERNAL, true, true);
     }
 
     private static void nonPositiveDemandDoesNotCloseCall(int demand) throws Exception {
@@ -188,12 +286,11 @@ class GrpcClientCallTest {
         }
     }
 
-    private static void peerResetClosesConnection(boolean failGoAway, Http2ErrorCode resetCode) throws Exception {
-        peerResetClosesConnection(failGoAway, resetCode, false, false);
+    private static void peerResetClosesConnection(Http2ErrorCode resetCode) throws Exception {
+        peerResetClosesConnection(resetCode, false, false);
     }
 
-    private static void peerResetClosesConnection(boolean failGoAway,
-                                                Http2ErrorCode resetCode,
+    private static void peerResetClosesConnection(Http2ErrorCode resetCode,
                                                 boolean withDeadline,
                                                 boolean expireDeadline) throws Exception {
         var accepted = new CompletableFuture<Socket>();
@@ -202,7 +299,6 @@ class GrpcClientCallTest {
         var status = new CompletableFuture<Status>();
         var closeCount = new AtomicInteger();
         var closeInterrupted = new AtomicBoolean();
-        var failingConnection = new AtomicReference<FailingGoAwayConnection>();
         var nanos = new AtomicLong();
         var deadline = Deadline.after(1, TimeUnit.MINUTES, new Deadline.Ticker() {
             @Override
@@ -228,19 +324,7 @@ class GrpcClientCallTest {
                     errorCode.writeTo(output);
                     output.flush();
 
-                    // Keep the peer open until the client closes its dedicated connection.
-                    List<Http2FrameType> frames = new ArrayList<>();
-                    var input = socket.getInputStream();
-                    while (true) {
-                        byte[] bytes = input.readNBytes(Http2FrameHeader.LENGTH);
-                        if (bytes.length == 0) {
-                            return frames;
-                        }
-                        assertThat("complete HTTP/2 frame header", bytes.length, is(Http2FrameHeader.LENGTH));
-                        Http2FrameHeader frame = Http2FrameHeader.create(BufferData.create(bytes));
-                        assertThat("complete HTTP/2 frame payload", input.readNBytes(frame.length()).length, is(frame.length()));
-                        frames.add(frame.type());
-                    }
+                    return readUntilEof(socket);
                 }
             });
             var client = GrpcClient.builder()
@@ -248,19 +332,7 @@ class GrpcClientCallTest {
                     .tls(tls -> tls.enabled(false))
                     .readTimeout(Duration.ofSeconds(10))
                     .build();
-            ClientCall<String, String> call;
-            if (failGoAway) {
-                call = new GrpcClientCall<>((GrpcChannel) client.channel(), descriptor(), options) {
-                    @Override
-                    protected ClientConnection clientConnection(ClientUri uri, String authority) {
-                        var connection = new FailingGoAwayConnection(super.clientConnection(uri, authority));
-                        failingConnection.set(connection);
-                        return connection;
-                    }
-                };
-            } else {
-                call = client.channel().newCall(descriptor(), options);
-            }
+            var call = client.channel().newCall(descriptor(), options);
             try {
                 call.start(new ClientCall.Listener<>() {
                     @Override
@@ -292,12 +364,7 @@ class GrpcClientCallTest {
                                       : Status.Code.INTERNAL));
                 assertThat("cleanup does not interrupt the listener thread", closeInterrupted.get(), is(false));
                 List<Http2FrameType> frames = peer.get(5, TimeUnit.SECONDS);
-                if (failGoAway) {
-                    assertThat("the graceful close write failed", failingConnection.get().failedWrites.get(), is(1));
-                    assertThat(frames, not(hasItem(Http2FrameType.GO_AWAY)));
-                } else {
-                    assertThat("peer failure aborts before graceful GOAWAY", frames, not(hasItem(Http2FrameType.GO_AWAY)));
-                }
+                assertThat("peer failure aborts before graceful GOAWAY", frames, not(hasItem(Http2FrameType.GO_AWAY)));
                 call.cancel("repeated close", null);
                 assertThat(closeCount.get(), is(1));
             } finally {
@@ -307,6 +374,22 @@ class GrpcClientCallTest {
                 }
                 call.cancel("test cleanup", null);
             }
+        }
+    }
+
+    private static List<Http2FrameType> readUntilEof(Socket socket) throws IOException {
+        // Keep the peer open until the client closes its dedicated connection.
+        List<Http2FrameType> frames = new ArrayList<>();
+        var input = socket.getInputStream();
+        while (true) {
+            byte[] bytes = input.readNBytes(Http2FrameHeader.LENGTH);
+            if (bytes.length == 0) {
+                return frames;
+            }
+            assertThat("complete HTTP/2 frame header", bytes.length, is(Http2FrameHeader.LENGTH));
+            Http2FrameHeader frame = Http2FrameHeader.create(BufferData.create(bytes));
+            assertThat("complete HTTP/2 frame payload", input.readNBytes(frame.length()).length, is(frame.length()));
+            frames.add(frame.type());
         }
     }
 

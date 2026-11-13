@@ -353,7 +353,7 @@ class SseHttp2Test {
             assertPing(frames, 3);
             await("Canceled zero-window SSE handler completion", canceled.completed);
             assertThat(canceled.failure.get(), instanceOf(Http2Exception.class));
-            assertThat(((Http2Exception) canceled.failure.get()).code(), is(Http2ErrorCode.CANCEL));
+            assertThat(((Http2Exception) canceled.failure.get()).code(), is(Http2ErrorCode.STREAM_CLOSED));
         } finally {
             canceled.release.countDown();
             STREAM_CONTROLS.remove("zero-window-cancel");
@@ -407,7 +407,7 @@ class SseHttp2Test {
             assertThat(connection.assertRstStream(1, TIMEOUT).errorCode(), is(Http2ErrorCode.PROTOCOL));
             await("Locally reset zero-window SSE handler completion", reset.completed);
             assertThat(reset.failure.get(), instanceOf(Http2Exception.class));
-            assertThat(((Http2Exception) reset.failure.get()).code(), is(Http2ErrorCode.CANCEL));
+            assertThat(((Http2Exception) reset.failure.get()).code(), is(Http2ErrorCode.STREAM_CLOSED));
 
             request(connection, 3, "/ping", WritableHeaders.create());
             assertPing(frames, 3);
@@ -451,7 +451,7 @@ class SseHttp2Test {
             assertThat(connection.assertRstStream(1, TIMEOUT).errorCode(), is(Http2ErrorCode.PROTOCOL));
             await("Invalid-window-update zero-window SSE handler completion", reset.completed);
             assertThat(reset.failure.get(), instanceOf(Http2Exception.class));
-            assertThat(((Http2Exception) reset.failure.get()).code(), is(Http2ErrorCode.CANCEL));
+            assertThat(((Http2Exception) reset.failure.get()).code(), is(Http2ErrorCode.STREAM_CLOSED));
 
             request(connection, 3, "/ping", WritableHeaders.create());
             assertPing(frames, 3);
@@ -485,6 +485,7 @@ class SseHttp2Test {
             await("Invalid-window-update post-reset SSE handler completion", reset.completed);
             assertThat("SSE write after local reset must fail", reset.failure.get(), notNullValue());
 
+            connection.acknowledgePing(connection.assertNextFrame(Http2FrameType.PING, TIMEOUT));
             Http2FrameData postResetFrame = connection.awaitNextFrame(Duration.ofMillis(500));
             String postResetFrameDescription = postResetFrame == null
                     ? "none"

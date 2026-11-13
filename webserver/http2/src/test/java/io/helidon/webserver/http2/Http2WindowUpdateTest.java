@@ -37,6 +37,7 @@ import io.helidon.common.buffers.DataWriter;
 import io.helidon.common.concurrency.limits.FixedLimit;
 import io.helidon.common.socket.PeerInfo;
 import io.helidon.http.Method;
+import io.helidon.http.Status;
 import io.helidon.http.WritableHeaders;
 import io.helidon.http.http2.Http2ErrorCode;
 import io.helidon.http.http2.Http2Flag;
@@ -52,6 +53,7 @@ import io.helidon.http.http2.Http2RstStream;
 import io.helidon.http.http2.Http2Setting;
 import io.helidon.http.http2.Http2Settings;
 import io.helidon.http.http2.Http2StreamState;
+import io.helidon.http.http2.Http2StreamWriter;
 import io.helidon.http.http2.Http2WindowUpdate;
 import io.helidon.http.http2.StreamFlowControl;
 import io.helidon.http.http2.WindowSize;
@@ -63,11 +65,13 @@ import io.helidon.webserver.ServerConnectionException;
 import io.helidon.webserver.http2.spi.Http2SubProtocolSelector;
 import io.helidon.webserver.http2.spi.SubProtocolResult;
 
+import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.CsvSource;
 import org.junit.jupiter.params.provider.ValueSource;
 
 import static org.hamcrest.MatcherAssert.assertThat;
+import static org.hamcrest.Matchers.anyOf;
 import static org.hamcrest.Matchers.hasSize;
 import static org.hamcrest.Matchers.instanceOf;
 import static org.hamcrest.Matchers.is;
@@ -113,7 +117,8 @@ class Http2WindowUpdateTest {
                     () -> assertThat(fixture.frames(Http2FrameType.PING), hasSize(0)),
                     () -> assertThat(fixture.connection.canInterrupt(), is(true))
             );
-            verify(fixture.handler).rstStream(new Http2RstStream(Http2ErrorCode.CANCEL));
+            verify(fixture.handler).close();
+            verify(fixture.handler, never()).rstStream(any(Http2RstStream.class));
             verify(fixture.handler, never()).data(any(Http2FrameHeader.class), any(BufferData.class));
         }
     }
@@ -122,6 +127,12 @@ class Http2WindowUpdateTest {
     @ValueSource(ints = {0, 1})
     void validUpdateKeepsConnectionUsable(int streamId) throws InterruptedException {
         try (ConnectionFixture fixture = new ConnectionFixture()) {
+            AtomicInteger remainingCredit = new AtomicInteger();
+            fixture.beforeWrite = frame -> {
+                if (frame.header().type() == Http2FrameType.PING) {
+                    remainingCredit.set(fixture.flowControl.get().outbound().getRemainingWindowSize());
+                }
+            };
             fixture.input.add(requestHeaders());
             fixture.input.add(windowUpdate(streamId, 1));
             fixture.input.add(windowUpdate(1 - streamId, 1));
@@ -135,12 +146,12 @@ class Http2WindowUpdateTest {
             assertAll(
                     () -> assertThat(pings.getFirst().header().flags(Http2FrameTypes.PING).ack(), is(true)),
                     () -> assertThat(fixture.frames(Http2FrameType.GO_AWAY), hasSize(0)),
-                    () -> assertThat(fixture.flowControl.get().outbound().getRemainingWindowSize(),
-                                     is(WindowSize.DEFAULT_WIN_SIZE + 1)),
+                    () -> assertThat(remainingCredit.get(), is(WindowSize.DEFAULT_WIN_SIZE + 1)),
                     () -> assertThat(fixture.input, hasSize(0)),
                     () -> assertThat(fixture.connection.canInterrupt(), is(true))
             );
-            verify(fixture.handler).rstStream(new Http2RstStream(Http2ErrorCode.CANCEL));
+            verify(fixture.handler).close();
+            verify(fixture.handler, never()).rstStream(any(Http2RstStream.class));
         }
     }
 
@@ -186,7 +197,8 @@ class Http2WindowUpdateTest {
                 Http2GoAway goAway = Http2GoAway.create(fixture.frames(Http2FrameType.GO_AWAY).getFirst().data());
                 assertThat(goAway.errorCode(), is(Http2ErrorCode.PROTOCOL));
                 verify(fixture.ctx, never()).abortSocket();
-                verify(fixture.handler).rstStream(new Http2RstStream(Http2ErrorCode.CANCEL));
+                verify(fixture.handler).close();
+                verify(fixture.handler, never()).rstStream(any(Http2RstStream.class));
             } finally {
                 releaseWrite.countDown();
             }
@@ -227,7 +239,16 @@ class Http2WindowUpdateTest {
                 fixture.awaitEarlierWrite();
 
                 assertAll(
-                        () -> assertThat(fixture.failure.get(), instanceOf(ServerConnectionException.class)),
+                        () -> {
+                            Throwable failure = fixture.failure.get();
+                            if (earlierFrame && failure instanceof IllegalStateException) {
+                                // Transport failure can interrupt a GOAWAY writer still waiting for frame serialization.
+                                assertThat(failure.getCause(), anyOf(instanceOf(InterruptedException.class),
+                                                                    instanceOf(UncheckedIOException.class)));
+                            } else {
+                                assertThat(failure, instanceOf(ServerConnectionException.class));
+                            }
+                        },
                         () -> assertThat(fixture.input, hasSize(2)),
                         () -> assertThat(fixture.connection.canInterrupt(), is(true)),
                         () -> assertThat(fixture.frames(Http2FrameType.GO_AWAY), hasSize(0)),
@@ -237,10 +258,75 @@ class Http2WindowUpdateTest {
                     assertThat(fixture.earlierWriteFailure.get(), instanceOf(ServerConnectionException.class));
                 }
                 verify(fixture.ctx).abortSocket();
-                verify(fixture.handler).rstStream(new Http2RstStream(Http2ErrorCode.CANCEL));
+                verify(fixture.handler).close();
+                verify(fixture.handler, never()).rstStream(any(Http2RstStream.class));
             } finally {
                 socketAborted.countDown();
             }
+        }
+    }
+
+    @Test
+    void fatalUpdateWritesGoAwayBeforeInterruptingActiveResponse() throws InterruptedException {
+        try (ConnectionFixture fixture = new ConnectionFixture(Duration.ofDays(1))) {
+            CountDownLatch writeEntered = new CountDownLatch(1);
+            CountDownLatch responseFinished = new CountDownLatch(1);
+            AtomicReference<Throwable> responseFailure = new AtomicReference<>();
+            AtomicInteger goAwayFramesAtClose = new AtomicInteger(-1);
+            fixture.beforeClose = () -> goAwayFramesAtClose.set(fixture.frames(Http2FrameType.GO_AWAY).size());
+            fixture.beforeWrite = frame -> {
+                if (frame.header().type() == Http2FrameType.HEADERS) {
+                    writeEntered.countDown();
+                    try {
+                        // Hold the actual stream runner in transport I/O until fatal shutdown starts.
+                        assertThat(fixture.closingStarted.await(TIMEOUT.toMillis(), TimeUnit.MILLISECONDS), is(true));
+                    } catch (InterruptedException _) {
+                        Thread.currentThread().interrupt();
+                        throw new UncheckedIOException(new SocketException("Response write interrupted before GOAWAY"));
+                    }
+                }
+            };
+            doAnswer(_ -> {
+                fixture.streamStarted.countDown();
+                try {
+                    fixture.streamWriter.get().writeHeaders(Http2Headers.create(WritableHeaders.create()).status(Status.OK_200),
+                                                            1,
+                                                            Http2Flag.HeaderFlags.create(Http2Flag.END_OF_HEADERS),
+                                                            fixture.flowControl.get().outbound());
+                } catch (Throwable failure) {
+                    responseFailure.set(failure);
+                    throw failure;
+                } finally {
+                    responseFinished.countDown();
+                }
+                return null;
+            }).when(fixture.handler).init();
+            fixture.beforeUpdate = () -> await(writeEntered, "response must hold the writer before the fatal update");
+            fixture.input.add(requestHeaders());
+            fixture.input.add(windowUpdate(0, 0));
+            fixture.input.add(frameBytes(Http2Ping.create().toFrameData()));
+            fixture.input.add(peerGoAway());
+
+            fixture.start();
+            fixture.awaitCompletion();
+            await(responseFinished, "response write must finish");
+
+            assertAll(
+                    () -> assertThat(responseFailure.get(), is(nullValue())),
+                    () -> assertThat(fixture.failure.get(), is(nullValue())),
+                    () -> assertThat(goAwayFramesAtClose.get(), is(1)),
+                    () -> assertThat(fixture.frames(Http2FrameType.HEADERS), hasSize(1)),
+                    () -> assertThat(fixture.frames(Http2FrameType.GO_AWAY), hasSize(1)),
+                    () -> assertThat(fixture.frames(Http2FrameType.PING), hasSize(0)),
+                    () -> assertThat(fixture.input, hasSize(2)),
+                    () -> assertThat(fixture.connection.canInterrupt(), is(true))
+            );
+            Http2GoAway goAway = Http2GoAway.create(fixture.frames(Http2FrameType.GO_AWAY).getFirst().data());
+            assertThat(goAway.errorCode(), is(Http2ErrorCode.PROTOCOL));
+            assertThat(goAway.lastStreamId(), is(1));
+            verify(fixture.ctx, never()).abortSocket();
+            verify(fixture.handler).close();
+            verify(fixture.handler, never()).rstStream(any(Http2RstStream.class));
         }
     }
 
@@ -313,12 +399,14 @@ class Http2WindowUpdateTest {
         private final CountDownLatch streamStarted = new CountDownLatch(1);
         private final CountDownLatch closingStarted = new CountDownLatch(1);
         private final AtomicReference<StreamFlowControl> flowControl = new AtomicReference<>();
+        private final AtomicReference<Http2StreamWriter> streamWriter = new AtomicReference<>();
         private final AtomicReference<Throwable> failure = new AtomicReference<>();
         private final AtomicReference<Throwable> earlierWriteFailure = new AtomicReference<>();
         private final ConnectionContext ctx;
         private final Http2Connection connection;
         private Consumer<Http2FrameData> beforeWrite = _ -> { };
         private Runnable beforeUpdate = () -> { };
+        private Runnable beforeClose = () -> { };
         private Thread connectionThread;
         private Thread earlierWriter;
 
@@ -371,7 +459,13 @@ class Http2WindowUpdateTest {
                 state.set(Http2StreamState.CLOSED);
                 return null;
             }).when(handler).rstStream(any(Http2RstStream.class));
-            Http2SubProtocolSelector selector = (_, _, _, _, _, _, _, streamFlowControl, _, _) -> {
+            doAnswer(_ -> {
+                beforeClose.run();
+                state.set(Http2StreamState.CLOSED);
+                return null;
+            }).when(handler).close();
+            Http2SubProtocolSelector selector = (_, _, _, writerForStream, _, _, _, streamFlowControl, _, _) -> {
+                streamWriter.set(writerForStream);
                 flowControl.set(streamFlowControl);
                 return new SubProtocolResult(true, handler);
             };

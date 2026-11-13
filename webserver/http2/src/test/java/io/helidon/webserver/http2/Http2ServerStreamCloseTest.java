@@ -22,12 +22,14 @@ import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
 
+import io.helidon.common.buffers.BufferData;
 import io.helidon.http.HttpPrologue;
 import io.helidon.http.Method;
 import io.helidon.http.WritableHeaders;
 import io.helidon.http.http2.ConnectionFlowControl;
 import io.helidon.http.http2.FlowControl;
 import io.helidon.http.http2.Http2ErrorCode;
+import io.helidon.http.http2.Http2Exception;
 import io.helidon.http.http2.Http2Flag;
 import io.helidon.http.http2.Http2FrameData;
 import io.helidon.http.http2.Http2FrameHeader;
@@ -38,6 +40,7 @@ import io.helidon.http.http2.Http2Settings;
 import io.helidon.http.http2.Http2StreamState;
 import io.helidon.http.http2.Http2StreamWriter;
 import io.helidon.http.http2.Http2WindowUpdate;
+import io.helidon.webserver.CloseConnectionException;
 import io.helidon.webserver.ConnectionContext;
 import io.helidon.webserver.ListenerConfig;
 import io.helidon.webserver.ListenerContext;
@@ -65,6 +68,59 @@ import static org.mockito.Mockito.when;
 
 class Http2ServerStreamCloseTest {
     private static final int STREAM_ID = 1;
+
+    @Test
+    void testFinalDataDuringLocalResetReleasesHistory() {
+        Http2LocallyResetStreams tracker = new Http2LocallyResetStreams(1, _ -> { }, () -> { }, () -> { });
+        Http2StreamWriter writer = mock(Http2StreamWriter.class);
+        var handler = mock(Http2SubProtocolSelector.SubProtocolHandler.class);
+        Http2ServerStream stream = stream(handler, writer, tracker);
+        doAnswer(_ -> {
+            stream.closeFromLocal();
+            throw new CloseConnectionException("Request failed",
+                                               new Http2Exception(Http2ErrorCode.PROTOCOL, "Invalid request"));
+        }).when(handler).init();
+        stream.prologue(HttpPrologue.create("HTTP/2.0", "HTTP", "2.0", Method.POST, "/service/method", false));
+        stream.headers(headers(), false);
+        doAnswer(_ -> {
+            assertThat(tracker.contains(STREAM_ID), is(true));
+            Http2FrameHeader frameHeader = Http2FrameHeader.create(1,
+                                                                   Http2FrameTypes.DATA,
+                                                                   Http2Flag.DataFlags.create(Http2Flag.END_OF_STREAM),
+                                                                   STREAM_ID);
+            stream.data(frameHeader, BufferData.create(new byte[] {42}), true);
+            return null;
+        }).when(writer).write(any(Http2FrameData.class));
+
+        stream.run();
+
+        assertThat(tracker.contains(STREAM_ID), is(false));
+    }
+
+    @Test
+    void testPeerResetBetweenTrackerLookupAndLocalResetPublicationReleasesHistory() {
+        Http2LocallyResetStreams tracker = new Http2LocallyResetStreams(1, _ -> { }, () -> { }, () -> { });
+        Http2StreamWriter writer = mock(Http2StreamWriter.class);
+        var handler = mock(Http2SubProtocolSelector.SubProtocolHandler.class);
+        when(handler.streamState()).thenReturn(Http2StreamState.OPEN);
+        doThrow(new CloseConnectionException("Request failed",
+                                             new Http2Exception(Http2ErrorCode.PROTOCOL, "Invalid request")))
+                .when(handler).init();
+        Http2ServerStream stream = stream(handler, writer, tracker);
+        stream.prologue(HttpPrologue.create("HTTP/2.0", "HTTP", "2.0", Method.POST, "/service/method", false));
+        stream.headers(headers(), false);
+        assertThat(tracker.remoteReset(STREAM_ID), is(false));
+        doAnswer(_ -> {
+            assertThat(tracker.contains(STREAM_ID), is(true));
+            stream.rstStream(new Http2RstStream(Http2ErrorCode.CANCEL));
+            tracker.remoteComplete(STREAM_ID);
+            return null;
+        }).when(writer).write(any(Http2FrameData.class));
+
+        stream.run();
+
+        assertThat(tracker.contains(STREAM_ID), is(false));
+    }
 
     @Test
     void testStreamEventAfterRemoteEndRunsOnExistingStreamThread() throws Exception {
@@ -352,6 +408,61 @@ class Http2ServerStreamCloseTest {
     }
 
     @Test
+    void testConnectionCloseAfterSubProtocolPublicationResetsWithoutInit() throws Exception {
+        var entered = new CountDownLatch(1);
+        var release = new CountDownLatch(1);
+        var handler = mock(Http2SubProtocolSelector.SubProtocolHandler.class);
+        var resetThread = new AtomicReference<Thread>();
+        var finishThread = new AtomicReference<Thread>();
+        doAnswer(_ -> {
+            entered.countDown();
+            awaitIgnoringInterrupts(release);
+            return null;
+        }).when(handler).onStreamEvent(any());
+        doAnswer(_ -> {
+            resetThread.set(Thread.currentThread());
+            return null;
+        }).when(handler).rstStream(any());
+        doAnswer(_ -> {
+            finishThread.set(Thread.currentThread());
+            return null;
+        }).when(handler).streamFinished();
+        var stream = stream(handler);
+        stream.prologue(HttpPrologue.create("HTTP/2.0", "HTTP", "2.0", Method.POST, "/service/method", false));
+        stream.headers(headers(), false);
+        var failure = new AtomicReference<Throwable>();
+        var thread = Thread.ofVirtual().uncaughtExceptionHandler((_, e) -> failure.set(e)).start(stream);
+        try {
+            assertThat("handler published before notifier registration", entered.await(5, TimeUnit.SECONDS), is(true));
+            stream.abortConnection();
+            stream.abortConnection();
+            verify(handler).rstStream(new Http2RstStream(Http2ErrorCode.CANCEL));
+            verify(handler).close();
+            verify(handler, never()).init();
+            assertThat(resetThread.get(), sameInstance(Thread.currentThread()));
+            release.countDown();
+            thread.join(5_000);
+
+            assertThat("stream stopped", thread.isAlive(), is(false));
+            assertThat(failure.get(), nullValue());
+            assertThat(stream.streamState(), is(Http2StreamState.CLOSED));
+            verify(handler, never()).init();
+            verify(handler, times(1)).rstStream(any());
+            verify(handler, times(1)).close();
+            verify(handler).streamFinished();
+            assertThat(finishThread.get(), sameInstance(thread));
+            var order = inOrder(handler);
+            order.verify(handler).rstStream(new Http2RstStream(Http2ErrorCode.CANCEL));
+            order.verify(handler).close();
+            order.verify(handler).streamFinished();
+        } finally {
+            release.countDown();
+            thread.interrupt();
+            thread.join(5_000);
+        }
+    }
+
+    @Test
     void testFailingSubProtocolCloseDoesNotPreventTransportCleanup() throws Exception {
         var entered = new CountDownLatch(1);
         var handler = mock(Http2SubProtocolSelector.SubProtocolHandler.class);
@@ -513,11 +624,23 @@ class Http2ServerStreamCloseTest {
 
     private static Http2ServerStream stream(Http2SubProtocolSelector.SubProtocolHandler handler,
                                             Http2StreamWriter writer) {
+        return stream(handler, writer, mock(Http2ServerStream.LocallyResetStreamTracker.class));
+    }
+
+    private static Http2ServerStream stream(Http2SubProtocolSelector.SubProtocolHandler handler,
+                                            Http2StreamWriter writer,
+                                            Http2ServerStream.LocallyResetStreamTracker tracker) {
         Http2SubProtocolSelector selector = (_, _, _, _, _, _, _, _, _, _) -> new SubProtocolResult(true, handler);
-        return stream(selector, writer);
+        return stream(selector, writer, tracker);
     }
 
     private static Http2ServerStream stream(Http2SubProtocolSelector selector, Http2StreamWriter writer) {
+        return stream(selector, writer, mock(Http2ServerStream.LocallyResetStreamTracker.class));
+    }
+
+    private static Http2ServerStream stream(Http2SubProtocolSelector selector,
+                                            Http2StreamWriter writer,
+                                            Http2ServerStream.LocallyResetStreamTracker tracker) {
         ConnectionContext ctx = mock(ConnectionContext.class);
         ListenerContext listenerContext = mock(ListenerContext.class);
         when(listenerContext.config()).thenReturn(ListenerConfig.create());
@@ -526,21 +649,29 @@ class Http2ServerStreamCloseTest {
         when(ctx.router()).thenReturn(Router.empty());
         when(ctx.socketId()).thenReturn("socket");
         when(ctx.childSocketId()).thenReturn("child");
-        ConnectionFlowControl flowControl = ConnectionFlowControl.serverBuilder((_, _) -> { }).build();
-        return new Http2ServerStream(ctx,
-                                     new Http2ConnectionStreams(),
-                                     new Http2StreamAdmissionGate(),
-                                     mock(Http2ServerStream.LocallyResetStreamTracker.class),
-                                     mock(HttpRouting.class),
-                                     Http2Config.create(),
-                                     List.of(selector),
-                                     STREAM_ID,
-                                     Http2Settings.create(),
-                                     Http2Settings.create(),
-                                     writer,
-                                     flowControl,
-                                     new InboundDataBudget(1024, 131070),
-                                     mock(Http2ConnectionChecks.class));
+        Http2InboundFlowControl inbound = new Http2InboundFlowControl((_, _, _) -> { }, _ -> { });
+        ConnectionFlowControl flowControl = ConnectionFlowControl.serverBuilder(inbound::record).build();
+        Http2Config config = Http2Config.create();
+        Http2OutboundFlowControl outboundFlowControl = new Http2OutboundFlowControl();
+        Http2ServerStream stream = new Http2ServerStream(ctx,
+                                                         new Http2ConnectionStreams(),
+                                                         new Http2StreamAdmissionGate(),
+                                                         tracker,
+                                                         outboundFlowControl::streamFinished,
+                                                         mock(HttpRouting.class),
+                                                         config,
+                                                         List.of(selector),
+                                                         STREAM_ID,
+                                                         Http2Settings.create(),
+                                                         Http2Settings.create(),
+                                                         writer,
+                                                         flowControl,
+                                                         inbound,
+                                                         new InboundDataBudget(1024, 131070),
+                                                         mock(Http2ConnectionChecks.class),
+                                                         null);
+        outboundFlowControl.registerStream(STREAM_ID, stream.flowControl());
+        return stream;
     }
 
     private static Http2Headers headers() {

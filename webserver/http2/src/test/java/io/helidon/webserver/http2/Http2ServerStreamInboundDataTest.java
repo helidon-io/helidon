@@ -40,17 +40,17 @@ class Http2ServerStreamInboundDataTest {
     @Test
     void controlEventsDoNotConsumeDataBudgetOrRestoreCredit() throws InterruptedException {
         var budget = new InboundDataBudget(1, 8);
-        var queue = new Http2ServerStream.InboundDataQueue(budget);
+        var queue = new Http2InboundDataQueue(budget);
         assertThat(queue.offer(header(8), BufferData.create(new byte[8])),
-                   is(Http2ServerStream.InboundDataQueue.OfferResult.ACCEPTED));
+                   is(Http2InboundDataQueue.OfferResult.ACCEPTED));
         for (int i = 0; i < 10_000; i++) {
             queue.requestEvent();
         }
 
-        assertThat(queue.takeEvent(), not(instanceOf(Http2ServerStream.DataFrame.class)));
+        assertThat(queue.takeEvent(), not(instanceOf(Http2InboundDataQueue.DataFrame.class)));
         assertThat(budget.availableFrames(), is(0));
         assertThat(budget.availableBytes(), is(0L));
-        var frame = (Http2ServerStream.DataFrame) queue.takeEvent();
+        var frame = (Http2InboundDataQueue.DataFrame) queue.takeEvent();
         assertThat(frame.flowControlLength(), is(8));
         queue.requestEvent();
         assertThat(queue.abortAndDrain(), is(8L));
@@ -66,8 +66,8 @@ class Http2ServerStreamInboundDataTest {
     @Test
     void frameBudgetIsConnectionWideNonBlockingAndPreservesFrames() throws InterruptedException {
         var budget = new InboundDataBudget(2, 100);
-        var queue = new Http2ServerStream.InboundDataQueue(budget);
-        var peerQueue = new Http2ServerStream.InboundDataQueue(budget);
+        var queue = new Http2InboundDataQueue(budget);
+        var peerQueue = new Http2InboundDataQueue(budget);
         Http2FrameHeader firstHeader = header(8);
         BufferData firstData = BufferData.create(new byte[8]);
         Http2FrameHeader secondHeader = header(12);
@@ -75,25 +75,25 @@ class Http2ServerStreamInboundDataTest {
         Http2FrameHeader thirdHeader = header(4);
         BufferData thirdData = BufferData.create(new byte[4]);
 
-        assertThat(queue.offer(firstHeader, firstData), is(Http2ServerStream.InboundDataQueue.OfferResult.ACCEPTED));
+        assertThat(queue.offer(firstHeader, firstData), is(Http2InboundDataQueue.OfferResult.ACCEPTED));
         assertThat(peerQueue.offer(secondHeader, secondData),
-                   is(Http2ServerStream.InboundDataQueue.OfferResult.ACCEPTED));
+                   is(Http2InboundDataQueue.OfferResult.ACCEPTED));
         assertThat(queue.offer(thirdHeader, thirdData),
-                   is(Http2ServerStream.InboundDataQueue.OfferResult.BUDGET_EXHAUSTED));
+                   is(Http2InboundDataQueue.OfferResult.BUDGET_EXHAUSTED));
 
-        Http2ServerStream.DataFrame first = queue.take();
+        Http2InboundDataQueue.DataFrame first = queue.take();
         assertThat(first.header(), sameInstance(firstHeader));
         assertThat(first.data(), sameInstance(firstData));
         queue.complete(first, () -> { });
         assertThat(budget.availableFrames(), is(1));
         assertThat(budget.availableBytes(), is(88L));
-        assertThat(queue.offer(thirdHeader, thirdData), is(Http2ServerStream.InboundDataQueue.OfferResult.ACCEPTED));
+        assertThat(queue.offer(thirdHeader, thirdData), is(Http2InboundDataQueue.OfferResult.ACCEPTED));
 
-        Http2ServerStream.DataFrame second = peerQueue.take();
+        Http2InboundDataQueue.DataFrame second = peerQueue.take();
         assertThat(second.header(), sameInstance(secondHeader));
         assertThat(second.data(), sameInstance(secondData));
         peerQueue.complete(second, () -> { });
-        Http2ServerStream.DataFrame third = queue.take();
+        Http2InboundDataQueue.DataFrame third = queue.take();
         assertThat(third.header(), sameInstance(thirdHeader));
         assertThat(third.data(), sameInstance(thirdData));
         queue.complete(third, () -> { });
@@ -104,18 +104,18 @@ class Http2ServerStreamInboundDataTest {
     @Test
     void byteBudgetIsWeightedAndReleasedForPeers() {
         var budget = new InboundDataBudget(10, 8);
-        var queue = new Http2ServerStream.InboundDataQueue(budget);
-        var peerQueue = new Http2ServerStream.InboundDataQueue(budget);
+        var queue = new Http2InboundDataQueue(budget);
+        var peerQueue = new Http2InboundDataQueue(budget);
         Http2FrameHeader fullBudget = header(8);
         Http2FrameHeader peerFrame = header(1);
         assertThat(queue.offer(fullBudget, BufferData.create(new byte[8])),
-                   is(Http2ServerStream.InboundDataQueue.OfferResult.ACCEPTED));
+                   is(Http2InboundDataQueue.OfferResult.ACCEPTED));
 
         assertThat(peerQueue.offer(peerFrame, BufferData.create(new byte[1])),
-                   is(Http2ServerStream.InboundDataQueue.OfferResult.BUDGET_EXHAUSTED));
+                   is(Http2InboundDataQueue.OfferResult.BUDGET_EXHAUSTED));
         assertThat(queue.abortAndDrain(), is(8L));
         assertThat(peerQueue.offer(peerFrame, BufferData.create(new byte[1])),
-                   is(Http2ServerStream.InboundDataQueue.OfferResult.ACCEPTED));
+                   is(Http2InboundDataQueue.OfferResult.ACCEPTED));
 
         assertThat(peerQueue.abortAndDrain(), is(1L));
         assertThat(budget.availableFrames(), is(10));
@@ -125,15 +125,15 @@ class Http2ServerStreamInboundDataTest {
     @Test
     void abortOwnsQueuedAndInFlightCredit() throws InterruptedException {
         var budget = new InboundDataBudget(2, 20);
-        var queue = new Http2ServerStream.InboundDataQueue(budget);
+        var queue = new Http2InboundDataQueue(budget);
         Http2FrameHeader first = header(8);
         Http2FrameHeader second = header(12);
         assertThat(queue.offer(first, BufferData.create(new byte[8])),
-                   is(Http2ServerStream.InboundDataQueue.OfferResult.ACCEPTED));
+                   is(Http2InboundDataQueue.OfferResult.ACCEPTED));
         assertThat(queue.offer(second, BufferData.create(new byte[12])),
-                   is(Http2ServerStream.InboundDataQueue.OfferResult.ACCEPTED));
+                   is(Http2InboundDataQueue.OfferResult.ACCEPTED));
 
-        Http2ServerStream.DataFrame inFlight = queue.take();
+        Http2InboundDataQueue.DataFrame inFlight = queue.take();
         assertThat(queue.abortAndDrain(), is(20L));
         assertThat(budget.availableFrames(), is(2));
         assertThat(budget.availableBytes(), is(20L));
@@ -143,17 +143,17 @@ class Http2ServerStreamInboundDataTest {
         assertThat(consumed.get(), is(false));
         assertThat(queue.abortAndDrain(), is(0L));
         assertThat(queue.offer(first, BufferData.create(new byte[8])),
-                   is(Http2ServerStream.InboundDataQueue.OfferResult.CLOSED));
+                   is(Http2InboundDataQueue.OfferResult.CLOSED));
         assertThat(queue.take(), nullValue());
     }
 
     @Test
     void completionCallbackDoesNotHoldQueueLock() throws InterruptedException {
         var budget = new InboundDataBudget(1, 8);
-        var queue = new Http2ServerStream.InboundDataQueue(budget);
+        var queue = new Http2InboundDataQueue(budget);
         assertThat(queue.offer(header(8), BufferData.create(new byte[8])),
-                   is(Http2ServerStream.InboundDataQueue.OfferResult.ACCEPTED));
-        Http2ServerStream.DataFrame frame = queue.take();
+                   is(Http2InboundDataQueue.OfferResult.ACCEPTED));
+        Http2InboundDataQueue.DataFrame frame = queue.take();
         CountDownLatch callbackStarted = new CountDownLatch(1);
         CountDownLatch releaseCallback = new CountDownLatch(1);
         CountDownLatch completionFinished = new CountDownLatch(1);
@@ -196,16 +196,16 @@ class Http2ServerStreamInboundDataTest {
 
     @Test
     void terminalIsDeliveredOnceAndAbortWakesWaiter() throws InterruptedException {
-        var queue = new Http2ServerStream.InboundDataQueue(new InboundDataBudget(1, 1));
+        var queue = new Http2InboundDataQueue(new InboundDataBudget(1, 1));
         queue.finish();
 
-        Http2ServerStream.DataFrame terminal = queue.take();
+        Http2InboundDataQueue.DataFrame terminal = queue.take();
         assertThat(terminal.flowControlLength(), is(0));
         assertThat(terminal.header().flags(Http2FrameTypes.DATA).endOfStream(), is(true));
 
         CountDownLatch started = new CountDownLatch(1);
         CountDownLatch completed = new CountDownLatch(1);
-        AtomicReference<Http2ServerStream.DataFrame> result = new AtomicReference<>();
+        AtomicReference<Http2InboundDataQueue.DataFrame> result = new AtomicReference<>();
         AtomicReference<InterruptedException> failure = new AtomicReference<>();
         Thread waiter = Thread.ofVirtual().start(() -> {
             started.countDown();
@@ -230,17 +230,17 @@ class Http2ServerStreamInboundDataTest {
     @Test
     void connectionWideAbortDrainsStreamsAndWakesWorkers() throws InterruptedException {
         var budget = new InboundDataBudget(2, 20);
-        var firstQueue = new Http2ServerStream.InboundDataQueue(budget);
-        var secondQueue = new Http2ServerStream.InboundDataQueue(budget);
+        var firstQueue = new Http2InboundDataQueue(budget);
+        var secondQueue = new Http2InboundDataQueue(budget);
         assertThat(firstQueue.offer(header(8), BufferData.create(new byte[8])),
-                   is(Http2ServerStream.InboundDataQueue.OfferResult.ACCEPTED));
+                   is(Http2InboundDataQueue.OfferResult.ACCEPTED));
         assertThat(secondQueue.offer(header(12), BufferData.create(new byte[12])),
-                   is(Http2ServerStream.InboundDataQueue.OfferResult.ACCEPTED));
+                   is(Http2InboundDataQueue.OfferResult.ACCEPTED));
 
         CountDownLatch framesTaken = new CountDownLatch(2);
         CountDownLatch workersExited = new CountDownLatch(2);
-        AtomicReference<Http2ServerStream.DataFrame> firstResult = new AtomicReference<>();
-        AtomicReference<Http2ServerStream.DataFrame> secondResult = new AtomicReference<>();
+        AtomicReference<Http2InboundDataQueue.DataFrame> firstResult = new AtomicReference<>();
+        AtomicReference<Http2InboundDataQueue.DataFrame> secondResult = new AtomicReference<>();
         Thread firstWorker = Thread.ofVirtual().start(() -> {
             try {
                 firstQueue.take();

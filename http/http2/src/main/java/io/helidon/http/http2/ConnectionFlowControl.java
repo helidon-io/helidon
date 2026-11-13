@@ -17,8 +17,8 @@
 package io.helidon.http.http2;
 
 import java.time.Duration;
+import java.util.Objects;
 import java.util.function.BiConsumer;
-import java.util.function.BooleanSupplier;
 
 import io.helidon.common.Builder;
 
@@ -34,8 +34,10 @@ public class ConnectionFlowControl {
     private final Type type;
     private final BiConsumer<Integer, Http2WindowUpdate> windowUpdateWriter;
     private final Duration timeout;
-    private final WindowSize.Inbound inboundConnectionWindowSize;
+    private final WindowSizeImpl.Inbound inboundConnectionWindowSize;
     private final WindowSizeImpl.Outbound outboundConnectionWindowSize;
+
+    private volatile FlowControlWatchdog watchdog;
 
     private volatile int maxFrameSize = WindowSize.DEFAULT_MAX_FRAME_SIZE;
     private volatile int initialWindowSize = WindowSize.DEFAULT_WIN_SIZE;
@@ -49,32 +51,36 @@ public class ConnectionFlowControl {
         this.windowUpdateWriter = windowUpdateWriter;
         this.timeout = timeout;
         this.inboundConnectionWindowSize =
-                WindowSize.createInbound(type,
-                                         0,
-                                         initialWindowSize,
-                                         maxFrameSize,
-                                         windowUpdateWriter);
+                new WindowSizeImpl.Inbound(type,
+                                           0,
+                                           initialWindowSize,
+                                           maxFrameSize,
+                                           windowUpdateWriter);
         outboundConnectionWindowSize = new WindowSizeImpl.Outbound(type, 0, this);
     }
 
     /**
      * Create connection HTTP/2 flow-control for server side.
+     * Connection credit is accounted for and published before stream credit. If the connection callback fails,
+     * stream credit is not restored by that operation. The original callback exception is propagated unchanged.
      *
      * @param windowUpdateWriter method called for sending WINDOW_UPDATE frames to the client.
      * @return Connection HTTP/2 flow-control
      */
     public static ConnectionFlowControlBuilder serverBuilder(BiConsumer<Integer, Http2WindowUpdate> windowUpdateWriter) {
-        return new ConnectionFlowControlBuilder(Type.SERVER, windowUpdateWriter);
+        return new ConnectionFlowControlBuilder(Type.SERVER, Objects.requireNonNull(windowUpdateWriter));
     }
 
     /**
      * Create connection HTTP/2 flow-control for client side.
+     * Connection credit is accounted for and published before stream credit. If the connection callback fails,
+     * stream credit is not restored by that operation. The original callback exception is propagated unchanged.
      *
      * @param windowUpdateWriter method called for sending WINDOW_UPDATE frames to the server.
      * @return Connection HTTP/2 flow-control
      */
     public static ConnectionFlowControlBuilder clientBuilder(BiConsumer<Integer, Http2WindowUpdate> windowUpdateWriter) {
-        return new ConnectionFlowControlBuilder(Type.CLIENT, windowUpdateWriter);
+        return new ConnectionFlowControlBuilder(Type.CLIENT, Objects.requireNonNull(windowUpdateWriter));
     }
 
     /**
@@ -163,20 +169,34 @@ public class ConnectionFlowControl {
         return outboundConnectionWindowSize;
     }
 
+    FlowControlWatchdog bindWatchdog() {
+        if (type != Type.SERVER) {
+            throw new IllegalArgumentException("Fragment watchdog requires SERVER flow control");
+        }
+        if (watchdog != null) {
+            throw new IllegalStateException("Flow control already bound");
+        }
+        watchdog = new FlowControlWatchdog(timeout.toNanos());
+        return watchdog;
+    }
+
+    void streamOpened(int streamId, FlowControlImpl.Outbound outbound) {
+        if (watchdog != null) {
+            watchdog.streamOpened(streamId, outbound);
+        }
+    }
+
+    void streamClosed(int streamId) {
+        if (watchdog != null) {
+            watchdog.streamClosed(streamId);
+        }
+    }
+
     void connectionClosed() {
+        if (watchdog != null) {
+            watchdog.connectionClosed();
+        }
         outboundConnectionWindowSize.connectionClosed();
-    }
-
-    WindowSizeImpl.Outbound.ConnectionWindowWaiter createConnectionWindowWaiter(BooleanSupplier streamClosed) {
-        return outboundConnectionWindowSize.createConnectionWindowWaiter(streamClosed);
-    }
-
-    void streamClosed(WindowSizeImpl.Outbound.ConnectionWindowWaiter waiter) {
-        outboundConnectionWindowSize.triggerUpdate(waiter);
-    }
-
-    void blockTillUpdate(WindowSizeImpl.Outbound.ConnectionWindowWaiter waiter) {
-        outboundConnectionWindowSize.blockTillUpdate(waiter);
     }
 
     /**
@@ -185,7 +205,7 @@ public class ConnectionFlowControl {
      *
      * @return connection inbound flow control window
      */
-    WindowSize.Inbound inbound() {
+    WindowSizeImpl.Inbound inbound() {
         return inboundConnectionWindowSize;
     }
 
@@ -199,6 +219,18 @@ public class ConnectionFlowControl {
 
     Duration timeout() {
         return timeout;
+    }
+
+    void blockTillOutboundUpdate(long waitStartedNanos, FlowControlImpl.Outbound streamFlowControl) {
+        outboundConnectionWindowSize.blockTillUpdate(waitStartedNanos, streamFlowControl);
+    }
+
+    void signalOutboundWaiter(FlowControlImpl.Outbound streamFlowControl) {
+        outboundConnectionWindowSize.signalWaiter(streamFlowControl);
+    }
+
+    void signalOutboundWaiterIfWindowAvailable() {
+        outboundConnectionWindowSize.signalWaiterIfWindowAvailable();
     }
 
     /**
@@ -257,9 +289,22 @@ public class ConnectionFlowControl {
         }
 
         /**
-         * Timeout for blocking between windows size check iterations.
+         * Timeout for outbound flow-control blocking. Defaults to 100 milliseconds.
+         * <p>
+         * For server-side flow control, a stalled outbound DATA fragment has one deadline shared by its stream and connection
+         * window waits. The deadline starts when the fragment first runs out of flow-control credit. Incoming window updates
+         * and partial writes do not restart it; completing the fragment clears it so that a later stalled fragment receives
+         * a new timeout. The connection writer applies this deadline independently to each fragment produced using the
+         * maximum frame size.
+         * <p>
+         * For client-side flow control, stream and connection window waits each receive a separate timeout.
+         * <p>
+         * When flow control detects expiration, it fails the outbound operation with an {@link Http2Exception} using
+         * {@link Http2ErrorCode#FLOW_CONTROL} and a {@link java.util.concurrent.TimeoutException} cause. WebServer also enforces
+         * the deadline independently and closes the affected stream and its connection without waiting for an outbound
+         * protocol write.
          *
-         * @param timeout duration
+         * @param timeout maximum duration of a flow-control wait, shared across a stalled fragment on the server side
          * @return updated builder
          */
         public ConnectionFlowControlBuilder blockTimeout(Duration timeout) {

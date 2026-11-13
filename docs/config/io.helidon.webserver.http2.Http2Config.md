@@ -65,7 +65,7 @@ HTTP/2 server configuration
 <td>
 <code>PT15S</code>
 </td>
-<td>Outbound flow control blocking timeout configured as <code>java.<wbr>time.<wbr>Duration</code> or text in ISO-8601 format</td>
+<td>Outbound flow control stall timeout for each data fragment, configured as <code>java.<wbr>time.<wbr>Duration</code> or ISO-8601 text; expiration closes the entire HTTP/2 connection, including other active streams</td>
 </tr>
 <tr>
 <td>
@@ -149,7 +149,7 @@ HTTP/2 server configuration
 <td>
 <code>50</code>
 </td>
-<td>Maximum number of rapid client resets within the check period and server-side resets over the connection lifetime before GOAWAY is sent, or <code>-1</code> to disable both reset-count checks; fixed internal bounds still apply to frames received after the server has locally reset a stream</td>
+<td>Maximum number of rapid client resets within the check period and server-side resets for rejected or invalid requests over the connection lifetime before GOAWAY is sent, or <code>-1</code> to disable both reset-count checks; fixed internal bounds still apply to frames received after the server has locally reset a stream. Unread request data after a normal completed response is drained without resetting the stream.</td>
 </tr>
 <tr>
 <td>
@@ -200,6 +200,18 @@ HTTP/2 server configuration
 <td>
 </td>
 <td>Requested URI discovery settings</td>
+</tr>
+<tr>
+<td>
+<code>max-<wbr>header-<wbr>field-<wbr>count</code>
+</td>
+<td>
+<code>Integer</code>
+</td>
+<td>
+<code>1024</code>
+</td>
+<td>Maximum number of decoded request header fields, including pseudo-header fields and repeated fields; must be greater than zero</td>
 </tr>
 <tr>
 <td>

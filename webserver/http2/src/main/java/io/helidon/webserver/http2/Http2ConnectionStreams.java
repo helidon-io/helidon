@@ -17,7 +17,6 @@
 package io.helidon.webserver.http2;
 
 import java.util.Collection;
-import java.util.HashMap;
 import java.util.Map;
 import java.util.Queue;
 import java.util.Set;
@@ -27,11 +26,11 @@ import java.util.concurrent.atomic.AtomicInteger;
 
 /**
  * HTTP/2 streams bound to single connection.
- * Only methods implemented from {@link io.helidon.webserver.http2.Http2ConcurrentConnectionStreams}
- * are thread safe, rest needs to be called from connection dispatch thread only!
+ * Registration, activation, and abort of all streams belong to the connection dispatcher.
+ * Request workers may traverse contexts and process deferred removals concurrently with dispatcher cleanup.
  */
 final class Http2ConnectionStreams implements Http2ConcurrentConnectionStreams {
-    private final Map<Integer, Http2Connection.StreamContext> streams = new HashMap<>(1000);
+    private final Map<Integer, Http2Connection.StreamContext> streams = new ConcurrentHashMap<>(1000);
     private final Queue<Integer> forRemoval = new ConcurrentLinkedQueue<>();
     private final Set<Integer> activeStreamIds = ConcurrentHashMap.newKeySet();
     private final AtomicInteger activeStreams = new AtomicInteger();

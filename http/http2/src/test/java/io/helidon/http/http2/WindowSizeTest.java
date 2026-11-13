@@ -185,25 +185,23 @@ class WindowSizeTest {
                 .build();
         WindowSizeImpl.Outbound connectionWindow = (WindowSizeImpl.Outbound) connection.outbound();
         connectionWindow.decrementWindowSize(connectionWindow.getRemainingWindowSize());
-        AtomicBoolean firstClosed = new AtomicBoolean();
-        AtomicBoolean siblingClosed = new AtomicBoolean();
-        WindowSizeImpl.Outbound.ConnectionWindowWaiter first =
-                connectionWindow.createConnectionWindowWaiter(firstClosed::get);
-        WindowSizeImpl.Outbound.ConnectionWindowWaiter sibling =
-                connectionWindow.createConnectionWindowWaiter(siblingClosed::get);
+        FlowControl.Outbound first = connection.createStreamFlowControl(1, WindowSize.DEFAULT_WIN_SIZE,
+                                                                        WindowSize.DEFAULT_MAX_FRAME_SIZE).outbound();
+        FlowControl.Outbound sibling = connection.createStreamFlowControl(3, WindowSize.DEFAULT_WIN_SIZE,
+                                                                          WindowSize.DEFAULT_MAX_FRAME_SIZE).outbound();
         AtomicReference<Throwable> firstFailure = new AtomicReference<>();
         AtomicReference<Throwable> siblingFailure = new AtomicReference<>();
         AtomicBoolean siblingReturned = new AtomicBoolean();
         Thread firstBlocker = Thread.ofVirtual().start(() -> {
             try {
-                connectionWindow.blockTillUpdate(first);
+                first.blockTillUpdate();
             } catch (Throwable t) {
                 firstFailure.set(t);
             }
         });
         Thread siblingBlocker = Thread.ofVirtual().start(() -> {
             try {
-                connectionWindow.blockTillUpdate(sibling);
+                sibling.blockTillUpdate();
                 siblingReturned.set(true);
             } catch (Throwable t) {
                 siblingFailure.set(t);
@@ -219,8 +217,7 @@ class WindowSizeTest {
             assertThat("first flow-control wait must start", firstBlocker.getState(), is(Thread.State.TIMED_WAITING));
             assertThat("sibling flow-control wait must start", siblingBlocker.getState(), is(Thread.State.TIMED_WAITING));
 
-            firstClosed.set(true);
-            connectionWindow.triggerUpdate(first);
+            first.streamClosed();
             firstBlocker.join(1000);
             assertThat("closed stream flow-control wait must finish", firstBlocker.isAlive(), is(false));
             assertThat(firstFailure.get(), instanceOf(Http2Exception.class));
@@ -230,10 +227,8 @@ class WindowSizeTest {
             connectionWindow.incrementWindowSize(1);
             siblingBlocker.join(1000);
         } finally {
-            firstClosed.set(true);
-            siblingClosed.set(true);
-            connectionWindow.triggerUpdate(first);
-            connectionWindow.triggerUpdate(sibling);
+            first.streamClosed();
+            sibling.streamClosed();
             connectionWindow.incrementWindowSize(1);
             firstBlocker.join();
             siblingBlocker.join();
@@ -250,22 +245,21 @@ class WindowSizeTest {
                 .build();
         WindowSizeImpl.Outbound connectionWindow = (WindowSizeImpl.Outbound) connection.outbound();
         connectionWindow.decrementWindowSize(connectionWindow.getRemainingWindowSize());
-        AtomicBoolean streamClosed = new AtomicBoolean();
-        WindowSizeImpl.Outbound.ConnectionWindowWaiter waiter =
-                connectionWindow.createConnectionWindowWaiter(streamClosed::get);
+        FlowControl.Outbound waiter = connection.createStreamFlowControl(1, WindowSize.DEFAULT_WIN_SIZE,
+                                                                         WindowSize.DEFAULT_MAX_FRAME_SIZE).outbound();
         AtomicReference<Throwable> firstFailure = new AtomicReference<>();
         AtomicReference<Throwable> secondFailure = new AtomicReference<>();
         AtomicBoolean secondReturned = new AtomicBoolean();
         Thread firstBlocker = Thread.ofVirtual().start(() -> {
             try {
-                connectionWindow.blockTillUpdate(waiter);
+                waiter.blockTillUpdate();
             } catch (Throwable t) {
                 firstFailure.set(t);
             }
         });
         Thread secondBlocker = Thread.ofVirtual().start(() -> {
             try {
-                connectionWindow.blockTillUpdate(waiter);
+                waiter.blockTillUpdate();
                 secondReturned.set(true);
             } catch (Throwable t) {
                 secondFailure.set(t);
@@ -291,8 +285,7 @@ class WindowSizeTest {
             connectionWindow.incrementWindowSize(1);
             secondBlocker.join(1000);
         } finally {
-            streamClosed.set(true);
-            connectionWindow.triggerUpdate(waiter);
+            waiter.streamClosed();
             connectionWindow.incrementWindowSize(1);
             firstBlocker.join();
             secondBlocker.join();
