@@ -47,6 +47,7 @@ import io.helidon.webserver.http2.Http2Route;
 
 import org.openjdk.jmh.annotations.Benchmark;
 import org.openjdk.jmh.annotations.OperationsPerInvocation;
+import org.openjdk.jmh.annotations.Param;
 import org.openjdk.jmh.annotations.Scope;
 import org.openjdk.jmh.annotations.Setup;
 import org.openjdk.jmh.annotations.State;
@@ -64,6 +65,7 @@ public class HttpJmhTest {
     private static final int LARGE_RESPONSE_SIZE = 128 * 1024;
     private static final int HTTP2_REUSE_REQUESTS = 16;
     private static final int HTTP2_REUSE_THREADS = 1;
+    private static final int HTTP2_CONCURRENT_THREADS = 8;
     private static final Header LARGE_CONTENT_LENGTH = HeaderValues.createCached(HeaderNames.CONTENT_LENGTH,
                                                                                  String.valueOf(LARGE_RESPONSE_SIZE));
     private static final Header SERVER = HeaderValues.createCached(HeaderNames.SERVER, "Helidon");
@@ -80,6 +82,9 @@ public class HttpJmhTest {
         Arrays.fill(LARGE_RESPONSE_BYTES, (byte) 'H');
     }
 
+    @Param({"1"})
+    private int maxConcurrentStreams;
+
     private WebServer server;
     private int serverPort;
     private HttpClient http1Client;
@@ -90,7 +95,7 @@ public class HttpJmhTest {
     public void setup() {
         LogConfig.configureRuntime();
         Http2Config http2Config = Http2Config.builder()
-                .maxConcurrentStreams(1)
+                .maxConcurrentStreams(maxConcurrentStreams)
                 .build();
 
         server = WebServer.builder()
@@ -185,6 +190,20 @@ public class HttpJmhTest {
                 bh.consume(response.status());
                 bh.consume(response.entity().as(byte[].class));
             }
+        }
+    }
+
+    @Benchmark
+    @Threads(HTTP2_CONCURRENT_THREADS)
+    public void http2MultiplexedSmallResponse(Blackhole blackhole) {
+        try (Http2ClientResponse response = helidonHttp2Client.get("/http2-small").request()) {
+            byte[] body = response.entity().as(byte[].class);
+            if (response.status().code() != 200 || !Arrays.equals(body, RESPONSE_BYTES)) {
+                throw new IllegalStateException("Unexpected HTTP/2 small response: " + response.status()
+                                                        + ", body length " + body.length);
+            }
+            blackhole.consume(response.status());
+            blackhole.consume(body);
         }
     }
 

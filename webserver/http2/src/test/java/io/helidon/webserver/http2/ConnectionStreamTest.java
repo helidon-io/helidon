@@ -23,6 +23,7 @@ import java.util.ArrayList;
 import java.util.List;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicReference;
 
 import io.helidon.common.buffers.BufferData;
@@ -65,7 +66,10 @@ import static org.hamcrest.MatcherAssert.assertThat;
 import static org.hamcrest.Matchers.nullValue;
 import static org.hamcrest.Matchers.sameInstance;
 import static org.junit.jupiter.api.Assertions.assertThrows;
+import static org.mockito.Mockito.atLeastOnce;
+import static org.mockito.Mockito.doAnswer;
 import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
 class ConnectionStreamTest {
@@ -96,6 +100,56 @@ class ConnectionStreamTest {
 
         assertThat(streams.contexts().size(), Matchers.is(0));
         assertThat(streams.size(), Matchers.is(0));
+    }
+
+    @Test
+    void cleanupIterationSurvivesConcurrentDispatcherAbort() throws InterruptedException {
+        Http2ConnectionStreams streams = new Http2ConnectionStreams();
+        Http2ServerStream first = mockStream(1);
+        Http2ServerStream second = mockStream(3);
+        streams.put(new Http2Connection.StreamContext(1, 8192, first));
+        streams.put(new Http2Connection.StreamContext(3, 8192, second));
+        streams.activate(1);
+        streams.activate(3);
+        CountDownLatch cleanupStarted = new CountDownLatch(1);
+        CountDownLatch dispatcherFinished = new CountDownLatch(1);
+        AtomicBoolean firstAbort = new AtomicBoolean(true);
+        for (Http2ServerStream stream : List.of(first, second)) {
+            doAnswer(_ -> {
+                if (firstAbort.getAndSet(false)) {
+                    cleanupStarted.countDown();
+                    assertThat("dispatcher cleanup must complete",
+                               dispatcherFinished.await(5, TimeUnit.SECONDS), Matchers.is(true));
+                }
+                return null;
+            }).when(stream).abortConnection();
+        }
+        AtomicReference<Throwable> cleanupFailure = new AtomicReference<>();
+        Thread cleanup = Thread.ofVirtual().start(() -> {
+            try {
+                streams.contexts().forEach(ctx -> ctx.stream().abortConnection());
+            } catch (Throwable t) {
+                cleanupFailure.set(t);
+            }
+        });
+        try {
+            assertThat("worker cleanup must start before dispatcher cleanup",
+                       cleanupStarted.await(5, TimeUnit.SECONDS), Matchers.is(true));
+            streams.abortAll();
+        } finally {
+            dispatcherFinished.countDown();
+            cleanup.join(2000);
+            if (cleanup.isAlive()) {
+                cleanup.interrupt();
+                cleanup.join(2000);
+            }
+        }
+
+        assertThat(cleanup.isAlive(), Matchers.is(false));
+        assertThat(cleanupFailure.get(), nullValue());
+        verify(first, atLeastOnce()).abortConnection();
+        verify(second, atLeastOnce()).abortConnection();
+        assertThat(streams.isEmpty(), Matchers.is(true));
     }
 
     @Test
@@ -553,7 +607,7 @@ class ConnectionStreamTest {
                 .initialWindowSize(8192)
                 .maxFrameSize(16384)
                 .build();
-        ConnectionFlowControl flowControl = ConnectionFlowControl.serverBuilder((streamId, windowUpdate) -> { })
+        ConnectionFlowControl flowControl = ConnectionFlowControl.serverBuilder((_, _) -> { })
                 .initialWindowSize(config.initialWindowSize())
                 .maxFrameSize(config.maxFrameSize())
                 .build();
@@ -573,7 +627,7 @@ class ConnectionStreamTest {
                 .initialWindowSize(8192)
                 .maxFrameSize(16384)
                 .build();
-        ConnectionFlowControl flowControl = ConnectionFlowControl.serverBuilder((streamId, windowUpdate) -> { })
+        ConnectionFlowControl flowControl = ConnectionFlowControl.serverBuilder((_, _) -> { })
                 .initialWindowSize(config.initialWindowSize())
                 .maxFrameSize(config.maxFrameSize())
                 .build();
@@ -603,10 +657,12 @@ class ConnectionStreamTest {
         when(ctx.router()).thenReturn(Router.empty());
         when(ctx.listenerContext()).thenReturn(listenerContext);
 
+        Http2OutboundFlowControl outboundFlowControl = new Http2OutboundFlowControl();
         Http2ServerStream stream = new Http2ServerStream(ctx,
                                                         streams,
                                                         streamAdmissionGate,
                                                         NO_OP_RESET_TRACKER,
+                                                        outboundFlowControl::streamFinished,
                                                         HttpRouting.empty(),
                                                         config,
                                                         subProtocols,
@@ -615,10 +671,13 @@ class ConnectionStreamTest {
                                                         Http2Settings.builder().build(),
                                                         writer,
                                                         flowControl,
+                                                        new Http2InboundFlowControl((_, _, _) -> { }, _ -> { }),
                                                         new InboundDataBudget(
                                                                 1024,
                                                                 2L * config.initialWindowSize()),
-                                                        new Http2ConnectionChecks(config, mock(Http2Connection.class)));
+                                                        new Http2ConnectionChecks(config, mock(Http2Connection.class)),
+                                                        null);
+        outboundFlowControl.registerStream(STREAM_ID, stream.flowControl());
         stream.prologue(HttpPrologue.create(Http2Connection.FULL_PROTOCOL,
                                             Http2Connection.PROTOCOL,
                                             Http2Connection.PROTOCOL_VERSION,

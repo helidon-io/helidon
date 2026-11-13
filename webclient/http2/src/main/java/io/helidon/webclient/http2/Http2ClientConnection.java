@@ -109,7 +109,7 @@ public class Http2ClientConnection {
     private final ClientConnection connection;
     private final ResolvedClientTarget resolvedTarget;
     private final HelidonSocket ctx;
-    private final Http2ConnectionWriter writer;
+    private final ConnectionWriter writer;
     private final DataReader reader;
     private final DataWriter dataWriter;
     private final Consumer<Http2ClientConnection> closeListener;
@@ -173,7 +173,7 @@ public class Http2ClientConnection {
         this.ctx = connection.helidonSocket();
         this.dataWriter = connection.writer();
         this.reader = connection.reader();
-        this.writer = new Http2ConnectionWriter(connection.helidonSocket(), new ConnectionDataWriter(), List.of());
+        this.writer = new ConnectionWriter(connection.helidonSocket(), new ConnectionDataWriter());
         this.closeListener = closeListener;
     }
 
@@ -355,7 +355,7 @@ public class Http2ClientConnection {
         }
         if (failure != null) {
             if (awaitGoAway && !awaitGoAwayWrite(failure, stream.readTimeout())) {
-                closeNow();
+                closeAfterWriterFailure();
             }
             stream.connectionClosedBeforeRegistration(failure);
             throw failure;
@@ -732,6 +732,7 @@ public class Http2ClientConnection {
 
     private void failActiveStreams(List<Http2ClientStream> activeStreams, RuntimeException failure) {
         activeStreams.forEach(stream -> stream.recordConnectionFailure(failure));
+        writer.closePublication();
         activeStreams.forEach(stream -> stream.connectionClosed(failure));
     }
 
@@ -779,6 +780,27 @@ public class Http2ClientConnection {
             lock.unlock();
         }
         finishRetirement();
+    }
+
+    private void closeAfterWriterFailure() {
+        Http2Exception failure = new Http2Exception(Http2ErrorCode.INTERNAL, "HTTP/2 connection writer failed");
+        List<Http2ClientStream> activeStreams = beginClose(failure);
+        if (activeStreams == null) {
+            return;
+        }
+        try {
+            closeTransport();
+        } finally {
+            // Notify streams outside the writer lock, which a concurrent stream reset can be waiting to acquire.
+            Thread.ofVirtual()
+                    .name("helidon-http2-writer-failure-" + ctx.socketId())
+                    .inheritInheritableThreadLocals(false)
+                    .start(() -> {
+                        failActiveStreams(activeStreams, failure);
+                        activeStreams.forEach(stream ->
+                                Thread.startVirtualThread(stream::completeTrailersFailure));
+                    });
+        }
     }
 
     private void sendPreface(Http2ClientProtocolConfig config, boolean sendSettings) {
@@ -1488,38 +1510,6 @@ public class Http2ClientConnection {
         }
     }
 
-    private final class ConnectionDataWriter implements DataWriter {
-        @Override
-        public void write(BufferData... buffers) {
-            dataWriter.write(buffers);
-        }
-
-        @Override
-        public void write(BufferData buffer) {
-            dataWriter.write(buffer);
-        }
-
-        @Override
-        public void writeNow(BufferData... buffers) {
-            dataWriter.writeNow(buffers);
-        }
-
-        @Override
-        public void writeNow(BufferData buffer) {
-            dataWriter.writeNow(buffer);
-        }
-
-        @Override
-        public void flush() {
-            dataWriter.flush();
-        }
-
-        @Override
-        public void close() {
-            closeNow();
-        }
-    }
-
     private static final class DroppedInboundHeadersStream implements Http2Stream {
         @Override
         public boolean rstStream(Http2RstStream rstStream) {
@@ -1555,6 +1545,48 @@ public class Http2ClientConnection {
         @Override
         public StreamFlowControl flowControl() {
             return null;
+        }
+    }
+
+    private static final class ConnectionWriter extends Http2ConnectionWriter {
+        private ConnectionWriter(SocketContext context, DataWriter writer) {
+            super(context, writer, List.of());
+        }
+
+        private void closePublication() {
+            super.connectionClosed();
+        }
+    }
+
+    private final class ConnectionDataWriter implements DataWriter {
+        @Override
+        public void write(BufferData... buffers) {
+            dataWriter.write(buffers);
+        }
+
+        @Override
+        public void write(BufferData buffer) {
+            dataWriter.write(buffer);
+        }
+
+        @Override
+        public void writeNow(BufferData... buffers) {
+            dataWriter.writeNow(buffers);
+        }
+
+        @Override
+        public void writeNow(BufferData buffer) {
+            dataWriter.writeNow(buffer);
+        }
+
+        @Override
+        public void flush() {
+            dataWriter.flush();
+        }
+
+        @Override
+        public void close() {
+            closeAfterWriterFailure();
         }
     }
 }

@@ -94,9 +94,18 @@ public interface ConnectionContext extends SocketContext {
     }
 
     /**
-     * Abort the underlying transport to unblock pending reads and writes during connection teardown.
-     * The default implementation closes {@link #serverSocket()}; network implementations can close
-     * the transport directly without attempting a graceful protocol shutdown.
+     * Request termination of the connection transport during connection teardown.
+     * <p>
+     * The default implementation delegates to {@code serverSocket().close()}, using the socket wrapper's close
+     * semantics. It does not guarantee a raw transport abort or a non-blocking TLS close.
+     * <p>
+     * Implementations used for timeout recovery must override this method if closing their socket wrapper can
+     * wait for the blocked I/O that triggered the timeout. Such overrides should close the underlying transport
+     * without waiting for graceful protocol shutdown.
+     * <p>
+     * Helidon's network implementation attempts to close the underlying socket channel directly, bypassing
+     * graceful TLS shutdown to unblock pending reads and writes. It logs and suppresses {@link java.io.IOException}
+     * from channel closure. This operation does not guarantee a bounded completion time or completion of connection cleanup.
      */
     @Api.Internal
     default void abortSocket() {

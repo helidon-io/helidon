@@ -17,18 +17,14 @@
 package io.helidon.webclient.http2;
 
 import java.io.UncheckedIOException;
-import java.lang.invoke.MethodHandles;
-import java.lang.invoke.VarHandle;
 import java.time.Duration;
 import java.util.Set;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.CompletionException;
 import java.util.concurrent.ExecutionException;
-import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.locks.Condition;
-import java.util.concurrent.locks.LockSupport;
 import java.util.concurrent.locks.ReentrantLock;
-import java.util.function.Consumer;
 
 import io.helidon.common.buffers.BufferData;
 import io.helidon.common.socket.SocketContext;
@@ -52,6 +48,7 @@ import io.helidon.http.http2.Http2RstStream;
 import io.helidon.http.http2.Http2Settings;
 import io.helidon.http.http2.Http2Stream;
 import io.helidon.http.http2.Http2StreamState;
+import io.helidon.http.http2.Http2StreamWriter;
 import io.helidon.http.http2.Http2WindowUpdate;
 import io.helidon.http.http2.StreamFlowControl;
 import io.helidon.http.http2.WindowSize;
@@ -68,27 +65,7 @@ public class Http2ClientStream implements Http2Stream, ReleasableResource {
     private static final Set<Http2StreamState> NON_CANCELABLE = Set.of(Http2StreamState.CLOSED, Http2StreamState.IDLE);
     // Http2Headers.create(...) clones the supplied basis headers, so one shared empty basis is sufficient.
     private static final Http2Headers EMPTY_INBOUND_HEADER_DECODE_BASIS = Http2Headers.create(WritableHeaders.create());
-    private static final int RESET_UNCOMMITTED = 0;
-    private static final int RESET_PEER = 1;
-    private static final int RESET_COMMITTED = 2;
-    private static final VarHandle OUTBOUND_END_STATE;
-    private static final VarHandle DEFERRED_RESET_STATE;
-    private static final Consumer<Http2ClientStream> CHECK_BEFORE_DATA_CUT = Http2ClientStream::checkBeforeDataCut;
-    private static final Consumer<Http2ClientStream> BEGIN_OUTBOUND_END_WRITE = Http2ClientStream::beginOutboundEndWrite;
-
-    static {
-        try {
-            OUTBOUND_END_STATE = MethodHandles.lookup()
-                    .findVarHandle(Http2ClientStream.class, "outboundEndState", OutboundEndState.class);
-            DEFERRED_RESET_STATE = MethodHandles.lookup()
-                    .findVarHandle(Http2ClientStream.class, "deferredResetState", int.class);
-        } catch (ReflectiveOperationException e) {
-            throw new ExceptionInInitializerError(e);
-        }
-    }
-
     private final Http2ClientConnection connection;
-    private final Http2Settings serverSettings;
     private final SocketContext ctx;
     private final Duration timeout;
     private final Http2ClientConfig http2ClientConfig;
@@ -107,6 +84,9 @@ public class Http2ClientStream implements Http2Stream, ReleasableResource {
     private Http2Headers currentHeaders;
     private RuntimeException inboundFailure;
     private volatile RuntimeException connectionFailure;
+    private volatile Http2Exception outboundFailure;
+    // Guarded by inboundStateLock; completed response frames remain readable after a successful upload reset.
+    private boolean completedResponseReset;
     // accessed from stream thread an connection thread
     private volatile StreamFlowControl flowControl;
     // Wire completion is independent of whether the response semantics permit content.
@@ -116,19 +96,15 @@ public class Http2ClientStream implements Http2Stream, ReleasableResource {
     private boolean continue100Received;
     private volatile boolean inboundEndQueued;
     private volatile boolean locallyReset;
-    private volatile OutboundEndState outboundEndState = OutboundEndState.OPEN;
-    private volatile Thread outboundEndWriter;
-    // Allocated only when a late invalid update must wait for an already selected final write.
-    private volatile CompletableFuture<Void> outboundEndCompletion;
+    private volatile Http2StreamWriter streamWriter;
+    // Successful publication is used only for late peer-reset response policy; core owns arbitration.
+    private volatile boolean outboundComplete;
     // Guarded by inboundStateLock. Wire-complete input can outlive an outbound reset.
     private boolean preserveQueuedInbound;
     // Guarded by inboundStateLock; suppress further credit after a reader-deferred invalid update.
     private boolean windowUpdateFailurePending;
     // Guarded by inboundStateLock; repeated peer resets must not launch repeated close workers.
     private boolean peerResetCloseScheduled;
-    // Peer RST and writer commitment race through DEFERRED_RESET_STATE without acquiring inboundStateLock on the writer.
-    private volatile int deferredResetState;
-
     // streamId and buffer can only be created when we are locked in the stream id sequence
     private int streamId;
     private StreamBuffer buffer;
@@ -154,7 +130,6 @@ public class Http2ClientStream implements Http2Stream, ReleasableResource {
                                 Http2FrameListener sendListener,
                                 Http2FrameListener recvListener) {
         this.connection = connection;
-        this.serverSettings = serverSettings;
         this.ctx = ctx;
         this.timeout = http2StreamConfig.readTimeout();
         this.http2ClientConfig = http2ClientConfig;
@@ -215,6 +190,7 @@ public class Http2ClientStream implements Http2Stream, ReleasableResource {
     @Override
     public boolean rstStream(Http2RstStream rstStream) {
         boolean deferredClose = false;
+        boolean failTrailers = false;
         inboundStateLock.lock();
         try {
             if (windowUpdateFailurePending) {
@@ -223,7 +199,7 @@ public class Http2ClientStream implements Http2Stream, ReleasableResource {
                 }
                 peerResetCloseScheduled = true;
                 // The invalid update already decided whether to preserve or fail inbound data.
-                DEFERRED_RESET_STATE.compareAndSet(this, RESET_UNCOMMITTED, RESET_PEER);
+                connection.writer().closeStream(streamId, true);
                 locallyReset = true;
                 preserveQueuedInbound = inboundEndQueued;
                 // Retire asynchronously; queued response DATA/trailers still need to be readable.
@@ -235,37 +211,48 @@ public class Http2ClientStream implements Http2Stream, ReleasableResource {
             inboundStateLock.unlock();
         }
         if (deferredClose) {
-            // The peer has closed this stream; queued updates must not follow its RST on the wire.
-            connection.writer().discardPendingWindowUpdates(streamId);
             // Closing can retire the connection and publish GOAWAY; do that away from the frame reader.
-            deferWindowUpdateFailure(() -> {
-                flowControl.outbound().streamClosed();
-                close();
-            });
+            deferWindowUpdateFailure(this::close);
             return false;
         }
-        if (state == Http2StreamState.IDLE) {
-            throw new Http2Exception(Http2ErrorCode.PROTOCOL,
-                                     "Received RST_STREAM for stream "
-                                             + streamId + " in IDLE state");
+        inboundStateLock.lock();
+        try {
+            if (state == Http2StreamState.IDLE) {
+                throw new Http2Exception(Http2ErrorCode.PROTOCOL,
+                                         "Received RST_STREAM for stream "
+                                                 + streamId + " in IDLE state");
+            }
+            if (closed) {
+                return false;
+            }
+            // A late reset cannot invalidate a fully consumed exchange after the request was published.
+            boolean completedExchange = outboundComplete
+                    && readState == ReadState.END
+                    && inboundFailure == null;
+            // RFC 9113 section 8.1: NO_ERROR after END_STREAM aborts the upload, not the completed response.
+            completedResponseReset = rstStream.errorCode() == Http2ErrorCode.NO_ERROR
+                    && inboundFailure == null
+                    && (inboundEndQueued || readState == ReadState.END);
+            outboundFailure = completedResponseReset
+                    ? new Http2UploadResetException(streamId)
+                    : new Http2Exception(rstStream.errorCode(), "Reset of " + streamId + " stream received");
+            locallyReset = true;
+            updateState(Http2StreamState.CLOSED);
+            connection.writer().closeStream(streamId, true);
+            if (!completedResponseReset && !completedExchange) {
+                failInboundBufferLocked(outboundFailure);
+                failTrailers = true;
+            }
+            inboundStateChanged.signalAll();
+        } finally {
+            inboundStateLock.unlock();
         }
-        state = Http2StreamState.checkAndGetState(this.state,
-                                                 Http2FrameType.RST_STREAM,
-                                                 false,
-                                                 false,
-                                                 false);
-        // Cancel queued DATA and wake credit waiters before retirement can acquire the writer.
-        locallyReset = true;
-        StreamFlowControl streamFlowControl = flowControl;
-        if (streamFlowControl != null) {
-            streamFlowControl.outbound().streamClosed();
-        }
-        releaseReservation();
-        connection.writer().discardPendingWindowUpdates(streamId);
         close();
-        StreamBuffer buffer = this.buffer;
-        if (buffer != null) {
-            buffer.fail(new Http2Exception(rstStream.errorCode(), "Reset of " + streamId + " stream received"));
+        if (failTrailers) {
+            Thread.ofVirtual()
+                    .name("helidon-http2-inbound-failure-" + ctx.socketId() + "-" + streamId)
+                    .inheritInheritableThreadLocals(false)
+                    .start(this::completeTrailersFailure);
         }
         return false;
     }
@@ -289,7 +276,7 @@ public class Http2ClientStream implements Http2Stream, ReleasableResource {
         inboundStateLock.lock();
         try {
             throwIfInboundFailed();
-            if (!preserveQueuedInbound) {
+            if ((!preserveQueuedInbound || state != Http2StreamState.CLOSED) && !completedResponseReset) {
                 updateState(Http2StreamState.checkAndGetState(this.state, header.type(), false, endOfStream, false));
             }
             readState = readState.check(endOfStream ? ReadState.END : ReadState.DATA);
@@ -342,7 +329,9 @@ public class Http2ClientStream implements Http2Stream, ReleasableResource {
             if (connectionFailure == null) {
                 connectionFailure = failure;
             }
-            signalOutboundEndCompletion();
+            if (streamWriter != null) {
+                connection.writer().closeStream(streamId, true);
+            }
         } finally {
             inboundStateLock.unlock();
         }
@@ -395,15 +384,26 @@ public class Http2ClientStream implements Http2Stream, ReleasableResource {
      * @param errorCode HTTP/2 error code to send
      */
     void reset(Http2ErrorCode errorCode) {
+        boolean publish;
         inboundStateLock.lock();
         try {
-            if (!prepareResetLocked()) {
-                return;
+            publish = prepareResetLocked();
+            if (publish) {
+                recordOutboundResetFailureLocked();
             }
         } finally {
             inboundStateLock.unlock();
         }
-        publishReset(errorCode);
+        try {
+            if (publish) {
+                publishReset(errorCode);
+            }
+        } finally {
+            // Error paths can retire the client before publishing their final reset.
+            if (closed && streamWriter != null) {
+                connection.writer().closeStream(streamId, false);
+            }
+        }
     }
 
     void incrementInboundWindowSize(int increment) {
@@ -415,37 +415,18 @@ public class Http2ClientStream implements Http2Stream, ReleasableResource {
         }
     }
 
-    private void incrementInboundWindowSizeLocked(int increment) {
-        if (state == Http2StreamState.CLOSED || closed) {
-            connection.flowControl().incrementInboundConnectionWindowSize(increment);
-        } else {
-            flowControl.inbound().incrementWindowSize(increment);
-        }
-    }
-
     /**
      * Closes the stream and releases its reserved peer-concurrency slot.
      * Waiting callers are signaled so response-header waits do not block forever
      * after local cancellation or connection shutdown.
      */
     public void close() {
-        inboundStateLock.lock();
-        try {
-            if (closed) {
-                return;
-            }
-            closed = true;
-            inboundStateChanged.signalAll();
-            signalOutboundEndCompletion();
-        } finally {
-            inboundStateLock.unlock();
-        }
+        close(true);
+    }
 
-        if (streamId != 0) {
-            connection.removeStream(streamId);
-        }
-        // A slot is reserved before request HEADERS are written, so every close must release it.
-        releaseReservation();
+    void resetAndClose(Http2ErrorCode errorCode) {
+        close(false);
+        reset(errorCode);
     }
 
     /**
@@ -635,7 +616,6 @@ public class Http2ClientStream implements Http2Stream, ReleasableResource {
         }
 
         boolean success = false;
-        boolean finalWriteStarted = false;
         try {
             // Keep ascending streamId order among concurrent streams
             // §5.1.1 - The identifier of a newly established stream MUST be numerically
@@ -647,25 +627,19 @@ public class Http2ClientStream implements Http2Stream, ReleasableResource {
                     streamId,
                     WindowSize.DEFAULT_WIN_SIZE,
                     WindowSize.DEFAULT_MAX_FRAME_SIZE);
+            streamWriter = connection.writer().streamWriter(streamId, flowControl.outbound(), this::outboundCompleted);
             // this must be done after we create the flow control, as it may be used from another thread
             this.connection.addStream(streamId, this);
             this.connection.updateLastStreamId(streamId);
 
             sendListener.headers(ctx, streamId, http2Headers);
-            if (endOfStream) {
-                beginOutboundEndWrite();
-                finalWriteStarted = true;
-            }
             // First call to the server-starting stream, needs to be increasing sequence of odd numbers
-            connection.writer().writeHeaders(http2Headers,
-                                             streamId,
-                                             flags,
-                                             flowControl.outbound());
+            streamWriter.writeHeaders(http2Headers,
+                                      streamId,
+                                      flags,
+                                      flowControl.outbound());
             success = true;
         } finally {
-            if (finalWriteStarted) {
-                finishOutboundEndWrite(success);
-            }
             if (!success) {
                 // Undo stream registration and the reserved concurrency slot if the open/write path fails.
                 close();
@@ -881,6 +855,9 @@ public class Http2ClientStream implements Http2Stream, ReleasableResource {
         inboundStateLock.lock();
         try {
             actualFailure = connectionFailure;
+            if (outboundFailure == null && actualFailure instanceof Http2Exception http2Failure) {
+                outboundFailure = http2Failure;
+            }
             inboundComplete = readState == ReadState.END || inboundEndQueued;
             if (inboundComplete) {
                 streamBuffer = null;
@@ -897,6 +874,7 @@ public class Http2ClientStream implements Http2Stream, ReleasableResource {
         }
         StreamFlowControl streamFlowControl = flowControl;
         if (notifyConnectionFlowControl && streamFlowControl != null) {
+            // The stream owns the failure; native flow control only wakes its waiters.
             streamFlowControl.outbound().connectionClosed();
         }
         if (inboundComplete) {
@@ -934,7 +912,8 @@ public class Http2ClientStream implements Http2Stream, ReleasableResource {
         inboundStateLock.lock();
         try {
             throwIfInboundFailed();
-            return (preserveQueuedInbound || state == Http2StreamState.OPEN || state == Http2StreamState.HALF_CLOSED_LOCAL)
+            return (preserveQueuedInbound || completedResponseReset
+                    || state == Http2StreamState.OPEN || state == Http2StreamState.HALF_CLOSED_LOCAL)
                     && readState != ReadState.END
                     && hasEntity;
         } finally {
@@ -1013,7 +992,7 @@ public class Http2ClientStream implements Http2Stream, ReleasableResource {
         if (currentHeaders.status() == Status.NOT_MODIFIED_304) {
             throw new Http2Exception(Http2ErrorCode.PROTOCOL, "Received trailers on a 304 response");
         }
-        if (!preserveQueuedInbound) {
+        if ((!preserveQueuedInbound || state != Http2StreamState.CLOSED) && !completedResponseReset) {
             Http2StreamState nextState =
                     Http2StreamState.checkAndGetState(this.state, Http2FrameType.HEADERS, false, endOfStream, true);
             if (endOfStream && (nextState == Http2StreamState.CLOSED || state == Http2StreamState.HALF_CLOSED_LOCAL)) {
@@ -1039,10 +1018,13 @@ public class Http2ClientStream implements Http2Stream, ReleasableResource {
 
     private void failInboundLocked(Http2Exception failure, boolean completeTrailers) {
         failInboundBufferLocked(failure);
-        if (completeTrailers) {
-            trailers.completeExceptionally(failure);
+        close(false);
+        if (completeTrailers && !trailers.isDone()) {
+            Thread.ofVirtual()
+                    .name("helidon-http2-inbound-failure-" + ctx.socketId() + "-" + streamId)
+                    .inheritInheritableThreadLocals(false)
+                    .start(() -> trailers.completeExceptionally(failure));
         }
-        close();
     }
 
     private static int dataContentLength(Http2FrameData frameData) {
@@ -1078,21 +1060,32 @@ public class Http2ClientStream implements Http2Stream, ReleasableResource {
         }
     }
 
+    private void incrementInboundWindowSizeLocked(int increment) {
+        if (state == Http2StreamState.CLOSED || closed || completedResponseReset) {
+            connection.flowControl().incrementInboundConnectionWindowSize(increment);
+        } else {
+            flowControl.inbound().incrementWindowSize(increment);
+        }
+    }
+
     private void write(Http2FrameData frameData, boolean endOfStream) {
-        updateState(Http2StreamState.checkAndGetState(this.state,
-                                                      frameData.header().type(),
-                                                      true,
-                                                      endOfStream,
-                                                      false));
-        boolean success = false;
+        inboundStateLock.lock();
         try {
-            connection.writer().writeDataGuarded(frameData,
-                                                 flowControl().outbound(),
-                                                 this,
-                                                 CHECK_BEFORE_DATA_CUT,
-                                                 BEGIN_OUTBOUND_END_WRITE);
-            success = true;
+            if (outboundFailure != null) {
+                throw outboundFailure;
+            }
+            updateState(Http2StreamState.checkAndGetState(this.state,
+                                                          frameData.header().type(),
+                                                          true,
+                                                          endOfStream,
+                                                          false));
+        } finally {
+            inboundStateLock.unlock();
+        }
+        try {
+            streamWriter.writeData(frameData, flowControl().outbound());
         } catch (Http2Exception e) {
+            e = outboundFailure(e);
             if (e.code() == Http2ErrorCode.CANCEL) {
                 RuntimeException failure = connectionFailure;
                 if (failure != null) {
@@ -1100,23 +1093,54 @@ public class Http2ClientStream implements Http2Stream, ReleasableResource {
                 }
             }
             throw e;
-        } finally {
-            if (endOfStream) {
-                finishOutboundEndWrite(success);
+        }
+    }
+
+    private Http2Exception outboundFailure(Http2Exception failure) {
+        Http2Exception outbound = outboundFailure;
+        if (failure.code() == Http2ErrorCode.CANCEL && outbound != null) {
+            try {
+                flowControl.outbound().getRemainingWindowSize();
+            } catch (Http2Exception cancellation) {
+                // Only translate the native credit failure, not a concurrent frame-publication error.
+                if (cancellation == failure) {
+                    return outbound;
+                }
             }
         }
+        return failure;
+    }
+
+    private void close(boolean retirePublication) {
+        inboundStateLock.lock();
+        try {
+            if (closed) {
+                return;
+            }
+            closed = true;
+            inboundStateChanged.signalAll();
+            if (retirePublication && streamWriter != null) {
+                connection.writer().closeStream(streamId, false);
+            }
+        } finally {
+            inboundStateLock.unlock();
+        }
+
+        if (streamId != 0) {
+            connection.removeStream(streamId);
+        }
+        // A slot is reserved before request HEADERS are written, so every close must release it.
+        releaseReservation();
+    }
+
+    private void outboundCompleted() {
+        outboundComplete = true;
     }
 
     private void updateState(Http2StreamState newState) {
         this.state = newState;
         if (newState == Http2StreamState.CLOSED) {
             releaseReservation();
-        }
-    }
-
-    private void checkBeforeDataCut() {
-        if (locallyReset) {
-            throw new Http2Exception(Http2ErrorCode.CANCEL, "Stream " + streamId + " has been reset");
         }
     }
 
@@ -1149,6 +1173,13 @@ public class Http2ClientStream implements Http2Stream, ReleasableResource {
         }
     }
 
+    private Http2Exception recordOutboundResetFailureLocked() {
+        if (outboundFailure == null) {
+            outboundFailure = new Http2Exception(Http2ErrorCode.CANCEL, "Stream " + streamId + " has been reset");
+        }
+        return outboundFailure;
+    }
+
     private boolean prepareResetLocked() {
         // Called with inboundStateLock held; publishing the frame is a separate operation.
         if (NON_CANCELABLE.contains(state)) {
@@ -1161,113 +1192,29 @@ public class Http2ClientStream implements Http2Stream, ReleasableResource {
                                                                       false);
         locallyReset = true;
         state = nextState;
-        outboundEndState = OutboundEndState.RESET;
-        signalOutboundEndCompletion();
         return true;
-    }
-
-    private boolean prepareWindowUpdateResetLocked() {
-        // A final DATA write can still be waiting for credit after the protocol state becomes CLOSED.
-        if (state == Http2StreamState.CLOSED && !locallyReset) {
-            locallyReset = true;
-            return true;
-        }
-        return prepareResetLocked();
-    }
-
-    private void beginOutboundEndWrite() {
-        if (!OUTBOUND_END_STATE.compareAndSet(this, OutboundEndState.OPEN, OutboundEndState.WRITING)) {
-            throw new Http2Exception(Http2ErrorCode.CANCEL, "Stream " + streamId + " has been reset");
-        }
-        outboundEndWriter = Thread.currentThread();
-    }
-
-    private void finishOutboundEndWrite(boolean success) {
-        if (outboundEndWriter != Thread.currentThread()) {
-            return;
-        }
-        outboundEndWriter = null;
-        OUTBOUND_END_STATE.compareAndSet(this,
-                                         OutboundEndState.WRITING,
-                                         success ? OutboundEndState.PUBLISHED : OutboundEndState.FAILED);
-        signalOutboundEndCompletion();
-    }
-
-    private void signalOutboundEndCompletion() {
-        CompletableFuture<Void> completion = outboundEndCompletion;
-        if (completion != null) {
-            // Deferred callbacks only schedule a worker; no writer operation runs inline under an inbound lock.
-            completion.complete(null);
-        }
-    }
-
-    private void awaitOutboundEndCompletion(CompletableFuture<Void> completion) {
-        try {
-            completion.get();
-        } catch (InterruptedException e) {
-            Thread.currentThread().interrupt();
-            throw new IllegalStateException("Interrupted while waiting for final stream frame", e);
-        } catch (ExecutionException e) {
-            throw new IllegalStateException("Failed while waiting for final stream frame", e.getCause());
-        }
     }
 
     private void publishReset(Http2ErrorCode errorCode) {
         Http2RstStream rstStream = new Http2RstStream(errorCode);
         Http2FrameData frameData = rstStream.toFrameData(settings, streamId, Http2Flag.NoFlags.create());
         try {
+            try {
+                streamWriter.write(frameData);
+            } catch (Http2Exception e) {
+                if (e.code() == Http2ErrorCode.CANCEL) {
+                    // Another reset or stream closure won before this reset was committed.
+                    return;
+                }
+                throw e;
+            }
             sendListener.frameHeader(ctx, streamId, frameData.header());
             sendListener.frame(ctx, streamId, rstStream);
-            connection.writer().write(frameData);
         } catch (UncheckedIOException e) {
             // We consider this to be a marker that the connection is already closed.
             ctx.log(LOGGER, DEBUG, "Exception during stream cancel", e);
         } finally {
             releaseReservation();
-        }
-    }
-
-    private void publishDeferredReset(Http2ErrorCode errorCode) {
-        Http2RstStream rstStream = new Http2RstStream(errorCode);
-        Http2FrameData frameData = rstStream.toFrameData(settings, streamId, Http2Flag.NoFlags.create());
-        try {
-            if (deferredResetCancelled()) {
-                return;
-            }
-            while (true) {
-                if (deferredResetCancelled()) {
-                    return;
-                }
-                if (connection.writer().tryWrite(frameData, this::ensureDeferredResetAllowed)) {
-                    // A peer reset can cancel this write while it waits for serialization.
-                    // Notify listeners only for a frame that was actually published, outside the writer lock.
-                    sendListener.frameHeader(ctx, streamId, frameData.header());
-                    sendListener.frame(ctx, streamId, rstStream);
-                    return;
-                }
-                if (Thread.currentThread().isInterrupted()) {
-                    throw new IllegalStateException("Interrupted while publishing stream reset");
-                }
-                LockSupport.parkNanos(TimeUnit.MILLISECONDS.toNanos(1));
-            }
-        } catch (DeferredResetCancelledException _) {
-            // The peer reset the stream before the writer could publish our reset.
-        } catch (UncheckedIOException e) {
-            ctx.log(LOGGER, DEBUG, "Exception during stream cancel", e);
-        } finally {
-            releaseReservation();
-        }
-    }
-
-    private boolean deferredResetCancelled() {
-        return deferredResetState == RESET_PEER || connectionFailure != null;
-    }
-
-    private void ensureDeferredResetAllowed() {
-        // Called only after acquiring the writer lock. A peer RST that commits first cancels this frame.
-        if (connectionFailure != null
-                || !DEFERRED_RESET_STATE.compareAndSet(this, RESET_UNCOMMITTED, RESET_COMMITTED)) {
-            throw new DeferredResetCancelledException();
         }
     }
 
@@ -1310,74 +1257,48 @@ public class Http2ClientStream implements Http2Stream, ReleasableResource {
 
     private void failWindowUpdate(Http2ErrorCode errorCode, String message, boolean fromReader) {
         Http2Exception failure = new Http2Exception(errorCode, message);
-        boolean reset = false;
-        boolean preserveResponse = false;
-        boolean deferred = false;
-        while (true) {
-            CompletableFuture<Void> pendingEnd = null;
-            inboundStateLock.lock();
-            try {
-                if (closed || locallyReset || connectionFailure != null) {
-                    flowControl.outbound().streamClosed();
-                    return;
-                }
-                // Preserve received input independently from an unfinished request's need for a reset.
-                preserveResponse = preserveResponseOnWindowUpdateFailure();
-                if (fromReader) {
-                    // Snapshot the wire-order decision before processing another frame on this connection.
-                    windowUpdateFailurePending = true;
-                }
-                deferred = windowUpdateFailurePending;
-                if (preserveResponse) {
-                    OutboundEndState endState = outboundEndState;
-                    if (endState == OutboundEndState.WRITING) {
-                        pendingEnd = outboundEndCompletion;
-                        if (pendingEnd == null) {
-                            pendingEnd = new CompletableFuture<>();
-                            outboundEndCompletion = pendingEnd;
-                        }
-                        // Completion can race registration without taking the inbound lock.
-                        if (outboundEndState != OutboundEndState.WRITING) {
-                            continue;
-                        }
-                    } else if (endState == OutboundEndState.OPEN || endState == OutboundEndState.FAILED) {
-                        if (!OUTBOUND_END_STATE.compareAndSet(this, endState, OutboundEndState.RESET)) {
-                            continue;
-                        }
-                        reset = prepareWindowUpdateResetLocked();
-                        preserveQueuedInbound = reset && inboundEndQueued;
-                    }
-                } else {
-                    inboundFailure = failure;
-                    reset = prepareResetLocked();
-                    // Wake inbound readers before reset publication can block on the connection writer.
-                    if (buffer != null) {
-                        buffer.fail(failure);
-                    }
-                    inboundStateChanged.signalAll();
-                }
-            } finally {
-                inboundStateLock.unlock();
-            }
-            if (pendingEnd == null) {
-                break;
-            }
-            // Selection happens after DATA obtains credit. Never wait while retaining the inbound lock.
-            if (fromReader) {
-                // Completion can occur under the inbound or writer lock. Its callback only starts a worker.
-                pendingEnd.thenRun(() -> deferWindowUpdateFailure(
-                        () -> failWindowUpdate(errorCode, message, false)));
+        boolean preserveResponse;
+        CompletableFuture<Boolean> reset;
+        inboundStateLock.lock();
+        try {
+            if (closed || locallyReset || connectionFailure != null) {
+                flowControl.outbound().streamClosed();
                 return;
             }
-            awaitOutboundEndCompletion(pendingEnd);
+            preserveResponse = preserveResponseOnWindowUpdateFailure();
+            recordOutboundResetFailureLocked();
+            windowUpdateFailurePending = true;
+            if (preserveResponse) {
+                preserveQueuedInbound = inboundEndQueued;
+            } else {
+                inboundFailure = failure;
+                prepareResetLocked();
+                if (buffer != null) {
+                    buffer.fail(failure);
+                }
+                inboundStateChanged.signalAll();
+            }
+            // Core claims reset eligibility immediately and owns waiting for selected final publication.
+            // Its async operation never waits for frame serialization on this reader.
+            reset = connection.writer().resetStream(streamId, errorCode, preserveResponse).toCompletableFuture();
+        } finally {
+            inboundStateLock.unlock();
         }
-
         if (fromReader) {
-            boolean publishReset = reset;
-            boolean preserve = preserveResponse;
-            deferWindowUpdateFailure(() -> finishWindowUpdateFailure(failure, publishReset, preserve, true));
+            reset.whenComplete((published, error) -> deferWindowUpdateFailure(
+                    () -> finishWindowUpdateFailure(failure, preserveResponse, Boolean.TRUE.equals(published), error)));
         } else {
-            finishWindowUpdateFailure(failure, reset, preserveResponse, deferred);
+            boolean published;
+            try {
+                published = reset.get();
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+                throw new IllegalStateException("Interrupted while waiting for reset publication", e);
+            } catch (ExecutionException e) {
+                finishWindowUpdateFailure(failure, preserveResponse, false, e.getCause());
+                return;
+            }
+            finishWindowUpdateFailure(failure, preserveResponse, published, null);
         }
     }
 
@@ -1395,16 +1316,48 @@ public class Http2ClientStream implements Http2Stream, ReleasableResource {
     }
 
     private void finishWindowUpdateFailure(Http2Exception failure,
-                                           boolean reset,
                                            boolean preserveResponse,
-                                           boolean deferred) {
+                                           boolean published,
+                                           Throwable publicationFailure) {
+        boolean reset = published || publicationFailure != null;
         try {
-            if (reset && connectionFailure == null) {
-                if (deferred) {
-                    publishDeferredReset(failure.code());
-                } else {
-                    publishReset(failure.code());
+            if (reset || preserveResponse) {
+                inboundStateLock.lock();
+                try {
+                    if (reset) {
+                        locallyReset = true;
+                        state = Http2StreamState.CLOSED;
+                    } else if (!locallyReset && !closed && connectionFailure == null) {
+                        // A completed outbound request suppressed the reset. Resume normal inbound state updates;
+                        // queued input needs the preservation path only when a reset actually retires the stream.
+                        preserveQueuedInbound = false;
+                        if (readState == ReadState.END && state == Http2StreamState.HALF_CLOSED_LOCAL) {
+                            updateState(Http2StreamState.CLOSED);
+                        }
+                    }
+                } finally {
+                    inboundStateLock.unlock();
                 }
+            }
+            if (publicationFailure != null) {
+                Throwable cause = publicationFailure;
+                while (cause instanceof CompletionException && cause.getCause() != null) {
+                    cause = cause.getCause();
+                }
+                if (cause instanceof UncheckedIOException ioFailure) {
+                    ctx.log(LOGGER, DEBUG, "Exception during stream cancel", ioFailure);
+                } else if (cause instanceof RuntimeException runtime) {
+                    throw runtime;
+                } else if (cause instanceof Error error) {
+                    throw error;
+                } else {
+                    throw new IllegalStateException("Reset publication failed", cause);
+                }
+            } else if (published) {
+                Http2RstStream rst = new Http2RstStream(failure.code());
+                Http2FrameData frame = rst.toFrameData(settings, streamId, Http2Flag.NoFlags.create());
+                sendListener.frameHeader(ctx, streamId, frame.header());
+                sendListener.frame(ctx, streamId, rst);
             }
         } finally {
             cleanupWindowUpdateFailure(failure, reset, preserveResponse);
@@ -1418,11 +1371,10 @@ public class Http2ClientStream implements Http2Stream, ReleasableResource {
             if (!preserveResponse && buffer != null) {
                 discardedDataLength = buffer.failAndDiscard(failure);
             }
-            flowControl.outbound().streamClosed();
             inboundStateChanged.signalAll();
         } finally {
             inboundStateLock.unlock();
-            // Retain discarded credit even if cancelling outbound writes or signaling readers failed.
+            // Retain discarded credit even if signaling readers failed.
             restoreCreditAndRetire(discardedDataLength, reset, preserveResponse);
         }
     }
@@ -1444,14 +1396,6 @@ public class Http2ClientStream implements Http2Stream, ReleasableResource {
                 }
             }
         }
-    }
-
-    private enum OutboundEndState {
-        OPEN,
-        WRITING,
-        PUBLISHED,
-        FAILED,
-        RESET
     }
 
     enum ReadState {
@@ -1476,6 +1420,4 @@ public class Http2ClientStream implements Http2Stream, ReleasableResource {
         }
     }
 
-    private static final class DeferredResetCancelledException extends RuntimeException {
-    }
 }

@@ -67,15 +67,15 @@ abstract class FlowControlImpl implements FlowControl {
 
     static class Inbound extends FlowControlImpl implements FlowControl.Inbound {
 
-        private final WindowSize.Inbound connectionWindowSize;
-        private final WindowSize.Inbound streamWindowSize;
+        private final WindowSizeImpl.Inbound connectionWindowSize;
+        private final WindowSizeImpl.Inbound streamWindowSize;
         private final ConnectionFlowControl.Type type;
 
         Inbound(ConnectionFlowControl.Type type,
                 int streamId,
                 int streamInitialWindowSize,
                 int streamMaxFrameSize,
-                WindowSize.Inbound connectionWindowSize,
+                WindowSizeImpl.Inbound connectionWindowSize,
                 BiConsumer<Integer, Http2WindowUpdate> windowUpdateStreamWriter) {
             super(streamId);
             this.type = type;
@@ -85,11 +85,11 @@ abstract class FlowControlImpl implements FlowControl {
             Objects.requireNonNull(connectionWindowSize, "Window size in bytes for connection-level flow control was not set.");
             Objects.requireNonNull(windowUpdateStreamWriter, "Stream-level window update writer was not set.");
             this.connectionWindowSize = connectionWindowSize;
-            this.streamWindowSize = WindowSize.createInbound(type,
-                                                             streamId,
-                                                             streamInitialWindowSize,
-                                                             streamMaxFrameSize,
-                                                             windowUpdateStreamWriter);
+            this.streamWindowSize = new WindowSizeImpl.Inbound(type,
+                                                               streamId,
+                                                               streamInitialWindowSize,
+                                                               streamMaxFrameSize,
+                                                               windowUpdateStreamWriter);
         }
 
         @Override
@@ -116,10 +116,14 @@ abstract class FlowControlImpl implements FlowControl {
 
         @Override
         public void incrementWindowSize(int increment) {
-            incrementStreamWindowSize(increment);
+            // Restore and publish connection credit before stream credit, including when a callback fails.
             long conRemaining = connectionWindowSize.incrementWindowSize(increment);
             if (LOGGER_OUTBOUND.isLoggable(DEBUG)) {
                 LOGGER_INBOUND.log(DEBUG, String.format("%s IFC STR 0: +%d(%d)", type, increment, conRemaining));
+            }
+            long strRemaining = streamWindowSize.incrementWindowSize(increment);
+            if (LOGGER_OUTBOUND.isLoggable(DEBUG)) {
+                LOGGER_INBOUND.log(DEBUG, String.format("%s IFC STR %d: +%d(%d)", type, streamId(), increment, strRemaining));
             }
         }
 
@@ -135,23 +139,23 @@ abstract class FlowControlImpl implements FlowControl {
 
     static class Outbound extends FlowControlImpl implements FlowControl.Outbound {
 
-        private static final VarHandle CONNECTION_WINDOW_WAITER;
+        private static final Object CLOSED = new Object();
+        private static final VarHandle FAILURE;
 
         static {
             try {
-                CONNECTION_WINDOW_WAITER = MethodHandles.lookup()
-                        .findVarHandle(FlowControlImpl.Outbound.class,
-                                       "connectionWindowWaiter",
-                                       WindowSizeImpl.Outbound.ConnectionWindowWaiter.class);
+                FAILURE = MethodHandles.lookup().findVarHandle(FlowControlImpl.Outbound.class, "failure", Object.class);
             } catch (ReflectiveOperationException e) {
-                throw new Error("Unable to obtain connection window waiter VarHandle", e);
+                throw new ExceptionInInitializerError(e);
             }
         }
 
         private final ConnectionFlowControl.Type type;
         private final ConnectionFlowControl connectionFlowControl;
         private final WindowSizeImpl.Outbound streamWindowSize;
-        private volatile WindowSizeImpl.Outbound.ConnectionWindowWaiter connectionWindowWaiter;
+        private final long timeoutNanos;
+        // null, CLOSED, or the canonical exception observed by all failed operations on this stream.
+        private volatile Object failure;
 
         Outbound(ConnectionFlowControl.Type type,
                  int streamId,
@@ -160,6 +164,8 @@ abstract class FlowControlImpl implements FlowControl {
             this.type = type;
             this.connectionFlowControl = connectionFlowControl;
             this.streamWindowSize = new WindowSizeImpl.Outbound(type, streamId, connectionFlowControl);
+            this.timeoutNanos = connectionFlowControl.timeout().toNanos();
+            connectionFlowControl.streamOpened(streamId, this);
         }
 
         @Override
@@ -202,23 +208,39 @@ abstract class FlowControlImpl implements FlowControl {
 
         @Override
         public void blockTillUpdate() {
-            connectionFlowControl.blockTillUpdate(connectionWindowWaiter());
-            streamWindowSize.blockTillUpdate();
+            // A standalone caller may have returned from an earlier wait without consuming connection credit.
+            signalConnectionWaiterIfWindowAvailable();
+            blockTillUpdate(type == ConnectionFlowControl.Type.SERVER ? System.nanoTime() : 0);
+            // Standalone waiters observe both windows without consuming either.
+            streamWindowSize.signalWaiterIfWindowAvailable();
+            signalConnectionWaiterIfWindowAvailable();
         }
 
         @Override
         public void connectionClosed() {
+            if (failure == null) {
+                close(new Http2Exception(Http2ErrorCode.CANCEL, "Connection closed while waiting for a flow control update."));
+            }
             connectionFlowControl.connectionClosed();
             streamWindowSize.connectionClosed();
         }
 
         @Override
         public void streamClosed() {
-            streamWindowSize.streamClosed();
-            WindowSizeImpl.Outbound.ConnectionWindowWaiter waiter = connectionWindowWaiter;
-            if (waiter != null) {
-                connectionFlowControl.streamClosed(waiter);
+            connectionFlowControl.streamClosed(streamId());
+            closeStreamWindow();
+        }
+
+        void publishClosure() {
+            if (failure == null) {
+                FAILURE.compareAndSet(this, null, CLOSED);
             }
+        }
+
+        void closeStreamWindow() {
+            publishClosure();
+            streamWindowSize.streamClosed();
+            connectionFlowControl.signalOutboundWaiter(this);
         }
 
         @Override
@@ -226,19 +248,74 @@ abstract class FlowControlImpl implements FlowControl {
             return connectionFlowControl.maxFrameSize();
         }
 
-        private WindowSizeImpl.Outbound.ConnectionWindowWaiter connectionWindowWaiter() {
-            WindowSizeImpl.Outbound.ConnectionWindowWaiter waiter = connectionWindowWaiter;
-            if (waiter == null) {
-                WindowSizeImpl.Outbound.ConnectionWindowWaiter newWaiter =
-                        connectionFlowControl.createConnectionWindowWaiter(streamWindowSize::isStreamClosed);
-                if (CONNECTION_WINDOW_WAITER.compareAndSet(this, null, newWaiter)) {
-                    waiter = newWaiter;
-                } else {
-                    waiter = connectionWindowWaiter;
-                }
-            }
-            return waiter;
+        @Override
+        public int getRemainingWindowSize() {
+            checkFailure();
+            return super.getRemainingWindowSize();
         }
+
+        void checkFailure() {
+            Object failure = this.failure;
+            if (failure != null) {
+                if (failure == CLOSED) {
+                    Http2Exception closed = new Http2Exception(Http2ErrorCode.CANCEL,
+                                                               "Stream closed while waiting for a flow control update.");
+                    failure = FAILURE.compareAndSet(this, CLOSED, closed) ? closed : this.failure;
+                }
+                throw (Http2Exception) failure;
+            }
+        }
+
+        void blockTillUpdate(long waitStartedNanos) {
+            boolean connectionWakeupPending = false;
+            try {
+                while (true) {
+                    if (type == ConnectionFlowControl.Type.CLIENT) {
+                        streamWindowSize.blockTillUpdate(System.nanoTime(), this);
+                        connectionFlowControl.blockTillOutboundUpdate(System.nanoTime(), this);
+                    } else {
+                        streamWindowSize.blockTillUpdate(waitStartedNanos, this);
+                        connectionFlowControl.blockTillOutboundUpdate(waitStartedNanos, this);
+                    }
+                    connectionWakeupPending = true;
+                    if (streamWindowSize.getRemainingWindowSize() > 0) {
+                        return;
+                    }
+                    signalConnectionWaiterIfWindowAvailable();
+                    connectionWakeupPending = false;
+                }
+            } catch (RuntimeException | Error e) {
+                // A failed connection wait must not strand other waiters on available stream credit.
+                streamWindowSize.signalWaiterIfWindowAvailable();
+                if (connectionWakeupPending) {
+                    signalConnectionWaiterIfWindowAvailable();
+                }
+                throw e;
+            }
+        }
+
+        void signalStreamWaiterIfWindowAvailable() {
+            streamWindowSize.signalWaiterIfWindowAvailable();
+        }
+
+        void signalConnectionWaiterIfWindowAvailable() {
+            connectionFlowControl.signalOutboundWaiterIfWindowAvailable();
+        }
+
+        void checkServerStallTimeout(long startedNanos) {
+            checkFailure();
+            if (type == ConnectionFlowControl.Type.SERVER && System.nanoTime() - startedNanos >= timeoutNanos) {
+                throw new FlowControlTimeoutException();
+            }
+        }
+
+        private void close(Http2Exception failure) {
+            // Keep the native failure identity stable when stream and connection closure race.
+            FAILURE.compareAndSet(this, null, failure);
+            streamWindowSize.signalAllWaiters();
+            connectionFlowControl.signalOutboundWaiter(this);
+        }
+
     }
 
 }

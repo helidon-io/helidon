@@ -1,5 +1,5 @@
 /*
- * Copyright (c) 2022, 2023 Oracle and/or its affiliates.
+ * Copyright (c) 2022, 2026 Oracle and/or its affiliates.
  *
  * Licensed under the Apache License, Version 2.0 (the "License");
  * you may not use this file except in compliance with the License.
@@ -75,11 +75,26 @@ public record Http2FrameData(Http2FrameHeader header, BufferData data) {
     /**
      * Cut the frame of given size from larger frame,
      * returns two frames, first of given size, second with the rest of the data.
+     * When this operation splits the frame, it consumes this frame's buffer and returns independent data buffers.
      *
      * @param size maximum frame size of the first frame
      * @return array of 0,1 or 2 frames
      */
     public Http2FrameData[] cut(int size) {
+        return cut(size, false);
+    }
+
+    /**
+     * Cut this frame while retaining its advanced buffer as the returned remainder.
+     *
+     * @param size maximum frame size of the first frame
+     * @return array of 0,1 or 2 frames
+     */
+    Http2FrameData[] cutRetainingRemainder(int size) {
+        return cut(size, true);
+    }
+
+    private Http2FrameData[] cut(int size, boolean retainRemainder) {
         int length = this.header().length();
 
         // Already smaller than max size
@@ -96,13 +111,17 @@ public record Http2FrameData(Http2FrameHeader header, BufferData data) {
         boolean endOfStream = this.header.flags(Http2FrameTypes.DATA).endOfStream();
 
         byte[] data1 = new byte[size];
-        byte[] data2 = new byte[length - size];
-
         this.data().read(data1);
-        this.data().read(data2);
 
         BufferData bufferData1 = BufferData.create(data1);
-        BufferData bufferData2 = BufferData.create(data2);
+        BufferData bufferData2;
+        if (retainRemainder) {
+            bufferData2 = this.data();
+        } else {
+            byte[] data2 = new byte[length - size];
+            this.data().read(data2);
+            bufferData2 = BufferData.create(data2);
+        }
 
         Http2FrameData frameData1 =
                 new Http2FrameData(Http2FrameHeader.create(bufferData1.available(),
@@ -112,7 +131,7 @@ public record Http2FrameData(Http2FrameHeader header, BufferData data) {
                                    bufferData1);
 
         Http2FrameData frameData2 =
-                new Http2FrameData(Http2FrameHeader.create(bufferData2.available(),
+                new Http2FrameData(Http2FrameHeader.create(length - size,
                                                            Http2FrameTypes.DATA,
                                                            Http2Flag.DataFlags.create(endOfStream
                                                                                               ? Http2Flag.END_OF_STREAM

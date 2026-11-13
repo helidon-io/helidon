@@ -30,6 +30,8 @@ import io.helidon.http.http2.Http2FrameHeader;
 import io.helidon.http.http2.Http2FrameType;
 import io.helidon.http.http2.Http2FrameTypes;
 import io.helidon.http.http2.Http2Headers;
+import io.helidon.http.http2.Http2Ping;
+import io.helidon.http.http2.Http2Settings;
 import io.helidon.http.http2.Http2WindowUpdate;
 import io.helidon.logging.common.LogConfig;
 import io.helidon.webserver.WebServerConfig;
@@ -187,13 +189,40 @@ class ContentLengthTest {
 
         writeRequestHeaders(h2conn, 1, LONGER_DATA_PATH, requestHeadersWithContentLength(2), false);
         writeData(h2conn, 1, BufferData.create("frank"), false);
-        writeData(h2conn, 1, BufferData.create("more"), true);
 
         h2conn.assertSettings(TIMEOUT);
         h2conn.assertWindowsUpdate(0, TIMEOUT);
         h2conn.assertSettings(TIMEOUT);
 
         assertProtocolRstStream(h2conn, 1);
+        Http2FrameData ping = h2conn.assertNextFrame(Http2FrameType.PING, TIMEOUT);
+        writeData(h2conn, 1, BufferData.create("more"), true);
+        h2conn.writer().write(Http2Ping.create(ping.data())
+                                     .toFrameData(Http2Settings.create(), 0, Http2Flag.PingFlags.create(Http2Flag.ACK)));
+        assertNextRequestSucceeds(h2conn, 3);
+    }
+
+    @Test
+    void trailersAfterContentLengthResetDoesNotCloseConnection(Http2TestClient client) {
+        Http2TestConnection h2conn = client.createConnection();
+
+        writeRequestHeaders(h2conn, 1, LONGER_DATA_PATH, requestHeadersWithContentLength(2), false);
+        writeData(h2conn, 1, BufferData.create("frank"), false);
+
+        h2conn.assertSettings(TIMEOUT);
+        h2conn.assertWindowsUpdate(0, TIMEOUT);
+        h2conn.assertSettings(TIMEOUT);
+
+        assertProtocolRstStream(h2conn, 1);
+        Http2FrameData ping = h2conn.assertNextFrame(Http2FrameType.PING, TIMEOUT);
+        Http2Headers trailers = Http2Headers.create(WritableHeaders.create()
+                                                            .add(HeaderNames.create("x-trailer"), "done"));
+        h2conn.writer().writeHeaders(trailers,
+                                     1,
+                                     Http2Flag.HeaderFlags.create(Http2Flag.END_OF_HEADERS | Http2Flag.END_OF_STREAM),
+                                     FlowControl.Outbound.NOOP);
+        h2conn.acknowledgePing(ping);
+        assertThat("acknowledgment preserves the received opaque PING data", ping.data().available(), is(Long.BYTES));
         assertNextRequestSucceeds(h2conn, 3);
     }
 
@@ -341,7 +370,6 @@ class ContentLengthTest {
         assertThat(responseHeaders.status(), is(Status.OK_200));
         byte[] responseBytes = h2conn.assertNextFrame(Http2FrameType.DATA, TIMEOUT).data().readBytes();
         assertThat(new String(responseBytes), is("done"));
-
         writePaddingOnlyData(h2conn, 1, true);
         assertNextRequestSucceeds(h2conn, 3);
     }
@@ -497,6 +525,10 @@ class ContentLengthTest {
         while (responseFrames < 2) {
             Http2FrameData frame = h2conn.awaitNextFrame(TIMEOUT);
             assertThat(frame, notNullValue());
+            if (frame.header().type() == Http2FrameType.PING) {
+                h2conn.acknowledgePing(frame);
+                continue;
+            }
             if (frame.header().type() == Http2FrameType.WINDOW_UPDATE) {
                 assertThat(frame.header().streamId(), is(0));
                 assertThat(Http2WindowUpdate.create(frame.data()).windowSizeIncrement(), greaterThan(0));

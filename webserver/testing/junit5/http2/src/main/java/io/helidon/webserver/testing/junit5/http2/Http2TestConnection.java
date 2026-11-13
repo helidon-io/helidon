@@ -20,6 +20,7 @@ import java.io.UncheckedIOException;
 import java.net.URI;
 import java.time.Duration;
 import java.util.List;
+import java.util.Objects;
 import java.util.concurrent.ArrayBlockingQueue;
 import java.util.concurrent.TimeUnit;
 
@@ -215,6 +216,43 @@ public class Http2TestConnection implements AutoCloseable {
         } catch (InterruptedException e) {
             throw new RuntimeException(e);
         }
+    }
+
+    /**
+     * Await closure of the underlying connection reader.
+     *
+     * @param timeout maximum time to wait
+     * @return {@code true} if the reader closed within the timeout
+     */
+    public boolean awaitClosed(Duration timeout) {
+        Objects.requireNonNull(timeout, "timeout");
+        try {
+            return readThread.join(timeout);
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            throw new IllegalStateException("Interrupted while waiting for HTTP/2 connection closure", e);
+        }
+    }
+
+    /**
+     * Acknowledge a server PING without consuming the supplied frame data.
+     *
+     * @param frame non-acknowledgment PING frame on the connection stream
+     * @throws IllegalArgumentException if the frame is not a complete non-acknowledgment connection PING
+     */
+    public void acknowledgePing(Http2FrameData frame) {
+        Objects.requireNonNull(frame, "frame");
+        if (frame.header().type() != Http2FrameType.PING || frame.header().streamId() != 0
+                || frame.header().length() != Long.BYTES || frame.data().available() != Long.BYTES
+                || frame.header().flags(Http2FrameTypes.PING).ack()) {
+            throw new IllegalArgumentException("Expected a complete non-acknowledgment connection PING");
+        }
+        byte[] data = new byte[Long.BYTES];
+        for (int i = 0; i < data.length; i++) {
+            data[i] = (byte) frame.data().get(i);
+        }
+        writer().write(Http2Ping.create(BufferData.create(data))
+                             .toFrameData(Http2Settings.create(), 0, Http2Flag.PingFlags.create(Http2Flag.ACK)));
     }
 
     /**

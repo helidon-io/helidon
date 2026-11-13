@@ -1675,25 +1675,38 @@ class Http2ServerStreamSniTest {
                 .initialWindowSize(initialWindowSize)
                 .maxFrameSize(16384)
                 .build();
-        ConnectionFlowControl flowControl = ConnectionFlowControl.serverBuilder((streamId, windowUpdate) ->
-                        windowUpdates.add(new WindowUpdate(streamId, windowUpdate.windowSizeIncrement())))
+        Http2InboundFlowControl inbound = new Http2InboundFlowControl((streamId, connectionUpdate, streamUpdate) -> {
+            if (connectionUpdate != null) {
+                windowUpdates.add(new WindowUpdate(0, connectionUpdate.windowSizeIncrement()));
+            }
+            if (streamUpdate != null) {
+                windowUpdates.add(new WindowUpdate(streamId, streamUpdate.windowSizeIncrement()));
+            }
+        }, _ -> { });
+        ConnectionFlowControl flowControl = ConnectionFlowControl.serverBuilder(inbound::record)
                 .initialWindowSize(config.initialWindowSize())
                 .maxFrameSize(config.maxFrameSize())
                 .build();
-        return new Http2ServerStream(connectionContext(sniContext),
-                                     streams,
-                                     new Http2StreamAdmissionGate(),
-                                     resetTracker,
-                                     HttpRouting.empty(),
-                                     config,
-                                     subProtocols,
-                                     STREAM_ID,
-                                     Http2Settings.builder().build(),
-                                     Http2Settings.builder().build(),
-                                     writer,
-                                     flowControl,
-                                     budget,
-                                     new Http2ConnectionChecks(config, mock(Http2Connection.class)));
+        Http2OutboundFlowControl outboundFlowControl = new Http2OutboundFlowControl();
+        Http2ServerStream stream = new Http2ServerStream(connectionContext(sniContext),
+                                                         streams,
+                                                         new Http2StreamAdmissionGate(),
+                                                         resetTracker,
+                                                         outboundFlowControl::streamFinished,
+                                                         HttpRouting.empty(),
+                                                         config,
+                                                         subProtocols,
+                                                         STREAM_ID,
+                                                         Http2Settings.builder().build(),
+                                                         Http2Settings.builder().build(),
+                                                         writer,
+                                                         flowControl,
+                                                         inbound,
+                                                         budget,
+                                                         new Http2ConnectionChecks(config, mock(Http2Connection.class)),
+                                                         null);
+        outboundFlowControl.registerStream(STREAM_ID, stream.flowControl());
+        return stream;
     }
 
     private static ConnectionContext connectionContext() {

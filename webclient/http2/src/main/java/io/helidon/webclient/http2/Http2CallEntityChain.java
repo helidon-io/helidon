@@ -98,7 +98,11 @@ class Http2CallEntityChain extends Http2CallChainBase {
         waitFor100Continue(stream, clientRequest().readContinueTimeout());
 
         if (entityBytes.length != 0) {
-            stream.writeData(BufferData.create(entityBytes), true);
+            try {
+                stream.writeData(BufferData.create(entityBytes), true);
+            } catch (Http2UploadResetException _) {
+                // The peer stopped the upload after completing its response; return that response below.
+            }
         }
 
         return clientRequest().outputStreamRedirect()

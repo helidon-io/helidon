@@ -27,7 +27,11 @@ import java.time.Duration;
 import java.util.Arrays;
 import java.util.HashSet;
 import java.util.List;
+import java.util.Map;
 import java.util.Set;
+import java.util.UUID;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.atomic.AtomicReference;
 import java.util.stream.Collectors;
 
 import io.helidon.common.Size;
@@ -43,9 +47,15 @@ import io.helidon.http.http2.Http2ErrorCode;
 import io.helidon.http.http2.Http2Flag;
 import io.helidon.http.http2.Http2FrameData;
 import io.helidon.http.http2.Http2FrameHeader;
+import io.helidon.http.http2.Http2FrameType;
 import io.helidon.http.http2.Http2FrameTypes;
 import io.helidon.http.http2.Http2Headers;
+import io.helidon.http.http2.Http2Ping;
 import io.helidon.http.http2.Http2RstStream;
+import io.helidon.http.http2.Http2Setting;
+import io.helidon.http.http2.Http2Settings;
+import io.helidon.http.http2.Http2WindowUpdate;
+import io.helidon.http.http2.WindowSize;
 import io.helidon.webclient.api.ClientResponseTyped;
 import io.helidon.webclient.http2.Http2Client;
 import io.helidon.webclient.http2.Http2ClientProtocolConfig;
@@ -72,7 +82,9 @@ import org.junit.jupiter.params.provider.ValueSource;
 
 import static io.helidon.common.testing.http.junit5.HttpHeaderMatcher.hasHeader;
 import static io.helidon.http.Method.GET;
+import static io.helidon.http.Method.POST;
 import static org.hamcrest.CoreMatchers.is;
+import static org.hamcrest.CoreMatchers.notNullValue;
 import static org.hamcrest.MatcherAssert.assertThat;
 import static org.hamcrest.Matchers.containsInAnyOrder;
 
@@ -80,13 +92,21 @@ import static org.hamcrest.Matchers.containsInAnyOrder;
 public class HeadersServerTest {
 
     private static final String SMALL_MAX_HEADERS_SOCKET = "small-max-headers";
+    private static final String SMALL_MAX_HEADER_FIELD_COUNT_SOCKET = "small-max-header-field-count";
     private static final String LARGE_ENTITY_BUFFER_SOCKET = "large-entity-buffer";
+    private static final String FLOW_CONTROL_TIMEOUT_SOCKET = "flow-control-timeout";
+    private static final String FLOW_CONTROL_PROGRESS_SOCKET = "flow-control-progress";
+    private static final String EARLY_RESPONSE_SOCKET = "early-response";
     private static final int SMALL_MAX_HEADERS_SIZE = 100;
     private static final Duration TIMEOUT = Duration.ofSeconds(10);
+    private static final Duration FLOW_CONTROL_TIMEOUT = Duration.ofMillis(300);
+    private static final Duration FLOW_CONTROL_PROGRESS_TIMEOUT = Duration.ofDays(1);
     private static final String DATA = "Helidon!!!".repeat(10);
+    private static final byte[] FLOW_CONTROL_PROGRESS_DATA = new byte[3 * WindowSize.DEFAULT_MAX_FRAME_SIZE];
     private static final Header TEST_TRAILER_HEADER = HeaderValues.create("test-trailer", "trailer-value");
     private static final Header STREAM_RESULT_OK = HeaderValues.create("stream-result", "OK");
     private static final Header INVALID_RESPONSE_HEADER = HeaderValues.create("valid-header-name", "Header\u001fValue");
+    private static final Map<String, AtomicReference<Thread>> FLOW_CONTROL_WORKERS = new ConcurrentHashMap<>();
     private final Http2Client client;
     private final Http2Client responseValidationDisabledClient;
 
@@ -122,11 +142,32 @@ public class HeadersServerTest {
                 .maxHeadersSize(SMALL_MAX_HEADERS_SIZE)
                 .maxHeaderListSize(128_000)
                 .build();
+        Http2Config smallMaxHeaderFieldCountConfig = Http2Config.builder()
+                .sendErrorDetails(true)
+                .maxHeadersSize(128_000)
+                .maxHeaderListSize(128_000)
+                .maxHeaderFieldCount(4)
+                .build();
         Http2Config largeEntityBufferConfig = Http2Config.builder()
                 .sendErrorDetails(true)
                 .maxHeadersSize(16_384)
                 .maxHeaderListSize(128_000)
                 .maxBufferedEntitySize(Size.create(Long.MAX_VALUE))
+                .build();
+        Http2Config flowControlTimeoutConfig = Http2Config.builder()
+                .sendErrorDetails(true)
+                .maxHeadersSize(128_000)
+                .maxHeaderListSize(128_000)
+                .flowControlTimeout(FLOW_CONTROL_TIMEOUT)
+                .build();
+        Http2Config flowControlProgressConfig = Http2Config.builder()
+                .sendErrorDetails(true)
+                .flowControlTimeout(FLOW_CONTROL_PROGRESS_TIMEOUT)
+                .build();
+        Http2Config earlyResponseConfig = Http2Config.builder()
+                .sendErrorDetails(true)
+                .maxConcurrentStreams(1)
+                .maxRapidResets(0)
                 .build();
 
         serverBuilder.port(-1)
@@ -152,11 +193,35 @@ public class HeadersServerTest {
                 .addConnectionSelector(Http2ConnectionSelector.builder()
                                                .http2Config(smallMaxHeadersConfig)
                                                .build()));
+        serverBuilder.putSocket(SMALL_MAX_HEADER_FIELD_COUNT_SOCKET, socket -> socket
+                .port(-1)
+                .protocolsDiscoverServices(false)
+                .addConnectionSelector(Http2ConnectionSelector.builder()
+                                               .http2Config(smallMaxHeaderFieldCountConfig)
+                                               .build()));
         serverBuilder.putSocket(LARGE_ENTITY_BUFFER_SOCKET, socket -> socket
                 .port(-1)
                 .protocolsDiscoverServices(false)
                 .addConnectionSelector(Http2ConnectionSelector.builder()
                                                .http2Config(largeEntityBufferConfig)
+                                               .build()));
+        serverBuilder.putSocket(FLOW_CONTROL_TIMEOUT_SOCKET, socket -> socket
+                .port(-1)
+                .protocolsDiscoverServices(false)
+                .addConnectionSelector(Http2ConnectionSelector.builder()
+                                               .http2Config(flowControlTimeoutConfig)
+                                               .build()));
+        serverBuilder.putSocket(FLOW_CONTROL_PROGRESS_SOCKET, socket -> socket
+                .port(-1)
+                .protocolsDiscoverServices(false)
+                .addConnectionSelector(Http2ConnectionSelector.builder()
+                                               .http2Config(flowControlProgressConfig)
+                                               .build()));
+        serverBuilder.putSocket(EARLY_RESPONSE_SOCKET, socket -> socket
+                .port(-1)
+                .protocolsDiscoverServices(false)
+                .addConnectionSelector(Http2ConnectionSelector.builder()
+                                               .http2Config(earlyResponseConfig)
                                                .build()));
     }
 
@@ -175,12 +240,39 @@ public class HeadersServerTest {
         routes(router);
     }
 
+    @SetUpRoute(SMALL_MAX_HEADER_FIELD_COUNT_SOCKET)
+    static void smallMaxHeaderFieldCountRouter(HttpRouting.Builder router) {
+        routes(router);
+    }
+
+    @SetUpRoute(FLOW_CONTROL_TIMEOUT_SOCKET)
+    static void flowControlTimeoutRouter(HttpRouting.Builder router) {
+        routes(router);
+    }
+
+    @SetUpRoute(FLOW_CONTROL_PROGRESS_SOCKET)
+    static void flowControlProgressRouter(HttpRouting.Builder router) {
+        routes(router);
+    }
+
+    @SetUpRoute(EARLY_RESPONSE_SOCKET)
+    static void earlyResponseRouter(HttpRouting.Builder router) {
+        routes(router);
+    }
+
     private static void routes(HttpRouting.Builder router) {
         router.error(IllegalStateException.class, (req, res, t) -> res.status(500).send(t.getMessage()));
         router.route(Http2Route.route(GET, "/ping", (req, res) -> res.send("pong")));
         router.route(Http2Route.route(GET, "/method-proof", (req, res) -> res
                 .header("x-method-proof", req.headers().get(HeaderNames.create("x-method-proof")).get())
                 .send()));
+        router.route(Http2Route.route(GET, "/flow-control-timeout", (_, res) -> res.send(DATA)));
+        router.route(Http2Route.route(GET, "/flow-control-progress", (req, res) -> {
+            String requestId = req.headers().get(HeaderNames.create("test-request-id")).get();
+            FLOW_CONTROL_WORKERS.get(requestId).set(Thread.currentThread());
+            res.send(FLOW_CONTROL_PROGRESS_DATA);
+        }));
+        router.route(Http2Route.route(POST, "/early-response", (_, res) -> res.send("done")));
         router.route(Http2Route.route(GET, "/cont-out",
                                       (req, res) -> {
                                           for (int i = 0; i < 500; i++) {
@@ -399,6 +491,164 @@ public class HeadersServerTest {
             connection.assertGoAway(Http2ErrorCode.ENHANCE_YOUR_CALM,
                                     "Request Header Fields Too Large",
                                     TIMEOUT);
+        }
+    }
+
+    @Test
+    void decodedHeaderFieldCountAcceptsExactLimit(
+            @Socket(SMALL_MAX_HEADER_FIELD_COUNT_SOCKET) Http2TestClient testClient) {
+        try (Http2TestConnection connection = testClient.createConnection()) {
+            Http2Headers headers = Http2Headers.create(WritableHeaders.create());
+            headers.method(GET);
+            headers.path("/ping");
+            headers.scheme(connection.clientUri().scheme());
+            headers.authority(connection.clientUri().authority());
+            connection.writer()
+                    .writeHeaders(headers,
+                                  1,
+                                  Http2Flag.HeaderFlags.create(Http2Flag.END_OF_HEADERS | Http2Flag.END_OF_STREAM),
+                                  FlowControl.Outbound.NOOP);
+
+            connection.assertSettings(TIMEOUT);
+            connection.assertWindowsUpdate(0, TIMEOUT);
+            connection.assertSettings(TIMEOUT);
+
+            assertThat(connection.assertHeaders(1, TIMEOUT).status(), is(Status.OK_200));
+        }
+    }
+
+    @Test
+    void decodedHeaderFieldCountStopsIndexedHeaders(
+            @Socket(SMALL_MAX_HEADER_FIELD_COUNT_SOCKET) Http2TestClient testClient) {
+        try (Http2TestConnection connection = testClient.createConnection()) {
+            byte[] headerBlock = {
+                    (byte) 0x82, (byte) 0x86, (byte) 0x84,
+                    (byte) 0xA0, (byte) 0xA0
+            };
+            Http2Flag.HeaderFlags flags = Http2Flag.HeaderFlags.create(Http2Flag.END_OF_HEADERS | Http2Flag.END_OF_STREAM);
+            connection.writer()
+                    .write(new Http2FrameData(
+                            Http2FrameHeader.create(headerBlock.length,
+                                                    Http2FrameTypes.HEADERS,
+                                                    flags,
+                                                    1),
+                            BufferData.create(headerBlock)));
+
+            connection.assertSettings(TIMEOUT);
+            connection.assertWindowsUpdate(0, TIMEOUT);
+            connection.assertSettings(TIMEOUT);
+
+            connection.assertGoAway(Http2ErrorCode.ENHANCE_YOUR_CALM,
+                                    "Request Header Fields Too Large",
+                                    TIMEOUT);
+        }
+    }
+
+    @Test
+    void outboundFlowControlTimeoutClosesConnection(
+            @Socket(FLOW_CONTROL_TIMEOUT_SOCKET) Http2TestClient testClient) {
+        try (Http2TestConnection connection = testClient.createConnection()) {
+            connection.sendSettings(Http2Settings.builder()
+                                            .add(Http2Setting.INITIAL_WINDOW_SIZE, 0L)
+                                            .build());
+
+            Http2Headers headers = Http2Headers.create(WritableHeaders.create());
+            headers.method(GET);
+            headers.path("/flow-control-timeout");
+            headers.scheme(connection.clientUri().scheme());
+            headers.authority(connection.clientUri().authority());
+            connection.writer()
+                    .writeHeaders(headers,
+                                  1,
+                                  Http2Flag.HeaderFlags.create(Http2Flag.END_OF_HEADERS | Http2Flag.END_OF_STREAM),
+                                  FlowControl.Outbound.NOOP);
+
+            connection.assertSettings(TIMEOUT);
+            connection.assertWindowsUpdate(0, TIMEOUT);
+            connection.assertSettings(TIMEOUT);
+            connection.assertSettings(TIMEOUT);
+            assertThat(connection.assertHeaders(1, TIMEOUT).status(), is(Status.OK_200));
+            assertThat(connection.awaitClosed(Duration.ofSeconds(2)), is(true));
+        }
+    }
+
+    @Test
+    void windowUpdatesCompleteFlowControlledResponse(
+            @Socket(FLOW_CONTROL_PROGRESS_SOCKET) Http2TestClient testClient) throws InterruptedException {
+        try (Http2TestConnection connection = testClient.createConnection()) {
+            Thread worker = startFlowControlledResponse(connection);
+
+            for (int i = 0; i < 3; i++) {
+                // Receiving the previous DATA does not prove that the worker has entered its next credit wait.
+                awaitFlowControlWait(worker);
+                connection.writer()
+                        .write(new Http2WindowUpdate(WindowSize.DEFAULT_MAX_FRAME_SIZE)
+                                       .toFrameData(null, 1, Http2Flag.NoFlags.create()));
+                Http2FrameData data = connection.assertNextFrame(Http2FrameType.DATA, TIMEOUT);
+                assertThat(data.header().streamId(), is(1));
+                assertThat(data.header().length(), is(WindowSize.DEFAULT_MAX_FRAME_SIZE));
+                assertThat(data.header().flags(Http2FrameTypes.DATA).endOfStream(), is(i == 2));
+            }
+
+            Http2Headers pingHeaders = Http2Headers.create(WritableHeaders.create());
+            pingHeaders.method(GET);
+            pingHeaders.path("/ping");
+            pingHeaders.scheme(connection.clientUri().scheme());
+            pingHeaders.authority(connection.clientUri().authority());
+            connection.writer()
+                    .writeHeaders(pingHeaders,
+                                  3,
+                                  Http2Flag.HeaderFlags.create(Http2Flag.END_OF_HEADERS | Http2Flag.END_OF_STREAM),
+                                  FlowControl.Outbound.NOOP);
+            assertThat(connection.assertHeaders(3, TIMEOUT).status(), is(Status.OK_200));
+        }
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"data", "trailers", "reset"})
+    void completeResponseDrainsUnreadRequestBody(String completion,
+                                                @Socket(EARLY_RESPONSE_SOCKET) Http2TestClient testClient) {
+        try (Http2TestConnection connection = testClient.createConnection()) {
+            startEarlyResponse(connection);
+
+            // This upload DATA arrives after the complete response, without a handler consuming it.
+            BufferData paddedData = BufferData.create(new byte[] {3, 1, 2, 3, 4, 0, 0, 0});
+            connection.writer().writeData(new Http2FrameData(
+                    Http2FrameHeader.create(paddedData.available(), Http2FrameTypes.DATA,
+                                            Http2Flag.DataFlags.create(Http2Flag.PADDED), 1),
+                    paddedData), FlowControl.Outbound.NOOP);
+            Http2Ping ping = Http2Ping.create(BufferData.create(8).writeInt64(123L));
+            connection.writer().write(ping.toFrameData());
+            Http2FrameData acknowledgment = connection.assertNextFrame(Http2FrameType.PING, TIMEOUT);
+            assertThat(acknowledgment.header().flags(Http2FrameTypes.PING).ack(), is(true));
+            assertThat(acknowledgment.data().readLong(), is(123L));
+
+            switch (completion) {
+            case "data" -> connection.writer().writeData(new Http2FrameData(
+                    Http2FrameHeader.create(0, Http2FrameTypes.DATA,
+                                            Http2Flag.DataFlags.create(Http2Flag.END_OF_STREAM), 1),
+                    BufferData.empty()), FlowControl.Outbound.NOOP);
+            case "trailers" -> connection.writer().writeHeaders(
+                    Http2Headers.create(WritableHeaders.create().add(HeaderNames.create("upload-result"), "done")),
+                    1, Http2Flag.HeaderFlags.create(Http2Flag.END_OF_HEADERS | Http2Flag.END_OF_STREAM),
+                    FlowControl.Outbound.NOOP);
+            case "reset" -> connection.writer().write(new Http2RstStream(Http2ErrorCode.CANCEL)
+                    .toFrameData(Http2Settings.create(), 1, Http2Flag.NoFlags.create()));
+            default -> throw new IllegalArgumentException("Unknown completion: " + completion);
+            }
+
+            connection.request(3, GET, "/ping", WritableHeaders.create(), BufferData.empty());
+            assertThat(connection.assertHeaders(3, TIMEOUT).status(), is(Status.OK_200));
+        }
+    }
+
+    @Test
+    void unfinishedUploadAfterCompleteResponseConsumesConcurrentStreamLimit(
+            @Socket(EARLY_RESPONSE_SOCKET) Http2TestClient testClient) {
+        try (Http2TestConnection connection = testClient.createConnection()) {
+            startEarlyResponse(connection);
+            connection.request(3, GET, "/ping", WritableHeaders.create(), BufferData.empty());
+            connection.assertGoAway(Http2ErrorCode.REFUSED_STREAM, "Maximum concurrent streams limit 1 exceeded", TIMEOUT);
         }
     }
 
@@ -875,7 +1125,16 @@ public class HeadersServerTest {
                               Http2Flag.HeaderFlags.create(Http2Flag.END_OF_HEADERS | Http2Flag.END_OF_STREAM),
                               FlowControl.Outbound.NOOP);
 
-        assertThat(connection.assertHeaders(3, TIMEOUT).status(), is(Status.OK_200));
+        Http2FrameData frame;
+        while (true) {
+            frame = connection.awaitNextFrame(TIMEOUT);
+            assertThat("reused connection response or reset PING", frame, notNullValue());
+            if (frame.header().type() != Http2FrameType.PING) {
+                break;
+            }
+            connection.acknowledgePing(frame);
+        }
+        assertThat(connection.assertHeaders(frame, 3).status(), is(Status.OK_200));
     }
 
     private static void writeLiteralWithIndexedName(BufferData target, int index, String value) {
@@ -893,6 +1152,83 @@ public class HeadersServerTest {
         byte[] bytes = value.getBytes(StandardCharsets.UTF_8);
         target.write(bytes.length);
         target.write(bytes);
+    }
+
+    private static void startEarlyResponse(Http2TestConnection connection) {
+        Http2Headers headers = Http2Headers.create(WritableHeaders.create());
+        headers.method(POST);
+        headers.path("/early-response");
+        headers.scheme(connection.clientUri().scheme());
+        headers.authority(connection.clientUri().authority());
+        connection.writer()
+                .writeHeaders(headers,
+                              1,
+                              Http2Flag.HeaderFlags.create(Http2Flag.END_OF_HEADERS),
+                              FlowControl.Outbound.NOOP);
+
+        connection.assertSettings(TIMEOUT);
+        connection.assertWindowsUpdate(0, TIMEOUT);
+        connection.assertSettings(TIMEOUT);
+        assertThat(connection.assertHeaders(1, TIMEOUT).status(), is(Status.OK_200));
+        Http2FrameData responseData = connection.assertNextFrame(Http2FrameType.DATA, TIMEOUT);
+        assertThat(responseData.header().streamId(), is(1));
+        assertThat(responseData.header().flags(Http2FrameTypes.DATA).endOfStream(), is(true));
+    }
+
+    private static Thread startFlowControlledResponse(Http2TestConnection connection) {
+        String requestId = UUID.randomUUID().toString();
+        AtomicReference<Thread> worker = new AtomicReference<>();
+        FLOW_CONTROL_WORKERS.put(requestId, worker);
+        try {
+            connection.sendSettings(Http2Settings.builder()
+                                            .add(Http2Setting.INITIAL_WINDOW_SIZE, 0L)
+                                            .add(Http2Setting.MAX_FRAME_SIZE, (long) WindowSize.MAX_MAX_FRAME_SIZE)
+                                            .build());
+
+            Http2Headers headers = Http2Headers.create(WritableHeaders.create()
+                                                              .add(HeaderValues.create("test-request-id", requestId)));
+            headers.method(GET);
+            headers.path("/flow-control-progress");
+            headers.scheme(connection.clientUri().scheme());
+            headers.authority(connection.clientUri().authority());
+            connection.writer()
+                    .writeHeaders(headers,
+                                  1,
+                                  Http2Flag.HeaderFlags.create(Http2Flag.END_OF_HEADERS | Http2Flag.END_OF_STREAM),
+                                  FlowControl.Outbound.NOOP);
+
+            connection.assertSettings(TIMEOUT);
+            connection.assertWindowsUpdate(0, TIMEOUT);
+            connection.assertSettings(TIMEOUT);
+            connection.assertSettings(TIMEOUT);
+            assertThat(connection.assertHeaders(1, TIMEOUT).status(), is(Status.OK_200));
+            assertThat(worker.get(), notNullValue());
+            return worker.get();
+        } finally {
+            FLOW_CONTROL_WORKERS.remove(requestId);
+        }
+    }
+
+    private static void awaitFlowControlWait(Thread worker) throws InterruptedException {
+        long deadline = System.nanoTime() + TIMEOUT.toNanos();
+        boolean waitingForCredit;
+        do {
+            StackTraceElement[] stack = worker.getStackTrace();
+            waitingForCredit = worker.getState() == Thread.State.TIMED_WAITING
+                    && Arrays.stream(stack).anyMatch(frame -> frame.getClassName()
+                            .equals("io.helidon.http.http2.WindowSizeImpl$Outbound")
+                            && frame.getMethodName().equals("blockTillUpdate"))
+                    && Arrays.stream(stack).anyMatch(frame -> frame.getClassName()
+                            .equals("java.util.concurrent.locks.AbstractQueuedSynchronizer$ConditionObject")
+                            && frame.getMethodName().equals("awaitNanos"));
+            if (waitingForCredit) {
+                return;
+            }
+            // Polling only paces observation; the worker state and credit-wait stack establish readiness.
+            Thread.sleep(1);
+        } while (worker.isAlive() && System.nanoTime() < deadline);
+        assertThat("Request worker did not enter the stream-credit wait: " + worker.getState()
+                           + " " + Arrays.toString(worker.getStackTrace()), waitingForCredit, is(true));
     }
 
     private HttpClient http2Client(URI base) throws IOException, InterruptedException {

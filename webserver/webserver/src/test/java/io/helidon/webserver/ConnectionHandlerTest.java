@@ -20,6 +20,7 @@ import java.nio.channels.ServerSocketChannel;
 import java.nio.channels.SocketChannel;
 import java.nio.charset.StandardCharsets;
 import java.time.Duration;
+import java.util.Arrays;
 import java.util.List;
 import java.util.Optional;
 import java.util.Set;
@@ -36,6 +37,8 @@ import io.helidon.common.buffers.DataReader;
 import io.helidon.common.concurrency.limits.Limit;
 import io.helidon.common.concurrency.limits.LimitAlgorithm;
 import io.helidon.common.configurable.AllowList;
+import io.helidon.common.socket.NioSocket;
+import io.helidon.common.socket.PlainSocket;
 import io.helidon.common.socket.SocketWriterException;
 import io.helidon.common.tls.Tls;
 import io.helidon.webserver.spi.ServerConnection;
@@ -124,7 +127,7 @@ class ConnectionHandlerTest {
         when(listenerContext.config()).thenReturn(listenerConfig);
         Tls tls = Tls.builder().enabled(false).build();
         VirtualHostRegistry virtualHosts = VirtualHostRegistry.create("server", listenerConfig, tls);
-        CountDownLatch reading = new CountDownLatch(1);
+        CountDownLatch readFinished = new CountDownLatch(1);
         AtomicReference<ConnectionHandler> removed = new AtomicReference<>();
 
         try (ServerSocketChannel listener = ServerSocketChannel.open()) {
@@ -136,7 +139,7 @@ class ConnectionHandlerTest {
                                                                   mock(LimitAlgorithm.Token.class),
                                                                   mock(Limit.class),
                                                                   ConnectionProviders.create(List.of(
-                                                                          new ReadingConnectionSelector(reading))),
+                                                                          new ReadingConnectionSelector(readFinished))),
                                                                   accepted,
                                                                   "server",
                                                                   Router.empty(),
@@ -146,7 +149,8 @@ class ConnectionHandlerTest {
                 // A platform thread also exercises the legacy socket path without relying on interruption.
                 Thread thread = Thread.ofPlatform().start(handler::run);
                 try {
-                    assertThat("connection reached its socket read", reading.await(10, TimeUnit.SECONDS), is(true));
+                    awaitSocketRead(thread, useNio);
+                    assertThat("in-progress socket read has not completed", readFinished.getCount(), is(1L));
                     assertThat(accepted.isOpen(), is(true));
 
                     handler.abortSocket();
@@ -163,6 +167,27 @@ class ConnectionHandlerTest {
                 }
             }
         }
+    }
+
+    private static void awaitSocketRead(Thread thread, boolean useNio) throws InterruptedException {
+        String socketClass = (useNio ? NioSocket.class : PlainSocket.class).getName();
+        long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(10);
+        StackTraceElement[] stack;
+        do {
+            stack = thread.getStackTrace();
+            boolean socketRead = Arrays.stream(stack)
+                    .anyMatch(frame -> frame.getClassName().equals(socketClass) && frame.getMethodName().equals("get"));
+            boolean nativeRead = Arrays.stream(stack)
+                    .anyMatch(frame -> frame.isNativeMethod()
+                            && (frame.getMethodName().startsWith("read") || frame.getMethodName().startsWith("poll")));
+            // No peer bytes, EOF, or interruption can end this read before abortSocket closes the channel.
+            // Observe entry into the actual socket read, rather than a latch before its invocation.
+            if (socketRead && nativeRead) {
+                return;
+            }
+            TimeUnit.MILLISECONDS.sleep(1);
+        } while (thread.isAlive() && System.nanoTime() < deadline);
+        throw new AssertionError("Handler did not enter the socket read: " + Arrays.toString(stack));
     }
 
     private static void assertConnectionFailureLevel(Exception failure, Level expectedLevel) throws Exception {
@@ -203,7 +228,7 @@ class ConnectionHandlerTest {
         }
     }
 
-    private record ReadingConnectionSelector(CountDownLatch reading) implements ServerConnectionSelector {
+    private record ReadingConnectionSelector(CountDownLatch readFinished) implements ServerConnectionSelector {
         @Override
         public int bytesToIdentifyConnection() {
             return 0;
@@ -224,8 +249,11 @@ class ConnectionHandlerTest {
             return new ServerConnection() {
                 @Override
                 public void handle(Limit limit) {
-                    reading.countDown();
-                    ctx.dataReader().ensureAvailable();
+                    try {
+                        ctx.dataReader().ensureAvailable();
+                    } finally {
+                        readFinished.countDown();
+                    }
                 }
 
                 @Override

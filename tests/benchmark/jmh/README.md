@@ -21,6 +21,144 @@ Expected: a value equal to or greater than <44877.471663551245>
 [ERROR] Tests run: 2, Failures: 1, Errors: 0, Skipped: 0
 ```
 
+## HTTP/2 server writer comparison
+
+`Http2ServerWriterJmhRunnerTest` runs the existing `HttpJmhTest.http2MultiplexedSmallResponse` workload against a
+real local server. Each operation makes one synchronous HTTP/2 prior-knowledge GET to `/http2-small`, consumes and
+closes the response, and rejects any status other than 200 or body other than the 13 UTF-8 bytes `Hello, World!`.
+Response validation is inside the measured operation on both trees; errors fail the run rather than count as throughput.
+
+On the adapted 27.x server, the handler's terminal `send(byte[])` reaches
+`Http2ServerStream.writeHeadersWithData` and `Http2Connection.ConnectionWriter.writeHeaders`. This registers a
+`Http2OutboundFlowControl.WriteState` and retains it in the server connection writer for failure translation and
+cleanup, including when credit is already available. Core owns stalled-fragment observation; no observer is passed
+to the combined HEADERS/DATA writer. The 13-byte body stays below the separate-DATA
+threshold. The target tree runs its original response path with the same fixture. Synthetic writer benchmarks and
+separate-DATA benchmarks do not measure this server lifecycle adaptation.
+
+### Workload and interpretation
+
+- The ordinary baseline runner uses the historical `maxConcurrentStreams=1` default, producing one result per
+  benchmark method. This dedicated runner explicitly selects both `1` and `64` and writes separate JMH result files
+  instead of using the ordinary runner's method-only baseline map.
+- Eight JMH workers share one Helidon client and server per trial. Each worker has at most one outstanding request;
+  eight workers do not establish eight simultaneously active server streams.
+- `maxConcurrentStreams=1` and `64` are **per-connection limits**, not measured concurrency. The client tries cached
+  connections and can create another when no stream slot is available. A shared client does not guarantee a single
+  connection. Limit 1 can use multiple connections; limit 64 permits multiplexing but does not prove eight requests
+  occupy one connection. Connection count and simultaneous stream occupancy are not instrumented in this fixture.
+- Connection setup occurs lazily and can occur during warmup or later if admission, retirement or connection loss
+  requires it. Retain the same cache policy and setup on both trees; do not prewarm just one side. Compare baseline
+  and candidate **within each limit**. Comparing limits 1 and 64 also changes connection/admission behavior, so it
+  cannot isolate writer contention or establish admission fairness. No per-worker starvation metric is collected.
+- The workload measures the whole local client, HPACK, loopback TCP transport, server dispatch, response validation
+  and cleanup. TLS, remote-network latency, forced flow-control stalls and large responses are outside its scope.
+  Changes anywhere in that path can affect the result; it does not isolate the cost of `WriteState` alone.
+- Throughput is completed operations/second. Sampled latency is caller-observed microseconds/operation, including
+  client admission, and comes from separate trials. Inspect p50/p90/p99/p99.9 and uncertainty; the closed-loop workers
+  do not model an independent arrival rate. `gc.alloc.rate.norm` is the GC profiler's bytes/operation for the forked
+  JVM, not server-only or writer-only allocation; its thread accounting depends on the JMH/JDK combination.
+
+### Identical overlays and build isolation
+
+For an exact-target comparison, overlay **both** of these files byte-for-byte from the frozen benchmark source into
+the target and final combined worktrees, using paths relative to the repository root:
+
+```text
+tests/benchmark/jmh/src/main/java/io/helidon/webserver/benchmark/jmh/HttpJmhTest.java
+tests/benchmark/jmh/src/test/java/io/helidon/webserver/benchmark/jmh/Http2ServerWriterJmhRunnerTest.java
+```
+
+The target `e44b89e5623f5ec5ad6adf6f1b5cef7e2e21b4e2` lacks the parameterized multiplexed method and dedicated runner.
+Copying only the runner is insufficient. Copy this README's comparison section for instructions as needed; no POM,
+production code or other benchmark overlay is required for this workload. Do not transplant the mixed recovery
+commit `145d7a36d98314e811bf7ff33573de6d1d8aa5e1`. Record both source-file hashes, exact target and combined-tree
+revisions, dependency identities, JDK/JMH versions, JVM flags, CPU/affinity and host load with the results.
+
+Build and test each tree with the same toolchain/settings and prevent artifacts with identical snapshot coordinates
+from substituting the other tree's classes. The direct-Surefire example below uses separate prepared local repositories
+with the required artifacts installed. A reactor run without installation is also usable if the actual JMH fork classpath
+proves every changed Helidon class comes from the intended checkout; sharing a third-party cache alone does not prove
+this. Record artifact/classpath evidence for both runs and use the same preparation strategy on both sides. The module's
+`jmh` profile hardcodes `skipTests=false`; do not rely on `-DskipTests` to suppress benchmark execution when that profile
+is active. After freezing the overlays, prepare the target's installed artifacts without the `jmh` profile:
+
+```shell
+mvn -B -ntp -Ptests -DskipTests -Dmaven.build.cache.enabled=false \
+    -Dmaven.repo.local=/tmp/sec78-g9-m2-base \
+    -pl tests/benchmark/jmh -am clean install
+```
+
+Run the same preparation in the final combined checkout with
+`-Dmaven.repo.local=/tmp/sec78-g9-m2-candidate`. These paths can be independent CoW copies of the dependency cache;
+all required tree-specific snapshot artifacts must be rebuilt/installed into their corresponding copy. With `-DskipTests`
+and no `jmh` profile, preparation compiles test classes without executing the benchmark runners. For compilation-only
+preparation with dependencies already installed for that exact tree, `clean test-compile` is sufficient.
+
+Finish **all** integration/repository builds and benchmark compilation before starting any benchmark run.
+Run measurements sequentially, with no concurrent builds or benchmarks; run a fresh target baseline and candidate
+and repeat in reverse order if run-order effects or variability remain. Earlier short runs are not final-tree evidence.
+
+### Runner settings and commands
+
+The recovered runner writes separate `-thrpt.json`, `-sample.json`, `-thrpt.log` and `-sample.log` files using the
+configured result prefix. JSON retains raw iteration results, score confidence intervals, sampled percentiles and GC
+metrics; logs retain warmup/measurement output and fork settings. Parent directories must already exist. Use distinct
+absolute prefixes for each tree and repetition; existing files are overwritten. Relative paths resolve in the JMH
+module. This runner does not use or update the legacy automatic baseline file.
+
+All configurable properties have the prefix `http2.server.writer.jmh.`:
+
+| Suffix | Default | Meaning |
+| --- | --- | --- |
+| `result` | `target/http2-server-writer-jmh` | Output prefix, without a mode suffix or extension |
+| `threads` | `8` | Synchronous JMH workers |
+| `forks` | `3` | Fresh JVMs per mode and stream limit |
+| `warmupIterations` | `5` | Warmup iterations per fork |
+| `warmupMillis` | `2000` | Duration of each warmup iteration |
+| `measurementIterations` | `8` | Measurement iterations per fork |
+| `measurementMillis` | `3000` | Duration of each measurement iteration |
+| `heap` | `1g` | Identical `-Xms` and `-Xmx` appended to each JMH fork's JVM arguments |
+
+The runner always selects both throughput and sample-time modes, both limits 1/64 and the GC profiler. Use identical
+property values on both trees. Three forks, five two-second warmups and eight three-second measurements are the starting
+evidence settings; inspect stabilization, individual forks and confidence intervals and lengthen/repeat both sides if
+needed. Time pressure does not justify reducing evidence settings. Keep the collector and all other fork JVM flags
+identical and verify them in the logs/JSON; avoid conflicting inherited heap options.
+
+For the i7-12800H comparison host, pin both runs to logical CPUs 0-11 (the six P-cores with SMT), excluding E-cores
+12-19, with `taskset -c 0-11`. Affinity is inherited by the forked JVMs and applies to the client, server and eight JMH
+workers together; these are not eight dedicated physical cores. Keep the reported `performance`/`intel_pstate` policy
+and other host conditions unchanged, and record them with each run. Adjust this CPU list only for a different host.
+
+After all builds have finished, run this from the target repository root, replacing the absolute paths with its
+prepared local repository and an existing results directory. `surefire:test` runs the already compiled runner without
+invoking the build lifecycle. The `tests,jmh` profiles enable the benchmark test:
+
+```shell
+taskset -c 0-11 mvn -B -ntp -Ptests,jmh -pl tests/benchmark/jmh \
+    -Dmaven.repo.local=/tmp/sec78-g9-m2-base \
+    -Dmaven.build.cache.enabled=false \
+    -Dtest=Http2ServerWriterJmhRunnerTest \
+    -Dhttp2.server.writer.jmh.threads=8 -Dhttp2.server.writer.jmh.forks=3 \
+    -Dhttp2.server.writer.jmh.warmupIterations=5 -Dhttp2.server.writer.jmh.warmupMillis=2000 \
+    -Dhttp2.server.writer.jmh.measurementIterations=8 -Dhttp2.server.writer.jmh.measurementMillis=3000 \
+    -Dhttp2.server.writer.jmh.heap=1g \
+    -Dhttp2.server.writer.jmh.result=/absolute/path/results/baseline-r1 \
+    -l /absolute/path/results/baseline-r1-maven.log surefire:test
+```
+
+Then run the identical command in the final combined repository, changing only the prepared local repository to
+`/tmp/sec78-g9-m2-candidate` and output paths to `candidate-r1`. Keep those repositories separate and unchanged during measurement. Each
+complete run should contain two parameter results per mode, three forks per result and eight measured iterations per
+fork, with `gc.alloc.rate.norm` present. Missing results, failed forks or mismatched settings invalidate the pair.
+
+Before evidence runs, execute a separate smoke run on each prepared tree, sequentially after all sources are frozen
+and all builds have finished. Use the same command with distinct `baseline-smoke`/`candidate-smoke` output prefixes,
+`forks=1`, `warmupIterations=1`, `warmupMillis=100`, `measurementIterations=1` and `measurementMillis=100`, keeping
+the heap, workers and limits unchanged. Smoke runs check execution and response validation only; their timings are
+not comparison evidence. Restore the full settings above for fresh measured runs.
+
 ## Adding JMH tests
 
 New JMH benchmark classes should be created under `src/main/java` using a package appropriate for the subsystem being measured.

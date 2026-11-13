@@ -29,13 +29,13 @@ import java.util.concurrent.TimeoutException;
 import io.helidon.common.buffers.BufferData;
 import io.helidon.common.buffers.DataReader;
 import io.helidon.common.tls.Tls;
+import io.helidon.http.HeaderNames;
 import io.helidon.http.Method;
 import io.helidon.http.WritableHeaders;
 import io.helidon.http.http2.FlowControl;
 import io.helidon.http.http2.Http2ConnectionWriter;
 import io.helidon.http.http2.Http2ErrorCode;
 import io.helidon.http.http2.Http2Flag;
-import io.helidon.http.http2.Http2FrameData;
 import io.helidon.http.http2.Http2FrameHeader;
 import io.helidon.http.http2.Http2FrameType;
 import io.helidon.http.http2.Http2GoAway;
@@ -64,7 +64,7 @@ import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.condition.DisabledOnOs;
 import org.junit.jupiter.api.condition.OS;
 
-import static io.helidon.http.Method.GET;
+import static io.helidon.http.Method.POST;
 import static io.netty.handler.codec.http2.Http2CodecUtil.FRAME_HEADER_LENGTH;
 import static org.hamcrest.MatcherAssert.assertThat;
 import static org.hamcrest.Matchers.instanceOf;
@@ -74,6 +74,8 @@ import static org.hamcrest.Matchers.is;
 @DisabledOnOs(value = OS.WINDOWS, disabledReason = "https://github.com/helidon-io/helidon/issues/8510")
 class RapidResetTest {
     private static final Duration TIMEOUT = Duration.ofSeconds(10);
+    private static final int MAX_RAPID_RESETS = 5;
+
     private final WebServer server;
 
     public RapidResetTest(WebServer server) {
@@ -82,13 +84,20 @@ class RapidResetTest {
 
     @SetUpRoute
     static void router(HttpRouting.Builder router) {
-        router.route(Http2Route.route(GET, "/", (req, res) -> res.send("pong")));
+        router.route(Http2Route.route(POST, "/", (req, res) -> {
+            req.content().consume();
+            res.send("pong");
+        }));
     }
 
     @SetUpServer
     static void setup(WebServerConfig.Builder server) {
-        server.addProtocol(Http2Config.builder().sendErrorDetails(true).build());
+        server.addProtocol(Http2Config.builder()
+                                   .sendErrorDetails(true)
+                                   .maxRapidResets(MAX_RAPID_RESETS)
+                                   .build());
     }
+
     @Test
     void rapidResetAttack() throws InterruptedException, ExecutionException, TimeoutException {
         ClientUri clientUri = ClientUri.create(URI.create("http://localhost:" + server.port()));
@@ -110,62 +119,63 @@ class RapidResetTest {
                                                               })
                 .connect();
 
-        BufferData prefaceData = Http2Util.prefaceData();
-        conn.writer().writeNow(prefaceData);
-        Http2ConnectionWriter dataWriter = new Http2ConnectionWriter(conn.helidonSocket(), conn.writer(), List.of());
-
-        Http2Settings http2Settings = Http2Settings.builder()
-                .add(Http2Setting.INITIAL_WINDOW_SIZE, 65535L)
-                .add(Http2Setting.MAX_FRAME_SIZE, 16384L)
-                .add(Http2Setting.ENABLE_PUSH, false)
-                .build();
-        Http2Flag.SettingsFlags flags = Http2Flag.SettingsFlags.create(0);
-        Http2FrameData frameData = http2Settings.toFrameData(null, 0, flags);
-        dataWriter.write(frameData);
-
         CompletableFuture<String> gotGoAway = new CompletableFuture<>();
-
-        Thread.ofVirtual().start(() -> {
-            DataReader reader = conn.reader();
-            for (; ; ) {
-                BufferData frameHeaderBuffer = reader.readBuffer(FRAME_HEADER_LENGTH);
-                Http2FrameHeader frameHeader = Http2FrameHeader.create(frameHeaderBuffer);
-                BufferData data = reader.readBuffer(frameHeader.length());
-                if (frameHeader.type() == Http2FrameType.GO_AWAY) {
-                    Http2GoAway http2GoAway = Http2GoAway.create(data);
-                    gotGoAway.complete(http2GoAway.errorCode().name() + " - " + http2GoAway.details());
-                    break;
+        Thread readerThread = Thread.ofVirtual().unstarted(() -> {
+            try {
+                DataReader reader = conn.reader();
+                for (;;) {
+                    BufferData frameHeaderBuffer = reader.readBuffer(FRAME_HEADER_LENGTH);
+                    Http2FrameHeader frameHeader = Http2FrameHeader.create(frameHeaderBuffer);
+                    BufferData data = reader.readBuffer(frameHeader.length());
+                    if (frameHeader.type() == Http2FrameType.GO_AWAY) {
+                        Http2GoAway http2GoAway = Http2GoAway.create(data);
+                        gotGoAway.complete(http2GoAway.errorCode().name() + " - " + http2GoAway.details());
+                        return;
+                    }
                 }
+            } catch (Throwable t) {
+                gotGoAway.completeExceptionally(t);
             }
         });
 
-        for (int streamId = 1; streamId < 1000; streamId +=2) {
-            try {
+        try {
+            conn.writer().writeNow(Http2Util.prefaceData());
+            Http2ConnectionWriter dataWriter = new Http2ConnectionWriter(conn.helidonSocket(), conn.writer(), List.of());
+            Http2Settings http2Settings = Http2Settings.builder()
+                    .add(Http2Setting.INITIAL_WINDOW_SIZE, 65535L)
+                    .add(Http2Setting.MAX_FRAME_SIZE, 16384L)
+                    .add(Http2Setting.ENABLE_PUSH, false)
+                    .build();
+            dataWriter.write(http2Settings.toFrameData(null, 0, Http2Flag.SettingsFlags.create(0)));
+            readerThread.start();
 
-                WritableHeaders<?> headers = WritableHeaders.create();
-                Http2Headers h2Headers = Http2Headers.create(headers);
-                h2Headers.method(Method.GET);
-                h2Headers.path(clientUri.path().path());
-                h2Headers.scheme(clientUri.scheme());
-                h2Headers.authority(clientUri.authority());
+            for (int streamId = 1; streamId <= 2 * MAX_RAPID_RESETS + 1; streamId += 2) {
+                try {
+                    // Keep the handler awaiting content so every reset precedes response writing.
+                    WritableHeaders<?> headers = WritableHeaders.create();
+                    headers.set(HeaderNames.CONTENT_LENGTH, 1);
+                    Http2Headers h2Headers = Http2Headers.create(headers);
+                    h2Headers.method(Method.POST);
+                    h2Headers.path(clientUri.path().path());
+                    h2Headers.scheme(clientUri.scheme());
+                    h2Headers.authority(clientUri.authority());
 
-                dataWriter.writeHeaders(h2Headers,
-                                        streamId,
-                                        Http2Flag.HeaderFlags.create(Http2Flag.END_OF_HEADERS),
-                                        FlowControl.Outbound.NOOP);
-
-                Http2RstStream resetFrame = new Http2RstStream(Http2ErrorCode.PROTOCOL);
-                dataWriter.writeData(resetFrame.toFrameData(http2Settings, streamId, Http2Flag.NoFlags.create()),
-                                     FlowControl.Outbound.NOOP);
-
-            } catch (UncheckedIOException ex) {
-                assertThat(ex.getCause(), instanceOf(SocketException.class));
-                break;
+                    dataWriter.writeHeaders(h2Headers,
+                                            streamId,
+                                            Http2Flag.HeaderFlags.create(Http2Flag.END_OF_HEADERS),
+                                            FlowControl.Outbound.NOOP);
+                    Http2RstStream resetFrame = new Http2RstStream(Http2ErrorCode.PROTOCOL);
+                    dataWriter.write(resetFrame.toFrameData(http2Settings, streamId, Http2Flag.NoFlags.create()));
+                } catch (UncheckedIOException ex) {
+                    assertThat(ex.getCause(), instanceOf(SocketException.class));
+                }
             }
+            String http2GoAway = gotGoAway.get(TIMEOUT.toMillis(), TimeUnit.MILLISECONDS);
+            assertThat(http2GoAway, is("ENHANCE_YOUR_CALM - Rapid reset attack detected!"));
+        } finally {
+            conn.closeResource();
+            readerThread.interrupt();
+            readerThread.join(TIMEOUT.toMillis());
         }
-        String http2GoAway = gotGoAway.get(TIMEOUT.getSeconds(), TimeUnit.SECONDS);
-        assertThat(http2GoAway, is("ENHANCE_YOUR_CALM - Rapid reset attack detected!"));
-
-        conn.closeResource();
     }
 }

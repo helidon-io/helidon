@@ -61,7 +61,9 @@ import io.helidon.http.http2.Http2Ping;
 import io.helidon.http.http2.Http2RstStream;
 import io.helidon.http.http2.Http2Setting;
 import io.helidon.http.http2.Http2Settings;
+import io.helidon.http.http2.Http2StreamState;
 import io.helidon.http.http2.Http2WindowUpdate;
+import io.helidon.http.http2.WindowSize;
 import io.helidon.webclient.api.ClientConnection;
 import io.helidon.webclient.api.WebClient;
 
@@ -119,27 +121,34 @@ class Http2ClientConnectionPingTest {
     }
 
     @Test
-    void streamWindowUpdateRestoresCreditOnce() {
+    void streamWindowUpdateRestoresCreditExactlyOnce() {
         MockedConnectionTestContext test = new MockedConnectionTestContext(Duration.ofMillis(100));
         Http2ClientStream stream = test.newStream();
         stream.writeHeaders(requestHeaders(VALID_REGULAR_HEADER), false);
-        test.connection().flowControl().incrementOutboundConnectionWindowSize(100_000);
+        test.connection.flowControl().incrementOutboundConnectionWindowSize(100_000);
         int before = stream.flowControl().outbound().getRemainingWindowSize();
+        try {
+            stream.windowUpdate(new Http2WindowUpdate(1024));
 
-        stream.windowUpdate(new Http2WindowUpdate(1024));
-
-        assertThat(stream.flowControl().outbound().getRemainingWindowSize(), is(before + 1024));
+            assertThat("one WINDOW_UPDATE must restore its increment only once",
+                       stream.flowControl().outbound().getRemainingWindowSize(), is(before + 1024));
+        } finally {
+            stream.close();
+        }
     }
 
     @Test
-    void resetClosesStreamWindowUpdateProducerBeforeWritingReset() {
+    void publishedResetListenerRestoresOnlyConnectionCredit() {
         MockedConnectionTestContext test = new MockedConnectionTestContext(Duration.ofMillis(100));
+        int returnedCredit = 2 * WindowSize.DEFAULT_MAX_FRAME_SIZE;
         AtomicReference<Http2ClientStream> streamRef = new AtomicReference<>();
         Http2FrameListener sendListener = new Http2FrameListener() {
             @Override
             public void frameHeader(SocketContext ctx, int streamId, Http2FrameHeader header) {
                 if (header.type() == Http2FrameType.RST_STREAM) {
-                    streamRef.get().incrementInboundWindowSize(1);
+                    assertThat("reset must close the stream producer before invoking a write listener",
+                               streamRef.get().streamState(), is(Http2StreamState.CLOSED));
+                    streamRef.get().incrementInboundWindowSize(returnedCredit);
                 }
             }
         };
@@ -153,20 +162,61 @@ class Http2ClientConnectionPingTest {
                                                          Http2FrameListener.create(List.of()));
         streamRef.set(stream);
         stream.writeHeaders(requestHeaders(VALID_REGULAR_HEADER), false);
-        stream.flowControl().inbound().decrementWindowSize(1);
+        long initialConnectionWindow = test.connection.flowControl().incrementInboundConnectionWindowSize(0);
+        stream.flowControl().inbound().decrementWindowSize(returnedCredit);
         test.writes().clear();
+        try {
+            stream.cancel();
 
-        stream.cancel();
-
-        List<Http2FrameType> frameTypes = new ArrayList<>();
-        List<Integer> streamIds = new ArrayList<>();
-        for (BufferData write : test.writes()) {
-            Http2FrameHeader header = Http2FrameHeader.create(write.copy());
-            frameTypes.add(header.type());
-            streamIds.add(header.streamId());
+            assertThat("published reset consumption must emit no stream WINDOW_UPDATE", test.writes(), hasSize(2));
+            BufferData resetData = test.writes().get(0).copy();
+            Http2FrameHeader resetHeader = Http2FrameHeader.create(resetData);
+            assertThat(resetHeader.type(), is(Http2FrameType.RST_STREAM));
+            assertThat(resetHeader.streamId(), is(stream.streamId()));
+            assertThat(Http2RstStream.create(resetData).errorCode(), is(Http2ErrorCode.CANCEL));
+            BufferData updateData = test.writes().get(1).copy();
+            Http2FrameHeader updateHeader = Http2FrameHeader.create(updateData);
+            assertThat(updateHeader.type(), is(Http2FrameType.WINDOW_UPDATE));
+            assertThat(updateHeader.streamId(), is(0));
+            assertThat(Http2WindowUpdate.create(updateData).windowSizeIncrement(), is(returnedCredit));
+            assertThat(test.connection.flowControl().incrementInboundConnectionWindowSize(0), is(initialConnectionWindow));
+        } finally {
+            stream.close();
         }
-        assertThat(frameTypes, is(List.of(Http2FrameType.WINDOW_UPDATE, Http2FrameType.RST_STREAM)));
-        assertThat(streamIds, is(List.of(0, stream.streamId())));
+    }
+
+    @Test
+    void completedResponseResetReturnsConnectionCreditWithoutRevivingStreamCredit() {
+        MockedConnectionTestContext test = new MockedConnectionTestContext(Duration.ofMillis(100));
+        Http2ClientStream stream = test.newStream();
+        stream.writeHeaders(requestHeaders(VALID_REGULAR_HEADER), false);
+        stream.inboundHeaders(responseHeaders(VALID_REGULAR_HEADER), false);
+        byte[] payload = new byte[WindowSize.DEFAULT_MAX_FRAME_SIZE];
+        Http2FrameHeader header = Http2FrameHeader.create(payload.length,
+                                                          Http2FrameTypes.DATA,
+                                                          Http2Flag.DataFlags.create(Http2Flag.END_OF_STREAM),
+                                                          stream.streamId());
+        Http2FrameData frame = new Http2FrameData(header, BufferData.create(payload));
+        long initialConnectionWindow = test.connection.flowControl().incrementInboundConnectionWindowSize(0);
+        assertThat(stream.prepareInboundData(frame), is(true));
+        stream.flowControl().inbound().decrementWindowSize(payload.length);
+        stream.push(frame);
+        test.writes().clear();
+        try {
+            stream.rstStream(new Http2RstStream(Http2ErrorCode.NO_ERROR));
+
+            assertThat(stream.read().readBytes(), is(payload));
+            assertThat(stream.streamState(), is(Http2StreamState.CLOSED));
+            assertThat("completed response consumption must emit no stream WINDOW_UPDATE", test.writes(), hasSize(1));
+            BufferData updateData = test.writes().get(0).copy();
+            Http2FrameHeader updateHeader = Http2FrameHeader.create(updateData);
+            assertThat(updateHeader.type(), is(Http2FrameType.WINDOW_UPDATE));
+            assertThat(updateHeader.streamId(), is(0));
+            assertThat(Http2WindowUpdate.create(updateData).windowSizeIncrement(), is(payload.length));
+            assertThat(test.connection.flowControl().incrementInboundConnectionWindowSize(0), is(initialConnectionWindow));
+        } finally {
+            stream.close();
+        }
     }
 
     @Test
@@ -332,6 +382,19 @@ class Http2ClientConnectionPingTest {
         assertThat(exception.code(), is(Http2ErrorCode.PROTOCOL));
         assertThat(test.connection().stream(stream.streamId()), nullValue());
         assertThat(test.writes(), hasSize(3));
+        List<BufferData> updates = test.writes().stream()
+                .map(BufferData::copy)
+                .filter(bytes -> {
+                    Http2FrameHeader header = Http2FrameHeader.create(bytes);
+                    if (header.type() == Http2FrameType.WINDOW_UPDATE) {
+                        assertThat("discarded DATA restores only connection credit", header.streamId(), is(0));
+                        return true;
+                    }
+                    return false;
+                })
+                .toList();
+        assertThat(updates, hasSize(1));
+        assertThat(Http2WindowUpdate.create(updates.getFirst()).windowSizeIncrement(), is(frameData.header().length()));
     }
 
     @Test
@@ -389,7 +452,8 @@ class Http2ClientConnectionPingTest {
         pushResponseHeaders(test, responseHeadersFrame(responseStatusHeaders(Status.CONTINUE_100), false));
         handleRstStream(test, stream.streamId());
 
-        assertThrows(IllegalStateException.class, stream::readHeaders);
+        Http2Exception exception = assertThrows(Http2Exception.class, stream::readHeaders);
+        assertThat(exception.code(), is(Http2ErrorCode.CANCEL));
     }
 
     @Test

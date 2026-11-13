@@ -111,63 +111,75 @@ class EmptyFrameCntTest {
                                                               })
                 .connect();
 
-        BufferData prefaceData = Http2Util.prefaceData();
-        conn.writer().writeNow(prefaceData);
-        Http2ConnectionWriter dataWriter = new Http2ConnectionWriter(conn.helidonSocket(), conn.writer(), List.of());
-
-        Http2Settings http2Settings = Http2Settings.builder()
-                .add(Http2Setting.INITIAL_WINDOW_SIZE, 65535L)
-                .add(Http2Setting.MAX_FRAME_SIZE, 16384L)
-                .add(Http2Setting.ENABLE_PUSH, false)
-                .build();
-        Http2Flag.SettingsFlags flags = Http2Flag.SettingsFlags.create(0);
-        Http2FrameData frameData = http2Settings.toFrameData(null, 0, flags);
-        dataWriter.write(frameData);
-
-        int streamId = 1;
-
-        WritableHeaders<?> headers = WritableHeaders.create();
-        Http2Headers h2Headers = Http2Headers.create(headers);
-        h2Headers.method(Method.GET);
-        h2Headers.path(clientUri.path().path());
-        h2Headers.scheme(clientUri.scheme());
-        h2Headers.authority(clientUri.authority());
-
-        dataWriter.writeHeaders(h2Headers,
-                                streamId,
-                                Http2Flag.HeaderFlags.create(Http2Flag.END_OF_HEADERS),
-                                FlowControl.Outbound.NOOP);
-
         CompletableFuture<String> gotGoAway = new CompletableFuture<>();
-
-        Thread.ofVirtual().start(() -> {
-            DataReader reader = conn.reader();
-            for (; ; ) {
-                BufferData frameHeaderBuffer = reader.readBuffer(FRAME_HEADER_LENGTH);
-                Http2FrameHeader frameHeader = Http2FrameHeader.create(frameHeaderBuffer);
-                BufferData data = reader.readBuffer(frameHeader.length());
-                if (frameHeader.type() == Http2FrameType.GO_AWAY) {
-                    Http2GoAway http2GoAway = Http2GoAway.create(data);
-                    gotGoAway.complete(http2GoAway.errorCode().name() + " - " + http2GoAway.details());
-                    break;
+        Thread readerThread = Thread.ofVirtual().unstarted(() -> {
+            try {
+                DataReader reader = conn.reader();
+                for (; ; ) {
+                    BufferData frameHeaderBuffer = reader.readBuffer(FRAME_HEADER_LENGTH);
+                    Http2FrameHeader frameHeader = Http2FrameHeader.create(frameHeaderBuffer);
+                    BufferData data = reader.readBuffer(frameHeader.length());
+                    if (frameHeader.type() == Http2FrameType.GO_AWAY) {
+                        Http2GoAway http2GoAway = Http2GoAway.create(data);
+                        gotGoAway.complete(http2GoAway.errorCode().name() + " - " + http2GoAway.details());
+                        break;
+                    }
                 }
+            } catch (Throwable t) {
+                gotGoAway.completeExceptionally(t);
             }
         });
 
-        for (int i = 0; i < 1000; i++) {
-            try {
-                Http2DataFrame emptyDataFrame = Http2DataFrame.create(BufferData.create());
-                dataWriter.writeData(emptyDataFrame.toFrameData(http2Settings, streamId, Http2Flag.DataFlags.create(0)),
-                                     FlowControl.Outbound.NOOP);
+        try {
+            BufferData prefaceData = Http2Util.prefaceData();
+            conn.writer().writeNow(prefaceData);
+            Http2ConnectionWriter dataWriter = new Http2ConnectionWriter(conn.helidonSocket(), conn.writer(), List.of());
 
-            } catch (UncheckedIOException ex) {
-                assertThat(ex.getCause(), instanceOf(SocketException.class));
-                break;
+            Http2Settings http2Settings = Http2Settings.builder()
+                    .add(Http2Setting.INITIAL_WINDOW_SIZE, 65535L)
+                    .add(Http2Setting.MAX_FRAME_SIZE, 16384L)
+                    .add(Http2Setting.ENABLE_PUSH, false)
+                    .build();
+            Http2Flag.SettingsFlags flags = Http2Flag.SettingsFlags.create(0);
+            Http2FrameData frameData = http2Settings.toFrameData(null, 0, flags);
+            dataWriter.write(frameData);
+
+            int streamId = 1;
+
+            WritableHeaders<?> headers = WritableHeaders.create();
+            Http2Headers h2Headers = Http2Headers.create(headers);
+            h2Headers.method(Method.GET);
+            h2Headers.path(clientUri.path().path());
+            h2Headers.scheme(clientUri.scheme());
+            h2Headers.authority(clientUri.authority());
+
+            dataWriter.writeHeaders(h2Headers,
+                                    streamId,
+                                    Http2Flag.HeaderFlags.create(Http2Flag.END_OF_HEADERS),
+                                    FlowControl.Outbound.NOOP);
+            readerThread.start();
+
+            for (int i = 0; i < 1000; i++) {
+                try {
+                    Http2DataFrame emptyDataFrame = Http2DataFrame.create(BufferData.create());
+                    dataWriter.writeData(emptyDataFrame.toFrameData(http2Settings, streamId, Http2Flag.DataFlags.create(0)),
+                                         FlowControl.Outbound.NOOP);
+
+                } catch (UncheckedIOException ex) {
+                    assertThat(ex.getCause(), instanceOf(SocketException.class));
+                    break;
+                }
+            }
+            String http2GoAway = gotGoAway.get(TIMEOUT.getSeconds(), TimeUnit.SECONDS);
+            assertThat(http2GoAway, is("ENHANCE_YOUR_CALM - Too much subsequent empty frames received."));
+        } finally {
+            try {
+                conn.closeResource();
+            } finally {
+                readerThread.interrupt();
+                readerThread.join(TIMEOUT.toMillis());
+                assertThat("GOAWAY reader must terminate", readerThread.isAlive(), is(false));
             }
         }
-        String http2GoAway = gotGoAway.get(TIMEOUT.getSeconds(), TimeUnit.SECONDS);
-        assertThat(http2GoAway, is("ENHANCE_YOUR_CALM - Too much subsequent empty frames received."));
-
-        conn.closeResource();
     }
 }
