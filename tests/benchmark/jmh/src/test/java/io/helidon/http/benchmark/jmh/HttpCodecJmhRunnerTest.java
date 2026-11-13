@@ -20,6 +20,7 @@ import java.util.concurrent.TimeUnit;
 import java.util.regex.Pattern;
 
 import io.helidon.http.http2.HttpCodecJmhBenchmark;
+import io.helidon.webserver.http1.Http1HostValidationBenchmark;
 
 import org.junit.jupiter.api.Test;
 import org.openjdk.jmh.annotations.Mode;
@@ -50,6 +51,30 @@ class HttpCodecJmhRunnerTest {
         Options options = optionsBuilder()
                 .include(include)
                 .result(result)
+                .build();
+        new Runner(options).run();
+    }
+
+    @Test
+    void validateRequestThroughputAndAllocation() throws RunnerException {
+        Options options = optionsBuilder()
+                .include(exactMethods(HttpCodecJmhBenchmark.class, "(validateRequest)"))
+                .mode(Mode.Throughput)
+                .timeUnit(TimeUnit.SECONDS)
+                .result(System.getProperty("http.codec.jmh.validationResult",
+                                           "target/http2-authority-validation.json"))
+                .build();
+        new Runner(options).run();
+    }
+
+    @Test
+    void validateHttp1HostThroughputAndAllocation() throws RunnerException {
+        Options options = optionsBuilder()
+                .include(exactMethods(Http1HostValidationBenchmark.class, "(validateHostHeader)"))
+                .mode(Mode.Throughput)
+                .timeUnit(TimeUnit.SECONDS)
+                .result(System.getProperty("http.codec.jmh.http1ValidationResult",
+                                           "target/http1-host-validation.json"))
                 .build();
         new Runner(options).run();
     }

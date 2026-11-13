@@ -445,6 +445,7 @@ public class Http2Headers {
             throw new Http2Exception(Http2ErrorCode.PROTOCOL, "Missing :method pseudo header");
         }
         boolean connect = Method.CONNECT.equals(pseudoHeaders.method());
+        String scheme = pseudoHeaders.scheme();
         if (connect) {
             if (pseudoHeaders.hasScheme()) {
                 throw new Http2Exception(Http2ErrorCode.PROTOCOL, ":scheme in CONNECT request headers");
@@ -455,6 +456,15 @@ public class Http2Headers {
         } else {
             if (!pseudoHeaders.hasScheme()) {
                 throw new Http2Exception(Http2ErrorCode.PROTOCOL, "Missing :scheme pseudo header");
+            }
+            try {
+                HttpToken.validate(scheme);
+                if (!Character.isLetter(scheme.charAt(0))) {
+                    throw new IllegalArgumentException("Scheme must start with a letter");
+                }
+                UriValidator.validateScheme(scheme);
+            } catch (IllegalArgumentException e) {
+                throw new Http2Exception(Http2ErrorCode.PROTOCOL, "Invalid :scheme pseudo header", e);
             }
             if (!pseudoHeaders.hasPath()) {
                 throw new Http2Exception(Http2ErrorCode.PROTOCOL, "Missing :path pseudo header", true);
@@ -475,6 +485,10 @@ public class Http2Headers {
         if (!connect && !hasAuthority && !hasHost) {
             throw new Http2Exception(Http2ErrorCode.PROTOCOL, "Missing :authority pseudo header or Host header");
         }
+        if (!hostValues.isEmpty() && hostValues.get(0).indexOf('@') >= 0) {
+            throw new Http2Exception(Http2ErrorCode.PROTOCOL, "Host header must not contain userinfo");
+        }
+        validateAuthority(scheme, hasAuthority ? pseudoHeaders.authority() : hostValues.get(0));
         if (pseudoHeaders.hasAuthority() && !hostValues.isEmpty()
                 && !authoritiesMatch(pseudoHeaders.scheme(), pseudoHeaders.authority(), hostValues.get(0))) {
             throw new Http2Exception(Http2ErrorCode.PROTOCOL, "Host header does not match :authority pseudo header");
@@ -544,6 +558,14 @@ public class Http2Headers {
 
     private static boolean authoritiesMatch(String scheme, String authority, String host) {
         try {
+            validateAuthority(scheme, host);
+            // An empty URI port is unspecified, including when comparing :authority with Host.
+            if (authority.endsWith(":")) {
+                authority = authority.substring(0, authority.length() - 1);
+            }
+            if (host.endsWith(":")) {
+                host = host.substring(0, host.length() - 1);
+            }
             if (scheme == null) {
                 String lowerAuthority = Ascii.toLowerCase(authority);
                 String lowerHost = Ascii.toLowerCase(host);
@@ -560,6 +582,65 @@ public class Http2Headers {
         } catch (IllegalArgumentException e) {
             throw new Http2Exception(Http2ErrorCode.PROTOCOL, "Invalid Host or :authority header", e);
         }
+    }
+
+    private static void validateAuthority(String scheme, String authority) {
+        try {
+            String hostAndPort = authority;
+            int userInfoDelimiter = authority.lastIndexOf('@');
+            if (userInfoDelimiter >= 0) {
+                if (scheme == null || HTTP.equalsIgnoreCase(scheme) || HTTPS.equalsIgnoreCase(scheme)) {
+                    throw new IllegalArgumentException("Userinfo is not allowed for HTTP, HTTPS or CONNECT");
+                }
+                String userInfo = authority.substring(0, userInfoDelimiter);
+                if (userInfo.indexOf('/') >= 0 || userInfo.indexOf('?') >= 0 || userInfo.indexOf('@') >= 0) {
+                    throw new IllegalArgumentException("Invalid userinfo");
+                }
+                UriValidator.validateFragment(userInfo);
+                hostAndPort = authority.substring(userInfoDelimiter + 1);
+            }
+            int portDelimiter = authorityPortDelimiter(hostAndPort);
+            int hostEnd = portDelimiter < 0 ? hostAndPort.length() : portDelimiter;
+            if (hostAndPort.startsWith("[")) {
+                UriValidator.validateHost(hostAndPort.substring(0, hostEnd));
+            } else {
+                UriValidator.validateNonIpLiteral(hostAndPort, 0, hostEnd);
+            }
+            if (portDelimiter >= 0) {
+                int port = 0;
+                for (int i = portDelimiter + 1; i < hostAndPort.length(); i++) {
+                    char c = hostAndPort.charAt(i);
+                    if (c < '0' || c > '9') {
+                        throw new IllegalArgumentException("Port is not numeric");
+                    }
+                    int digit = c - '0';
+                    if (port > (Integer.MAX_VALUE - digit) / 10) {
+                        throw new IllegalArgumentException("Port is out of range");
+                    }
+                    port = port * 10 + digit;
+                }
+            }
+        } catch (IllegalArgumentException e) {
+            throw new Http2Exception(Http2ErrorCode.PROTOCOL, "Invalid :authority pseudo header", e);
+        }
+    }
+
+    private static int authorityPortDelimiter(String authority) {
+        if (!authority.startsWith("[")) {
+            return authority.lastIndexOf(':');
+        }
+
+        int closingBracket = authority.lastIndexOf(']');
+        if (closingBracket < 0) {
+            throw new IllegalArgumentException("Invalid :authority pseudo header");
+        }
+        if (closingBracket + 1 == authority.length()) {
+            return -1;
+        }
+        if (authority.charAt(closingBracket + 1) == ':') {
+            return closingBracket + 1;
+        }
+        throw new IllegalArgumentException("Invalid :authority pseudo header");
     }
 
     private static String normalizeSchemeLessAuthority(String authority) {

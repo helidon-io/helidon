@@ -1,5 +1,5 @@
 /*
- * Copyright (c) 2024 Oracle and/or its affiliates.
+ * Copyright (c) 2024, 2026 Oracle and/or its affiliates.
  *
  * Licensed under the Apache License, Version 2.0 (the "License");
  * you may not use this file except in compliance with the License.
@@ -17,6 +17,7 @@
 package io.helidon.webserver.http1;
 
 import java.util.Arrays;
+import java.util.List;
 
 import io.helidon.http.HeaderNames;
 import io.helidon.http.HttpPrologue;
@@ -90,10 +91,33 @@ public class ValidateHostHeaderTest {
     }
 
     @Test
+    void testGoodEmptyPort() {
+        for (String host : List.of("www.example.com:", "192.0.2.1:", "[::1]:", "[v9.abc:def]:")) {
+            invoke(host);
+        }
+    }
+
+    @Test
+    void testGoodEmptyPortSimpleValidation() {
+        for (String host : List.of("www.example.com:", "192.0.2.1:", "[::1]:", "[v9.abc:def]:")) {
+            WritableHeaders<?> headers = WritableHeaders.create();
+            headers.set(HeaderNames.HOST, host);
+
+            validateHostHeader(TEST_PROLOGUE, headers, false);
+
+            assertThat(headers.get(HeaderNames.HOST).get(), is(host));
+        }
+    }
+
+    @Test
     void testBadPort() {
         // unparsable port
         invokeExpectFailure("Invalid port of the host header: 80a", "192.167.1.1:80a");
         invokeExpectFailure("Invalid port of the host header: 80_80", "localhost:80_80");
+        invokeExpectFailure("Invalid port of the host header: 2147483648", "localhost:2147483648");
+        for (String port : List.of("+80", "-1", "\u0661")) {
+            invokeExpectFailure("Invalid port of the host header: " + port, "localhost:" + port);
+        }
     }
 
     @Test
@@ -107,6 +131,16 @@ public class ValidateHostHeaderTest {
         headers.set(HeaderNames.HOST, "192.167.1.1:80_80");
         t = assertThrows(RequestException.class, () -> validateHostHeader(TEST_PROLOGUE, headers, false));
         assertThat(t.getMessage(), is("Invalid port of the host header: 80_80"));
+
+        headers.set(HeaderNames.HOST, "localhost:2147483648");
+        t = assertThrows(RequestException.class, () -> validateHostHeader(TEST_PROLOGUE, headers, false));
+        assertThat(t.getMessage(), is("Invalid port of the host header: 2147483648"));
+
+        for (String port : List.of("+80", "-1", "\u0661")) {
+            headers.set(HeaderNames.HOST, "localhost:" + port);
+            t = assertThrows(RequestException.class, () -> validateHostHeader(TEST_PROLOGUE, headers, false));
+            assertThat(t.getMessage(), is("Invalid port of the host header: " + port));
+        }
     }
 
 

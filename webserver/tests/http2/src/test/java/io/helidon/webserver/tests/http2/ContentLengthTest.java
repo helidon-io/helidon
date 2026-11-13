@@ -228,65 +228,47 @@ class ContentLengthTest {
 
     @Test
     void negativeContentLengthRejected(Http2TestClient client) {
-        assertContentLengthRejected(client,
-                                    requestHeadersWithContentLength(-1),
-                                    "Content-Length header must be a number.");
+        assertContentLengthRejected(client, requestHeadersWithContentLength(-1));
     }
 
     @Test
     void signedContentLengthRejected(Http2TestClient client) {
-        assertContentLengthRejected(client,
-                                    requestHeadersWithContentLengthValue("+5"),
-                                    "Content-Length header must be a number.");
+        assertContentLengthRejected(client, requestHeadersWithContentLengthValue("+5"));
     }
 
     @Test
     void negativeZeroContentLengthRejected(Http2TestClient client) {
-        assertContentLengthRejected(client,
-                                    requestHeadersWithContentLengthValue("-0"),
-                                    "Content-Length header must be a number.");
+        assertContentLengthRejected(client, requestHeadersWithContentLengthValue("-0"));
     }
 
     @Test
     void repeatedNegativeContentLengthRejected(Http2TestClient client) {
-        assertContentLengthRejected(client,
-                                    requestHeadersWithContentLength(5, -1),
-                                    "Content-Length header must have exactly one value.");
+        assertContentLengthRejected(client, requestHeadersWithContentLength(5, -1));
     }
 
     @Test
     void conflictingContentLengthRejected(Http2TestClient client) {
-        assertContentLengthRejected(client,
-                                    requestHeadersWithContentLength(5, 4),
-                                    "Content-Length header must have exactly one value.");
+        assertContentLengthRejected(client, requestHeadersWithContentLength(5, 4));
     }
 
     @Test
     void conflictingCommaSeparatedContentLengthRejected(Http2TestClient client) {
-        assertContentLengthRejected(client,
-                                    requestHeadersWithContentLengthValue("5, 4"),
-                                    "Content-Length header must have exactly one value.");
+        assertContentLengthRejected(client, requestHeadersWithContentLengthValue("5, 4"));
     }
 
     @Test
     void equalCommaSeparatedContentLengthRejected(Http2TestClient client) {
-        assertContentLengthRejected(client,
-                                    requestHeadersWithContentLengthValue("5, 5"),
-                                    "Content-Length header must have exactly one value.");
+        assertContentLengthRejected(client, requestHeadersWithContentLengthValue("5, 5"));
     }
 
     @Test
     void equalRepeatedContentLengthRejected(Http2TestClient client) {
-        assertContentLengthRejected(client,
-                                    requestHeadersWithContentLength(5, 5),
-                                    "Content-Length header must have exactly one value.");
+        assertContentLengthRejected(client, requestHeadersWithContentLength(5, 5));
     }
 
     @Test
     void controlCharacterContentLengthRejected(Http2TestClient client) {
-        assertContentLengthRejected(client,
-                                    requestHeadersWithContentLengthValue("5\u000b"),
-                                    "Content-Length header must be a number.");
+        assertContentLengthRejected(client, requestHeadersWithContentLengthValue("5\u000b"));
     }
 
     @Test
@@ -464,16 +446,14 @@ class ContentLengthTest {
         return headers;
     }
 
-    private void assertContentLengthRejected(Http2TestClient client,
-                                             WritableHeaders<?> headers,
-                                             String message) {
+    private void assertContentLengthRejected(Http2TestClient client, WritableHeaders<?> headers) {
         Http2TestConnection h2conn = client.createConnection();
         h2conn.completeHandshake(TIMEOUT);
 
-        // The protocol error is in HEADERS; avoid racing the terminal GOAWAY against unread DATA on connection close.
         writeRequestHeaders(h2conn, 1, LONGER_DATA_PATH, headers, true);
 
-        h2conn.assertGoAway(Http2ErrorCode.PROTOCOL, message, TIMEOUT);
+        assertProtocolRstStream(h2conn, 1);
+        assertNextRequestSucceeds(h2conn, 3);
     }
 
     private void writeRequestHeaders(Http2TestConnection h2conn,

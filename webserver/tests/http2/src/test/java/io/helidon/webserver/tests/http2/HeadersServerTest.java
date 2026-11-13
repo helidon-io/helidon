@@ -786,13 +786,13 @@ public class HeadersServerTest {
     }
 
     @Test
-    void malformedContentLengthWithMissingRequestTargetClosesConnection(Http2TestClient testClient) {
-        assertMalformedContentLengthClosesConnection(testClient, false);
+    void malformedContentLengthWithMissingRequestTargetResetsStream(Http2TestClient testClient) {
+        assertMalformedContentLengthResetsStream(testClient, false);
     }
 
     @Test
-    void malformedContentLengthWithEmptyRequestTargetClosesConnection(Http2TestClient testClient) {
-        assertMalformedContentLengthClosesConnection(testClient, true);
+    void malformedContentLengthWithEmptyRequestTargetResetsStream(Http2TestClient testClient) {
+        assertMalformedContentLengthResetsStream(testClient, true);
     }
 
     @Test
@@ -1087,8 +1087,8 @@ public class HeadersServerTest {
         }
     }
 
-    private static void assertMalformedContentLengthClosesConnection(Http2TestClient testClient,
-                                                                      boolean emptyRequestTarget) {
+    private static void assertMalformedContentLengthResetsStream(Http2TestClient testClient,
+                                                                  boolean emptyRequestTarget) {
         try (Http2TestConnection connection = testClient.createConnection()) {
             WritableHeaders<?> headers = WritableHeaders.create();
             headers.add(HeaderNames.CONTENT_LENGTH, "+5");
@@ -1107,9 +1107,9 @@ public class HeadersServerTest {
                                   Http2Flag.HeaderFlags.create(Http2Flag.END_OF_HEADERS | Http2Flag.END_OF_STREAM),
                                   FlowControl.Outbound.NOOP);
 
-            connection.assertGoAway(Http2ErrorCode.PROTOCOL,
-                                    "Content-Length header must be a number.",
-                                    TIMEOUT);
+            Http2RstStream rstStream = connection.assertRstStream(1, TIMEOUT);
+            assertThat(rstStream.errorCode(), is(Http2ErrorCode.PROTOCOL));
+            assertConnectionReusable(connection);
         }
     }
 

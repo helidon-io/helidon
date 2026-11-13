@@ -1,5 +1,5 @@
 /*
- * Copyright (c) 2024, 2025 Oracle and/or its affiliates.
+ * Copyright (c) 2024, 2026 Oracle and/or its affiliates.
  *
  * Licensed under the Apache License, Version 2.0 (the "License");
  * you may not use this file except in compliance with the License.
@@ -15,6 +15,8 @@
  */
 
 package io.helidon.webserver.tests;
+
+import java.util.List;
 
 import io.helidon.http.Header;
 import io.helidon.http.HeaderValues;
@@ -68,6 +70,18 @@ class BadHostTest {
     }
 
     @Test
+    void testEmptyHostPortsReachRouting() {
+        for (String authority : List.of("victim.example:", "[::1]:")) {
+            ClientResponseTyped<String> response = client.method(Method.GET)
+                    .header(HeaderValues.create("Host", authority))
+                    .request(String.class);
+
+            assertThat(response.status(), is(Status.OK_200));
+            assertThat(response.entity(), is(authority.substring(0, authority.length() - 1)));
+        }
+    }
+
+    @Test
     void testInvalidRequest() {
         ClientResponseTyped<String> response = client.method(Method.GET)
                 .header(BAD_HOST_HEADER)
@@ -75,5 +89,17 @@ class BadHostTest {
 
         assertThat(response.status(), is(Status.BAD_REQUEST_400));
         assertThat(response.entity(), is("Invalid port of the host header: 808a"));
+    }
+
+    @Test
+    void testSignedHostPortsAreRejected() {
+        for (String port : List.of("+80", "-1")) {
+            ClientResponseTyped<String> response = client.method(Method.GET)
+                    .header(HeaderValues.create("Host", "localhost:" + port))
+                    .request(String.class);
+
+            assertThat(response.status(), is(Status.BAD_REQUEST_400));
+            assertThat(response.entity(), is("Invalid port of the host header: " + port));
+        }
     }
 }
