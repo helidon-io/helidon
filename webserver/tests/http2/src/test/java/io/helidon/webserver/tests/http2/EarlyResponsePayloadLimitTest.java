@@ -53,8 +53,11 @@ import io.helidon.webserver.testing.junit5.Socket;
 import io.helidon.webserver.testing.junit5.http2.Http2TestClient;
 import io.helidon.webserver.testing.junit5.http2.Http2TestConnection;
 
+import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.Timeout;
+import org.junit.jupiter.api.parallel.Execution;
+import org.junit.jupiter.api.parallel.ExecutionMode;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.CsvSource;
 import org.junit.jupiter.params.provider.ValueSource;
@@ -67,11 +70,15 @@ import static org.hamcrest.MatcherAssert.assertThat;
 
 @ServerTest
 @Timeout(15)
+@Execution(ExecutionMode.SAME_THREAD)
 class EarlyResponsePayloadLimitTest {
     private static final int MAX_PAYLOAD_SIZE = 2048;
     private static final Duration TIMEOUT = Duration.ofSeconds(5);
     private static final String ZERO_LIMIT_SOCKET = "zero-limit";
     private static final String ZERO_RESET_BUDGET_SOCKET = "zero-reset-budget";
+
+    // SAME_THREAD serializes invocations; only stream 1 routes publish here, before sending the response.
+    private static volatile Thread requestWorker;
 
     @SetUpServer
     static void setUpServer(WebServerConfig.Builder server) {
@@ -85,9 +92,20 @@ class EarlyResponsePayloadLimitTest {
 
     @SetUpRoute
     static void setUpRoute(HttpRouting.Builder router) {
-        router.post("/unread", (request, response) -> response.send("done"))
+        router.post("/unread", (request, response) -> {
+                    requestWorker = Thread.currentThread();
+                    response.send("done");
+                })
                 .post("/partial", (request, response) -> {
+                    requestWorker = Thread.currentThread();
                     assertThat(request.content().inputStream().read(), is(0));
+                    response.send("done");
+                })
+                .post("/partial-close", (request, response) -> {
+                    requestWorker = Thread.currentThread();
+                    try (var input = request.content().inputStream()) {
+                        assertThat(input.read(), is(0));
+                    }
                     response.send("done");
                 })
                 .get("/alive", (request, response) -> response.send("alive"));
@@ -102,6 +120,7 @@ class EarlyResponsePayloadLimitTest {
                                                .http2Config(Http2Config.create())
                                                .build());
         router.post("/unread", (request, response) -> {
+                    requestWorker = Thread.currentThread();
                     assertThat(request.listenerContext().config().maxPayloadSize(), is(0L));
                     response.send("done");
                 })
@@ -116,8 +135,16 @@ class EarlyResponsePayloadLimitTest {
                 .addConnectionSelector(Http2ConnectionSelector.builder()
                                                .http2Config(Http2Config.builder().maxRapidResets(0).build())
                                                .build());
-        router.post("/unread", (request, response) -> response.send("done"))
+        router.post("/unread", (request, response) -> {
+                    requestWorker = Thread.currentThread();
+                    response.send("done");
+                })
                 .get("/alive", (request, response) -> response.send("alive"));
+    }
+
+    @BeforeEach
+    void resetRequestWorker() {
+        requestWorker = null;
     }
 
     @ParameterizedTest
@@ -149,7 +176,8 @@ class EarlyResponsePayloadLimitTest {
         try (Http2TestConnection connection = client.createConnection()) {
             startRequest(connection, "/unread", encoding, BufferData.empty());
             sendData(connection, encode(new byte[] {0}, encoding), false);
-            sendData(connection, new byte[] {0}, false);
+            // Gzip probes two bytes for another member; leave one byte for the raw-stream close probe.
+            sendData(connection, new byte[] {0, 0, 0}, false);
 
             awaitReset(connection);
             assertConnectionUsable(connection);
@@ -158,7 +186,8 @@ class EarlyResponsePayloadLimitTest {
 
     @ParameterizedTest
     @CsvSource({"identity, false", "identity, true", "gzip, false", "gzip, true", "deflate, false", "deflate, true"})
-    void uploadAtLimitCompletesWithoutReset(String encoding, boolean trailers, Http2TestClient client) throws IOException {
+    void uploadAtLimitCompletesWithoutReset(String encoding, boolean trailers, Http2TestClient client)
+            throws IOException, InterruptedException {
         try (Http2TestConnection connection = client.createConnection()) {
             startRequest(connection, "/unread", encoding, BufferData.empty());
             sendData(connection, encode(new byte[MAX_PAYLOAD_SIZE], encoding), !trailers);
@@ -169,26 +198,114 @@ class EarlyResponsePayloadLimitTest {
                                                  FlowControl.Outbound.NOOP);
             }
 
+            assertCompletedWithoutReset(connection);
+        }
+    }
+
+    @ParameterizedTest
+    @CsvSource({"gzip, false", "gzip, true", "deflate, false", "deflate, true"})
+    void closedDecoderAtLimitCompletesWithoutReset(String encoding, boolean trailers, Http2TestClient client)
+            throws IOException, InterruptedException {
+        try (Http2TestConnection connection = client.createConnection()) {
+            startRequest(connection, "/partial-close", encoding,
+                         BufferData.create(encode(new byte[MAX_PAYLOAD_SIZE], encoding)));
+            if (trailers) {
+                connection.writer().writeHeaders(Http2Headers.create(WritableHeaders.create()), 1,
+                                                 Http2Flag.HeaderFlags.create(Http2Flag.END_OF_HEADERS
+                                                                                     | Http2Flag.END_OF_STREAM),
+                                                 FlowControl.Outbound.NOOP);
+            } else {
+                sendData(connection, new byte[0], true);
+            }
+            assertCompletedWithoutReset(connection);
+        }
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"gzip", "deflate"})
+    void closedDecoderStillEnforcesDecodedPayloadLimit(String encoding, Http2TestClient client) throws IOException {
+        try (Http2TestConnection connection = client.createConnection()) {
+            startRequest(connection, "/partial-close", encoding,
+                         BufferData.create(encode(new byte[MAX_PAYLOAD_SIZE + 1], encoding)));
+            awaitReset(connection);
             assertConnectionUsable(connection);
+        }
+    }
+
+    @ParameterizedTest
+    @CsvSource({"gzip, false", "gzip, true", "deflate, false", "deflate, true"})
+    void closedDecoderRejectsSuffixAfterResponse(String encoding, boolean malformed, Http2TestClient client)
+            throws IOException {
+        ByteArrayOutputStream bytes = new ByteArrayOutputStream();
+        byte[] prefix;
+        try (OutputStream output = "gzip".equals(encoding)
+                ? new GZIPOutputStream(bytes, true)
+                : new DeflaterOutputStream(bytes, true)) {
+            output.write(0);
+            output.flush();
+            prefix = bytes.toByteArray();
+            bytes.reset();
+            output.write(new byte[malformed ? 1 : MAX_PAYLOAD_SIZE]);
+        }
+        byte[] suffix = bytes.toByteArray();
+        if (malformed) {
+            // The checksum belongs to the suffix, which is withheld until after application close and response.
+            suffix[suffix.length - ("gzip".equals(encoding) ? 8 : 1)] ^= 1;
+        }
+        try (Http2TestConnection connection = client.createConnection()) {
+            startRequest(connection, "/partial-close", encoding, BufferData.create(prefix));
+            sendData(connection, suffix, false);
+            awaitReset(connection);
+            assertConnectionUsable(connection);
+        }
+    }
+
+    @ParameterizedTest
+    @CsvSource({"gzip, false", "gzip, true", "deflate, false", "deflate, true"})
+    void closedDecoderAcceptsValidSuffixAfterResponse(String encoding, boolean trailers, Http2TestClient client)
+            throws IOException, InterruptedException {
+        ByteArrayOutputStream bytes = new ByteArrayOutputStream();
+        byte[] prefix;
+        try (OutputStream output = "gzip".equals(encoding)
+                ? new GZIPOutputStream(bytes, true)
+                : new DeflaterOutputStream(bytes, true)) {
+            output.write(0);
+            output.flush();
+            prefix = bytes.toByteArray();
+            bytes.reset();
+            output.write(new byte[MAX_PAYLOAD_SIZE - 1]);
+        }
+        try (Http2TestConnection connection = client.createConnection()) {
+            startRequest(connection, "/partial-close", encoding, BufferData.create(prefix));
+            sendData(connection, bytes.toByteArray(), !trailers);
+            if (trailers) {
+                connection.writer().writeHeaders(Http2Headers.create(WritableHeaders.create()), 1,
+                                                 Http2Flag.HeaderFlags.create(Http2Flag.END_OF_HEADERS
+                                                                                     | Http2Flag.END_OF_STREAM),
+                                                 FlowControl.Outbound.NOOP);
+            }
+            assertCompletedWithoutReset(connection);
         }
     }
 
     @ParameterizedTest
     @ValueSource(ints = {MAX_PAYLOAD_SIZE - 1, MAX_PAYLOAD_SIZE})
     void completedUploadPreservesConnectionWithZeroResetBudget(int payloadSize,
-                                                               @Socket(ZERO_RESET_BUDGET_SOCKET) Http2TestClient client) {
+                                                               @Socket(ZERO_RESET_BUDGET_SOCKET) Http2TestClient client)
+            throws InterruptedException {
         try (Http2TestConnection connection = client.createConnection()) {
             startRequest(connection, "/unread", "identity", BufferData.empty());
             sendData(connection, new byte[payloadSize], true);
 
-            assertConnectionUsable(connection);
+            assertCompletedWithoutReset(connection);
         }
     }
 
     @ParameterizedTest
     @ValueSource(booleans = {false, true})
     void declaredEmptyUploadPreservesConnectionWithZeroResetBudget(boolean trailers,
-                                                                   @Socket(ZERO_RESET_BUDGET_SOCKET) Http2TestClient client) {
+                                                                   @Socket(ZERO_RESET_BUDGET_SOCKET) Http2TestClient client)
+            throws InterruptedException {
         try (Http2TestConnection connection = client.createConnection()) {
             startRequest(connection, "/unread", "identity", BufferData.empty(),
                          WritableHeaders.create().add(HeaderNames.CONTENT_LENGTH, "0"));
@@ -201,7 +318,7 @@ class EarlyResponsePayloadLimitTest {
                 sendData(connection, new byte[0], true);
             }
 
-            assertConnectionUsable(connection);
+            assertCompletedWithoutReset(connection);
         }
     }
 
@@ -217,12 +334,12 @@ class EarlyResponsePayloadLimitTest {
     }
 
     @Test
-    void zeroLimitAllowsEmptyUpload(@Socket(ZERO_LIMIT_SOCKET) Http2TestClient client) {
+    void zeroLimitAllowsEmptyUpload(@Socket(ZERO_LIMIT_SOCKET) Http2TestClient client) throws InterruptedException {
         try (Http2TestConnection connection = client.createConnection()) {
             startRequest(connection, "/unread", "identity", BufferData.empty());
             sendData(connection, new byte[0], true);
 
-            assertConnectionUsable(connection);
+            assertCompletedWithoutReset(connection);
         }
     }
 
@@ -278,6 +395,16 @@ class EarlyResponsePayloadLimitTest {
         }
     }
 
+    private static void assertCompletedWithoutReset(Http2TestConnection connection) throws InterruptedException {
+        Thread worker = requestWorker;
+        assertThat("Stream 1 request worker captured by the route", worker, notNullValue());
+        // The response END_STREAM does not imply request cleanup has finished. Join before sending stream 3,
+        // while this connection is still open, so its response cannot overtake a reset from stream 1 cleanup.
+        assertThat("Stream 1 request cleanup completed", worker.join(TIMEOUT), is(true));
+        // Inspect every queued frame through the sibling response, rejecting unexpected RST_STREAM or GO_AWAY.
+        assertConnectionUsable(connection);
+    }
+
     private static void assertConnectionUsable(Http2TestConnection connection) {
         connection.request(3, GET, "/alive", WritableHeaders.create(), BufferData.empty());
         long deadline = System.nanoTime() + TIMEOUT.toNanos();
@@ -310,7 +437,11 @@ class EarlyResponsePayloadLimitTest {
                                               .toFrameData(Http2Settings.create(), 0,
                                                            Http2Flag.PingFlags.create(Http2Flag.ACK)));
         } else {
-            assertThat(frame.header().type(), is(Http2FrameType.WINDOW_UPDATE));
+            String description = frame.header().type() == Http2FrameType.RST_STREAM
+                    ? "Unexpected reset on stream " + frame.header().streamId()
+                            + ": " + Http2RstStream.create(frame.data().copy()).errorCode()
+                    : "Expected connection control frame: " + frame.header();
+            assertThat(description, frame.header().type(), is(Http2FrameType.WINDOW_UPDATE));
         }
     }
 

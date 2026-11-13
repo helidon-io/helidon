@@ -33,7 +33,6 @@ import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
-import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
@@ -93,6 +92,8 @@ import io.helidon.webserver.http2.spi.SubProtocolResult;
 
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.Timeout;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 
 import static java.nio.charset.StandardCharsets.US_ASCII;
 import static org.hamcrest.CoreMatchers.anyOf;
@@ -108,6 +109,7 @@ import static org.hamcrest.Matchers.notNullValue;
 import static org.hamcrest.Matchers.nullValue;
 import static org.junit.jupiter.api.Assertions.assertAll;
 import static org.junit.jupiter.api.Assertions.assertThrows;
+import static org.mockito.AdditionalAnswers.delegatesTo;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.doAnswer;
@@ -265,7 +267,50 @@ class Http2ConnectionTest {
         assertAll(
                 () -> assertThat(fixture.requests, is(2)),
                 () -> assertThat(fixture.resetStreamIds, contains(1, 3)),
-                () -> assertThat(fixture.goAways, contains(Http2ErrorCode.STREAM_CLOSED))
+                () -> assertThat(fixture.goAways, contains(Http2ErrorCode.PROTOCOL))
+        );
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void lowerUnusedStreamRemainsClosedAfterHigherContextRetires(boolean headers) throws InterruptedException {
+        ResetResponseConnection fixture = new ResetResponseConnection();
+        fixture.request(3, false);
+        // The server-generated reset PING acknowledgment processes deferred stream removals.
+        fixture.acknowledgeNextPing();
+        if (headers) {
+            fixture.request(1, true);
+        } else {
+            fixture.input.add(() -> frameBytes(new Http2FrameData(
+                    Http2FrameHeader.create(1, Http2FrameTypes.DATA, Http2Flag.DataFlags.create(0), 1),
+                    BufferData.create(new byte[] {0}))));
+        }
+
+        fixture.connection.handle(FixedLimit.create());
+
+        assertAll(
+                () -> assertThat(fixture.requests, is(1)),
+                () -> assertThat(fixture.resetStreamIds, contains(3)),
+                () -> assertThat(fixture.pingCount, is(1)),
+                () -> assertThat(fixture.goAways,
+                                 contains(headers ? Http2ErrorCode.PROTOCOL : Http2ErrorCode.STREAM_CLOSED))
+        );
+    }
+
+    @Test
+    void higherStreamCanOpenAfterPriorContextRetires() {
+        ResetResponseConnection fixture = new ResetResponseConnection();
+        fixture.request(3, false);
+        fixture.acknowledgeNextPing();
+        fixture.request(5, true);
+
+        assertThrows(CloseConnectionException.class, () -> fixture.connection.handle(FixedLimit.create()));
+
+        assertAll(
+                () -> assertThat(fixture.requests, is(2)),
+                () -> assertThat(fixture.resetStreamIds, contains(3)),
+                () -> assertThat(fixture.pingCount, is(1)),
+                () -> assertThat(fixture.goAways, empty())
         );
     }
 
@@ -497,8 +542,9 @@ class Http2ConnectionTest {
         assertThat(goAway.lastStreamId(), is(1));
     }
 
-    @Test
-    void outboundFlowControlTimeoutInterruptsReaderWhileDataWriteIsBlocked() throws InterruptedException {
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void outboundFlowControlTimeoutInterruptsReaderWhileDataWriteIsBlocked(boolean eofDuringAbort) throws InterruptedException {
         Queue<byte[]> input = new ConcurrentLinkedQueue<>();
         input.add(frameBytes(Http2Settings.builder()
                                      .add(Http2Setting.INITIAL_WINDOW_SIZE, 1L)
@@ -526,14 +572,12 @@ class Http2ConnectionTest {
         CountDownLatch readerInterrupted = new CountDownLatch(1);
         CountDownLatch dataWriteStarted = new CountDownLatch(1);
         CountDownLatch releaseDataWrite = new CountDownLatch(1);
-        CountDownLatch windowUpdatesApplied = new CountDownLatch(3);
         CountDownLatch timeoutFired = new CountDownLatch(1);
+        CountDownLatch releaseAbort = new CountDownLatch(1);
         CountDownLatch handlerFinished = new CountDownLatch(1);
         CountDownLatch connectionFinished = new CountDownLatch(1);
-        AtomicReference<FlowControl.Outbound> outboundFlowControl = new AtomicReference<>();
         AtomicReference<Throwable> handlerFailure = new AtomicReference<>();
         AtomicReference<Throwable> connectionFailure = new AtomicReference<>();
-        AtomicReference<Throwable> windowUpdateFailure = new AtomicReference<>();
         DataReader reader = DataReader.create(() -> {
             byte[] frame = input.poll();
             if (frame != null) {
@@ -574,8 +618,12 @@ class Http2ConnectionTest {
         when(ctx.serverSocket()).thenReturn(serverSocket);
         doAnswer(invocation -> {
             timeoutFired.countDown();
+            if (eofDuringAbort) {
+                releaseReader.countDown();
+                assertThat(releaseAbort.await(5, TimeUnit.SECONDS), is(true));
+            }
             return null;
-        }).when(serverSocket).close();
+        }).when(ctx).abortSocket();
         ExecutorService executor = Executors.newSingleThreadExecutor();
         when(ctx.executor()).thenReturn(executor);
         PeerInfo peerInfo = mock(PeerInfo.class);
@@ -593,7 +641,6 @@ class Http2ConnectionTest {
                                              streamFlowControl,
                                              currentStreamState,
                                              router) -> {
-            outboundFlowControl.set(streamFlowControl.outbound());
             Http2SubProtocolSelector.SubProtocolHandler handler = new Http2SubProtocolSelector.SubProtocolHandler() {
                 private volatile Http2StreamState handlerState = currentStreamState;
 
@@ -638,11 +685,10 @@ class Http2ConnectionTest {
         };
         Http2Connection connection = new Http2Connection(ctx,
                                                          Http2Config.builder()
-                                                                 .flowControlTimeout(Duration.ofSeconds(1))
+                                                                 .flowControlTimeout(Duration.ofSeconds(3))
                                                                  .build(),
                                                          List.of(selector));
-        ScheduledExecutorService windowUpdates = Executors.newSingleThreadScheduledExecutor();
-        Thread connectionThread = Thread.ofPlatform().start(() -> {
+        Thread connectionThread = Thread.ofPlatform().unstarted(() -> {
             try {
                 connection.handle(FixedLimit.create());
             } catch (Throwable t) {
@@ -652,36 +698,26 @@ class Http2ConnectionTest {
             }
         });
         try {
+            connectionThread.start();
             assertThat("partial DATA write must block",
                        dataWriteStarted.await(5, TimeUnit.SECONDS),
                        is(true));
-            windowUpdates.scheduleAtFixedRate(() -> {
-                try {
-                    outboundFlowControl.get().incrementStreamWindowSize(1);
-                    windowUpdatesApplied.countDown();
-                } catch (RuntimeException | Error t) {
-                    windowUpdateFailure.compareAndSet(null, t);
-                    throw t;
-                }
-            }, 0, 100, TimeUnit.MILLISECONDS);
-            assertThat("flow-control WINDOW_UPDATE trickle must be applied before the timeout",
-                       windowUpdatesApplied.await(750, TimeUnit.MILLISECONDS),
-                       is(true));
-            assertThat("timeout must not fire before the update trickle is observed",
-                       timeoutFired.getCount(),
-                       is(1L));
             assertThat("timeout must fire independently of the blocked DATA writer",
-                       timeoutFired.await(3, TimeUnit.SECONDS),
+                       timeoutFired.await(5, TimeUnit.SECONDS),
                        is(true));
-            verify(serverSocket).close();
+            verify(ctx).abortSocket();
+            verify(serverSocket, never()).close();
             assertThat("DATA writer must remain blocked until explicitly released",
                        handlerFinished.getCount(),
                        is(1L));
+            if (eofDuringAbort) {
+                awaitTimeoutFence(connectionThread);
+                assertThat("EOF must not bypass the callback completion fence", connectionFinished.getCount(), is(1L));
+                releaseAbort.countDown();
+            }
             assertThat("timeout must interrupt a blocked connection reader",
                        connectionFinished.await(2, TimeUnit.SECONDS),
                        is(true));
-            windowUpdates.shutdownNow();
-            assertThat(windowUpdates.awaitTermination(2, TimeUnit.SECONDS), is(true));
             releaseDataWrite.countDown();
             assertThat(handlerFinished.await(2, TimeUnit.SECONDS), is(true));
             connectionThread.join(2000);
@@ -689,26 +725,31 @@ class Http2ConnectionTest {
             executor.shutdown();
             assertThat(executor.awaitTermination(5, TimeUnit.SECONDS), is(true));
             assertAll(
-                    () -> assertThat(readerInterrupted.getCount(), is(0L)),
+                    () -> assertThat(readerInterrupted.getCount(), is(eofDuringAbort ? 1L : 0L)),
                     () -> assertThat(handlerFailure.get(), notNullValue()),
-                    () -> assertThat(windowUpdateFailure.get(), is(nullValue())),
                     () -> assertThat(connectionFailure.get(), anyOf(instanceOf(CloseConnectionException.class),
                                                                      instanceOf(InterruptedException.class)))
             );
+            if (eofDuringAbort) {
+                assertThat(connectionFailure.get(), instanceOf(CloseConnectionException.class));
+                assertThat(connectionFailure.get().getCause(), instanceOf(DataReader.InsufficientDataAvailableException.class));
+            }
         } finally {
-            windowUpdates.shutdownNow();
+            releaseAbort.countDown();
             releaseDataWrite.countDown();
             releaseReader.countDown();
-            connectionThread.interrupt();
+            if (connectionThread.isAlive()) {
+                connectionThread.interrupt();
+            }
             executor.shutdownNow();
             connectionThread.join(2000);
-            windowUpdates.awaitTermination(2, TimeUnit.SECONDS);
             executor.awaitTermination(2, TimeUnit.SECONDS);
         }
     }
 
     @Test
-    void outboundFlowControlDeadlineCancelsWhenStreamCompletes() throws InterruptedException {
+    @Timeout(20)
+    void outboundFlowControlCompletesWhenPeerGrantsRemainingCredit() throws InterruptedException {
         Queue<byte[]> input = new ConcurrentLinkedQueue<>();
         input.add(frameBytes(Http2Settings.builder()
                                      .add(Http2Setting.INITIAL_WINDOW_SIZE, 1L)
@@ -768,7 +809,7 @@ class Http2ConnectionTest {
         doAnswer(invocation -> {
             timeoutFired.countDown();
             return null;
-        }).when(serverSocket).close();
+        }).when(ctx).abortSocket();
         ExecutorService executor = Executors.newSingleThreadExecutor();
         when(ctx.executor()).thenReturn(executor);
         PeerInfo peerInfo = mock(PeerInfo.class);
@@ -828,7 +869,7 @@ class Http2ConnectionTest {
         };
         Http2Connection connection = new Http2Connection(ctx,
                                                          Http2Config.builder()
-                                                                 .flowControlTimeout(Duration.ofSeconds(1))
+                                                                 .flowControlTimeout(Duration.ofDays(1))
                                                                  .build(),
                                                          List.of(selector));
         Thread connectionThread = Thread.ofPlatform().start(() -> {
@@ -848,14 +889,13 @@ class Http2ConnectionTest {
             assertThat("stream handler must finish after the peer grants enough credit",
                        handlerFinished.await(2, TimeUnit.SECONDS),
                        is(true));
-            assertThat("configured flow-control deadline must pass without closing the connection",
-                       timeoutFired.await(1500, TimeUnit.MILLISECONDS),
-                       is(false));
+            // Core watchdog tests explicitly expire the completed fragment before stream closure.
             assertAll(
                     () -> assertThat(timeoutFired.getCount(), is(1L)),
                     () -> assertThat(dataWrites.get(), is(2)),
                     () -> assertThat(handlerFailure.get(), is(nullValue()))
             );
+            verify(ctx, never()).abortSocket();
             verify(serverSocket, never()).close();
             releaseReader.countDown();
             assertThat(connectionFinished.await(2, TimeUnit.SECONDS), is(true));
@@ -973,7 +1013,7 @@ class Http2ConnectionTest {
         when(proxyProtocolData.sourceAddress()).thenReturn("192.168.0.1");
         when(proxyProtocolData.destPort()).thenReturn(443);
         when(ctx.proxyProtocolData()).thenReturn(Optional.of(proxyProtocolData));
-        ListenerContext listenerContext = mock(ListenerContext.class);
+        ListenerContext listenerContext = Http2TestFixtures.listenerContext();
         ContentEncodingContext contentEncodingContext = mock(ContentEncodingContext.class);
         when(contentEncodingContext.contentDecodingEnabled()).thenReturn(false);
         when(listenerContext.contentEncodingContext()).thenReturn(contentEncodingContext);
@@ -1045,7 +1085,7 @@ class Http2ConnectionTest {
         when(proxyProtocolData.sourceAddress()).thenReturn("/tmp/source\r\nx-forwarded-for: attacker");
         when(proxyProtocolData.destPort()).thenReturn(-1);
         when(ctx.proxyProtocolData()).thenReturn(Optional.of(proxyProtocolData));
-        ListenerContext listenerContext = mock(ListenerContext.class);
+        ListenerContext listenerContext = Http2TestFixtures.listenerContext();
         ContentEncodingContext contentEncodingContext = mock(ContentEncodingContext.class);
         when(contentEncodingContext.contentDecodingEnabled()).thenReturn(false);
         when(listenerContext.contentEncodingContext()).thenReturn(contentEncodingContext);
@@ -1117,7 +1157,7 @@ class Http2ConnectionTest {
         when(proxyProtocolData.sourceAddress()).thenReturn("192.168.0.1");
         when(proxyProtocolData.destPort()).thenReturn(-1);
         when(ctx.proxyProtocolData()).thenReturn(Optional.of(proxyProtocolData));
-        ListenerContext listenerContext = mock(ListenerContext.class);
+        ListenerContext listenerContext = Http2TestFixtures.listenerContext();
         ContentEncodingContext contentEncodingContext = mock(ContentEncodingContext.class);
         when(contentEncodingContext.contentDecodingEnabled()).thenReturn(false);
         when(listenerContext.contentEncodingContext()).thenReturn(contentEncodingContext);
@@ -1530,7 +1570,7 @@ class Http2ConnectionTest {
             when(router.routing(eq(HttpRouting.class), any(HttpRouting.class))).thenReturn(routing);
             when(ctx.router()).thenReturn(router);
 
-            ListenerContext listenerContext = mock(ListenerContext.class);
+            ListenerContext listenerContext = Http2TestFixtures.listenerContext();
             ContentEncodingContext contentEncodingContext = mock(ContentEncodingContext.class);
             when(contentEncodingContext.contentDecodingEnabled()).thenReturn(false);
             when(listenerContext.contentEncodingContext()).thenReturn(contentEncodingContext);
@@ -1777,8 +1817,11 @@ class Http2ConnectionTest {
         }
     }
 
-    @Test
-    void peerResetWakesSecondaryOutboundFlowControlWriterBeforeTimeout() throws InterruptedException {
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    @Timeout(20)
+    void peerResetWakesSecondaryOutboundFlowControlWriter(boolean closeWhileWriterActive)
+            throws InterruptedException {
         Queue<byte[]> input = new ConcurrentLinkedQueue<>();
         input.add(frameBytes(Http2Settings.builder()
                                      .add(Http2Setting.INITIAL_WINDOW_SIZE, 0L)
@@ -1804,6 +1847,9 @@ class Http2ConnectionTest {
 
         CountDownLatch responseWriteStarted = new CountDownLatch(1);
         CountDownLatch responseWriteFinished = new CountDownLatch(1);
+        CountDownLatch responseCancelled = new CountDownLatch(1);
+        CountDownLatch releaseCancellation = new CountDownLatch(1);
+        CountDownLatch cancellationObserved = closeWhileWriterActive ? responseCancelled : responseWriteFinished;
         CountDownLatch releaseHandler = new CountDownLatch(1);
         CountDownLatch timeoutFired = new CountDownLatch(1);
         AtomicReference<Throwable> responseFailure = new AtomicReference<>();
@@ -1822,9 +1868,9 @@ class Http2ConnectionTest {
                         assertThat(responseWriteStarted.await(5, TimeUnit.SECONDS), is(true));
                         Thread responseWriter = responseWriterThread.get();
                         assertThat(responseWriter, notNullValue());
-                        assertThat("secondary writer must reach the flow-control wait",
-                                   awaitWaiting(responseWriter, Duration.ofSeconds(5)),
-                                   is(true));
+                        boolean nativeWait = awaitNativeCreditWait(responseWriter, Duration.ofSeconds(5));
+                        assertThat("secondary writer must enter the native credit condition: " + responseWriter.getState()
+                                           + " " + Arrays.toString(responseWriter.getStackTrace()), nativeWait, is(true));
                     } catch (InterruptedException e) {
                         Thread.currentThread().interrupt();
                     }
@@ -1832,8 +1878,8 @@ class Http2ConnectionTest {
                                               .toFrameData(null, 1, Http2Flag.NoFlags.create()));
                 }
                 try {
-                    assertThat("RST_STREAM must cancel the stalled stream before the configured timeout",
-                               responseWriteFinished.await(1, TimeUnit.SECONDS),
+                    assertThat("RST_STREAM must cancel the stalled stream",
+                               cancellationObserved.await(1, TimeUnit.SECONDS),
                                is(true));
                 } catch (InterruptedException e) {
                     Thread.currentThread().interrupt();
@@ -1846,7 +1892,7 @@ class Http2ConnectionTest {
             doAnswer(invocation -> {
                 timeoutFired.countDown();
                 return null;
-            }).when(serverSocket).close();
+            }).when(ctx).abortSocket();
             when(ctx.executor()).thenReturn(executor);
             PeerInfo peerInfo = mock(PeerInfo.class);
             when(peerInfo.tlsCertificates()).thenReturn(Optional.empty());
@@ -1868,6 +1914,22 @@ class Http2ConnectionTest {
 
                     @Override
                     public void init() {
+                        FlowControl.Outbound outbound = mock(FlowControl.Outbound.class,
+                                                             delegatesTo(streamFlowControl.outbound()));
+                        doAnswer(invocation -> {
+                            try {
+                                streamFlowControl.outbound().blockTillUpdate();
+                            } catch (Http2Exception failure) {
+                                responseCancelled.countDown();
+                                if (closeWhileWriterActive) {
+                                    assertThat(releaseCancellation.await(5, TimeUnit.SECONDS), is(true));
+                                    // Re-read after explicit connection closure while this invocation is still active.
+                                    streamFlowControl.outbound().getRemainingWindowSize();
+                                }
+                                throw failure;
+                            }
+                            return null;
+                        }).when(outbound).blockTillUpdate();
                         Thread responseWriter = Thread.ofPlatform().unstarted(() -> {
                             responseWriteStarted.countDown();
                             try {
@@ -1876,7 +1938,7 @@ class Http2ConnectionTest {
                                                                                                   Http2Flag.DataFlags.create(0),
                                                                                                   streamId),
                                                                           BufferData.create(new byte[] {1})),
-                                                       streamFlowControl.outbound());
+                                                       outbound);
                             } catch (RuntimeException | Error e) {
                                 responseFailure.set(e);
                             } finally {
@@ -1909,7 +1971,7 @@ class Http2ConnectionTest {
                     public void rstStream(Http2RstStream rstStream) {
                         handlerState = Http2StreamState.CLOSED;
                         try {
-                            if (!responseWriteFinished.await(500, TimeUnit.MILLISECONDS)) {
+                            if (!cancellationObserved.await(500, TimeUnit.MILLISECONDS)) {
                                 throw new IllegalStateException("RST_STREAM did not cancel the secondary writer");
                             }
                         } catch (InterruptedException e) {
@@ -1931,12 +1993,20 @@ class Http2ConnectionTest {
                 return new SubProtocolResult(true, handler);
             };
             Http2Config config = Http2Config.builder()
-                    .flowControlTimeout(Duration.ofSeconds(1))
+                    // Cancellation is the event under test; expiry cannot race the bounded arrangement.
+                    .flowControlTimeout(Duration.ofDays(1))
                     .build();
             Http2Connection connection = new Http2Connection(ctx, config, List.of(selector));
 
             assertThrows(CloseConnectionException.class,
                          () -> connection.handle(mock(Limit.class)));
+            if (closeWhileWriterActive) {
+                assertThat(responseWriteFinished.getCount(), is(1L));
+                connection.close(true);
+                // This test ran the connection reader on the calling thread; close interrupts that reader.
+                assertThat(Thread.interrupted(), is(true));
+                releaseCancellation.countDown();
+            }
             assertThat(responseWriteFinished.await(1, TimeUnit.SECONDS), is(true));
             Thread responseWriter = responseWriterThread.get();
             assertThat(responseWriter, notNullValue());
@@ -1945,14 +2015,19 @@ class Http2ConnectionTest {
             executor.shutdown();
 
             assertThat(executor.awaitTermination(1, TimeUnit.SECONDS), is(true));
+            assertThat("cancellation was observed inside the native wait", responseCancelled.getCount(), is(0L));
             assertThat(responseFailure.get(), instanceOf(Http2Exception.class));
             assertThat(((Http2Exception) responseFailure.get()).code(), is(Http2ErrorCode.STREAM_CLOSED));
+            if (closeWhileWriterActive) {
+                assertThat(responseFailure.get().getMessage(), is("Connection is closed."));
+            }
             assertThat("stream cancellation must not interrupt a connection writer", responseInterrupted.get(), is(false));
-            assertThat("reset stream must cancel its deadline",
-                       timeoutFired.await(1500, TimeUnit.MILLISECONDS),
-                       is(false));
+            // Joined teardown fences timeout callbacks; F03 core tests explicitly exercise post-close expiry.
+            assertThat("cancellation and teardown must not abort the socket", timeoutFired.getCount(), is(1L));
+            verify(ctx, never()).abortSocket();
             verify(serverSocket, never()).close();
         } finally {
+            releaseCancellation.countDown();
             Thread responseWriter = responseWriterThread.get();
             if (responseWriter != null) {
                 responseWriter.interrupt();
@@ -2165,7 +2240,7 @@ class Http2ConnectionTest {
             when(peerInfo.tlsCertificates()).thenReturn(Optional.empty());
             when(ctx.remotePeer()).thenReturn(peerInfo);
             when(ctx.proxyProtocolData()).thenReturn(Optional.empty());
-            ListenerContext listenerContext = mock(ListenerContext.class);
+            ListenerContext listenerContext = Http2TestFixtures.listenerContext();
             ContentEncodingContext contentEncodingContext = mock(ContentEncodingContext.class);
             when(contentEncodingContext.contentDecodingEnabled()).thenReturn(false);
             when(listenerContext.contentEncodingContext()).thenReturn(contentEncodingContext);
@@ -2565,7 +2640,7 @@ class Http2ConnectionTest {
             HttpRouting routing = mock(HttpRouting.class);
             when(router.routing(eq(HttpRouting.class), any(HttpRouting.class))).thenReturn(routing);
             when(ctx.router()).thenReturn(router);
-            ListenerContext listenerContext = mock(ListenerContext.class);
+            ListenerContext listenerContext = Http2TestFixtures.listenerContext();
             ContentEncodingContext contentEncodingContext = mock(ContentEncodingContext.class);
             when(contentEncodingContext.contentDecodingEnabled()).thenReturn(false);
             when(listenerContext.contentEncodingContext()).thenReturn(contentEncodingContext);
@@ -2633,14 +2708,41 @@ class Http2ConnectionTest {
         );
     }
 
-    private static boolean awaitWaiting(Thread thread, Duration timeout) throws InterruptedException {
+    private static void awaitTimeoutFence(Thread thread) throws InterruptedException {
+        long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(5);
+        while (thread.isAlive() && System.nanoTime() < deadline) {
+            boolean fence = false;
+            boolean notificationWait = false;
+            for (StackTraceElement frame : thread.getStackTrace()) {
+                fence |= frame.getClassName().equals("io.helidon.http.http2.FlowControlWatchdog")
+                        && frame.getMethodName().equals("awaitExpired");
+                notificationWait |= frame.getClassName().equals(CountDownLatch.class.getName())
+                        && frame.getMethodName().equals("await");
+            }
+            if (thread.getState() == Thread.State.WAITING && fence && notificationWait) {
+                return;
+            }
+            // Polling only paces observation; the fence and notification-wait frames establish entry.
+            Thread.sleep(1);
+        }
+        throw new AssertionError("Close did not enter the timeout callback fence: " + thread.getState());
+    }
+
+    private static boolean awaitNativeCreditWait(Thread thread, Duration timeout) throws InterruptedException {
         long deadline = System.nanoTime() + timeout.toNanos();
         while (thread.isAlive() && System.nanoTime() < deadline) {
-            Thread.State state = thread.getState();
-            if (state == Thread.State.WAITING || state == Thread.State.TIMED_WAITING) {
+            StackTraceElement[] stack = thread.getStackTrace();
+            if (thread.getState() == Thread.State.TIMED_WAITING
+                    && Arrays.stream(stack).anyMatch(frame -> frame.getClassName()
+                            .equals("io.helidon.http.http2.WindowSizeImpl$Outbound")
+                            && frame.getMethodName().equals("blockTillUpdate"))
+                    && Arrays.stream(stack).anyMatch(frame -> frame.getClassName()
+                            .equals("java.util.concurrent.locks.AbstractQueuedSynchronizer$ConditionObject")
+                            && frame.getMethodName().equals("awaitNanos"))) {
                 return true;
             }
-            Thread.sleep(10);
+            // Polling only paces observation; the state and native condition stack establish readiness.
+            Thread.sleep(1);
         }
         return false;
     }
@@ -2651,7 +2753,7 @@ class Http2ConnectionTest {
 
     private static ConnectionContext http2Context(DataWriter writer, DataReader reader) {
         ConnectionContext ctx = mock(ConnectionContext.class);
-        ListenerContext listenerContext = mock(ListenerContext.class);
+        ListenerContext listenerContext = Http2TestFixtures.listenerContext();
         when(ctx.router()).thenReturn(Router.empty());
         when(listenerContext.config()).thenReturn(ListenerConfig.builder().build());
         when(ctx.listenerContext()).thenReturn(listenerContext);
@@ -2733,7 +2835,7 @@ class Http2ConnectionTest {
             when(peerInfo.tlsCertificates()).thenReturn(Optional.empty());
             when(ctx.remotePeer()).thenReturn(peerInfo);
             when(ctx.proxyProtocolData()).thenReturn(Optional.empty());
-            ListenerContext listenerContext = mock(ListenerContext.class);
+            ListenerContext listenerContext = Http2TestFixtures.listenerContext();
             ContentEncodingContext encodingContext = mock(ContentEncodingContext.class);
             when(encodingContext.contentDecodingEnabled()).thenReturn(false);
             when(listenerContext.contentEncodingContext()).thenReturn(encodingContext);

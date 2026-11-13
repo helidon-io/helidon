@@ -194,12 +194,10 @@ class ClientFlowControlTest {
             }, exec);
 
             try {
-                awaitSize("Six complete 10k chunks fit before the client returns batched credit",
-                          inboundServerSentData, 60_000);
-                // The consumed 10k is below the update watermark; no extra window has been advertised.
-                Thread.sleep(300);
-                assertThat("completed writes must remain bounded by the initial window",
-                           inboundServerSentData.get(), is(60_000L));
+                awaitSize("The client should consume the permitted 10k bytes", receivedByteSize, 10_000);
+                // The default window returns credit immediately for the consumed 10k chunk.
+                awaitSize("Seven complete 10k chunks fit after the client returns credit",
+                          inboundServerSentData, 70_000);
             } finally {
                 // Finish the reader even when an assertion fails, before closing its response.
                 semaphore.release(bb.capacity());

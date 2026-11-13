@@ -115,7 +115,7 @@ class ConnectionConfigTest {
 
     private static ConnectionContext mockContext() {
         ConnectionContext ctx = mock(ConnectionContext.class);
-        ListenerContext listenerContext = mock(ListenerContext.class);
+        ListenerContext listenerContext = Http2TestFixtures.listenerContext();
         when(ctx.router()).thenReturn(Router.empty());
         when(listenerContext.config()).thenReturn(ListenerConfig.builder().build());
         when(ctx.listenerContext()).thenReturn(listenerContext);

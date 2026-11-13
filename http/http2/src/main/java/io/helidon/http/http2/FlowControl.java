@@ -1,5 +1,5 @@
 /*
- * Copyright (c) 2022, 2023 Oracle and/or its affiliates.
+ * Copyright (c) 2022, 2026 Oracle and/or its affiliates.
  *
  * Licensed under the Apache License, Version 2.0 (the "License");
  * you may not use this file except in compliance with the License.
@@ -68,7 +68,8 @@ public interface FlowControl {
          * Increment stream window size.
          *
          * @param increment increment in bytes
-         * @return {@code true} if succeeded, {@code false} if timed out
+         * @return remaining stream window size after the increment; a value greater than
+         *         {@value io.helidon.http.http2.WindowSize#MAX_WIN_SIZE} indicates overflow
          */
         long incrementStreamWindowSize(int increment);
 

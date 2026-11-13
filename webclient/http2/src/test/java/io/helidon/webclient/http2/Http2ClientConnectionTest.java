@@ -871,24 +871,27 @@ class Http2ClientConnectionTest {
         }
     }
 
-    @Test
-    void cancelReleasesReservedStreamAfterRstWrite() throws Exception {
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void cancelReleasesReservedStreamAfterRstWrite(boolean requestComplete) throws Exception {
         try (MockedConnectionTestContext test = new MockedConnectionTestContext()) {
             test.offerInbound(settingsFrame(1));
             Http2ClientConnection connection = test.createConnection(false);
             Http2ClientStream stream = connection.createStream(STREAM_CONFIG);
 
-            stream.writeHeaders(requestHeaders(), false);
-            assertNull(connection.tryStream(STREAM_CONFIG));
+            stream.writeHeaders(requestHeaders(), requestComplete);
+            assertThat(stream.streamState(),
+                       is(requestComplete ? Http2StreamState.HALF_CLOSED_LOCAL : Http2StreamState.OPEN));
+            assertThat(connection.tryStream(STREAM_CONFIG), nullValue());
 
             MockedConnectionTestContext.BlockedWrite blockedWrite = test.blockNextWriteNow();
             CompletableFuture<Void> cancel = CompletableFuture.runAsync(stream::cancel);
 
-            assertTrue(blockedWrite.awaitEntered());
+            assertThat(blockedWrite.awaitEntered(), is(true));
             try {
                 Http2ClientStream unexpectedStream = connection.tryStream(STREAM_CONFIG);
                 try {
-                    assertNull(unexpectedStream);
+                    assertThat(unexpectedStream, nullValue());
                 } finally {
                     if (unexpectedStream != null) {
                         unexpectedStream.close();
@@ -901,7 +904,7 @@ class Http2ClientConnectionTest {
             stream.close();
 
             Http2ClientStream recoveredStream = connection.tryStream(STREAM_CONFIG);
-            assertNotNull(recoveredStream);
+            assertThat(recoveredStream, notNullValue());
             recoveredStream.close();
             connection.close();
         }
@@ -1168,16 +1171,8 @@ class Http2ClientConnectionTest {
     @Timeout(30)
     void deferredWindowUpdateFailurePreservesCompletedResponsesAndWakesReaders(int payloadSize) throws Exception {
         try (MockedConnectionTestContext test = new MockedConnectionTestContext(-1, null, null, 65_536)) {
-            AtomicReference<Http2ClientStream> observedStream = new AtomicReference<>();
-            AtomicReference<Thread> failureWorker = new AtomicReference<>();
-            CountDownLatch removalObserved = new CountDownLatch(1);
             test.offerInbound(settingsFrame(10));
-            Http2ClientConnection connection = test.createConnection((client, clientConnection) ->
-                    new RemovalObservingHttp2ClientConnection(client,
-                                                              clientConnection,
-                                                              observedStream,
-                                                              failureWorker,
-                                                              removalObserved), false);
+            Http2ClientConnection connection = test.createConnection(false);
             assertThat(test.initialWriteNowCallsCompleted.await(TEST_WAIT_TIMEOUT.toMillis(), TimeUnit.MILLISECONDS), is(true));
             Http2ClientStream completedHeadersStream = connection.createStream(STREAM_CONFIG);
             Http2ClientStream completedBodyStream = connection.createStream(STREAM_CONFIG);
@@ -1187,7 +1182,6 @@ class Http2ClientConnectionTest {
             completedBodyStream.writeHeaders(requestHeaders(), true);
             headersStream.writeHeaders(requestHeaders(), false);
             bodyStream.writeHeaders(requestHeaders(), true);
-            observedStream.set(headersStream);
             byte[] completedPayload = new byte[payloadSize];
             Arrays.fill(completedPayload, (byte) 42);
             Http2Headers.DynamicTable inboundTable =
@@ -1260,13 +1254,11 @@ class Http2ClientConnectionTest {
                         () -> assertThat("connection failure must wake the body reader before its own timeout",
                                          bodyFailure.getCause(), not(instanceOf(StreamTimeoutException.class)))
                 );
-                assertThat("failure notification must close the observed incomplete stream",
-                           removalObserved.await(5, TimeUnit.SECONDS), is(true));
-                Thread notification = failureWorker.get();
-                assertThat(notification, notNullValue());
-                notification.join(5000);
-                assertThat("the entire failure sweep must finish before completed responses are inspected",
-                           notification.isAlive(), is(false));
+                for (Http2ClientStream stream : List.of(completedHeadersStream, completedBodyStream, headersStream, bodyStream)) {
+                    Http2Exception canceled = awaitOutboundFailure(stream);
+                    assertThat("outbound flow control must be canceled even when a completed response is preserved",
+                               canceled.code(), is(Http2ErrorCode.INTERNAL));
+                }
                 assertAll(
                         () -> assertThat("fully received response headers must survive an unrelated outbound failure",
                                          completedHeadersStream.readHeaders().status(), is(Status.OK_200)),
@@ -1276,12 +1268,6 @@ class Http2ClientConnectionTest {
                                        completedBodyStream.read().readBytes(), is(completedPayload));
                         }
                 );
-                for (Http2ClientStream stream : List.of(completedHeadersStream, completedBodyStream, headersStream, bodyStream)) {
-                    Http2Exception canceled = assertThrows(Http2Exception.class,
-                                                            () -> stream.flowControl().outbound().getRemainingWindowSize());
-                    assertThat("outbound flow control must be canceled even when a completed response is preserved",
-                               canceled.code(), is(Http2ErrorCode.INTERNAL));
-                }
                 ArgumentCaptor<BufferData> attemptedFrames = ArgumentCaptor.forClass(BufferData.class);
                 // Neither body size may submit a new WINDOW_UPDATE after the connection writer fails.
                 verify(test.dataWriter, times(2)).writeNow(attemptedFrames.capture());
@@ -1308,11 +1294,6 @@ class Http2ClientConnectionTest {
                                          test.connectionExecutor.awaitTermination(TEST_WAIT_TIMEOUT.toMillis(), TimeUnit.MILLISECONDS),
                                          is(true))
                 );
-                Thread notification = failureWorker.get();
-                if (notification != null && notification != Thread.currentThread()) {
-                    notification.join(5000);
-                    assertThat("the failure notification worker must terminate", notification.isAlive(), is(false));
-                }
             }
         }
     }
@@ -1344,6 +1325,65 @@ class Http2ClientConnectionTest {
             secondStream.close();
             firstStream.close();
             connection.close();
+        }
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void fragmentedTerminalHeadersAndTrailersRetainEndStream(boolean trailers) throws Exception {
+        try (MockedConnectionTestContext test = new MockedConnectionTestContext()) {
+            test.offerInbound(settingsFrame(1));
+            Http2ClientConnection connection = test.createConnection(false);
+            Http2ClientStream stream = connection.createStream(STREAM_CONFIG);
+            Http2ClientStream next = null;
+            try {
+                stream.writeHeaders(requestHeaders(), true);
+                Http2Headers.DynamicTable inboundTable =
+                        Http2Headers.DynamicTable.create(Http2Setting.HEADER_TABLE_SIZE.defaultValue());
+                Http2HuffmanEncoder huffman = Http2HuffmanEncoder.create();
+                if (trailers) {
+                    Http2FrameData headers = encodedHeaderFrame(stream.streamId(), encodedResponseHeaders(false),
+                                                                 inboundTable, huffman, false);
+                    assertThat(connection.handle(headers.header(), headers.data()), is(true));
+                    Http2FrameData data = dataFrame(stream.streamId(), "hello".getBytes(StandardCharsets.UTF_8), false);
+                    assertThat(connection.handle(data.header(), data.data()), is(true));
+                }
+                Http2FrameData[] fragments = encodedSplitHeaderFrames(stream.streamId(),
+                        trailers ? encodedTrailers() : encodedResponseHeaders(false), inboundTable, huffman);
+                Http2FrameData first = new Http2FrameData(Http2FrameHeader.create(fragments[0].header().length(),
+                        Http2FrameTypes.HEADERS,
+                        Http2Flag.HeaderFlags.create(Http2Flag.END_OF_STREAM), stream.streamId()),
+                        fragments[0].data());
+
+                assertThat(connection.handle(first.header(), first.data()), is(true));
+                assertThat(stream.streamState(), is(Http2StreamState.HALF_CLOSED_LOCAL));
+                assertThat("incomplete terminal headers must retain the stream reservation",
+                           connection.tryStream(STREAM_CONFIG), nullValue());
+                assertThat(stream.trailers().isDone(), is(false));
+
+                // Only HEADERS carried END_STREAM; the final CONTINUATION carries END_HEADERS alone.
+                assertThat(connection.handle(fragments[1].header(), fragments[1].data()), is(true));
+                next = connection.tryStream(STREAM_CONFIG);
+                assertThat("completed terminal block releases the reservation", next, notNullValue());
+                assertThat(stream.readHeaders().status(), is(Status.OK_200));
+                if (trailers) {
+                    assertThat(stream.read().readBytes(), is("hello".getBytes(StandardCharsets.UTF_8)));
+                    assertThat("trailers remain behind buffered DATA", stream.trailers().isDone(), is(false));
+                }
+                assertThat(stream.read().available(), is(0));
+                if (trailers) {
+                    Headers received = stream.trailers().get(TEST_WAIT_TIMEOUT.toMillis(), TimeUnit.MILLISECONDS);
+                    assertThat(received.get(GRPC_STATUS_HEADER).get(), is("0"));
+                }
+                assertThat(stream.streamState(), is(Http2StreamState.CLOSED));
+                verify(test.clientConnection, never()).closeResource();
+            } finally {
+                if (next != null) {
+                    next.close();
+                }
+                stream.close();
+                connection.close();
+            }
         }
     }
 
@@ -2405,14 +2445,32 @@ class Http2ClientConnectionTest {
 
     private static void awaitClientReader(Thread reader) {
         long deadline = System.nanoTime() + TEST_WAIT_TIMEOUT.toNanos();
+        Thread.State observed = reader.getState();
         while (reader.isAlive()
-                && reader.getState() != Thread.State.WAITING
-                && reader.getState() != Thread.State.TIMED_WAITING
+                && observed != Thread.State.WAITING
+                && observed != Thread.State.TIMED_WAITING
                 && System.nanoTime() < deadline) {
             Thread.yield();
+            observed = reader.getState();
         }
-        assertThat("the client reader must be blocked before connection failure",
-                   reader.getState(), anyOf(is(Thread.State.WAITING), is(Thread.State.TIMED_WAITING)));
+        // Assert the observed wait; a spurious wakeup can change the thread's state immediately afterward.
+        assertThat("the client reader must enter a wait before connection failure",
+                   observed, anyOf(is(Thread.State.WAITING), is(Thread.State.TIMED_WAITING)));
+    }
+
+    private static Http2Exception awaitOutboundFailure(Http2ClientStream stream) {
+        long deadline = System.nanoTime() + TEST_WAIT_TIMEOUT.toNanos();
+        while (System.nanoTime() < deadline) {
+            try {
+                stream.flowControl().outbound().getRemainingWindowSize();
+            } catch (Http2Exception e) {
+                return e;
+            }
+            Thread.yield();
+        }
+        return assertThrows(Http2Exception.class,
+                            () -> stream.flowControl().outbound().getRemainingWindowSize(),
+                            "outbound flow control must be canceled for stream " + stream.streamId());
     }
 
     private static BufferData capturedHeaderBlock(DataWriter dataWriter) {
@@ -2836,33 +2894,6 @@ class Http2ClientConnectionTest {
     @FunctionalInterface
     private interface ConnectionFactory<T extends Http2ClientConnection> {
         T create(Http2ClientImpl client, ClientConnection clientConnection);
-    }
-
-    private static final class RemovalObservingHttp2ClientConnection extends Http2ClientConnection {
-        private final AtomicReference<Http2ClientStream> observedStream;
-        private final AtomicReference<Thread> removalThread;
-        private final CountDownLatch removalObserved;
-
-        private RemovalObservingHttp2ClientConnection(Http2ClientImpl client,
-                                                       ClientConnection clientConnection,
-                                                       AtomicReference<Http2ClientStream> observedStream,
-                                                       AtomicReference<Thread> removalThread,
-                                                       CountDownLatch removalObserved) {
-            super(client, clientConnection);
-            this.observedStream = observedStream;
-            this.removalThread = removalThread;
-            this.removalObserved = removalObserved;
-        }
-
-        @Override
-        public void removeStream(int streamId) {
-            super.removeStream(streamId);
-            Http2ClientStream stream = observedStream.get();
-            if (stream != null && stream.streamId() == streamId) {
-                removalThread.compareAndSet(null, Thread.currentThread());
-                removalObserved.countDown();
-            }
-        }
     }
 
     private static final class HookedHttp2ClientConnection extends Http2ClientConnection {

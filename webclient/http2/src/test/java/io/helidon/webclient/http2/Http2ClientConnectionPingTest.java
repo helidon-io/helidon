@@ -138,7 +138,7 @@ class Http2ClientConnectionPingTest {
     }
 
     @Test
-    void resetClosesStreamCreditProducerBeforeWritingReset() {
+    void publishedResetListenerRestoresOnlyConnectionCredit() {
         MockedConnectionTestContext test = new MockedConnectionTestContext(Duration.ofMillis(100));
         int returnedCredit = 2 * WindowSize.DEFAULT_MAX_FRAME_SIZE;
         AtomicReference<Http2ClientStream> streamRef = new AtomicReference<>();
@@ -168,17 +168,17 @@ class Http2ClientConnectionPingTest {
         try {
             stream.cancel();
 
-            assertThat("reset-time consumption must write connection credit and RST_STREAM only", test.writes(), hasSize(2));
-            BufferData updateData = test.writes().get(0).copy();
-            Http2FrameHeader updateHeader = Http2FrameHeader.create(updateData);
-            assertThat(updateHeader.type(), is(Http2FrameType.WINDOW_UPDATE));
-            assertThat(updateHeader.streamId(), is(0));
-            assertThat(Http2WindowUpdate.create(updateData).windowSizeIncrement(), is(returnedCredit));
-            BufferData resetData = test.writes().get(1).copy();
+            assertThat("published reset consumption must emit no stream WINDOW_UPDATE", test.writes(), hasSize(2));
+            BufferData resetData = test.writes().get(0).copy();
             Http2FrameHeader resetHeader = Http2FrameHeader.create(resetData);
             assertThat(resetHeader.type(), is(Http2FrameType.RST_STREAM));
             assertThat(resetHeader.streamId(), is(stream.streamId()));
             assertThat(Http2RstStream.create(resetData).errorCode(), is(Http2ErrorCode.CANCEL));
+            BufferData updateData = test.writes().get(1).copy();
+            Http2FrameHeader updateHeader = Http2FrameHeader.create(updateData);
+            assertThat(updateHeader.type(), is(Http2FrameType.WINDOW_UPDATE));
+            assertThat(updateHeader.streamId(), is(0));
+            assertThat(Http2WindowUpdate.create(updateData).windowSizeIncrement(), is(returnedCredit));
             assertThat(test.connection.flowControl().incrementInboundConnectionWindowSize(0), is(initialConnectionWindow));
         } finally {
             stream.close();

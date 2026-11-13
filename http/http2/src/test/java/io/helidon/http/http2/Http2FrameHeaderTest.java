@@ -1,5 +1,5 @@
 /*
- * Copyright (c) 2022, 2023 Oracle and/or its affiliates.
+ * Copyright (c) 2022, 2026 Oracle and/or its affiliates.
  *
  * Licensed under the Apache License, Version 2.0 (the "License");
  * you may not use this file except in compliance with the License.
@@ -21,6 +21,8 @@ import java.util.HexFormat;
 import io.helidon.common.buffers.BufferData;
 
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 
 import static org.hamcrest.CoreMatchers.is;
 import static org.hamcrest.MatcherAssert.assertThat;
@@ -66,5 +68,46 @@ class Http2FrameHeaderTest {
         assertThat(header.type(), is(Http2FrameType.HEADERS));
         assertThat(header.flags(), is(Http2Flag.HeaderFlags.create(Http2Flag.END_OF_HEADERS).value()));
         assertThat(header.streamId(), is(129));
+    }
+
+    @Test
+    void testContinuationEndHeadersAllowsFinalData() {
+        Http2StreamState state = Http2StreamState.HALF_CLOSED_LOCAL;
+
+        state = Http2StreamState.checkAndGetState(state, Http2FrameType.HEADERS, false, false, false);
+        assertThat(state, is(Http2StreamState.HALF_CLOSED_LOCAL));
+
+        state = Http2StreamState.checkAndGetState(state, Http2FrameType.CONTINUATION, false, false, true);
+        assertThat(state, is(Http2StreamState.HALF_CLOSED_LOCAL));
+
+        state = Http2StreamState.checkAndGetState(state, Http2FrameType.DATA, false, true, false);
+        assertThat(state, is(Http2StreamState.CLOSED));
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void testContinuationWaitsForEndHeaders(boolean send) {
+        Http2StreamState state = Http2StreamState.IDLE;
+
+        state = Http2StreamState.checkAndGetState(state, Http2FrameType.HEADERS, send, false, false);
+        assertThat(state, is(Http2StreamState.IDLE));
+
+        state = Http2StreamState.checkAndGetState(state, Http2FrameType.CONTINUATION, send, false, false);
+        assertThat(state, is(Http2StreamState.IDLE));
+
+        state = Http2StreamState.checkAndGetState(state, Http2FrameType.CONTINUATION, send, false, true);
+        assertThat(state, is(Http2StreamState.OPEN));
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void testHeadersEndStreamControlsClosure(boolean endOfStream) {
+        Http2StreamState state = Http2StreamState.checkAndGetState(Http2StreamState.HALF_CLOSED_LOCAL,
+                                                                 Http2FrameType.HEADERS,
+                                                                 false,
+                                                                 endOfStream,
+                                                                 true);
+
+        assertThat(state, is(endOfStream ? Http2StreamState.CLOSED : Http2StreamState.HALF_CLOSED_LOCAL));
     }
 }

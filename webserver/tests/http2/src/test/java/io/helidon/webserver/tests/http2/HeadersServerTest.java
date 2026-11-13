@@ -27,10 +27,10 @@ import java.time.Duration;
 import java.util.Arrays;
 import java.util.HashSet;
 import java.util.List;
+import java.util.Map;
 import java.util.Set;
-import java.util.concurrent.Executors;
-import java.util.concurrent.ScheduledExecutorService;
-import java.util.concurrent.TimeUnit;
+import java.util.UUID;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.stream.Collectors;
 
@@ -83,9 +83,9 @@ import static io.helidon.common.testing.http.junit5.HttpHeaderMatcher.hasHeader;
 import static io.helidon.http.Method.GET;
 import static io.helidon.http.Method.POST;
 import static org.hamcrest.CoreMatchers.is;
+import static org.hamcrest.CoreMatchers.notNullValue;
 import static org.hamcrest.MatcherAssert.assertThat;
 import static org.hamcrest.Matchers.containsInAnyOrder;
-import static org.hamcrest.Matchers.nullValue;
 
 @ServerTest
 public class HeadersServerTest {
@@ -99,13 +99,13 @@ public class HeadersServerTest {
     private static final int SMALL_MAX_HEADERS_SIZE = 100;
     private static final Duration TIMEOUT = Duration.ofSeconds(10);
     private static final Duration FLOW_CONTROL_TIMEOUT = Duration.ofMillis(300);
-    private static final Duration FLOW_CONTROL_PROGRESS_TIMEOUT = Duration.ofMillis(1500);
-    private static final long FLOW_CONTROL_PROGRESS_INTERVAL_MILLIS = 700;
+    private static final Duration FLOW_CONTROL_PROGRESS_TIMEOUT = Duration.ofDays(1);
     private static final String DATA = "Helidon!!!".repeat(10);
     private static final byte[] FLOW_CONTROL_PROGRESS_DATA = new byte[3 * WindowSize.DEFAULT_MAX_FRAME_SIZE];
     private static final Header TEST_TRAILER_HEADER = HeaderValues.create("test-trailer", "trailer-value");
     private static final Header STREAM_RESULT_OK = HeaderValues.create("stream-result", "OK");
     private static final Header INVALID_RESPONSE_HEADER = HeaderValues.create("valid-header-name", "Header\u001fValue");
+    private static final Map<String, AtomicReference<Thread>> FLOW_CONTROL_WORKERS = new ConcurrentHashMap<>();
     private final Http2Client client;
     private final Http2Client responseValidationDisabledClient;
 
@@ -266,7 +266,11 @@ public class HeadersServerTest {
                 .header("x-method-proof", req.headers().get(HeaderNames.create("x-method-proof")).get())
                 .send()));
         router.route(Http2Route.route(GET, "/flow-control-timeout", (req, res) -> res.send(DATA)));
-        router.route(Http2Route.route(GET, "/flow-control-progress", (req, res) -> res.send(FLOW_CONTROL_PROGRESS_DATA)));
+        router.route(Http2Route.route(GET, "/flow-control-progress", (req, res) -> {
+            String requestId = req.headers().get(HeaderNames.create("test-request-id")).get();
+            FLOW_CONTROL_WORKERS.get(requestId).set(Thread.currentThread());
+            res.send(FLOW_CONTROL_PROGRESS_DATA);
+        }));
         router.route(Http2Route.route(POST, "/early-response", (req, res) -> res.send("done")));
         router.route(Http2Route.route(GET, "/cont-out",
                                       (req, res) -> {
@@ -576,39 +580,22 @@ public class HeadersServerTest {
     }
 
     @Test
-    void completeDataFramesRenewOutboundFlowControlTimeout(
+    void windowUpdatesCompleteFlowControlledResponse(
             @Socket(FLOW_CONTROL_PROGRESS_SOCKET) Http2TestClient testClient) throws InterruptedException {
         try (Http2TestConnection connection = testClient.createConnection()) {
-            startFlowControlledResponse(connection);
+            Thread worker = startFlowControlledResponse(connection);
 
-            AtomicReference<Throwable> updateFailure = new AtomicReference<>();
-            ScheduledExecutorService updates = Executors.newSingleThreadScheduledExecutor();
-            Runnable windowUpdate = () -> {
-                try {
-                    connection.writer()
-                            .write(new Http2WindowUpdate(WindowSize.DEFAULT_MAX_FRAME_SIZE)
-                                           .toFrameData(null, 1, Http2Flag.NoFlags.create()));
-                } catch (RuntimeException | Error e) {
-                    updateFailure.compareAndSet(null, e);
-                }
-            };
-            for (int i = 1; i <= 3; i++) {
-                updates.schedule(windowUpdate,
-                                 i * FLOW_CONTROL_PROGRESS_INTERVAL_MILLIS,
-                                 TimeUnit.MILLISECONDS);
+            for (int i = 0; i < 3; i++) {
+                // Receiving the previous DATA does not prove that the worker has entered its next credit wait.
+                awaitFlowControlWait(worker);
+                connection.writer()
+                        .write(new Http2WindowUpdate(WindowSize.DEFAULT_MAX_FRAME_SIZE)
+                                       .toFrameData(null, 1, Http2Flag.NoFlags.create()));
+                Http2FrameData data = connection.assertNextFrame(Http2FrameType.DATA, TIMEOUT);
+                assertThat(data.header().streamId(), is(1));
+                assertThat(data.header().length(), is(WindowSize.DEFAULT_MAX_FRAME_SIZE));
+                assertThat(data.header().flags(Http2FrameTypes.DATA).endOfStream(), is(i == 2));
             }
-            try {
-                for (int i = 0; i < 3; i++) {
-                    Http2FrameData data = connection.assertNextFrame(Http2FrameType.DATA, TIMEOUT);
-                    assertThat(data.header().streamId(), is(1));
-                    assertThat(data.header().length(), is(WindowSize.DEFAULT_MAX_FRAME_SIZE));
-                    assertThat(data.header().flags(Http2FrameTypes.DATA).endOfStream(), is(i == 2));
-                }
-            } finally {
-                updates.shutdownNow();
-                assertThat(updates.awaitTermination(2, TimeUnit.SECONDS), is(true));
-            }
-            assertThat(updateFailure.get(), nullValue());
 
             Http2Headers pingHeaders = Http2Headers.create(WritableHeaders.create());
             pingHeaders.method(GET);
@@ -621,31 +608,6 @@ public class HeadersServerTest {
                                   Http2Flag.HeaderFlags.create(Http2Flag.END_OF_HEADERS | Http2Flag.END_OF_STREAM),
                                   FlowControl.Outbound.NOOP);
             assertThat(connection.assertHeaders(3, TIMEOUT).status(), is(Status.OK_200));
-        }
-    }
-
-    @Test
-    void outboundFlowControlTimeoutRearmsAfterProgress(
-            @Socket(FLOW_CONTROL_PROGRESS_SOCKET) Http2TestClient testClient) throws InterruptedException {
-        try (Http2TestConnection connection = testClient.createConnection()) {
-            startFlowControlledResponse(connection);
-
-            ScheduledExecutorService update = Executors.newSingleThreadScheduledExecutor();
-            update.schedule(() -> connection.writer()
-                                    .write(new Http2WindowUpdate(WindowSize.DEFAULT_MAX_FRAME_SIZE)
-                                                   .toFrameData(null, 1, Http2Flag.NoFlags.create())),
-                            FLOW_CONTROL_PROGRESS_INTERVAL_MILLIS,
-                            TimeUnit.MILLISECONDS);
-            try {
-                Http2FrameData data = connection.assertNextFrame(Http2FrameType.DATA, TIMEOUT);
-                assertThat(data.header().streamId(), is(1));
-                assertThat(data.header().length(), is(WindowSize.DEFAULT_MAX_FRAME_SIZE));
-                assertThat(data.header().flags(Http2FrameTypes.DATA).endOfStream(), is(false));
-            } finally {
-                update.shutdownNow();
-                assertThat(update.awaitTermination(2, TimeUnit.SECONDS), is(true));
-            }
-            assertThat(connection.awaitClosed(Duration.ofSeconds(4)), is(true));
         }
     }
 
@@ -1008,28 +970,60 @@ public class HeadersServerTest {
         assertThat(responseData.header().flags(Http2FrameTypes.DATA).endOfStream(), is(true));
     }
 
-    private static void startFlowControlledResponse(Http2TestConnection connection) {
-        connection.sendSettings(Http2Settings.builder()
-                                        .add(Http2Setting.INITIAL_WINDOW_SIZE, 0L)
-                                        .add(Http2Setting.MAX_FRAME_SIZE, (long) WindowSize.MAX_MAX_FRAME_SIZE)
-                                        .build());
+    private static Thread startFlowControlledResponse(Http2TestConnection connection) {
+        String requestId = UUID.randomUUID().toString();
+        AtomicReference<Thread> worker = new AtomicReference<>();
+        FLOW_CONTROL_WORKERS.put(requestId, worker);
+        try {
+            connection.sendSettings(Http2Settings.builder()
+                                            .add(Http2Setting.INITIAL_WINDOW_SIZE, 0L)
+                                            .add(Http2Setting.MAX_FRAME_SIZE, (long) WindowSize.MAX_MAX_FRAME_SIZE)
+                                            .build());
 
-        Http2Headers headers = Http2Headers.create(WritableHeaders.create());
-        headers.method(GET);
-        headers.path("/flow-control-progress");
-        headers.scheme(connection.clientUri().scheme());
-        headers.authority(connection.clientUri().authority());
-        connection.writer()
-                .writeHeaders(headers,
-                              1,
-                              Http2Flag.HeaderFlags.create(Http2Flag.END_OF_HEADERS | Http2Flag.END_OF_STREAM),
-                              FlowControl.Outbound.NOOP);
+            Http2Headers headers = Http2Headers.create(WritableHeaders.create()
+                                                              .add(HeaderValues.create("test-request-id", requestId)));
+            headers.method(GET);
+            headers.path("/flow-control-progress");
+            headers.scheme(connection.clientUri().scheme());
+            headers.authority(connection.clientUri().authority());
+            connection.writer()
+                    .writeHeaders(headers,
+                                  1,
+                                  Http2Flag.HeaderFlags.create(Http2Flag.END_OF_HEADERS | Http2Flag.END_OF_STREAM),
+                                  FlowControl.Outbound.NOOP);
 
-        connection.assertSettings(TIMEOUT);
-        connection.assertWindowsUpdate(0, TIMEOUT);
-        connection.assertSettings(TIMEOUT);
-        connection.assertSettings(TIMEOUT);
-        assertThat(connection.assertHeaders(1, TIMEOUT).status(), is(Status.OK_200));
+            connection.assertSettings(TIMEOUT);
+            connection.assertWindowsUpdate(0, TIMEOUT);
+            connection.assertSettings(TIMEOUT);
+            connection.assertSettings(TIMEOUT);
+            assertThat(connection.assertHeaders(1, TIMEOUT).status(), is(Status.OK_200));
+            assertThat(worker.get(), notNullValue());
+            return worker.get();
+        } finally {
+            FLOW_CONTROL_WORKERS.remove(requestId);
+        }
+    }
+
+    private static void awaitFlowControlWait(Thread worker) throws InterruptedException {
+        long deadline = System.nanoTime() + TIMEOUT.toNanos();
+        boolean waitingForCredit;
+        do {
+            StackTraceElement[] stack = worker.getStackTrace();
+            waitingForCredit = worker.getState() == Thread.State.TIMED_WAITING
+                    && Arrays.stream(stack).anyMatch(frame -> frame.getClassName()
+                            .equals("io.helidon.http.http2.WindowSizeImpl$Outbound")
+                            && frame.getMethodName().equals("blockTillUpdate"))
+                    && Arrays.stream(stack).anyMatch(frame -> frame.getClassName()
+                            .equals("java.util.concurrent.locks.AbstractQueuedSynchronizer$ConditionObject")
+                            && frame.getMethodName().equals("awaitNanos"));
+            if (waitingForCredit) {
+                return;
+            }
+            // Polling only paces observation; the worker state and credit-wait stack establish readiness.
+            Thread.sleep(1);
+        } while (worker.isAlive() && System.nanoTime() < deadline);
+        assertThat("Request worker did not enter the stream-credit wait: " + worker.getState()
+                           + " " + Arrays.toString(worker.getStackTrace()), waitingForCredit, is(true));
     }
 
     private HttpClient http2Client(URI base) throws IOException, InterruptedException {

@@ -49,7 +49,7 @@ class Http2InboundWindowTest {
     private static final int WAIT_SECONDS = 10;
 
     @ParameterizedTest
-    @CsvSource({"0, 32768, 16384", "0, 65535, 16384", "0, 65536, 32769", "1, 65536, 32769"})
+    @CsvSource({"0, 65536, 32769", "1, 65536, 32769"})
     void batchesSingleByteCreditAboveTheWindowThreshold(int streamId, int initialWindowSize, int batchSize) {
         List<Integer> updates = new ArrayList<>();
         WindowSize.Inbound window = window(streamId, initialWindowSize, updates);
@@ -72,7 +72,7 @@ class Http2InboundWindowTest {
     }
 
     @ParameterizedTest
-    @CsvSource({"0, 1", "0, 32767", "1, 1", "1, 32768", "1, 65535"})
+    @CsvSource({"0, 1", "0, 32767", "0, 32768", "0, 65535", "1, 1", "1, 32768", "1, 65535"})
     void immediatelyReturnsCreditBelowTheWindowThreshold(int streamId, int initialWindowSize) {
         List<Integer> updates = new ArrayList<>();
         WindowSize.Inbound window = window(streamId, initialWindowSize, updates);
@@ -102,7 +102,8 @@ class Http2InboundWindowTest {
     @Test
     @Timeout(30)
     void preservesConcurrentConnectionCreditWhileUpdateWriterIsBlocked() throws Exception {
-        int firstBatch = WindowSize.DEFAULT_WIN_SIZE / 2 + 1;
+        int initialWindow = 65_536;
+        int firstBatch = initialWindow / 2 + 1;
         Queue<Integer> updates = new ConcurrentLinkedQueue<>();
         CountDownLatch firstUpdateEntered = new CountDownLatch(1);
         CountDownLatch releaseFirstUpdate = new CountDownLatch(1);
@@ -120,8 +121,8 @@ class Http2InboundWindowTest {
                     throw new AssertionError("The first WINDOW_UPDATE writer was interrupted", e);
                 }
             }
-        }).build();
-        connection.decrementInboundConnectionWindowSize(WindowSize.DEFAULT_WIN_SIZE);
+        }).initialWindowSize(initialWindow).build();
+        connection.decrementInboundConnectionWindowSize(initialWindow);
         ExecutorService executor = Executors.newVirtualThreadPerTaskExecutor();
         try {
             Future<Long> firstReturn = executor.submit(() -> connection.incrementInboundConnectionWindowSize(firstBatch));
@@ -134,8 +135,8 @@ class Http2InboundWindowTest {
             releaseFirstUpdate.countDown();
             firstReturn.get(WAIT_SECONDS, TimeUnit.SECONDS);
 
-            // The first update permits one more received byte, making a second complete batch available for return.
-            connection.decrementInboundConnectionWindowSize(1);
+            // The first update permits two more received bytes, making a second complete batch available for return.
+            connection.decrementInboundConnectionWindowSize(2);
             connection.incrementInboundConnectionWindowSize(firstBatch - 1);
 
             assertThat("a concurrent return must not advertise the batch already reserved by the blocked writer",
@@ -143,7 +144,7 @@ class Http2InboundWindowTest {
             assertThat("the concurrent byte must survive the first write and be advertised exactly once",
                        updates, contains(firstBatch, firstBatch));
             assertThat("all received bytes must be restored to the connection window",
-                       connection.inbound().getRemainingWindowSize(), is(WindowSize.DEFAULT_WIN_SIZE));
+                       connection.inbound().getRemainingWindowSize(), is(initialWindow));
         } finally {
             releaseFirstUpdate.countDown();
             executor.shutdownNow();

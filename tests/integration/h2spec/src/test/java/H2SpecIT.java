@@ -15,10 +15,10 @@
  */
 
 import java.io.InputStream;
+import java.nio.file.Files;
 import java.nio.file.Path;
 import java.time.Duration;
 import java.util.ArrayList;
-import java.util.concurrent.TimeUnit;
 import java.util.stream.Stream;
 
 import javax.xml.parsers.DocumentBuilderFactory;
@@ -29,6 +29,7 @@ import io.helidon.webserver.http.HttpRouting;
 import io.helidon.webserver.http2.Http2Config;
 import io.helidon.webserver.http2.Http2Route;
 
+import com.github.dockerjava.api.DockerClient;
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.Assumptions;
 import org.junit.jupiter.params.ParameterizedTest;
@@ -38,27 +39,56 @@ import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.testcontainers.containers.GenericContainer;
 import org.testcontainers.containers.output.Slf4jLogConsumer;
-import org.testcontainers.containers.startupcheck.OneShotStartupCheckStrategy;
-import org.testcontainers.containers.wait.strategy.Wait;
+import org.testcontainers.containers.startupcheck.StartupCheckStrategy;
+import org.testcontainers.containers.wait.strategy.WaitAllStrategy;
 import org.testcontainers.images.PullPolicy;
 import org.testcontainers.images.builder.ImageFromDockerfile;
 import org.testcontainers.junit.jupiter.Testcontainers;
+import org.testcontainers.utility.DockerStatus;
 import org.w3c.dom.Element;
 import org.w3c.dom.Node;
 
 import static io.helidon.http.Method.GET;
 import static io.helidon.http.Method.POST;
-import static org.hamcrest.CoreMatchers.is;
-import static org.hamcrest.MatcherAssert.assertThat;
 
 @Testcontainers(disabledWithoutDocker = true)
 class H2SpecIT {
+
+    private static final Logger LOGGER = LoggerFactory.getLogger(H2SpecIT.class);
 
     static {
         LogConfig.configureRuntime();
     }
 
-    private static final Logger LOGGER = LoggerFactory.getLogger(H2SpecIT.class);
+    static Stream<Arguments> runContainer(GenericContainer<?> container, Path report) throws Exception {
+        Files.deleteIfExists(report);
+        container.withStartupAttempts(1)
+                .withStartupCheckStrategy(new CompletedStartupCheckStrategy().withTimeout(Duration.ofMinutes(1)))
+                // Process completion is the readiness condition; no ports or summary log are required.
+                .waitingFor(new WaitAllStrategy())
+                .start();
+        Long exitCode = container.getDockerClient().inspectContainerCmd(container.getContainerId())
+                .exec().getState().getExitCodeLong();
+        String logs = container.getLogs();
+        try {
+            container.copyFileFromContainer("/junit-report.xml", report.toString());
+            try (InputStream input = Files.newInputStream(report)) {
+                var results = new ArrayList<>(parseReport(input).toList());
+                if (results.isEmpty()) {
+                    throw new IllegalStateException("h2spec report contains no test cases");
+                }
+                if (!Long.valueOf(0).equals(exitCode)
+                        && results.stream().noneMatch(result -> result.get()[3] != null)) {
+                    results.add(Arguments.of("h2spec execution", "exit status", "harness",
+                                             "h2spec exited with code " + exitCode
+                                                     + " without a reported failure.\n" + logs, null));
+                }
+                return results.stream();
+            }
+        } catch (Exception e) {
+            throw new IllegalStateException("Cannot read h2spec report after exit code " + exitCode + ".\n" + logs, e);
+        }
+    }
 
     @ParameterizedTest(name = "{0}: {1}")
     @MethodSource("runH2Spec")
@@ -99,10 +129,7 @@ class H2SpecIT {
                 new ImageFromDockerfile().withDockerfile(Path.of("./Dockerfile")))
                 .withAccessToHost(true)
                 .withLogConsumer(new Slf4jLogConsumer(LoggerFactory.getLogger("h2spec")))
-                .withImagePullPolicy(PullPolicy.ageBased(Duration.ofDays(365)))
-                // h2spec prints its summary before writing the XML report; wait for both to be complete.
-                .withStartupCheckStrategy(new OneShotStartupCheckStrategy().withTimeout(Duration.ofMinutes(1)))
-                .waitingFor(Wait.forLogMessage(".*Finished in.*", 1))) {
+                .withImagePullPolicy(PullPolicy.ageBased(Duration.ofDays(365)))) {
 
             org.testcontainers.Testcontainers.exposeHostPorts(port);
             cont.withCommand("/usr/local/bin/h2spec "
@@ -115,18 +142,9 @@ class H2SpecIT {
                                      + "--max-header-length " + (4000
                                                 - ("host.testcontainers.internal".length() - "localhost".length())
                                                 - (String.valueOf(port).length() - "8080".length()))
-                                     + " -p " + port)
-                    .withStartupAttempts(1)
-                    .start();
-
-            // The completion log precedes report generation. Wait for exit, including a failing suite's nonzero exit,
-            // so the report is fully written before copying it and reporting individual protocol failures.
-            try (var completion = cont.getDockerClient().waitContainerCmd(cont.getContainerId()).start()) {
-                assertThat("h2spec completed writing its JUnit report",
-                           completion.awaitCompletion(30, TimeUnit.SECONDS), is(true));
-            }
-            cont.copyFileFromContainer("/junit-report.xml", "./target/h2spec-report.xml");
-            return cont.copyFileFromContainer("/junit-report.xml", H2SpecIT::parseReport);
+                                     + " -p " + port);
+            // h2spec writes its report after the summary, including when protocol cases fail.
+            return runContainer(cont, Path.of("./target/h2spec-report.xml"));
         } finally {
             server.stop();
         }
@@ -167,6 +185,15 @@ class H2SpecIT {
             }
         }
         return null;
+    }
+
+    private static final class CompletedStartupCheckStrategy extends StartupCheckStrategy {
+        @Override
+        public StartupStatus checkStartupState(DockerClient dockerClient, String containerId) {
+            return DockerStatus.isContainerStopped(getCurrentState(dockerClient, containerId))
+                    ? StartupStatus.SUCCESSFUL
+                    : StartupStatus.NOT_YET_KNOWN;
+        }
     }
 
 }

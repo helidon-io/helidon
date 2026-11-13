@@ -21,6 +21,7 @@ import java.io.InputStream;
 import java.io.OutputStream;
 import java.io.UncheckedIOException;
 import java.util.List;
+import java.util.Objects;
 import java.util.OptionalLong;
 import java.util.Set;
 import java.util.concurrent.ArrayBlockingQueue;
@@ -107,6 +108,7 @@ class Http2ServerStream implements Runnable, Http2Stream {
     private final IntConsumer streamFinished;
     private final ArrayBlockingQueue<DataFrame> inboundData = new ArrayBlockingQueue<>(32);
     private final ConnectionFlowControl connectionFlowControl;
+    private final Http2InboundFlowControl inboundFlowControl;
     private final StreamFlowControl flowControl;
     private final Http2ConcurrentConnectionStreams streams;
     private final HttpRouting routing;
@@ -147,6 +149,7 @@ class Http2ServerStream implements Runnable, Http2Stream {
      * @param clientSettings        client settings
      * @param writer                writer
      * @param connectionFlowControl connection flow control
+     * @param inboundFlowControl    receive-credit capture and publication
      */
     Http2ServerStream(ConnectionContext ctx,
                       Http2ConcurrentConnectionStreams streams,
@@ -160,6 +163,7 @@ class Http2ServerStream implements Runnable, Http2Stream {
                       Http2Settings clientSettings,
                       Http2StreamWriter writer,
                       ConnectionFlowControl connectionFlowControl,
+                      Http2InboundFlowControl inboundFlowControl,
                       Http2ConnectionChecks connectionAttackVectorMetrics) {
         this.ctx = ctx;
         this.streams = streams;
@@ -175,6 +179,7 @@ class Http2ServerStream implements Runnable, Http2Stream {
         this.locallyResetStreams = locallyResetStreams;
         this.streamFinished = streamFinished;
         this.connectionFlowControl = connectionFlowControl;
+        this.inboundFlowControl = Objects.requireNonNull(inboundFlowControl);
         this.flowControl = connectionFlowControl.createStreamFlowControl(
                 streamId,
                 http2Config.initialWindowSize(),
@@ -248,7 +253,7 @@ class Http2ServerStream implements Runnable, Http2Stream {
             }
         } finally {
             if (drainedLength > 0) {
-                flowControl.inbound().incrementWindowSize(drainedLength);
+                inboundFlowControl.incrementWindowSize(flowControl.inbound(), drainedLength);
             }
         }
         return rapidReset;
@@ -812,12 +817,14 @@ class Http2ServerStream implements Runnable, Http2Stream {
             if (requestComplete) {
                 connectionFlowControl.incrementInboundConnectionWindowSize(drainedLength);
             } else {
-                flowControl.inbound().incrementWindowSize(drainedLength);
+                inboundFlowControl.incrementWindowSize(flowControl.inbound(), drainedLength);
             }
         }
     }
 
     private void closeFromLocal() {
+        // Outbound completion retires the persistent worker even while the request side remains open.
+        flowControl.cancelOutbound(new Http2ClosureException("Response is complete."));
         inboundDataLock.lock();
         try {
             if (state == Http2StreamState.HALF_CLOSED_REMOTE || state == Http2StreamState.CLOSED) {
@@ -927,38 +934,77 @@ class Http2ServerStream implements Runnable, Http2Stream {
                                                                    request,
                                                                    http2Config.validateResponseHeaders());
 
+            Throwable failure = null;
             try {
-                if (outcome.disposition() == LimitAlgorithm.Outcome.Disposition.ACCEPTED) {
-                    LimitAlgorithm.Outcome.Accepted accepted = (LimitAlgorithm.Outcome.Accepted) outcome;
-                    LimitAlgorithm.Token permit = accepted.token();
-                    try {
-                        routing.route(ctx, request, response);
-                    } finally {
-                        if (response.status() == Status.NOT_FOUND_404) {
-                            permit.ignore();
-                        } else {
-                            switch (response.status().family()) {
-                            case INFORMATIONAL:
-                            case SUCCESSFUL:
-                            case REDIRECTION:
-                                permit.success();
-                                break;
-                            default:
-                                permit.dropped();
-                                break;
+                try {
+                    if (outcome.disposition() == LimitAlgorithm.Outcome.Disposition.ACCEPTED) {
+                        LimitAlgorithm.Outcome.Accepted accepted = (LimitAlgorithm.Outcome.Accepted) outcome;
+                        LimitAlgorithm.Token permit = accepted.token();
+                        try {
+                            routing.route(ctx, request, response);
+                        } finally {
+                            if (response.status() == Status.NOT_FOUND_404) {
+                                permit.ignore();
+                            } else {
+                                switch (response.status().family()) {
+                                case INFORMATIONAL:
+                                case SUCCESSFUL:
+                                case REDIRECTION:
+                                    permit.success();
+                                    break;
+                                default:
+                                    permit.dropped();
+                                    break;
+                                }
                             }
                         }
+                    } else {
+                        ctx.log(LOGGER, TRACE, "Too many concurrent requests, rejecting request.");
+                        response.status(Status.SERVICE_UNAVAILABLE_503)
+                                .send("Too Many Concurrent Requests");
+                        response.commit();
                     }
-                } else {
-                    ctx.log(LOGGER, TRACE, "Too many concurrent requests, rejecting request.");
-                    response.status(Status.SERVICE_UNAVAILABLE_503)
-                            .send("Too Many Concurrent Requests");
-                    response.commit();
+                } catch (HttpException e) {
+                    handleHttpException(e);
                 }
-            } catch (HttpException e) {
-                handleHttpException(e);
+            } catch (RuntimeException | Error e) {
+                // Include failures from error handling, not only from routing itself.
+                failure = e;
+                throw e;
             } finally {
-                finishHttpRequest(request);
+                try {
+                    finishHttpRequest(request);
+                } catch (RuntimeException | Error e) {
+                    if (failure == null) {
+                        failure = e;
+                        throw e;
+                    }
+                    if (failure != e) {
+                        failure.addSuppressed(e);
+                    }
+                } finally {
+                    if (request.content() instanceof Http2ServerRequestEntity entity) {
+                        if (failure == null) {
+                            try {
+                                entity.releaseDecoder();
+                            } catch (RuntimeException | Error cleanupFailure) {
+                                if (state == Http2StreamState.HALF_CLOSED_LOCAL) {
+                                    try {
+                                        // Preserve the completed response if releasing a decoder or filter fails.
+                                        closeRejectedStream();
+                                    } catch (RuntimeException | Error resetFailure) {
+                                        if (resetFailure != cleanupFailure) {
+                                            cleanupFailure.addSuppressed(resetFailure);
+                                        }
+                                    }
+                                }
+                                throw cleanupFailure;
+                            }
+                        } else {
+                            entity.releaseDecoderAfterFailure(failure);
+                        }
+                    }
+                }
             }
         } else {
             handleSubProtocol();
@@ -1031,7 +1077,7 @@ class Http2ServerStream implements Runnable, Http2Stream {
             if (terminated || state == Http2StreamState.CLOSED || state == Http2StreamState.HALF_CLOSED_REMOTE) {
                 connectionFlowControl.incrementInboundConnectionWindowSize(increment);
             } else {
-                flowControl.inbound().incrementWindowSize(increment);
+                inboundFlowControl.incrementWindowSize(flowControl.inbound(), increment);
             }
         } finally {
             inboundDataLock.unlock();

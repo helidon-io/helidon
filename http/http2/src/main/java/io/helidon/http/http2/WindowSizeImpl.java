@@ -15,6 +15,8 @@
  */
 package io.helidon.http.http2;
 
+import java.util.LinkedHashMap;
+import java.util.Map;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicIntegerFieldUpdater;
 import java.util.concurrent.locks.Condition;
@@ -125,18 +127,6 @@ abstract class WindowSizeImpl implements WindowSize {
             return super.getRemainingWindowSize();
         }
 
-        int incrementAndClaimUpdate(int increment) {
-            if (increment <= 0) {
-                return 0;
-            }
-            super.incrementWindowSize(increment);
-            return strategy.claimUpdate(type, streamId, increment);
-        }
-
-        BiConsumer<Integer, Http2WindowUpdate> windowUpdateWriter() {
-            return strategy.windowUpdateWriter();
-        }
-
     }
 
     /**
@@ -151,6 +141,7 @@ abstract class WindowSizeImpl implements WindowSize {
         private final long timeoutNanos;
         private int waiters;
         private volatile boolean hasWaiters;
+        private Map<FlowControlImpl.Outbound, ConnectionWaiters> connectionWaiters;
 
         Outbound(ConnectionFlowControl.Type type, int streamId, ConnectionFlowControl connectionFlowControl) {
             super(type, streamId, connectionFlowControl.initialWindowSize());
@@ -177,7 +168,7 @@ abstract class WindowSizeImpl implements WindowSize {
             try {
                 super.resetWindowSize(size);
                 if (getRemainingWindowSize() > 0) {
-                    updated.signal();
+                    signalWaiter();
                 }
             } finally {
                 updateLock.unlock();
@@ -197,7 +188,7 @@ abstract class WindowSizeImpl implements WindowSize {
         public void triggerUpdate() {
             updateLock.lock();
             try {
-                updated.signal();
+                signalWaiter();
             } finally {
                 updateLock.unlock();
             }
@@ -217,6 +208,7 @@ abstract class WindowSizeImpl implements WindowSize {
         void blockTillUpdate(long waitStartedNanos, FlowControlImpl.Outbound streamFlowControl) {
             try {
                 while (true) {
+                    long remainingAfterWait;
                     updateLock.lock();
                     // Register before checking credit so an update cannot be missed before awaiting the condition.
                     waiters++;
@@ -233,13 +225,35 @@ abstract class WindowSizeImpl implements WindowSize {
                         if (getRemainingWindowSize() > 0) {
                             return;
                         }
-                        updated.awaitNanos(remainingNanos);
+                        if (streamId == 0 && streamFlowControl != null) {
+                            if (connectionWaiters == null) {
+                                connectionWaiters = new LinkedHashMap<>();
+                            }
+                            ConnectionWaiters streamWaiters = connectionWaiters.get(streamFlowControl);
+                            if (streamWaiters == null) {
+                                streamWaiters = new ConnectionWaiters(updateLock.newCondition());
+                                connectionWaiters.put(streamFlowControl, streamWaiters);
+                            }
+                            streamWaiters.active++;
+                            try {
+                                remainingAfterWait = streamWaiters.updated.awaitNanos(remainingNanos);
+                            } finally {
+                                if (--streamWaiters.active == 0) {
+                                    connectionWaiters.remove(streamFlowControl);
+                                }
+                            }
+                        } else {
+                            remainingAfterWait = updated.awaitNanos(remainingNanos);
+                        }
                     } finally {
                         waiters--;
                         hasWaiters = waiters != 0;
                         updateLock.unlock();
                     }
                     debugLog("%s OFC STR %d: Window depleted, waiting for update.", null);
+                    if (remainingAfterWait <= 0 && streamFlowControl != null) {
+                        streamFlowControl.checkFailure();
+                    }
                 }
             } catch (RuntimeException e) {
                 signalWaiterIfWindowAvailable();
@@ -256,6 +270,21 @@ abstract class WindowSizeImpl implements WindowSize {
             updateLock.lock();
             try {
                 updated.signalAll();
+                if (connectionWaiters != null) {
+                    connectionWaiters.values().forEach(waitersForStream -> waitersForStream.updated.signalAll());
+                }
+            } finally {
+                updateLock.unlock();
+            }
+        }
+
+        void signalWaiter(FlowControlImpl.Outbound streamFlowControl) {
+            updateLock.lock();
+            try {
+                ConnectionWaiters waitersForStream = connectionWaiters == null ? null : connectionWaiters.get(streamFlowControl);
+                if (waitersForStream != null) {
+                    waitersForStream.updated.signalAll();
+                }
             } finally {
                 updateLock.unlock();
             }
@@ -268,10 +297,23 @@ abstract class WindowSizeImpl implements WindowSize {
             updateLock.lock();
             try {
                 if (getRemainingWindowSize() > 0) {
-                    updated.signal();
+                    signalWaiter();
                 }
             } finally {
                 updateLock.unlock();
+            }
+        }
+
+        private void signalWaiter() {
+            updated.signal();
+            if (connectionWaiters != null && !connectionWaiters.isEmpty()) {
+                var entry = connectionWaiters.entrySet().iterator().next();
+                FlowControlImpl.Outbound stream = entry.getKey();
+                ConnectionWaiters waitersForStream = entry.getValue();
+                // A stream with multiple waiting writers must not monopolize successive credit updates.
+                connectionWaiters.remove(stream);
+                connectionWaiters.put(stream, waitersForStream);
+                waitersForStream.updated.signal();
             }
         }
 
@@ -282,6 +324,15 @@ abstract class WindowSizeImpl implements WindowSize {
                 } else {
                     LOGGER_OUTBOUND.log(DEBUG, String.format(message, type, streamId));
                 }
+            }
+        }
+
+        private static final class ConnectionWaiters {
+            private final Condition updated;
+            private int active;
+
+            private ConnectionWaiters(Condition updated) {
+                this.updated = updated;
             }
         }
     }
@@ -349,7 +400,7 @@ abstract class WindowSizeImpl implements WindowSize {
 
         // Strategy implementation factory
         private static Strategy create(Context context, int streamId, BiConsumer<Integer, Http2WindowUpdate> windowUpdateWriter) {
-            return CREATORS[Type.select(context, streamId).ordinal()]
+            return CREATORS[Type.select(context).ordinal()]
                     .create(context, streamId, windowUpdateWriter);
         }
 
@@ -367,15 +418,13 @@ abstract class WindowSizeImpl implements WindowSize {
             SIMPLE,
             /**
              * Batched buffer space strategy.
-             * Returns credit in full-frame or half-window batches, depending on the window size.
+             * Returns credit in half-window batches.
              */
             BATCHED;
 
-            private static Type select(Context context, int streamId) {
-                // Batch shared connection credit even at the default 65,535-byte window, but keep smaller
-                // stream windows responsive so the peer need not wait for both updates at the same boundary.
-                int minimumFrames = streamId == 0 ? 2 : 4;
-                return context.maxFrameSize * minimumFrames <= context.initialWindowSize ? BATCHED : SIMPLE;
+            private static Type select(Context context) {
+                // Small connection windows must advertise partial returns promptly so sibling streams can progress.
+                return context.maxFrameSize * 4 <= context.initialWindowSize ? BATCHED : SIMPLE;
             }
 
         }
@@ -411,7 +460,7 @@ abstract class WindowSizeImpl implements WindowSize {
 
         /**
          * Batched buffer space strategy.
-         * Returns credit in full-frame or half-window batches, depending on the window size.
+         * Returns credit in half-window batches.
          */
         private static final class Batching extends Strategy {
 
@@ -424,10 +473,7 @@ abstract class WindowSizeImpl implements WindowSize {
             private Batching(Context context, int streamId, BiConsumer<Integer, Http2WindowUpdate> windowUpdateWriter) {
                 super(windowUpdateWriter);
                 this.delayedIncrement = 0;
-                // Return a complete frame promptly when connection credit is scarce, without advertising tiny fragments.
-                this.watermark = streamId == 0 && context.initialWindowSize() < context.maxFrameSize() * 4
-                        ? context.maxFrameSize() - 1
-                        : context.initialWindowSize() / 2;
+                this.watermark = context.initialWindowSize() / 2;
             }
 
             @Override

@@ -16,6 +16,7 @@
 
 package io.helidon.webserver.http2;
 
+import java.io.FilterInputStream;
 import java.io.IOException;
 import java.io.InputStream;
 import java.io.UncheckedIOException;
@@ -27,10 +28,16 @@ import java.nio.channels.SocketChannel;
 import java.time.Duration;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Queue;
+import java.util.concurrent.ConcurrentLinkedQueue;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
+import java.util.function.Consumer;
 import java.util.function.IntConsumer;
 
 import io.helidon.common.buffers.BufferData;
@@ -39,9 +46,13 @@ import io.helidon.common.buffers.DataWriter;
 import io.helidon.common.socket.NioSocket;
 import io.helidon.common.socket.SocketWriter;
 import io.helidon.common.socket.SocketWriterException;
+import io.helidon.http.DirectHandler;
 import io.helidon.http.HeaderNames;
 import io.helidon.http.HeaderValues;
+import io.helidon.http.HttpException;
+import io.helidon.http.HttpPrologue;
 import io.helidon.http.Method;
+import io.helidon.http.Status;
 import io.helidon.http.WritableHeaders;
 import io.helidon.http.encoding.ContentEncodingContext;
 import io.helidon.http.http2.ConnectionFlowControl;
@@ -68,6 +79,7 @@ import io.helidon.webserver.ListenerContext;
 import io.helidon.webserver.Router;
 import io.helidon.webserver.ServerConnectionException;
 import io.helidon.webserver.WebServer;
+import io.helidon.webserver.http.DirectHandlers;
 import io.helidon.webserver.http.HttpRouting;
 import io.helidon.webserver.http2.spi.Http2SubProtocolSelector;
 import io.helidon.webserver.http2.spi.SubProtocolResult;
@@ -87,6 +99,7 @@ import static org.hamcrest.Matchers.sameInstance;
 import static org.junit.jupiter.api.Assertions.assertAll;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.anyInt;
 import static org.mockito.Mockito.doAnswer;
 import static org.mockito.Mockito.doThrow;
 import static org.mockito.Mockito.mock;
@@ -97,6 +110,166 @@ import static org.mockito.Mockito.when;
 
 class Http2ServerStreamTest {
     private static final int STREAM_ID = 1;
+
+    @Test
+    @Timeout(10)
+    void terminalDecoderClosePreservesRoutingFailure() {
+        var closes = new AtomicInteger();
+        var closeFailure = new IOException("filter close failed");
+        var routingFailure = new CloseConnectionException("routing failed");
+        HttpRouting routing = retainedDecoderRouting(closes, closeFailure, response -> {
+            response.send();
+            throw routingFailure;
+        });
+        Http2ServerStream stream = retainedDecoderStream(routing);
+
+        // run handles CloseConnectionException; a replacement UncheckedIOException would escape instead.
+        stream.run();
+
+        assertThat(stream.streamState(), is(Http2StreamState.CLOSED));
+        assertThat(closes.get(), is(1));
+        assertThat(routingFailure.getSuppressed().length, is(1));
+        assertThat(routingFailure.getSuppressed()[0].getCause(), sameInstance(closeFailure));
+    }
+
+    @Test
+    @Timeout(10)
+    void terminalDecoderClosePreservesRoutingError() {
+        var closes = new AtomicInteger();
+        var closeFailure = new IOException("filter close failed");
+        var routingFailure = new AssertionError("routing failed");
+        HttpRouting routing = retainedDecoderRouting(closes, closeFailure, response -> {
+            response.send();
+            throw routingFailure;
+        });
+        Http2ServerStream stream = retainedDecoderStream(routing);
+
+        assertThat(assertThrows(AssertionError.class, stream::run), sameInstance(routingFailure));
+        assertThat(closes.get(), is(1));
+        assertThat(routingFailure.getSuppressed().length, is(1));
+        assertThat(routingFailure.getSuppressed()[0].getCause(), sameInstance(closeFailure));
+    }
+
+    @Test
+    @Timeout(10)
+    void terminalDecoderClosePreservesErrorHandlerFailure() {
+        var closes = new AtomicInteger();
+        var handlerCalls = new AtomicInteger();
+        var closeFailure = new IOException("filter close failed");
+        var handlerFailure = new UncheckedIOException(new IOException("error handler failed"));
+        HttpRouting routing = retainedDecoderRouting(closes, closeFailure, response -> {
+            throw new HttpException("routing failed", Status.BAD_REQUEST_400, false);
+        });
+        Http2ServerStream stream = retainedDecoderStream(routing);
+        DirectHandlers handlers = DirectHandlers.builder()
+                .addHandler(DirectHandler.EventType.OTHER, (request, event, status, headers, message) -> {
+                    handlerCalls.incrementAndGet();
+                    stream.closeFromConnection();
+                    throw handlerFailure;
+                })
+                .build();
+        when(stream.connectionContext().listenerContext().directHandlers()).thenReturn(handlers);
+
+        // Exercises handleHttpException -> handleRequestException from handle's catch block.
+        assertThat(assertThrows(UncheckedIOException.class, stream::run), sameInstance(handlerFailure));
+        assertThat(handlerCalls.get(), is(1));
+        assertThat(closes.get(), is(1));
+        assertThat(handlerFailure.getSuppressed().length, is(1));
+        assertThat(handlerFailure.getSuppressed()[0].getCause(), sameInstance(closeFailure));
+    }
+
+    @Test
+    @Timeout(10)
+    void terminalDecoderCloseFailureWithoutPrimaryEscapes() {
+        var closes = new AtomicInteger();
+        var closeFailure = new IOException("filter close failed");
+        HttpRouting routing = retainedDecoderRouting(closes, closeFailure, Http2ServerResponse::send);
+        Http2ServerStream stream = retainedDecoderStream(routing);
+
+        UncheckedIOException failure = assertThrows(UncheckedIOException.class, stream::run);
+        assertThat(failure.getCause(), sameInstance(closeFailure));
+        assertThat(closes.get(), is(1));
+    }
+
+    @Test
+    @Timeout(20)
+    void localResetWaitsForCreditPublicationAndLaterDataReturnsOnlyConnectionCredit() throws Exception {
+        CountDownLatch publishing = new CountDownLatch(1);
+        CountDownLatch release = new CountDownLatch(1);
+        CountDownLatch resetting = new CountDownLatch(1);
+        AtomicReference<Thread> resetThread = new AtomicReference<>();
+        Queue<String> events = new ConcurrentLinkedQueue<>();
+        Http2InboundFlowControl inbound = new Http2InboundFlowControl((streamId, connectionUpdate, streamUpdate) -> {
+            if (streamUpdate != null) {
+                publishing.countDown();
+                try {
+                    assertThat(release.await(5, TimeUnit.SECONDS), is(true));
+                } catch (InterruptedException e) {
+                    Thread.currentThread().interrupt();
+                    throw new AssertionError(e);
+                }
+            }
+            if (connectionUpdate != null) {
+                events.add("connection:" + connectionUpdate.windowSizeIncrement());
+            }
+            if (streamUpdate != null) {
+                events.add("stream:" + streamUpdate.windowSizeIncrement());
+            }
+        }, failure -> {
+            throw new AssertionError(failure);
+        });
+        ConnectionFlowControl connection = ConnectionFlowControl.serverBuilder(inbound::record)
+                .initialWindowSize(8)
+                .build();
+        Http2StreamWriter writer = mock(Http2StreamWriter.class);
+        doAnswer(invocation -> {
+            Http2FrameData frame = invocation.getArgument(0);
+            assertThat(frame.header().type(), is(Http2FrameType.RST_STREAM));
+            assertThat(Http2RstStream.create(frame.data()).errorCode(), is(Http2ErrorCode.PROTOCOL));
+            events.add("reset");
+            return null;
+        }).when(writer).write(any(Http2FrameData.class));
+        Http2Config config = Http2Config.builder().initialWindowSize(8).build();
+        Http2ServerStream stream = httpStream(connection, writer, config, inbound);
+        stream.headers(headers(), false);
+        stream.flowControl().inbound().decrementWindowSize(1);
+
+        try (var executor = Executors.newVirtualThreadPerTaskExecutor()) {
+            // The parsed PADDED frame contains only the already-stripped pad-length byte (zero padding).
+            Future<?> credit = executor.submit(() -> stream.data(dataHeader(1, Http2Flag.PADDED), BufferData.empty(), false));
+            try {
+                assertThat(publishing.await(5, TimeUnit.SECONDS), is(true));
+                Future<?> reset = executor.submit(() -> {
+                    resetThread.set(Thread.currentThread());
+                    resetting.countDown();
+                    stream.windowUpdate(new Http2WindowUpdate(0));
+                });
+                assertThat(resetting.await(5, TimeUnit.SECONDS), is(true));
+                long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(5);
+                while (!reset.isDone()
+                        && resetThread.get().getState() != Thread.State.WAITING
+                        && System.nanoTime() < deadline) {
+                    Thread.sleep(1);
+                }
+                assertThat("reset cannot finish before credit publication", reset.isDone(), is(false));
+                assertThat("reset has reached its lock wait", resetThread.get().getState(), is(Thread.State.WAITING));
+                release.countDown();
+                credit.get(5, TimeUnit.SECONDS);
+                reset.get(5, TimeUnit.SECONDS);
+            } finally {
+                release.countDown();
+            }
+        }
+
+        assertThat(events, contains("connection:1", "stream:1", "reset"));
+        assertThat(stream.streamState(), is(Http2StreamState.CLOSED));
+        stream.flowControl().inbound().decrementWindowSize(1);
+        stream.data(dataHeader(1, Http2Flag.PADDED), BufferData.empty(), false);
+        assertThat(events, contains("connection:1", "stream:1", "reset", "connection:1"));
+        assertThat(connection.decrementInboundConnectionWindowSize(0), is(8L));
+        assertThat(stream.flowControl().inbound().getRemainingWindowSize(), is(7));
+        verify(writer).write(any(Http2FrameData.class));
+    }
 
     @Test
     void testSubProtocolClosedWhenStreamExits() {
@@ -603,6 +776,22 @@ class Http2ServerStreamTest {
     }
 
     @Test
+    void responseDataWrapsOrdinaryIoFailure() {
+        UncheckedIOException writeFailure = new UncheckedIOException(new IOException("Transport write failed"));
+        Http2StreamWriter writer = mock(Http2StreamWriter.class);
+        when(writer.writeHeaders(any(Http2Headers.class), anyInt(), any(Http2Flag.HeaderFlags.class),
+                                 any(Http2FrameData.class), any(FlowControl.Outbound.class))).thenThrow(writeFailure);
+        Http2ServerStream stream = stream(new ClosingHandler(), writer);
+        Http2Headers responseHeaders = Http2Headers.create(WritableHeaders.create()).status(Status.OK_200);
+
+        ServerConnectionException exception = assertThrows(ServerConnectionException.class,
+                () -> stream.writeHeadersWithData(responseHeaders, 1, BufferData.create(new byte[] {1}), true));
+
+        assertThat(exception.getClass(), sameInstance(ServerConnectionException.class));
+        assertThat(exception.getCause(), sameInstance(writeFailure));
+    }
+
+    @Test
     void invalidContentLengthResetWrapsSocketWriterException() {
         SocketWriterException writeFailure = new SocketWriterException();
         Http2ServerStream stream = stream(new ClosingHandler(), failingWriter(writeFailure));
@@ -842,6 +1031,8 @@ class Http2ServerStreamTest {
                                                         Http2Settings.create(),
                                                         noOpWriter(),
                                                         flowControl,
+                                                        new Http2InboundFlowControl((streamId, connectionUpdate, streamUpdate) -> { },
+                                                                                    failure -> { }),
                                                         mock(Http2ConnectionChecks.class));
         outboundRef.set(stream.flowControl().outbound());
         stream.headers(headers(), false);
@@ -1568,6 +1759,8 @@ class Http2ServerStreamTest {
                                      Http2Settings.create(),
                                      writer,
                                      flowControl,
+                                     new Http2InboundFlowControl((streamId, connectionUpdate, streamUpdate) -> { },
+                                                                 failure -> { }),
                                      mock(Http2ConnectionChecks.class));
     }
 
@@ -1586,7 +1779,7 @@ class Http2ServerStreamTest {
         when(ctx.router()).thenReturn(Router.empty());
         when(ctx.socketId()).thenReturn("socket");
         when(ctx.childSocketId()).thenReturn("child");
-        ListenerContext listenerContext = mock(ListenerContext.class);
+        ListenerContext listenerContext = Http2TestFixtures.listenerContext();
         when(listenerContext.contentEncodingContext()).thenReturn(mock(ContentEncodingContext.class));
         when(listenerContext.config()).thenReturn(WebServer.builder().maxPayloadSize(maxPayloadSize).buildPrototype());
         when(listenerContext.mediaContext()).thenReturn(MediaContext.create());
@@ -1609,6 +1802,8 @@ class Http2ServerStreamTest {
                                      Http2Settings.create(),
                                      writer,
                                      connectionFlowControl,
+                                     new Http2InboundFlowControl((streamId, connectionUpdate, streamUpdate) -> { },
+                                                                 failure -> { }),
                                      checks);
     }
 
@@ -1624,6 +1819,41 @@ class Http2ServerStreamTest {
                                                                        WindowSize.DEFAULT_WIN_SIZE,
                                                                        WindowSize.DEFAULT_MAX_FRAME_SIZE).inbound();
         assertThat("all consumed bytes must restore shared connection credit exactly once", probe.getRemainingWindowSize(), is(8));
+    }
+
+    private static HttpRouting retainedDecoderRouting(AtomicInteger closes,
+                                                      IOException closeFailure,
+                                                      Consumer<Http2ServerResponse> action) {
+        HttpRouting routing = mock(HttpRouting.class);
+        doAnswer(invocation -> {
+            Http2ServerRequest request = invocation.getArgument(1);
+            request.streamFilter(input -> new FilterInputStream(input) {
+                @Override
+                public void close() throws IOException {
+                    closes.incrementAndGet();
+                    super.close();
+                    throw closeFailure;
+                }
+            });
+            try (InputStream input = request.content().inputStream()) {
+                assertThat(input.read(), is(1));
+            }
+            assertThat("Application close must retain the filter for terminal cleanup", closes.get(), is(0));
+            action.accept(invocation.getArgument(2));
+            return null;
+        }).when(routing).route(any(), any(), any());
+        return routing;
+    }
+
+    private static Http2ServerStream retainedDecoderStream(HttpRouting routing) {
+        ConnectionFlowControl connection = ConnectionFlowControl.serverBuilder((streamId, update) -> { }).build();
+        Http2ServerStream stream = consumingStream(connection, noOpWriter(), routing);
+        stream.prologue(HttpPrologue.create("HTTP/2.0", "HTTP", "2.0", Method.POST, "/service/method", false));
+        stream.headers(headers(2), false);
+        stream.flowControl().inbound().decrementWindowSize(2);
+        stream.data(dataHeader(2, Http2Flag.END_OF_STREAM), BufferData.create(new byte[] {1, 2}), true);
+        assertThat(stream.streamState(), is(Http2StreamState.HALF_CLOSED_REMOTE));
+        return stream;
     }
 
     private static HttpRouting consumingRouting(byte[] expectedPayload) {
@@ -1646,7 +1876,7 @@ class Http2ServerStreamTest {
         when(ctx.router()).thenReturn(Router.empty());
         when(ctx.socketId()).thenReturn("socket");
         when(ctx.childSocketId()).thenReturn("child");
-        ListenerContext listenerContext = mock(ListenerContext.class);
+        ListenerContext listenerContext = Http2TestFixtures.listenerContext();
         when(listenerContext.contentEncodingContext()).thenReturn(mock(ContentEncodingContext.class));
         when(listenerContext.config()).thenReturn(WebServer.builder().maxPayloadSize(8).buildPrototype());
         when(listenerContext.mediaContext()).thenReturn(MediaContext.create());
@@ -1665,6 +1895,8 @@ class Http2ServerStreamTest {
                                      Http2Settings.create(),
                                      writer,
                                      connection,
+                                     new Http2InboundFlowControl((streamId, connectionUpdate, streamUpdate) -> { },
+                                                                 failure -> { }),
                                      mock(Http2ConnectionChecks.class));
     }
 
@@ -1676,6 +1908,14 @@ class Http2ServerStreamTest {
     private static Http2ServerStream httpStream(ConnectionFlowControl connectionFlowControl,
                                                 Http2StreamWriter writer,
                                                 Http2Config http2Config) {
+        return httpStream(connectionFlowControl, writer, http2Config,
+                          new Http2InboundFlowControl((streamId, connectionUpdate, streamUpdate) -> { }, failure -> { }));
+    }
+
+    private static Http2ServerStream httpStream(ConnectionFlowControl connectionFlowControl,
+                                                Http2StreamWriter writer,
+                                                Http2Config http2Config,
+                                                Http2InboundFlowControl inboundFlowControl) {
         ConnectionContext ctx = mock(ConnectionContext.class);
         when(ctx.router()).thenReturn(Router.empty());
         when(ctx.socketId()).thenReturn("socket");
@@ -1692,6 +1932,7 @@ class Http2ServerStreamTest {
                                      Http2Settings.create(),
                                      writer,
                                      connectionFlowControl,
+                                     inboundFlowControl,
                                      mock(Http2ConnectionChecks.class));
     }
 

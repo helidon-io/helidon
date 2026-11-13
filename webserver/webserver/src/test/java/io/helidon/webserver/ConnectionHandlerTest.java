@@ -16,11 +16,14 @@
 package io.helidon.webserver;
 
 import java.net.InetSocketAddress;
+import java.nio.channels.ServerSocketChannel;
 import java.nio.channels.SocketChannel;
 import java.nio.charset.StandardCharsets;
 import java.time.Duration;
+import java.util.Arrays;
 import java.util.HashMap;
 import java.util.List;
+import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
 import java.util.concurrent.CountDownLatch;
@@ -35,12 +38,16 @@ import io.helidon.common.buffers.BufferData;
 import io.helidon.common.buffers.DataReader;
 import io.helidon.common.concurrency.limits.FixedLimit;
 import io.helidon.common.concurrency.limits.Limit;
+import io.helidon.common.socket.NioSocket;
+import io.helidon.common.socket.PlainSocket;
 import io.helidon.common.socket.SocketWriterException;
 import io.helidon.common.tls.Tls;
 import io.helidon.webserver.spi.ServerConnection;
 import io.helidon.webserver.spi.ServerConnectionSelector;
 
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 
 import static org.hamcrest.CoreMatchers.is;
 import static org.hamcrest.MatcherAssert.assertThat;
@@ -69,6 +76,79 @@ class ConnectionHandlerTest {
     @Test
     void unexpectedConnectionFailureRemainsWarning() throws Exception {
         assertConnectionFailureLevel(new IllegalStateException("unexpected"), Level.WARNING);
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {true, false})
+    void abortSocketClosesChannelAndUnblocksRead(boolean useNio) throws Exception {
+        ListenerConfig listenerConfig = ListenerConfig.builder()
+                .useNio(useNio)
+                .writeQueueLength(1)
+                .build();
+        ListenerContext listenerContext = mock(ListenerContext.class);
+        when(listenerContext.config()).thenReturn(listenerConfig);
+        Tls tls = Tls.builder().enabled(false).build();
+        CountDownLatch readFinished = new CountDownLatch(1);
+        Map<String, ServerConnection> activeConnections = new HashMap<>();
+
+        try (ServerSocketChannel listener = ServerSocketChannel.open()) {
+            listener.bind(new InetSocketAddress("127.0.0.1", 0));
+            try (SocketChannel client = SocketChannel.open(listener.getLocalAddress());
+                 SocketChannel accepted = listener.accept()) {
+                ConnectionHandler handler = new ConnectionHandler(listenerContext,
+                                                                  Optional.empty(),
+                                                                  new Semaphore(0),
+                                                                  FixedLimit.create(),
+                                                                  ConnectionProviders.create(List.of(
+                                                                          new ReadingConnectionSelector(readFinished))),
+                                                                  activeConnections,
+                                                                  accepted,
+                                                                  "server",
+                                                                  Router.empty(),
+                                                                  tls);
+                // A platform thread also exercises the legacy socket path without relying on interruption.
+                Thread thread = Thread.ofPlatform().start(handler::run);
+                try {
+                    awaitSocketRead(thread, useNio);
+                    assertThat("in-progress socket read has not completed", readFinished.getCount(), is(1L));
+                    assertThat(accepted.isOpen(), is(true));
+
+                    handler.abortSocket();
+
+                    assertThat("abort closes the physical channel", accepted.isOpen(), is(false));
+                    assertThat("socket read completes after abort", readFinished.await(10, TimeUnit.SECONDS), is(true));
+                    thread.join(TimeUnit.SECONDS.toMillis(10));
+                    assertThat("socket read and handler cleanup finish after abort", thread.isAlive(), is(false));
+                    assertThat(activeConnections, is(Map.of()));
+                } finally {
+                    handler.abortSocket();
+                    client.close();
+                    thread.join(TimeUnit.SECONDS.toMillis(10));
+                    assertThat("handler thread must be stopped", thread.isAlive(), is(false));
+                }
+            }
+        }
+    }
+
+    private static void awaitSocketRead(Thread thread, boolean useNio) throws InterruptedException {
+        String socketClass = (useNio ? NioSocket.class : PlainSocket.class).getName();
+        long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(10);
+        StackTraceElement[] stack;
+        do {
+            stack = thread.getStackTrace();
+            boolean socketRead = Arrays.stream(stack)
+                    .anyMatch(frame -> frame.getClassName().equals(socketClass) && frame.getMethodName().equals("get"));
+            boolean nativeRead = Arrays.stream(stack)
+                    .anyMatch(frame -> frame.isNativeMethod()
+                            && (frame.getMethodName().startsWith("read") || frame.getMethodName().startsWith("poll")));
+            // No peer bytes, EOF, or interruption can end this read before abortSocket closes the channel.
+            // Observe the native read/poll under the actual socket supplier, not a latch before its invocation.
+            if (socketRead && nativeRead) {
+                return;
+            }
+            TimeUnit.MILLISECONDS.sleep(1);
+        } while (thread.isAlive() && System.nanoTime() < deadline);
+        throw new AssertionError("Handler did not enter the socket read: " + Arrays.toString(stack));
     }
 
     private static void assertConnectionFailureLevel(Exception failure, Level expectedLevel) throws Exception {
@@ -101,6 +181,47 @@ class ConnectionHandlerTest {
             assertThat(thread.isAlive(), is(false));
             assertThat(record.getThrown(), sameInstance(failure));
             assertThat(record.getLevel(), is(expectedLevel));
+        }
+    }
+
+    private record ReadingConnectionSelector(CountDownLatch readFinished)
+            implements ServerConnectionSelector {
+        @Override
+        public int bytesToIdentifyConnection() {
+            return 0;
+        }
+
+        @Override
+        public Support supports(BufferData data) {
+            return Support.SUPPORTED;
+        }
+
+        @Override
+        public Set<String> supportedApplicationProtocols() {
+            return Set.of();
+        }
+
+        @Override
+        public ServerConnection connection(ConnectionContext ctx) {
+            return new ServerConnection() {
+                @Override
+                public void handle(Limit limit) {
+                    try {
+                        ctx.dataReader().ensureAvailable();
+                    } finally {
+                        readFinished.countDown();
+                    }
+                }
+
+                @Override
+                public Duration idleTime() {
+                    return Duration.ZERO;
+                }
+
+                @Override
+                public void close(boolean interrupt) {
+                }
+            };
         }
     }
 

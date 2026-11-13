@@ -163,6 +163,27 @@ class ConcurrentStreamsLimitTest {
         }
     }
 
+    @Test
+    void lowerUnusedStreamCannotOpenWhileHigherStreamIsActive(Http2TestClient client) throws InterruptedException {
+        try (Http2TestConnection h2conn = client.createConnection()) {
+            h2conn.request(3, POST, BLOCKING_PATH, WritableHeaders.create(), BufferData.create(new byte[0]));
+            assertThat("Higher stream must be active before the lower HEADERS arrives",
+                       requestsStarted.await(TIMEOUT.toSeconds(), TimeUnit.SECONDS), is(true));
+
+            Http2Headers headers = Http2Headers.create(WritableHeaders.create());
+            headers.method(POST);
+            headers.path(BLOCKING_PATH);
+            headers.scheme(h2conn.clientUri().scheme());
+            headers.authority(h2conn.clientUri().authority());
+            h2conn.writer().writeHeaders(headers, 1,
+                                         Http2Flag.HeaderFlags.create(Http2Flag.END_OF_HEADERS | Http2Flag.END_OF_STREAM),
+                                         FlowControl.Outbound.NOOP);
+            assertGoAwayError(h2conn, Http2ErrorCode.PROTOCOL);
+        } finally {
+            releaseHandlers.countDown();
+        }
+    }
+
     @ParameterizedTest
     @ValueSource(ints = {0, 2, 4, 5})
     void resetForIdleOrInvalidStreamClosesConnection(int streamId, Http2TestClient client) {

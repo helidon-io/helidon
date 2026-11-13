@@ -19,6 +19,7 @@ package io.helidon.webserver.http2;
 import java.io.FilterInputStream;
 import java.io.IOException;
 import java.io.InputStream;
+import java.io.UncheckedIOException;
 import java.util.function.Function;
 import java.util.function.UnaryOperator;
 
@@ -47,6 +48,7 @@ public final class Http2ServerRequestEntity extends ReadableEntityBase implement
 
     private InputStream decodedInputStream;
     private InputStream rawInputStream;
+    private DecoderTransportInputStream decoderTransportInputStream;
     private boolean decodedInputStreamClosed;
 
     @SuppressWarnings("checkstyle:ParameterNumber")
@@ -156,15 +158,71 @@ public final class Http2ServerRequestEntity extends ReadableEntityBase implement
             return stream;
         }
         rawInputStream = stream;
-        var decoded = RequestContentDecoder.decode(stream, decoder);
+        decoderTransportInputStream = new DecoderTransportInputStream(stream);
+        var decoded = RequestContentDecoder.decode(decoderTransportInputStream, this::decode);
         decodedInputStream = new FilterInputStream(streamFilter.apply(DecodedLimiter.limit(decoded, maxPayloadSize))) {
             @Override
             public void close() throws IOException {
-                decodedInputStreamClosed = true;
-                super.close();
+                if (!decodedInputStreamClosed) {
+                    decodedInputStreamClosed = true;
+                    // A decoder or user filter may read while closing. Never request more upload data during cleanup.
+                    decoderTransportInputStream.detach();
+                    super.close();
+                }
             }
         };
-        return decodedInputStream;
+        if (maxPayloadSize < 0) {
+            return decodedInputStream;
+        }
+        return new FilterInputStream(decodedInputStream) {
+            @Override
+            public int read() throws IOException {
+                try {
+                    int value = in.read();
+                    if (value == -1) {
+                        releaseDecoder();
+                        in = InputStream.nullInputStream();
+                    }
+                    return value;
+                } catch (IOException | RuntimeException | Error e) {
+                    releaseDecoderAfterFailure(e);
+                    throw e;
+                }
+            }
+
+            @Override
+            public int read(byte[] bytes, int offset, int length) throws IOException {
+                try {
+                    int count = in.read(bytes, offset, length);
+                    if (count == -1) {
+                        releaseDecoder();
+                        in = InputStream.nullInputStream();
+                    }
+                    return count;
+                } catch (IOException | RuntimeException | Error e) {
+                    releaseDecoderAfterFailure(e);
+                    throw e;
+                }
+            }
+
+            @Override
+            public void close() {
+                // Application close must not destroy the decoder or its cumulative payload count.
+                // Decoded EOF releases it above; otherwise transport cleanup owns the remaining input.
+                in = InputStream.nullInputStream();
+            }
+        };
+    }
+
+    @Override
+    public void consume() {
+        try {
+            super.consume();
+        } catch (RuntimeException | Error e) {
+            releaseDecoderAfterFailure(e);
+            throw e;
+        }
+        releaseDecoder();
     }
 
     InputStream inputStreamForConsumption() {
@@ -187,19 +245,73 @@ public final class Http2ServerRequestEntity extends ReadableEntityBase implement
         };
     }
 
+    void releaseDecoder() {
+        if (decodedInputStream != null) {
+            try {
+                decodedInputStream.close();
+            } catch (IOException e) {
+                throw new UncheckedIOException(e);
+            }
+        }
+    }
+
+    void releaseDecoderAfterFailure(Throwable failure) {
+        try {
+            releaseDecoder();
+        } catch (RuntimeException | Error cleanupFailure) {
+            if (cleanupFailure != failure) {
+                failure.addSuppressed(cleanupFailure);
+            }
+        }
+    }
+
     @Override
     protected RuntimeException bufferedEntityLimitExceeded() {
-        return new HttpException("Maximum buffered entity length exceeded", Status.REQUEST_ENTITY_TOO_LARGE_413, false);
+        var failure = new HttpException("Maximum buffered entity length exceeded", Status.REQUEST_ENTITY_TOO_LARGE_413, false);
+        releaseDecoderAfterFailure(failure);
+        return failure;
     }
 
     @Override
     protected RuntimeException materializedEntityLimitExceeded() {
-        return new HttpException("Maximum materialized entity size exceeded", Status.REQUEST_ENTITY_TOO_LARGE_413, false);
+        var failure = new HttpException("Maximum materialized entity size exceeded", Status.REQUEST_ENTITY_TOO_LARGE_413, false);
+        releaseDecoderAfterFailure(failure);
+        return failure;
     }
 
     @Override
     protected <T> T entityAs(GenericType<T> type) {
         EntityReader<T> reader = mediaContext.reader(type, requestHeaders);
-        return readEntity(reader, type, requestHeaders);
+        try {
+            return readEntity(reader, type, requestHeaders);
+        } catch (RuntimeException | Error e) {
+            releaseDecoderAfterFailure(e);
+            throw e;
+        }
+    }
+
+    private InputStream decode(InputStream input) {
+        InputStream decoded = decoder.apply(input);
+        if (decoded == input) {
+            return input;
+        }
+        return new FilterInputStream(decoded) {
+            @Override
+            public void close() throws IOException {
+                // RequestContentDecoder can close a malformed decoder before entity cleanup is reached.
+                decoderTransportInputStream.detach();
+                super.close();
+            }
+        };
+    }
+
+    private static final class DecoderTransportInputStream extends FilterInputStream {
+        private DecoderTransportInputStream(InputStream input) {
+            super(input);
+        }
+
+        private void detach() {
+            in = InputStream.nullInputStream();
+        }
     }
 }

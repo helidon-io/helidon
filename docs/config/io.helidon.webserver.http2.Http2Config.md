@@ -65,7 +65,7 @@ HTTP/2 server configuration
 <td>
 <code>PT15S</code>
 </td>
-<td>Outbound flow control blocking timeout configured as <code>java.<wbr>time.<wbr>Duration</code> or text in ISO-8601 format</td>
+<td>Outbound flow control stall timeout for each DATA fragment, configured as <code>java.<wbr>time.<wbr>Duration</code> or ISO-8601 text; expiration closes the entire HTTP/2 connection, including other active streams</td>
 </tr>
 <tr>
 <td>
@@ -89,7 +89,7 @@ HTTP/2 server configuration
 <td>
 <code>1048576</code>
 </td>
-<td>This setting indicates the sender's maximum window size in bytes for stream-level flow control</td>
+<td>Initial window size in bytes advertised for stream-level flow control</td>
 </tr>
 <tr>
 <td>

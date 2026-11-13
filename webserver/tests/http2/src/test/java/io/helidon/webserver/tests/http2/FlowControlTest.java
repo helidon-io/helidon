@@ -23,13 +23,16 @@ import java.net.http.HttpRequest;
 import java.net.http.HttpResponse;
 import java.nio.ByteBuffer;
 import java.time.Duration;
+import java.util.Arrays;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
 import java.util.concurrent.atomic.AtomicLong;
+import java.util.concurrent.atomic.AtomicReference;
 import java.util.logging.Level;
 
 import io.helidon.common.reactive.BufferedEmittingPublisher;
@@ -126,6 +129,7 @@ class FlowControlTest {
         flowControlServerLatch = new CompletableFuture<>();
         flowControlClientLatch = new CompletableFuture<>();
         AtomicLong sentData = new AtomicLong();
+        AtomicReference<Thread> requestThread = new AtomicReference<>();
 
         var client = Http2Client.builder()
                 .protocolConfig(http2 -> http2.priorKnowledge(true)
@@ -137,12 +141,11 @@ class FlowControlTest {
         var req = client.method(PUT)
                 .path("/flow-control");
 
-        CompletableFuture<String> responded = new CompletableFuture<>();
-
-        exec.submit(() -> {
+        Future<String> responseTask = exec.submit(() -> {
             try (var res = req
                     .outputStream(
                             out -> {
+                                requestThread.set(Thread.currentThread());
                                 for (int i = 0; i < 5; i++) {
                                     byte[] bytes = DATA_10_K.getBytes();
                                     LOGGER.log(DEBUG,
@@ -160,22 +163,20 @@ class FlowControlTest {
                                 out.close();
                             }
                     )) {
-                responded.complete(res.as(String.class));
+                return res.as(String.class);
             }
         });
 
         try {
-            flowControlClientLatch.get(TIMEOUT_SEC, TimeUnit.SECONDS);
-            // The consumed bytes are below the update watermark, so only the initial window is available.
-            // Wait a bit to detect writes beyond that window; only six complete 10 KB writes fit.
-            Thread.sleep(300);
-            assertThat("completed writes must fit in the initial window before batched credit is returned",
-                       sentData.get(), is(60_000L));
+            awaitClientFlowControlWait(responseTask, requestThread, sentData);
+            // The first 5 KB read dequeues a whole 10 KB frame and returns its credit immediately.
+            // The initial 65,535 bytes plus that credit allow seven complete 10 KB writes.
+            assertThat(sentData.get(), is(70_000L));
         } finally {
             // Let the server continue even when an assertion fails.
             flowControlServerLatch.complete(null);
         }
-        String response = responded.get(TIMEOUT_SEC, TimeUnit.SECONDS);
+        String response = responseTask.get(TIMEOUT_SEC, TimeUnit.SECONDS);
         assertThat(sentData.get(), is(100_000L));
         assertThat(response, is(EXPECTED));
     }
@@ -257,5 +258,46 @@ class FlowControlTest {
         String response = responded.get(TIMEOUT_SEC, TimeUnit.SECONDS);
         assertThat(sentData.get(), is(100_000L));
         assertThat(response, is(EXPECTED));
+    }
+
+    private static void awaitClientFlowControlWait(Future<String> responseTask,
+                                                    AtomicReference<Thread> requestThread,
+                                                    AtomicLong sentData)
+            throws ExecutionException, InterruptedException, TimeoutException {
+        long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(TIMEOUT_SEC);
+        while (System.nanoTime() < deadline) {
+            if (responseTask.isDone()) {
+                responseTask.get(0, TimeUnit.SECONDS);
+                throw new AssertionError("Client request completed before the flow-control check");
+            }
+            long sent = sentData.get();
+            if (sent > 70_000L) {
+                throw new AssertionError("Client exceeded available flow-control credit: " + sent);
+            }
+            Thread worker = requestThread.get();
+            if (flowControlClientLatch.isDone() && sent >= 70_000L && worker != null) {
+                flowControlClientLatch.get(0, TimeUnit.SECONDS);
+                StackTraceElement[] stack = worker.getStackTrace();
+                boolean waitingForCredit = worker.getState() == Thread.State.TIMED_WAITING
+                        && Arrays.stream(stack).anyMatch(frame -> frame.getClassName()
+                                .equals("io.helidon.http.http2.WindowSizeImpl$Outbound")
+                                && frame.getMethodName().equals("blockTillUpdate"))
+                        && Arrays.stream(stack).anyMatch(frame -> frame.getClassName()
+                                .equals("java.util.concurrent.locks.AbstractQueuedSynchronizer$ConditionObject")
+                                && (frame.getMethodName().equals("await") || frame.getMethodName().equals("awaitNanos")));
+                if (waitingForCredit) {
+                    return;
+                }
+            }
+            // Polling paces observation; the completed writes and native credit wait establish readiness.
+            Thread.sleep(1);
+        }
+        if (responseTask.isDone()) {
+            responseTask.get(0, TimeUnit.SECONDS);
+        }
+        Thread worker = requestThread.get();
+        throw new TimeoutException("Client did not enter the flow-control wait; sentData=" + sentData.get()
+                                           + ", state=" + (worker == null ? "not started" : worker.getState())
+                                           + ", stack=" + (worker == null ? "[]" : Arrays.toString(worker.getStackTrace())));
     }
 }

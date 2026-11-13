@@ -219,8 +219,11 @@ interface ListenerConfigBlueprint {
     int writeBufferSize();
 
     /**
-     * Grace period in ISO 8601 duration format to allow running tasks to complete before listener's shutdown.
+     * Grace period in ISO 8601 duration format to allow running tasks to complete before listener shutdown
+     * and to bound HTTP/2 error GOAWAY writes.
      * Default is {@code 500} milliseconds.
+     * An error GOAWAY waits for writer serialization and transport publication within this period,
+     * after which the transport is aborted.
      * <p>Configuration file values example: {@code PT0.5S}, {@code PT2S}.
      *
      * @return grace period

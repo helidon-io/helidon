@@ -308,6 +308,16 @@ class ConnectionHandler implements InterruptableTask<Void>, ConnectionContext {
         return helidonSocket;
     }
 
+    @Override
+    public void abortSocket() {
+        try {
+            // Bypass graceful TLS close, which can wait for the very writer being aborted.
+            socket.close();
+        } catch (IOException e) {
+            LOGGER.log(TRACE, "Failed to abort connection socket", e);
+        }
+    }
+
     private HelidonSocket createSocket(Tls tls, SocketChannel socket, String channelId) throws IOException {
         if (listenerConfig.useNio()) {
           return createNioSocket(tls, socket, channelId);

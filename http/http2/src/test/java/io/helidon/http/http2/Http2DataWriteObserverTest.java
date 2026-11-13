@@ -53,7 +53,7 @@ import static org.mockito.Mockito.verifyNoMoreInteractions;
 class Http2DataWriteObserverTest {
 
     @Test
-    void originalWriteDataInvokesLegacyStallHooks() {
+    void observedDataNotifiesStallCompletionAfterPublication() {
         ConnectionFlowControl connection = ConnectionFlowControl.serverBuilder((streamId, update) -> { })
                 .blockTimeout(Duration.ofSeconds(5))
                 .build();
@@ -61,22 +61,27 @@ class Http2DataWriteObserverTest {
         FlowControl.Outbound flowControl = connection.createStreamFlowControl(1, 1024, 16384).outbound();
         List<String> events = new ArrayList<>();
         DataWriter dataWriter = mock(DataWriter.class);
-        Http2ConnectionWriter writer = new Http2ConnectionWriter(mock(SocketContext.class), dataWriter, List.of()) {
+        doAnswer(invocation -> {
+            events.add("DATA");
+            return null;
+        }).when(dataWriter).writeNow(any(BufferData.class));
+        Http2ConnectionWriter writer = new Http2ConnectionWriter(mock(SocketContext.class), dataWriter, List.of());
+        DataWriteObserver observer = new DataWriteObserver() {
             @Override
-            protected void flowControlStalled(int streamId) {
-                events.add("stalled " + streamId);
+            public void stalled() {
+                events.add("stalled");
                 connection.incrementOutboundConnectionWindowSize(1);
             }
 
             @Override
-            protected void flowControlStallEnded(int streamId, boolean completed) {
-                events.add("ended " + streamId + " " + completed);
+            public void stallEnded(boolean completed) {
+                events.add("ended " + completed);
             }
         };
 
-        writer.writeData(dataFrame(1, 1), flowControl);
+        writer.writeData(dataFrame(1, 1), flowControl, observer);
 
-        assertThat(events, contains("stalled 1", "ended 1 true"));
+        assertThat(events, contains("stalled", "DATA", "ended true"));
         assertThat(connection.outbound().getRemainingWindowSize(), is(0));
         verify(dataWriter).writeNow(any(BufferData.class));
     }
@@ -265,6 +270,7 @@ class Http2DataWriteObserverTest {
         InOrder order = inOrder(observer, dataWriter);
         order.verify(observer).stalled();
         order.verify(dataWriter).writeNow(any(BufferData.class));
+        order.verify(dataWriter).close();
         order.verify(observer).stallEnded(false);
         order.verifyNoMoreInteractions();
     }

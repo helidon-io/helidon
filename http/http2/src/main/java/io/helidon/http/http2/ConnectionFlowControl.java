@@ -20,7 +20,6 @@ import java.time.Duration;
 import java.util.Objects;
 import java.util.function.BiConsumer;
 
-import io.helidon.common.Api;
 import io.helidon.common.Builder;
 
 import static java.lang.System.Logger.Level.DEBUG;
@@ -35,8 +34,10 @@ public class ConnectionFlowControl {
     private final Type type;
     private final BiConsumer<Integer, Http2WindowUpdate> windowUpdateWriter;
     private final Duration timeout;
-    private final WindowSize.Inbound inboundConnectionWindowSize;
+    private final WindowSizeImpl.Inbound inboundConnectionWindowSize;
     private final WindowSizeImpl.Outbound outboundConnectionWindowSize;
+
+    private volatile FlowControlWatchdog watchdog;
 
     private volatile int maxFrameSize = WindowSize.DEFAULT_MAX_FRAME_SIZE;
     private volatile int initialWindowSize = WindowSize.DEFAULT_WIN_SIZE;
@@ -50,32 +51,36 @@ public class ConnectionFlowControl {
         this.windowUpdateWriter = windowUpdateWriter;
         this.timeout = timeout;
         this.inboundConnectionWindowSize =
-                WindowSize.createInbound(type,
-                                         0,
-                                         initialWindowSize,
-                                         maxFrameSize,
-                                         windowUpdateWriter);
+                new WindowSizeImpl.Inbound(type,
+                                           0,
+                                           initialWindowSize,
+                                           maxFrameSize,
+                                           windowUpdateWriter);
         outboundConnectionWindowSize = new WindowSizeImpl.Outbound(type, 0, this);
     }
 
     /**
      * Create connection HTTP/2 flow-control for server side.
+     * Connection credit is accounted for and published before stream credit. If the connection callback fails,
+     * stream credit is not restored by that operation. The original callback exception is propagated unchanged.
      *
      * @param windowUpdateWriter method called for sending WINDOW_UPDATE frames to the client.
      * @return Connection HTTP/2 flow-control
      */
     public static ConnectionFlowControlBuilder serverBuilder(BiConsumer<Integer, Http2WindowUpdate> windowUpdateWriter) {
-        return new ConnectionFlowControlBuilder(Type.SERVER, windowUpdateWriter);
+        return new ConnectionFlowControlBuilder(Type.SERVER, Objects.requireNonNull(windowUpdateWriter));
     }
 
     /**
      * Create connection HTTP/2 flow-control for client side.
+     * Uses individual callbacks with connection credit accounted for and published before stream credit.
+     * Callback failures propagate unchanged and stop the operation.
      *
      * @param windowUpdateWriter method called for sending WINDOW_UPDATE frames to the server.
      * @return Connection HTTP/2 flow-control
      */
     public static ConnectionFlowControlBuilder clientBuilder(BiConsumer<Integer, Http2WindowUpdate> windowUpdateWriter) {
-        return new ConnectionFlowControlBuilder(Type.CLIENT, windowUpdateWriter);
+        return new ConnectionFlowControlBuilder(Type.CLIENT, Objects.requireNonNull(windowUpdateWriter));
     }
 
     /**
@@ -169,7 +174,7 @@ public class ConnectionFlowControl {
      *
      * @return connection inbound flow control window
      */
-    WindowSize.Inbound inbound() {
+    WindowSizeImpl.Inbound inbound() {
         return inboundConnectionWindowSize;
     }
 
@@ -185,12 +190,45 @@ public class ConnectionFlowControl {
         return timeout;
     }
 
+    FlowControlWatchdog bindWatchdog() {
+        if (type != Type.SERVER) {
+            throw new IllegalArgumentException("Fragment watchdog requires SERVER flow control");
+        }
+        if (watchdog != null) {
+            throw new IllegalStateException("Flow control already bound");
+        }
+        watchdog = new FlowControlWatchdog(timeout.toNanos());
+        return watchdog;
+    }
+
+    void streamOpened(int streamId, FlowControlImpl.Outbound outbound) {
+        if (watchdog != null) {
+            watchdog.streamOpened(streamId, outbound);
+        }
+    }
+
+    void streamClosed(int streamId) {
+        if (watchdog != null) {
+            watchdog.streamClosed(streamId);
+        }
+    }
+
+    void connectionClosed() {
+        if (watchdog != null) {
+            watchdog.connectionClosed();
+        }
+    }
+
     void blockTillOutboundUpdate(long waitStartedNanos, FlowControlImpl.Outbound streamFlowControl) {
         outboundConnectionWindowSize.blockTillUpdate(waitStartedNanos, streamFlowControl);
     }
 
     void signalAllOutboundWaiters() {
         outboundConnectionWindowSize.signalAllWaiters();
+    }
+
+    void signalOutboundWaiter(FlowControlImpl.Outbound streamFlowControl) {
+        outboundConnectionWindowSize.signalWaiter(streamFlowControl);
     }
 
     void signalOutboundWaiterIfWindowAvailable() {
@@ -209,34 +247,6 @@ public class ConnectionFlowControl {
          * Flow control for the client.
          */
         CLIENT;
-    }
-
-    /**
-     * Receives connection and stream credit ready for publication after one consumption operation.
-     * Existing flow-control factories accept this writer through their {@link java.util.function.BiConsumer} parameter.
-     * A writer may coalesce the two updates when both increments are positive. It must publish a lone update without
-     * waiting for another consumption operation, and must not discard connection credit when a stream has closed.
-     */
-    @Api.Internal
-    @FunctionalInterface
-    public interface WindowUpdateWriter extends BiConsumer<Integer, Http2WindowUpdate> {
-        /**
-         * Publish available receive-window credit. Zero means that the corresponding window has no update to send.
-         * Updates not associated with a stream use stream ID zero and a zero stream increment.
-         *
-         * @param streamId stream associated with the credit return, or zero when not associated with a stream
-         * @param connectionIncrement non-negative connection-window increment
-         * @param streamIncrement non-negative stream-window increment
-         */
-        void write(int streamId, int connectionIncrement, int streamIncrement);
-
-        @Override
-        default void accept(Integer streamId, Http2WindowUpdate update) {
-            Objects.requireNonNull(streamId);
-            Objects.requireNonNull(update);
-            int increment = update.windowSizeIncrement();
-            write(streamId, streamId == 0 ? increment : 0, streamId == 0 ? 0 : increment);
-        }
     }
 
     /**

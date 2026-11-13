@@ -79,15 +79,24 @@ public class StreamFlowControl {
     }
 
     /**
-     * Cancels outbound DATA flow control and wakes writers waiting for stream or connection credit.
+     * Cancels outbound DATA flow control and wakes this stream's writers waiting for stream or connection credit.
      * Subsequent credit checks and waits throw the supplied failure. A frame already selected for
      * output may still finish, but cancellation neither interrupts the writing thread nor closes
      * the shared connection. Inbound flow control is unaffected.
+     * <p>
+     * Each explicit cancellation replaces the previously recorded failure, including a generic cancellation failure.
+     * Explicit cancellations have no priority by error code or exception type: a writer observes the failure recorded
+     * when it checks. Writers already awakened by an earlier cancellation may observe that earlier failure.
      *
      * @param failure failure reported to outbound writers
      */
     @Api.Internal
     public void cancelOutbound(Http2Exception failure) {
         outboundFlowControl.cancel(Objects.requireNonNull(failure));
+    }
+
+    void closeOutbound() {
+        // Lifecycle retirement preserves a previously published typed cancellation.
+        outboundFlowControl.closeStreamWindow();
     }
 }

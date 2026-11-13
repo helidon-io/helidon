@@ -1,5 +1,5 @@
 /*
- * Copyright (c) 2022, 2023 Oracle and/or its affiliates.
+ * Copyright (c) 2022, 2026 Oracle and/or its affiliates.
  *
  * Licensed under the Apache License, Version 2.0 (the "License");
  * you may not use this file except in compliance with the License.
@@ -143,11 +143,15 @@ public enum Http2StreamState {
 
     /**
      * Check that the frame is ok for current state.
+     * Header-related state transitions are applied when the logical header block is complete.
+     * Callers processing individual HEADERS and CONTINUATION fragments must retain the END_STREAM value from
+     * the original HEADERS and supply it when completing the block. CONTINUATION has no END_STREAM wire flag.
+     * Callers remain responsible for enforcing contiguous, same-stream header fragments.
      *
      * @param current      current stream state
      * @param frameType    frame type
      * @param send         send
-     * @param endOfStream  whether end of stream
+     * @param endOfStream  whether end of stream; for header fragments, the original HEADERS value
      * @param endOfHeaders whether end of headers
      * @return stream state
      */
@@ -185,7 +189,7 @@ public enum Http2StreamState {
             return checkWindowUpdate(current, send);
         }
         case CONTINUATION -> {
-            return checkHeaders(current, send, endOfHeaders, endOfStream, "continuation");
+            return checkHeaders(current, send, endOfStream, endOfHeaders, "continuation");
         }
         default -> throw new Http2Exception(Http2ErrorCode.INTERNAL, "Invalid stream state (unknown)");
         }
@@ -272,11 +276,11 @@ public enum Http2StreamState {
             }
             // 5.1. half-closed (local): An endpoint can receive any type of frame in this state
             if (current == HALF_CLOSED_LOCAL) {
-                return HALF_CLOSED_LOCAL;
+                return endOfStream && endOfHeaders ? CLOSED : HALF_CLOSED_LOCAL;
             }
 
             if (current == OPEN) {
-                return endOfStream ? HALF_CLOSED_REMOTE : OPEN;
+                return endOfStream && endOfHeaders ? HALF_CLOSED_REMOTE : OPEN;
             }
             throw new Http2Exception(Http2ErrorCode.PROTOCOL, "Received " + type + " in invalid state: " + current);
         }

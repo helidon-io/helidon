@@ -77,8 +77,9 @@ class Http2VirtualWriterTest {
             Http2FrameHeader header = Http2FrameHeader.create(buffer);
             assertThat(header.type(), is(Http2FrameType.DATA));
             assertThat(header.length(), is(PAYLOAD_LENGTH));
-            assertThat(header.length(), lessThanOrEqualTo(connection.outbound().getRemainingWindowSize()));
-            assertThat(connection.outbound().getRemainingWindowSize(), is(expectedBytes - writtenBytes.get()));
+            assertThat(header.length(), lessThanOrEqualTo(expectedBytes - writtenBytes.get()));
+            assertThat(connection.outbound().getRemainingWindowSize(),
+                       is(expectedBytes - writtenBytes.get() - header.length()));
             byte[] payload = buffer.readBytes();
             assertThat(payload.length, is(PAYLOAD_LENGTH));
             WriteInvocation owner = invocations.get(Byte.toUnsignedInt(payload[0]));

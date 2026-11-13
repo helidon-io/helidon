@@ -41,6 +41,7 @@ import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.Timeout;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.ValueSource;
+import org.mockito.InOrder;
 
 import static org.hamcrest.MatcherAssert.assertThat;
 import static org.hamcrest.Matchers.contains;
@@ -53,12 +54,211 @@ import static org.junit.jupiter.api.Assertions.assertAll;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.Mockito.doAnswer;
+import static org.mockito.Mockito.inOrder;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
+import static org.mockito.Mockito.verifyNoMoreInteractions;
 
 class Http2ConnectionWriterLivenessTest {
     private static final int WAIT_SECONDS = 5;
+
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    @Timeout(10)
+    void tryWritePartialPublicationFailureClosesAndRejectsFurtherWrites(boolean reset) {
+        SocketWriterException expected = new SocketWriterException();
+        byte[] publishedHeader = new byte[Http2FrameHeader.LENGTH];
+        DataWriter transport = mock(DataWriter.class);
+        doAnswer(invocation -> {
+            // The transport publishes a header before failing; subsequent frames cannot reuse the connection.
+            invocation.<BufferData>getArgument(0).read(publishedHeader);
+            throw expected;
+        }).when(transport).writeNow(any(BufferData.class));
+        Http2ConnectionWriter writer = new Http2ConnectionWriter(mock(SocketContext.class), transport, List.of());
+        Http2FrameData frame = reset ? resetFrame() : Http2Ping.create().toFrameData();
+        Runnable guard = mock(Runnable.class);
+
+        assertThat(assertThrows(SocketWriterException.class, () -> writer.tryWrite(frame, guard)), sameInstance(expected));
+
+        assertThat(Http2FrameHeader.create(BufferData.create(publishedHeader)).type(),
+                   is(reset ? Http2FrameType.RST_STREAM : Http2FrameType.PING));
+        assertTerminalWrites(writer, expected);
+        assertThat(assertThrows(IllegalStateException.class, () -> writer.tryWrite(frame, guard)).getCause(),
+                   sameInstance(expected));
+        verify(guard).run();
+        verify(transport).writeNow(any(BufferData.class));
+        verify(transport).close();
+        verifyNoMoreInteractions(transport, guard);
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    @Timeout(10)
+    void tryWriteGuardFailureLeavesWriterUsable(boolean reset) {
+        IllegalStateException expected = new IllegalStateException("Guard rejected the frame");
+        DataWriter transport = mock(DataWriter.class);
+        Http2ConnectionWriter writer = new Http2ConnectionWriter(mock(SocketContext.class), transport, List.of());
+        Http2FrameData frame = reset ? resetFrame() : Http2Ping.create().toFrameData();
+
+        assertThat(assertThrows(IllegalStateException.class, () -> writer.tryWrite(frame, () -> {
+            throw expected;
+        })), sameInstance(expected));
+        verifyNoMoreInteractions(transport);
+
+        Runnable guard = mock(Runnable.class);
+        assertThat(writer.tryWrite(frame, guard), is(true));
+        InOrder order = inOrder(guard, transport);
+        order.verify(guard).run();
+        order.verify(transport).writeNow(any(BufferData.class));
+        verifyNoMoreInteractions(transport, guard);
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    @Timeout(20)
+    void tryWriteDoesNotWaitOrInvokeGuardWhileAnotherFrameIsWriting(boolean reset) throws Exception {
+        BlockedDataWriter transport = new BlockedDataWriter(0, 0);
+        Http2ConnectionWriter writer = new Http2ConnectionWriter(mock(SocketContext.class), transport, List.of());
+        AtomicReference<Throwable> dataFailure = new AtomicReference<>();
+        Thread dataWriter = startDataWrite(writer, dataFailure);
+        ExecutorService executor = Executors.newSingleThreadExecutor();
+        Http2FrameData frame = reset ? resetFrame() : Http2Ping.create().toFrameData();
+        Runnable guard = mock(Runnable.class);
+        try {
+            await(transport.dataEntered, "DATA must hold the transport before the nonblocking attempt");
+            Future<Boolean> attempt = executor.submit(() -> writer.tryWrite(frame, guard));
+
+            assertThat(attempt.get(WAIT_SECONDS, TimeUnit.SECONDS), is(false));
+            verifyNoMoreInteractions(guard);
+            assertThat(transport.writeCalls.get(), is(1));
+            transport.releaseData.countDown();
+            join(dataWriter, "DATA writer");
+
+            assertThat(writer.tryWrite(frame, guard), is(true));
+            verify(guard).run();
+            assertThat(dataFailure.get(), nullValue());
+            assertThat(frameTypes(transport.frames),
+                       contains(Http2FrameType.DATA, reset ? Http2FrameType.RST_STREAM : Http2FrameType.PING));
+            assertThat(transport.closeCalls.get(), is(0));
+        } finally {
+            transport.releaseData.countDown();
+            executor.shutdownNow();
+            dataWriter.interrupt();
+            join(dataWriter, "DATA writer cleanup");
+            assertThat(executor.awaitTermination(WAIT_SECONDS, TimeUnit.SECONDS), is(true));
+        }
+    }
+
+    @Test
+    void tryWriteRejectsNullArgumentsBeforePublication() {
+        DataWriter transport = mock(DataWriter.class);
+        Http2ConnectionWriter writer = new Http2ConnectionWriter(mock(SocketContext.class), transport, List.of());
+        Runnable guard = mock(Runnable.class);
+
+        assertThrows(NullPointerException.class, () -> writer.tryWrite(null, guard));
+        assertThrows(NullPointerException.class, () -> writer.tryWrite(Http2Ping.create().toFrameData(), null));
+
+        verifyNoMoreInteractions(transport, guard);
+    }
+
+    @Test
+    void resetPublicationRejectsOtherFramesAndNullsWithoutCallingCallback() {
+        DataWriter transport = mock(DataWriter.class);
+        Http2ConnectionWriter writer = new Http2ConnectionWriter(mock(SocketContext.class), transport, List.of());
+        Runnable callback = mock(Runnable.class);
+
+        assertThrows(IllegalArgumentException.class, () -> writer.writeReset(Http2Ping.create().toFrameData(), callback));
+        assertThrows(NullPointerException.class, () -> writer.writeReset(null, callback));
+        assertThrows(NullPointerException.class, () -> writer.writeReset(resetFrame(), null));
+        verifyNoMoreInteractions(transport, callback);
+
+        writer.writeReset(resetFrame(), callback);
+
+        verify(transport).writeNow(any(BufferData.class));
+        verify(callback).run();
+        verifyNoMoreInteractions(transport, callback);
+    }
+
+    @Test
+    @Timeout(20)
+    void guardedResetRejectsInvalidArgumentsBeforeWaitingForWriter() throws Exception {
+        BlockedDataWriter transport = new BlockedDataWriter(0, 0);
+        Http2ConnectionWriter writer = new Http2ConnectionWriter(mock(SocketContext.class), transport, List.of());
+        AtomicReference<Throwable> dataFailure = new AtomicReference<>();
+        Thread dataWriter = startDataWrite(writer, dataFailure);
+        ExecutorService executor = Executors.newSingleThreadExecutor();
+        Runnable guard = mock(Runnable.class);
+        List<Http2FrameData> invalidFrames = List.of(
+                dataFrame(),
+                Http2Ping.create().toFrameData(),
+                new Http2GoAway(1, Http2ErrorCode.NO_ERROR, "")
+                        .toFrameData(Http2Settings.create(), 0, Http2Flag.NoFlags.create()),
+                updateFrame(1, 1),
+                resetFrame(0, 4, 4),
+                resetFrame(-1, 4, 4),
+                resetFrame(1, 0, 4),
+                resetFrame(1, 3, 4),
+                resetFrame(1, 5, 4),
+                resetFrame(1, 4, 0),
+                resetFrame(1, 4, 3),
+                resetFrame(1, 4, 5));
+        try {
+            await(transport.dataEntered, "DATA must hold serialization before argument validation");
+            Future<?> validation = executor.submit(() -> {
+                for (Http2FrameData frame : invalidFrames) {
+                    assertThrows(IllegalArgumentException.class, () -> writer.writeResetGuarded(frame, guard));
+                }
+                assertThrows(NullPointerException.class, () -> writer.writeResetGuarded(null, guard));
+                assertThrows(NullPointerException.class,
+                             () -> writer.writeResetGuarded(new Http2FrameData(null, BufferData.create(new byte[4])), guard));
+                assertThrows(NullPointerException.class,
+                             () -> writer.writeResetGuarded(new Http2FrameData(resetFrame().header(), null), guard));
+                assertThrows(NullPointerException.class, () -> writer.writeResetGuarded(resetFrame(), null));
+            });
+
+            validation.get(WAIT_SECONDS, TimeUnit.SECONDS);
+            assertThat("invalid resets must finish before DATA releases serialization",
+                       transport.releaseData.getCount(), is(1L));
+            assertThat(dataWriter.isAlive(), is(true));
+            assertThat(transport.writeCalls.get(), is(1));
+            assertThat(transport.closeCalls.get(), is(0));
+            verifyNoMoreInteractions(guard);
+
+            transport.releaseData.countDown();
+            join(dataWriter, "DATA writer");
+            writer.writeResetGuarded(resetFrame(), guard);
+            verify(guard).run();
+            verifyNoMoreInteractions(guard);
+            assertThat(dataFailure.get(), nullValue());
+            assertThat(frameTypes(transport.frames), contains(Http2FrameType.DATA, Http2FrameType.RST_STREAM));
+            assertThat(transport.closeCalls.get(), is(0));
+        } finally {
+            transport.releaseData.countDown();
+            executor.shutdownNow();
+            dataWriter.interrupt();
+            join(dataWriter, "DATA writer cleanup");
+            assertThat(executor.awaitTermination(WAIT_SECONDS, TimeUnit.SECONDS), is(true));
+        }
+    }
+
+    @Test
+    void resetCompletionFailureTerminatesWriterAfterPublication() {
+        DataWriter transport = mock(DataWriter.class);
+        Http2ConnectionWriter writer = new Http2ConnectionWriter(mock(SocketContext.class), transport, List.of());
+        IllegalStateException expected = new IllegalStateException("Reset completion failed");
+        Runnable callback = () -> {
+            verify(transport).writeNow(any(BufferData.class));
+            throw expected;
+        };
+
+        assertThat(assertThrows(IllegalStateException.class, () -> writer.writeReset(resetFrame(), callback)),
+                   sameInstance(expected));
+        assertTerminalWrites(writer, expected);
+        verify(transport).writeNow(any(BufferData.class));
+        verify(transport).close();
+        verifyNoMoreInteractions(transport);
+    }
 
     @ParameterizedTest
     @ValueSource(booleans = {false, true})
@@ -73,7 +273,7 @@ class Http2ConnectionWriterLivenessTest {
             await(transport.dataEntered, "DATA must hold the transport before credit is returned");
             Future<?> admitted = executor.submit(() -> {
                 if (paired) {
-                    writer.writeBatch(updateFrame(0, 7), updateFrame(1, 11));
+                    writer.writeWindowUpdates(updateFrame(0, 7), updateFrame(1, 11));
                 } else {
                     writer.write(updateFrame(1, 7));
                 }
@@ -114,7 +314,7 @@ class Http2ConnectionWriterLivenessTest {
             Future<?> admitted = executor.submit(() -> {
                 for (int index = 0; index < updates; index++) {
                     if (paired) {
-                        writer.writeBatch(updateFrame(0, 1), updateFrame(1, 3));
+                        writer.writeWindowUpdates(updateFrame(0, 1), updateFrame(1, 3));
                     } else {
                         writer.write(updateFrame(0, 1));
                         writer.write(updateFrame(1, 3));
@@ -168,7 +368,7 @@ class Http2ConnectionWriterLivenessTest {
         Thread dataWriter = startDataWrite(writer, dataFailure);
         Thread resetWriter = Thread.ofVirtual().unstarted(() -> {
             try {
-                writer.write(resetFrame(), () -> resetCallback.set(true));
+                writer.writeReset(resetFrame(), () -> resetCallback.set(true));
             } catch (Throwable t) {
                 resetFailure.set(t);
             }
@@ -215,7 +415,7 @@ class Http2ConnectionWriterLivenessTest {
             public void frameHeader(SocketContext ctx, int streamId, Http2FrameHeader header) {
                 if (header.type() == Http2FrameType.RST_STREAM) {
                     writerRef.get().write(updateFrame(1, 19));
-                    writerRef.get().writeBatch(updateFrame(0, 17), updateFrame(1, 23));
+                    writerRef.get().writeWindowUpdates(updateFrame(0, 17), updateFrame(1, 23));
                 }
             }
         };
@@ -227,11 +427,11 @@ class Http2ConnectionWriterLivenessTest {
         Thread dataWriter = startDataWrite(writer, dataFailure);
         Thread resetWriter = Thread.ofVirtual().unstarted(() -> {
             try {
-                writer.write(resetFrame(), () -> {
+                writer.writeReset(resetFrame(), () -> {
                     assertThat("reset completion must follow its physical write",
                                frameTypes(transport.frames).contains(Http2FrameType.RST_STREAM), is(true));
                     callbackCalls.incrementAndGet();
-                    writer.writeBatch(updateFrame(0, 29), updateFrame(1, 31));
+                    writer.writeWindowUpdates(updateFrame(0, 29), updateFrame(1, 31));
                 });
             } catch (Throwable t) {
                 resetFailure.set(t);
@@ -241,7 +441,7 @@ class Http2ConnectionWriterLivenessTest {
         try {
             await(transport.dataEntered, "DATA must hold the writer before credit and reset are submitted");
             Future<?> admitted = executor.submit(() -> {
-                writer.writeBatch(updateFrame(0, 13), updateFrame(1, 7));
+                writer.writeWindowUpdates(updateFrame(0, 13), updateFrame(1, 7));
                 writer.write(updateFrame(1, 11));
             });
             admitted.get(WAIT_SECONDS, TimeUnit.SECONDS);
@@ -300,7 +500,7 @@ class Http2ConnectionWriterLivenessTest {
         AtomicReference<Throwable> pingFailure = new AtomicReference<>();
         Thread resetWriter = Thread.ofVirtual().unstarted(() -> {
             try {
-                writer.write(resetFrame(), () -> {
+                writer.writeReset(resetFrame(), () -> {
                     assertThat(frameTypes(frames), contains(Http2FrameType.RST_STREAM));
                     callbackEntered.countDown();
                     await(releaseCallback, "reset completion callback must be released");
@@ -350,7 +550,7 @@ class Http2ConnectionWriterLivenessTest {
         ExecutorService executor = Executors.newSingleThreadExecutor();
         try {
             await(transport.dataEntered, "DATA must hold the transport before asynchronous admission");
-            Future<?> admitted = executor.submit(() -> writer.writeBatch(updateFrame(0, 7), updateFrame(1, 11)));
+            Future<?> admitted = executor.submit(() -> writer.writeWindowUpdates(updateFrame(0, 7), updateFrame(1, 11)));
             admitted.get(WAIT_SECONDS, TimeUnit.SECONDS);
             transport.releaseData.countDown();
             join(dataWriter, "DATA writer");
@@ -376,8 +576,10 @@ class Http2ConnectionWriterLivenessTest {
         Http2Headers headers = Http2Headers.create(WritableHeaders.create()).status(Status.OK_200);
         List<Runnable> writes = List.of(
                 () -> writer.write(Http2Ping.create().toFrameData()),
+                () -> writer.tryWrite(Http2Ping.create().toFrameData(), () -> { }),
+                () -> writer.writeResetGuarded(resetFrame(), () -> { }),
                 () -> writer.write(updateFrame(0, 1)),
-                () -> writer.writeBatch(updateFrame(0, 1), updateFrame(1, 1)),
+                () -> writer.writeWindowUpdates(updateFrame(0, 1), updateFrame(1, 1)),
                 () -> writer.writeData(dataFrame(), FlowControl.Outbound.NOOP),
                 () -> writer.writeHeaders(headers, 3, Http2Flag.HeaderFlags.create(Http2Flag.END_OF_HEADERS),
                                           FlowControl.Outbound.NOOP)
@@ -412,6 +614,14 @@ class Http2ConnectionWriterLivenessTest {
 
     private static Http2FrameData resetFrame() {
         return new Http2RstStream(Http2ErrorCode.CANCEL).toFrameData(null, 1, Http2Flag.NoFlags.create());
+    }
+
+    private static Http2FrameData resetFrame(int streamId, int declaredLength, int dataLength) {
+        return new Http2FrameData(Http2FrameHeader.create(declaredLength,
+                                                         Http2FrameTypes.RST_STREAM,
+                                                         Http2Flag.NoFlags.create(),
+                                                         streamId),
+                                  BufferData.create(new byte[dataLength]));
     }
 
     private static List<CapturedFrame> parseFrames(byte[] bytes) {

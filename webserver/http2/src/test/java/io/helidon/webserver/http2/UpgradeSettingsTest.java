@@ -327,7 +327,7 @@ class UpgradeSettingsTest {
     }
 
     private static ListenerContext mockListenerContext() {
-        ListenerContext listenerContext = mock(ListenerContext.class);
+        ListenerContext listenerContext = Http2TestFixtures.listenerContext();
         when(listenerContext.config()).thenReturn(ListenerConfig.builder().build());
         return listenerContext;
     }

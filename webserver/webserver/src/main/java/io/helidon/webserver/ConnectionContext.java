@@ -19,6 +19,7 @@ package io.helidon.webserver;
 import java.util.Optional;
 import java.util.concurrent.ExecutorService;
 
+import io.helidon.common.Api;
 import io.helidon.common.buffers.DataReader;
 import io.helidon.common.buffers.DataWriter;
 import io.helidon.common.socket.HelidonSocket;
@@ -80,5 +81,24 @@ public interface ConnectionContext extends SocketContext {
      */
     default HelidonSocket serverSocket() {
         throw new UnsupportedOperationException("Not supported");
+    }
+
+    /**
+     * Request termination of the connection transport during connection teardown.
+     * <p>
+     * The default implementation delegates to {@code serverSocket().close()}, using the socket wrapper's close
+     * semantics. It does not guarantee a raw transport abort or a non-blocking TLS close.
+     * <p>
+     * Implementations used for timeout recovery must override this method if closing their socket wrapper can
+     * wait for the blocked I/O that triggered the timeout. Such overrides should close the underlying transport
+     * without waiting for graceful protocol shutdown.
+     * <p>
+     * Helidon's network implementation attempts to close the underlying socket channel directly, bypassing
+     * graceful TLS shutdown to unblock pending reads and writes. It logs and suppresses {@link java.io.IOException}
+     * from channel closure. This operation does not guarantee a bounded completion time or completion of connection cleanup.
+     */
+    @Api.Internal
+    default void abortSocket() {
+        serverSocket().close();
     }
 }

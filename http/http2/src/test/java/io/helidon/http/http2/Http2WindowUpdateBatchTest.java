@@ -34,6 +34,7 @@ import java.util.concurrent.Future;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
+import java.util.function.BiConsumer;
 
 import io.helidon.common.buffers.BufferData;
 import io.helidon.common.buffers.DataWriter;
@@ -48,6 +49,7 @@ import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.Timeout;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.CsvSource;
+import org.junit.jupiter.params.provider.ValueSource;
 
 import static org.hamcrest.MatcherAssert.assertThat;
 import static org.hamcrest.Matchers.contains;
@@ -74,21 +76,53 @@ class Http2WindowUpdateBatchTest {
     private static final int DEFAULT_WINDOW = WindowSize.DEFAULT_WIN_SIZE;
     private static final int READY_CREDIT = DEFAULT_WINDOW / 2 + 1;
 
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void returnedByteUnblocksSiblingAtDefaultConnectionWindow(boolean server) {
+        List<Credit> updates = new ArrayList<>();
+        ConnectionFlowControl peer = connection(!server, (streamId, update) -> { });
+        ConnectionFlowControl receiver = connection(server, (streamId, update) -> {
+            updates.add(new Credit(streamId, update.windowSizeIncrement()));
+            if (streamId == 0) {
+                peer.incrementOutboundConnectionWindowSize(update.windowSizeIncrement());
+            }
+        });
+        FlowControl.Inbound first = stream(receiver, 1, DEFAULT_WINDOW);
+        FlowControl.Outbound sibling = peer.createStreamFlowControl(3, DEFAULT_WINDOW,
+                                                                    WindowSize.DEFAULT_MAX_FRAME_SIZE).outbound();
+        first.decrementWindowSize(DEFAULT_WINDOW);
+        peer.outbound().decrementWindowSize(DEFAULT_WINDOW);
+        assertThat(sibling.getRemainingWindowSize(), is(0));
+
+        // The application reads one byte, then waits for the sibling before draining stream 1.
+        first.incrementWindowSize(1);
+
+        assertThat(updates, contains(new Credit(0, 1), new Credit(1, 1)));
+        assertThat(sibling.getRemainingWindowSize(), is(1));
+        Http2FrameData response = new Http2FrameData(
+                Http2FrameHeader.create(1, Http2FrameTypes.DATA, Http2Flag.DataFlags.create(Http2Flag.END_OF_STREAM), 3),
+                BufferData.create(new byte[] {7}));
+        assertThat(sibling.cut(response).length, is(1));
+        sibling.decrementWindowSize(1);
+        assertThat(peer.outbound().getRemainingWindowSize(), is(0));
+        assertThat(first.getRemainingWindowSize(), is(1));
+    }
+
     @Test
-    void coalescesReadyConnectionAndStreamCredit() {
-        List<Batch> updates = new ArrayList<>();
+    void publishesReadyConnectionAndStreamCredit() {
+        List<Credit> updates = new ArrayList<>();
         ConnectionFlowControl connection = connection(DEFAULT_WINDOW, updates);
         FlowControl.Inbound stream = stream(connection, 1, DEFAULT_WINDOW);
 
         consume(stream, READY_CREDIT);
 
-        assertThat(updates, contains(new Batch(1, READY_CREDIT, READY_CREDIT)));
+        assertThat(updates, contains(new Credit(0, READY_CREDIT), new Credit(1, READY_CREDIT)));
         assertThat(stream.getRemainingWindowSize(), is(DEFAULT_WINDOW));
         assertThat(connection.inbound().getRemainingWindowSize(), is(DEFAULT_WINDOW));
     }
 
     @Test
-    void preservesImmediatePartialStreamCreditForLegacyWriter() {
+    void preservesImmediatePartialConnectionAndStreamCredit() {
         int frameSize = WindowSize.DEFAULT_MAX_FRAME_SIZE;
         List<Credit> updates = new ArrayList<>();
         ConnectionFlowControl connection = ConnectionFlowControl.serverBuilder((streamId, update) ->
@@ -96,10 +130,11 @@ class Http2WindowUpdateBatchTest {
         FlowControl.Inbound stream = stream(connection, 1, DEFAULT_WINDOW);
 
         consume(stream, frameSize - 1);
-        assertThat(updates, contains(new Credit(1, frameSize - 1)));
+        assertThat(updates, contains(new Credit(0, frameSize - 1), new Credit(1, frameSize - 1)));
         consume(stream, 1);
 
-        assertThat(updates, contains(new Credit(1, frameSize - 1), new Credit(0, frameSize), new Credit(1, 1)));
+        assertThat(updates, contains(new Credit(0, frameSize - 1), new Credit(1, frameSize - 1),
+                                    new Credit(0, 1), new Credit(1, 1)));
     }
 
     @ParameterizedTest
@@ -108,33 +143,34 @@ class Http2WindowUpdateBatchTest {
                                                                  int streamWindow,
                                                                  int connectionIncrement,
                                                                  int streamIncrement) {
-        List<Batch> updates = new ArrayList<>();
+        List<Credit> updates = new ArrayList<>();
         ConnectionFlowControl connection = connection(connectionWindow, updates);
         FlowControl.Inbound stream = stream(connection, 3, streamWindow);
 
         consume(stream, READY_CREDIT);
 
         assertThat("a lone ready update must be published by the same consumption operation",
-                   updates, contains(new Batch(3, connectionIncrement, streamIncrement)));
+                   updates, contains(connectionIncrement > 0 ? new Credit(0, connectionIncrement)
+                                                              : new Credit(3, streamIncrement)));
         assertThat(connection.inbound().getRemainingWindowSize(), is(connectionWindow));
     }
 
     @Test
     void publishesConnectionOnlyCreditOutsideStreamConsumption() {
-        List<Batch> updates = new ArrayList<>();
+        List<Credit> updates = new ArrayList<>();
         ConnectionFlowControl connection = connection(DEFAULT_WINDOW, updates);
 
         connection.decrementInboundConnectionWindowSize(READY_CREDIT);
         connection.incrementInboundConnectionWindowSize(READY_CREDIT);
 
-        assertThat(updates, contains(new Batch(0, READY_CREDIT, 0)));
+        assertThat(updates, contains(new Credit(0, READY_CREDIT)));
         assertThat(connection.inbound().getRemainingWindowSize(), is(DEFAULT_WINDOW));
     }
 
     @Test
     void doesNotPublishZeroOrSubthresholdCredit() {
         int initialWindow = 65_536;
-        List<Batch> updates = new ArrayList<>();
+        List<Credit> updates = new ArrayList<>();
         ConnectionFlowControl connection = connection(initialWindow, updates);
         FlowControl.Inbound stream = stream(connection, 1, initialWindow);
 
@@ -149,7 +185,7 @@ class Http2WindowUpdateBatchTest {
     }
 
     @Test
-    void preservesConnectionFirstOrderForLegacyWriter() {
+    void preservesConnectionFirstOrder() {
         List<Credit> updates = new ArrayList<>();
         ConnectionFlowControl connection = ConnectionFlowControl.serverBuilder((streamId, update) ->
                 updates.add(new Credit(streamId, update.windowSizeIncrement()))).build();
@@ -159,18 +195,51 @@ class Http2WindowUpdateBatchTest {
         assertThat(updates, contains(new Credit(0, READY_CREDIT), new Credit(1, READY_CREDIT)));
     }
 
+    @ParameterizedTest
+    @CsvSource({"false, -1", "false, 0", "false, 1", "true, -1", "true, 0", "true, 1"})
+    void callbacksPreserveAccountingOrderAndFailureIdentity(boolean server, int failedStreamId) {
+        List<Credit> updates = new ArrayList<>();
+        AtomicReference<FlowControl.Inbound> streamRef = new AtomicReference<>();
+        AtomicReference<ConnectionFlowControl> connectionRef = new AtomicReference<>();
+        IllegalStateException failure = new IllegalStateException("Window update failed");
+        ConnectionFlowControl connection = connection(server, (streamId, update) -> {
+            updates.add(new Credit(streamId, update.windowSizeIncrement()));
+            assertThat(connectionRef.get().inbound().getRemainingWindowSize(), is(DEFAULT_WINDOW));
+            assertThat(streamRef.get().getRemainingWindowSize(),
+                       is(streamId == 0 ? DEFAULT_WINDOW - READY_CREDIT : DEFAULT_WINDOW));
+            if (streamId == failedStreamId) {
+                throw failure;
+            }
+        });
+        FlowControl.Inbound stream = stream(connection, 1, DEFAULT_WINDOW);
+        connectionRef.set(connection);
+        streamRef.set(stream);
+        stream.decrementWindowSize(READY_CREDIT);
+
+        if (failedStreamId < 0) {
+            stream.incrementWindowSize(READY_CREDIT);
+        } else {
+            assertThat(assertThrows(IllegalStateException.class, () -> stream.incrementWindowSize(READY_CREDIT)),
+                       sameInstance(failure));
+        }
+
+        if (failedStreamId == 0) {
+            assertThat(updates, contains(new Credit(0, READY_CREDIT)));
+            assertThat(stream.getRemainingWindowSize(), is(DEFAULT_WINDOW - READY_CREDIT));
+        } else {
+            assertThat(updates, contains(new Credit(0, READY_CREDIT), new Credit(1, READY_CREDIT)));
+            assertThat(stream.getRemainingWindowSize(), is(DEFAULT_WINDOW));
+        }
+        assertThat(connection.inbound().getRemainingWindowSize(), is(DEFAULT_WINDOW));
+        stream.incrementWindowSize(0);
+        assertThat("zero credit must not replay a failed callback", updates, hasSize(failedStreamId == 0 ? 1 : 2));
+    }
+
     @Test
-    void bridgesSingleUpdatesAndRejectsNullArguments() {
-        List<Batch> updates = new ArrayList<>();
-        ConnectionFlowControl.WindowUpdateWriter writer = (streamId, connectionIncrement, streamIncrement) ->
-                updates.add(new Batch(streamId, connectionIncrement, streamIncrement));
-
-        writer.accept(0, new Http2WindowUpdate(7));
-        writer.accept(3, new Http2WindowUpdate(11));
-        assertThrows(NullPointerException.class, () -> writer.accept(null, new Http2WindowUpdate(1)));
-        assertThrows(NullPointerException.class, () -> writer.accept(0, null));
-
-        assertThat(updates, contains(new Batch(0, 7, 0), new Batch(3, 0, 11)));
+    void callbackFactoriesRejectNullAtTheBoundary() {
+        assertThrows(NullPointerException.class,
+                     () -> ConnectionFlowControl.serverBuilder(null));
+        assertThrows(NullPointerException.class, () -> ConnectionFlowControl.clientBuilder(null));
     }
 
     @Test
@@ -183,7 +252,7 @@ class Http2WindowUpdateBatchTest {
         DataWriter dataWriter = mock(DataWriter.class, delegatesTo(SocketWriter.create(plainSocket)));
         Http2ConnectionWriter writer = new Http2ConnectionWriter(plainSocket, dataWriter, List.of());
 
-        writer.writeBatch(updateFrame(0, 17), updateFrame(3, 19));
+        writer.writeWindowUpdates(updateFrame(0, 17), updateFrame(3, 19));
 
         verify(dataWriter, times(1)).writeNow(any(BufferData.class));
         verify(dataWriter, never()).writeNow(any(BufferData[].class));
@@ -200,29 +269,29 @@ class Http2WindowUpdateBatchTest {
         DataWriter dataWriter = mock(DataWriter.class);
         Http2ConnectionWriter writer = new Http2ConnectionWriter(mock(SocketContext.class), dataWriter, List.of());
 
-        assertThrows(NullPointerException.class, () -> writer.writeBatch(null, updateFrame(1, 1)));
-        assertThrows(NullPointerException.class, () -> writer.writeBatch(updateFrame(0, 1), null));
+        assertThrows(NullPointerException.class, () -> writer.writeWindowUpdates(null, updateFrame(1, 1)));
+        assertThrows(NullPointerException.class, () -> writer.writeWindowUpdates(updateFrame(0, 1), null));
 
         verifyNoMoreInteractions(dataWriter);
     }
 
     @Test
     @Timeout(30)
-    void preservesConcurrentCreditWhileFirstBatchCallbackIsBlocked() throws Exception {
+    void preservesConcurrentCreditWhileFirstCallbackIsBlocked() throws Exception {
         int initialWindow = 65_536;
         int readyCredit = initialWindow / 2 + 1;
-        Queue<Batch> updates = new ConcurrentLinkedQueue<>();
+        Queue<Credit> updates = new ConcurrentLinkedQueue<>();
         CountDownLatch firstCallbackEntered = new CountDownLatch(1);
         CountDownLatch releaseFirstCallback = new CountDownLatch(1);
         AtomicInteger callbacks = new AtomicInteger();
-        ConnectionFlowControl.WindowUpdateWriter batchWriter = (streamId, connectionIncrement, streamIncrement) -> {
-            updates.add(new Batch(streamId, connectionIncrement, streamIncrement));
+        BiConsumer<Integer, Http2WindowUpdate> callback = (streamId, update) -> {
+            updates.add(new Credit(streamId, update.windowSizeIncrement()));
             if (callbacks.incrementAndGet() == 1) {
                 firstCallbackEntered.countDown();
-                await(releaseFirstCallback, "the first batch callback must be released");
+                await(releaseFirstCallback, "the first callback must be released");
             }
         };
-        ConnectionFlowControl connection = ConnectionFlowControl.serverBuilder(batchWriter)
+        ConnectionFlowControl connection = ConnectionFlowControl.serverBuilder(callback)
                 .initialWindowSize(initialWindow)
                 .build();
         FlowControl.Inbound first = stream(connection, 1, initialWindow);
@@ -232,12 +301,12 @@ class Http2WindowUpdateBatchTest {
         ExecutorService executor = Executors.newVirtualThreadPerTaskExecutor();
         try {
             Future<?> firstReturn = executor.submit(() -> first.incrementWindowSize(readyCredit));
-            assertThat("the first consumer must reach the batch callback",
+            assertThat("the first consumer must reach the callback",
                        firstCallbackEntered.await(WAIT_SECONDS, TimeUnit.SECONDS), is(true));
             Future<?> secondReturn = executor.submit(() -> second.incrementWindowSize(initialWindow - readyCredit));
             secondReturn.get(WAIT_SECONDS, TimeUnit.SECONDS);
             assertThat("the concurrent return must not reuse the first consumer's claimed credit",
-                       updates, contains(new Batch(1, readyCredit, readyCredit)));
+                       updates, contains(new Credit(0, readyCredit)));
 
             releaseFirstCallback.countDown();
             firstReturn.get(WAIT_SECONDS, TimeUnit.SECONDS);
@@ -245,7 +314,8 @@ class Http2WindowUpdateBatchTest {
             consume(second, 2);
 
             assertThat("both stream and shared connection credit must be published exactly once",
-                       updates, contains(new Batch(1, readyCredit, readyCredit), new Batch(3, readyCredit, readyCredit)));
+                       updates, contains(new Credit(0, readyCredit), new Credit(1, readyCredit),
+                                         new Credit(0, readyCredit), new Credit(3, readyCredit)));
             assertAll(
                     () -> assertThat(connection.inbound().getRemainingWindowSize(), is(initialWindow)),
                     () -> assertThat(first.getRemainingWindowSize(), is(initialWindow)),
@@ -301,7 +371,7 @@ class Http2WindowUpdateBatchTest {
         });
         Thread batchWriter = Thread.ofPlatform().unstarted(() -> {
             try {
-                writer.writeBatch(updateFrame(0, 17), updateFrame(3, 19));
+                writer.writeWindowUpdates(updateFrame(0, 17), updateFrame(3, 19));
             } catch (Throwable t) {
                 batchFailure.set(t);
             }
@@ -368,7 +438,7 @@ class Http2WindowUpdateBatchTest {
         Http2ConnectionWriter writer = new Http2ConnectionWriter(mock(SocketContext.class), dataWriter, List.of());
 
         assertThat(assertThrows(UncheckedIOException.class,
-                                () -> writer.writeBatch(updateFrame(0, 17), updateFrame(3, 19))), sameInstance(expected));
+                                () -> writer.writeWindowUpdates(updateFrame(0, 17), updateFrame(3, 19))), sameInstance(expected));
         ExecutorService executor = Executors.newSingleThreadExecutor();
         try {
             Future<IllegalStateException> subsequentWrite = executor.submit(() ->
@@ -384,9 +454,13 @@ class Http2WindowUpdateBatchTest {
         }
     }
 
-    private static ConnectionFlowControl connection(int initialWindow, Collection<Batch> updates) {
-        ConnectionFlowControl.WindowUpdateWriter writer = (streamId, connectionIncrement, streamIncrement) ->
-                updates.add(new Batch(streamId, connectionIncrement, streamIncrement));
+    private static ConnectionFlowControl connection(boolean server, BiConsumer<Integer, Http2WindowUpdate> writer) {
+        return (server ? ConnectionFlowControl.serverBuilder(writer) : ConnectionFlowControl.clientBuilder(writer)).build();
+    }
+
+    private static ConnectionFlowControl connection(int initialWindow, Collection<Credit> updates) {
+        BiConsumer<Integer, Http2WindowUpdate> writer = (streamId, update) ->
+                updates.add(new Credit(streamId, update.windowSizeIncrement()));
         return ConnectionFlowControl.serverBuilder(writer).initialWindowSize(initialWindow).build();
     }
 
@@ -429,9 +503,6 @@ class Http2WindowUpdateBatchTest {
             Thread.currentThread().interrupt();
             throw new AssertionError(message, e);
         }
-    }
-
-    private record Batch(int streamId, int connectionIncrement, int streamIncrement) {
     }
 
     private record Credit(int streamId, int increment) {
