@@ -74,6 +74,7 @@ import org.junit.jupiter.params.provider.ValueSource;
 
 import static org.hamcrest.MatcherAssert.assertThat;
 import static org.hamcrest.Matchers.hasSize;
+import static org.hamcrest.Matchers.instanceOf;
 import static org.hamcrest.Matchers.is;
 import static org.hamcrest.Matchers.not;
 import static org.hamcrest.Matchers.nullValue;
@@ -141,6 +142,82 @@ class Http2ClientWindowUpdateTest {
                 dataWriter.interrupt();
                 headerReader.join(WAIT_TIMEOUT);
                 dataWriter.join(WAIT_TIMEOUT);
+            }
+        }
+    }
+
+    @ParameterizedTest
+    @CsvSource({"0,false,false", "0,true,false", "2147483647,true,false",
+                "0,false,true", "0,true,true", "2147483647,true,true"})
+    void invalidUpdateCancelsNativeCreditWaitBeforeResetCanAcquireWriter(int increment,
+                                                                         boolean connectionCredit,
+                                                                         boolean completedResponse) throws Exception {
+        try (TestConnection test = new TestConnection()) {
+            Http2ClientStream stream = test.openStream();
+            Http2ClientStream sibling = test.openStream();
+            if (completedResponse) {
+                offerCompletedResponseWithTrailers(test, stream);
+            }
+            test.awaitInboundProcessed();
+            test.writer.writes.clear();
+            if (connectionCredit) {
+                test.connection.flowControl().outbound().decrementWindowSize(WindowSize.DEFAULT_WIN_SIZE);
+            } else {
+                stream.flowControl().outbound().resetStreamWindowSize(0);
+            }
+
+            FutureTask<Http2Exception> uploadFailure = new FutureTask<>(
+                    () -> assertThrows(Http2Exception.class, () -> stream.writeData(BufferData.create("upload"), false)));
+            Thread uploader = Thread.ofVirtual().start(uploadFailure);
+            FutureTask<Void> heldWrite = new FutureTask<>(() -> {
+                // A sibling control frame can hold serialization even when connection DATA credit is exhausted.
+                sibling.sendPing();
+                return null;
+            });
+            Thread siblingWriter = Thread.ofVirtual().unstarted(heldWrite);
+            BlockedWrite blockedWrite = test.writer.blockNextWrite(false);
+            try {
+                awaitNativeCreditWait(uploader, stream.flowControl().outbound());
+                siblingWriter.start();
+                assertThat(blockedWrite.entered.await(WAIT_TIMEOUT.toMillis(), TimeUnit.MILLISECONDS), is(true));
+
+                test.offerInbound(new Http2WindowUpdate(increment)
+                                          .toFrameData(null, stream.streamId(), Http2Flag.NoFlags.create()));
+                test.offerInbound(responseFrame(sibling.streamId(), responseHeaders(), true));
+                assertThat(sibling.readHeaders(WAIT_TIMEOUT).status(), is(Status.OK_200));
+
+                Http2Exception cancellation = uploadFailure.get(WAIT_TIMEOUT.toMillis(), TimeUnit.MILLISECONDS);
+                assertThat(cancellation.code(), is(Http2ErrorCode.CANCEL));
+                assertThat(cancellation.getMessage(), is("Stream closed while waiting for a flow control update."));
+                Http2Exception responseFailure = null;
+                if (completedResponse) {
+                    assertCompleteResponseWithTrailers(stream);
+                } else {
+                    responseFailure = assertThrows(Http2Exception.class, () -> stream.readHeaders(WAIT_TIMEOUT));
+                    assertThat(responseFailure.code(), is(errorCode(increment)));
+                    assertThat(assertThrows(Http2Exception.class, stream::read), sameInstance(responseFailure));
+                }
+                assertThat("cancellation must not depend on releasing writer serialization",
+                           blockedWrite.releaseWrite.getCount(), is(1L));
+                assertThat(heldWrite.isDone(), is(false));
+                assertThat(test.writer.writes, hasSize(0));
+
+                blockedWrite.release();
+                heldWrite.get(WAIT_TIMEOUT.toMillis(), TimeUnit.MILLISECONDS);
+                awaitStreamRetired(test, stream);
+                assertStreamResets(test, stream.streamId(), errorCode(increment), 1);
+                if (!completedResponse) {
+                    assertTrailersFailure(stream, responseFailure);
+                }
+                assertThat(test.transportClosed.getCount(), is(1L));
+            } finally {
+                blockedWrite.release();
+                uploader.interrupt();
+                assertThat(uploader.join(WAIT_TIMEOUT), is(true));
+                if (siblingWriter.getState() != Thread.State.NEW) {
+                    siblingWriter.interrupt();
+                    assertThat(siblingWriter.join(WAIT_TIMEOUT), is(true));
+                }
             }
         }
     }
@@ -695,6 +772,10 @@ class Http2ClientWindowUpdateTest {
                         assertThat(failure.code(), is(Http2ErrorCode.CANCEL));
                     }
                 }
+                if (!requestEnded && increment != 1) {
+                    // Credit cancellation intentionally precedes asynchronous reset publication.
+                    awaitStreamRetired(test, stream);
+                }
                 assertStreamResets(test, stream.streamId(), errorCode(increment), !requestEnded && increment != 1 ? 1 : 0);
                 if (finalUploadPending) {
                     List<Http2FrameData> dataFrames = test.writer.frames().stream()
@@ -818,6 +899,7 @@ class Http2ClientWindowUpdateTest {
                 test.awaitInboundProcessed();
                 assertThat(stream.readHeaders(WAIT_TIMEOUT).status(), is(Status.OK_200));
                 assertThat(stream.read().available(), is(0));
+                awaitStreamRetired(test, stream);
                 assertStreamResets(test, stream.streamId(), errorCode(increment), 1);
                 assertThat(stream.streamState(), is(Http2StreamState.CLOSED));
                 test.offerInbound(responseFrame(sibling.streamId(), responseHeaders(), true));
@@ -870,6 +952,10 @@ class Http2ClientWindowUpdateTest {
                 assertThat(stream.read().available(), is(0));
                 assertThat(stream.streamState(), is(Http2StreamState.CLOSED));
 
+                if (increment != 1) {
+                    // Upload failure no longer implies that the deferred reset has been published.
+                    awaitStreamRetired(test, stream);
+                }
                 int dataFrames = 0;
                 int resets = 0;
                 for (Http2FrameData frame : test.writer.frames()) {
@@ -1136,6 +1222,8 @@ class Http2ClientWindowUpdateTest {
                 assertThat(responseHandled.await(WAIT_TIMEOUT.toMillis(), TimeUnit.MILLISECONDS), is(true));
 
                 assertThat(sibling.readHeaders(WAIT_TIMEOUT).status(), is(Status.OK_200));
+                assertThat("outbound cancellation must await the selected final DATA publication",
+                           failureCompleted.getCount(), is(1L));
                 assertThat(blockedWrite.releaseWrite.getCount(), is(1L));
                 assertThat(upload.isDone(), is(false));
                 assertNoResetOrGoAway(test);
@@ -1207,8 +1295,267 @@ class Http2ClientWindowUpdateTest {
     }
 
     @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void resetAfterClientRetirementDoesNotLeaveAnActiveCoreReset(boolean requestComplete) throws Exception {
+        try (TestConnection test = new TestConnection()) {
+            Http2ClientStream stream = test.openStream(requestComplete);
+            test.awaitInboundProcessed();
+            test.writer.writes.clear();
+
+            stream.resetAndClose(Http2ErrorCode.PROTOCOL);
+
+            assertThat(test.connection.stream(stream.streamId()), is(nullValue()));
+            assertStreamResets(test, stream.streamId(), Http2ErrorCode.PROTOCOL, 1);
+            assertThat(test.connection.writer().resetStream(stream.streamId(), Http2ErrorCode.CANCEL, false)
+                               .toCompletableFuture().get(WAIT_TIMEOUT.toMillis(), TimeUnit.MILLISECONDS), is(false));
+            assertStreamResets(test, stream.streamId(), Http2ErrorCode.PROTOCOL, 1);
+        }
+    }
+
+    @Test
+    void suppressedSynchronousResetDoesNotNotifyPublication() throws Exception {
+        CountDownLatch outboundClosed = new CountDownLatch(1);
+        try (TestConnection test = new TestConnection(connectionFlowControl -> {
+            ConnectionFlowControl decorated = spy(connectionFlowControl);
+            doAnswer(invocation -> {
+                StreamFlowControl streamFlowControl = spy((StreamFlowControl) invocation.callRealMethod());
+                FlowControl.Outbound outbound = streamFlowControl.outbound();
+                FlowControl.Outbound tracked = mock(FlowControl.Outbound.class, delegatesTo(outbound));
+                doAnswer(_ -> {
+                    outbound.streamClosed();
+                    outboundClosed.countDown();
+                    return null;
+                }).when(tracked).streamClosed();
+                when(streamFlowControl.outbound()).thenReturn(tracked);
+                return streamFlowControl;
+            }).when(decorated).createStreamFlowControl(anyInt(), anyInt(), anyInt());
+            return decorated;
+        })) {
+            ResetListener listener = new ResetListener(test);
+            Http2ClientStream stream = test.openStream(false, listener);
+            Http2ClientStream sibling = test.openStream();
+            test.awaitInboundProcessed();
+            test.writer.writes.clear();
+            BlockedWrite blockedWrite = test.writer.blockNextWrite(false, true);
+            FutureTask<Void> heldWrite = new FutureTask<>(() -> {
+                sibling.writeData(BufferData.create("pending"), false);
+                return null;
+            });
+            FutureTask<Void> reset = new FutureTask<>(() -> {
+                stream.cancel();
+                return null;
+            });
+            Thread dataWriter = Thread.ofVirtual().start(heldWrite);
+            Thread resetWriter = Thread.ofVirtual().unstarted(reset);
+            try {
+                assertThat(blockedWrite.entered.await(WAIT_TIMEOUT.toMillis(), TimeUnit.MILLISECONDS), is(true));
+                resetWriter.start();
+                assertThat(outboundClosed.await(WAIT_TIMEOUT.toMillis(), TimeUnit.MILLISECONDS), is(true));
+                assertThat(listener.headers, hasSize(0));
+                assertThat(listener.resets, hasSize(0));
+                CountDownLatch peerResetHandled = test.offerInbound(new Http2RstStream(Http2ErrorCode.CANCEL)
+                        .toFrameData(null, stream.streamId(), Http2Flag.NoFlags.create()));
+                assertThat(peerResetHandled.await(WAIT_TIMEOUT.toMillis(), TimeUnit.MILLISECONDS), is(true));
+                assertThat(blockedWrite.releaseWrite.getCount(), is(1L));
+                blockedWrite.release();
+                heldWrite.get(WAIT_TIMEOUT.toMillis(), TimeUnit.MILLISECONDS);
+                reset.get(WAIT_TIMEOUT.toMillis(), TimeUnit.MILLISECONDS);
+                assertStreamResets(test, stream.streamId(), Http2ErrorCode.CANCEL, 0);
+                assertThat(listener.headers, hasSize(0));
+                assertThat(listener.resets, hasSize(0));
+                test.offerInbound(responseFrame(sibling.streamId(), responseHeaders(), true));
+                assertThat(sibling.readHeaders(WAIT_TIMEOUT).status(), is(Status.OK_200));
+            } finally {
+                blockedWrite.release();
+                dataWriter.interrupt();
+                resetWriter.interrupt();
+                assertThat(dataWriter.join(WAIT_TIMEOUT), is(true));
+                if (resetWriter.getState() != Thread.State.NEW) {
+                    assertThat(resetWriter.join(WAIT_TIMEOUT), is(true));
+                }
+            }
+        }
+    }
+
+    @ParameterizedTest
+    @CsvSource({"0,false", "0,true", "2147483647,false", "2147483647,true"})
+    void deferredResetIsCancelledWhileWriterRemainsHeld(int increment, boolean closeConnection) throws Exception {
+        try (TestConnection test = new TestConnection()) {
+            ResetListener listener = new ResetListener(test);
+            Http2ClientStream stream = test.openStream(false, listener);
+            Http2ClientStream sibling = test.openStream();
+            test.awaitInboundProcessed();
+            test.writer.writes.clear();
+
+            BlockedWrite blockedWrite = test.writer.blockNextWrite(false, true);
+            FutureTask<Void> heldWrite = new FutureTask<>(() -> {
+                sibling.writeData(BufferData.create("pending"), false);
+                return null;
+            });
+            FutureTask<Void> connectionClose = new FutureTask<>(() -> {
+                test.connection.closeNow();
+                return null;
+            });
+            Thread dataWriter = Thread.ofVirtual().start(heldWrite);
+            Thread connectionCloser = Thread.ofVirtual().unstarted(connectionClose);
+            try {
+                assertThat(blockedWrite.entered.await(WAIT_TIMEOUT.toMillis(), TimeUnit.MILLISECONDS), is(true));
+                CountDownLatch invalidHandled = test.offerInbound(new Http2WindowUpdate(increment)
+                        .toFrameData(null, stream.streamId(), Http2Flag.NoFlags.create()));
+                // A PING barrier would need the held writer; this latch observes return from frame dispatch.
+                assertThat(invalidHandled.await(WAIT_TIMEOUT.toMillis(), TimeUnit.MILLISECONDS), is(true));
+                awaitOutboundCancelled(stream);
+                Http2Exception failure = assertThrows(Http2Exception.class, () -> stream.readHeaders(WAIT_TIMEOUT));
+                assertThat(failure.code(), is(errorCode(increment)));
+                assertStreamResets(test, stream.streamId(), errorCode(increment), 0);
+                assertThat(listener.headers, hasSize(0));
+                assertThat(listener.resets, hasSize(0));
+
+                if (closeConnection) {
+                    connectionCloser.start();
+                    connectionClose.get(WAIT_TIMEOUT.toMillis(), TimeUnit.MILLISECONDS);
+                    assertThat(test.transportClosed.await(WAIT_TIMEOUT.toMillis(), TimeUnit.MILLISECONDS), is(true));
+                } else {
+                    test.offerInbound(new Http2RstStream(Http2ErrorCode.CANCEL)
+                                              .toFrameData(null, stream.streamId(), Http2Flag.NoFlags.create()));
+                    test.offerInbound(new Http2RstStream(Http2ErrorCode.CANCEL)
+                                              .toFrameData(null, stream.streamId(), Http2Flag.NoFlags.create()));
+                    test.offerInbound(responseFrame(sibling.streamId(), responseHeaders(), true));
+                    assertThat(sibling.readHeaders(WAIT_TIMEOUT).status(), is(Status.OK_200));
+                }
+
+                // Core tests verify native worker interruption/exit; client retirement must not await this writer.
+                awaitStreamRetired(test, stream);
+                assertThat(stream.streamState(), is(Http2StreamState.CLOSED));
+                assertThat(blockedWrite.releaseWrite.getCount(), is(1L));
+                assertThat(heldWrite.isDone(), is(false));
+                assertThat(listener.headers, hasSize(0));
+                assertThat(listener.resets, hasSize(0));
+                assertStreamResets(test, stream.streamId(), errorCode(increment), 0);
+                assertTrailersFailure(stream, failure);
+
+                blockedWrite.release();
+                heldWrite.get(WAIT_TIMEOUT.toMillis(), TimeUnit.MILLISECONDS);
+                if (!closeConnection) {
+                    test.awaitInboundProcessed();
+                    assertThat(test.connection.stream(sibling.streamId()), sameInstance(sibling));
+                    assertThat(sibling.read().available(), is(0));
+                    assertThat(test.transportClosed.getCount(), is(1L));
+                }
+                assertStreamResets(test, stream.streamId(), errorCode(increment), 0);
+                assertThat(listener.headers, hasSize(0));
+                assertThat(listener.resets, hasSize(0));
+                assertThat(listener.publishedResetCounts, hasSize(0));
+            } finally {
+                blockedWrite.release();
+                dataWriter.interrupt();
+                connectionCloser.interrupt();
+                assertThat(dataWriter.join(WAIT_TIMEOUT), is(true));
+                if (connectionCloser.getState() != Thread.State.NEW) {
+                    assertThat(connectionCloser.join(WAIT_TIMEOUT), is(true));
+                }
+            }
+        }
+    }
+
+    @ParameterizedTest
     @ValueSource(ints = {0, WindowSize.MAX_WIN_SIZE})
-    void peerResetAfterInvalidUpdateDoesNotDiscardCompletedResponse(int increment) throws Exception {
+    void deferredResetPublishesAndNotifiesOnceAfterWriterReleased(int increment) throws Exception {
+        try (TestConnection test = new TestConnection()) {
+            ResetListener listener = new ResetListener(test);
+            Http2ClientStream stream = test.openStream(false, listener);
+            Http2ClientStream sibling = test.openStream();
+            test.awaitInboundProcessed();
+            test.writer.writes.clear();
+
+            BlockedWrite blockedWrite = test.writer.blockNextWrite(false, true);
+            FutureTask<Void> heldWrite = new FutureTask<>(() -> {
+                sibling.writeData(BufferData.create("pending"), false);
+                return null;
+            });
+            Thread dataWriter = Thread.ofVirtual().start(heldWrite);
+            try {
+                assertThat(blockedWrite.entered.await(WAIT_TIMEOUT.toMillis(), TimeUnit.MILLISECONDS), is(true));
+                CountDownLatch invalidHandled = test.offerInbound(new Http2WindowUpdate(increment)
+                        .toFrameData(null, stream.streamId(), Http2Flag.NoFlags.create()));
+                // A PING barrier would need the held writer; this latch observes return from frame dispatch.
+                assertThat(invalidHandled.await(WAIT_TIMEOUT.toMillis(), TimeUnit.MILLISECONDS), is(true));
+                awaitOutboundCancelled(stream);
+
+                // Repeated invalid updates must not publish or notify twice.
+                test.offerInbound(new Http2WindowUpdate(increment)
+                                          .toFrameData(null, stream.streamId(), Http2Flag.NoFlags.create()));
+                test.offerInbound(responseFrame(sibling.streamId(), responseHeaders(), true));
+                assertThat(sibling.readHeaders(WAIT_TIMEOUT).status(), is(Status.OK_200));
+                Http2Exception failure = assertThrows(Http2Exception.class, () -> stream.readHeaders(WAIT_TIMEOUT));
+                assertThat(failure.code(), is(errorCode(increment)));
+                assertThat(blockedWrite.releaseWrite.getCount(), is(1L));
+                assertThat(heldWrite.isDone(), is(false));
+                assertStreamResets(test, stream.streamId(), errorCode(increment), 0);
+                assertThat(listener.headers, hasSize(0));
+                assertThat(listener.resets, hasSize(0));
+
+                blockedWrite.release();
+                heldWrite.get(WAIT_TIMEOUT.toMillis(), TimeUnit.MILLISECONDS);
+                assertThat(listener.notified.await(WAIT_TIMEOUT.toMillis(), TimeUnit.MILLISECONDS), is(true));
+                awaitStreamRetired(test, stream);
+                test.awaitInboundProcessed();
+                assertStreamResets(test, stream.streamId(), errorCode(increment), 1);
+                assertThat(listener.headers, hasSize(1));
+                assertThat(listener.headers.getFirst().streamId(), is(stream.streamId()));
+                assertThat(listener.resets, hasSize(1));
+                assertThat(listener.resets.getFirst().errorCode(), is(errorCode(increment)));
+                assertThat("both notifications follow transport publication",
+                           listener.publishedResetCounts, is(List.of(1L, 1L)));
+                assertThat(stream.streamState(), is(Http2StreamState.CLOSED));
+                assertTrailersFailure(stream, failure);
+                assertThat(test.connection.stream(sibling.streamId()), sameInstance(sibling));
+                assertThat(sibling.read().available(), is(0));
+                assertThat(test.transportClosed.getCount(), is(1L));
+            } finally {
+                blockedWrite.release();
+                dataWriter.interrupt();
+                assertThat(dataWriter.join(WAIT_TIMEOUT), is(true));
+            }
+        }
+    }
+
+    @ParameterizedTest
+    @ValueSource(ints = {0, WindowSize.MAX_WIN_SIZE})
+    void deferredResetFailureDoesNotNotifyPublication(int increment) throws Exception {
+        try (TestConnection test = new TestConnection()) {
+            ResetListener listener = new ResetListener(test);
+            Http2ClientStream stream = test.openStream(false, listener);
+            test.awaitInboundProcessed();
+            test.writer.writes.clear();
+            BlockedWrite blockedWrite = test.writer.blockNextWrite(true, true);
+            try {
+                CountDownLatch invalidHandled = test.offerInbound(new Http2WindowUpdate(increment)
+                        .toFrameData(null, stream.streamId(), Http2Flag.NoFlags.create()));
+                // A PING barrier would need the held writer; this latch observes return from frame dispatch.
+                assertThat(invalidHandled.await(WAIT_TIMEOUT.toMillis(), TimeUnit.MILLISECONDS), is(true));
+                awaitOutboundCancelled(stream);
+                assertThat(blockedWrite.entered.await(WAIT_TIMEOUT.toMillis(), TimeUnit.MILLISECONDS), is(true));
+                assertStreamResets(test, stream.streamId(), errorCode(increment), 1);
+                assertThat(listener.headers, hasSize(0));
+                assertThat(listener.resets, hasSize(0));
+
+                blockedWrite.release();
+                assertThat(test.transportClosed.await(WAIT_TIMEOUT.toMillis(), TimeUnit.MILLISECONDS), is(true));
+                awaitStreamRetired(test, stream);
+                assertStreamResets(test, stream.streamId(), errorCode(increment), 1);
+                assertThat(listener.headers, hasSize(0));
+                assertThat(listener.resets, hasSize(0));
+                assertThat(listener.publishedResetCounts, hasSize(0));
+            } finally {
+                blockedWrite.release();
+            }
+        }
+    }
+
+    @ParameterizedTest
+    @CsvSource({"0,CANCEL", "2147483647,CANCEL", "0,NO_ERROR", "2147483647,NO_ERROR"})
+    void peerResetAfterInvalidUpdateDoesNotDiscardCompletedResponse(int increment, Http2ErrorCode peerError) throws Exception {
         try (TestConnection test = new TestConnection()) {
             CopyOnWriteArrayList<Http2RstStream> sentResets = new CopyOnWriteArrayList<>();
             Http2FrameListener sendListener = new Http2FrameListener() {
@@ -1234,16 +1581,19 @@ class Http2ClientWindowUpdateTest {
                 CountDownLatch responseHandled = offerCompletedResponseWithTrailers(test, stream);
                 test.offerInbound(new Http2WindowUpdate(increment)
                                           .toFrameData(null, stream.streamId(), Http2Flag.NoFlags.create()));
-                test.offerInbound(new Http2RstStream(Http2ErrorCode.CANCEL)
+                test.offerInbound(new Http2RstStream(peerError)
                                           .toFrameData(null, stream.streamId(), Http2Flag.NoFlags.create()));
                 // A duplicate peer reset must not schedule a second close or a local reset.
-                test.offerInbound(new Http2RstStream(Http2ErrorCode.CANCEL)
+                test.offerInbound(new Http2RstStream(peerError)
                                           .toFrameData(null, stream.streamId(), Http2Flag.NoFlags.create()));
                 test.offerInbound(responseFrame(sibling.streamId(), responseHeaders(), true));
                 assertThat(responseHandled.await(WAIT_TIMEOUT.toMillis(), TimeUnit.MILLISECONDS), is(true));
 
                 // The sibling response proves the peer RST was processed before either reader below runs.
                 assertThat(sibling.readHeaders(WAIT_TIMEOUT).status(), is(Status.OK_200));
+                Http2Exception uploadFailure = assertThrows(Http2Exception.class,
+                        () -> stream.writeData(BufferData.create("late upload"), true));
+                assertThat(uploadFailure, not(instanceOf(Http2UploadResetException.class)));
                 assertCompleteResponseWithTrailers(stream);
                 assertThat(blockedWrite.releaseWrite.getCount(), is(1L));
                 assertThat(heldWrite.isDone(), is(false));
@@ -1253,6 +1603,10 @@ class Http2ClientWindowUpdateTest {
                 awaitStreamRetired(test, stream);
                 // RFC 9113: receiving a peer RST closes A; do not send a second RST in response.
                 assertStreamResets(test, stream.streamId(), errorCode(increment), 0);
+                assertThat(test.writer.frames().stream()
+                                   .filter(frame -> frame.header().streamId() == stream.streamId()
+                                           && frame.header().type() == Http2FrameType.DATA)
+                                   .count(), is(0L));
                 assertThat(sentResets, hasSize(0));
                 assertThat(test.connection.stream(sibling.streamId()), sameInstance(sibling));
                 assertThat(sibling.read().available(), is(0));
@@ -1708,6 +2062,18 @@ class Http2ClientWindowUpdateTest {
         }
     }
 
+    private static void awaitOutboundCancelled(Http2ClientStream stream) throws Exception {
+        FutureTask<Http2Exception> cancelled = new FutureTask<>(() -> assertThrows(Http2Exception.class,
+                () -> stream.flowControl().outbound().blockTillUpdate()));
+        Thread waiter = Thread.ofVirtual().start(cancelled);
+        try {
+            assertThat(cancelled.get(WAIT_TIMEOUT.toMillis(), TimeUnit.MILLISECONDS).code(), is(Http2ErrorCode.CANCEL));
+        } finally {
+            waiter.interrupt();
+            assertThat("native cancellation probe must terminate", waiter.join(WAIT_TIMEOUT), is(true));
+        }
+    }
+
     private static Http2ErrorCode errorCode(int increment) {
         return increment == 0 ? Http2ErrorCode.PROTOCOL : Http2ErrorCode.FLOW_CONTROL;
     }
@@ -1768,6 +2134,23 @@ class Http2ClientWindowUpdateTest {
                                                          Http2Flag.DataFlags.create(endOfStream ? Http2Flag.END_OF_STREAM : 0),
                                                          streamId),
                                   data);
+    }
+
+    private static void awaitNativeCreditWait(Thread thread, FlowControl.Outbound outbound) throws InterruptedException {
+        long deadline = System.nanoTime() + WAIT_TIMEOUT.toNanos();
+        do {
+            Thread.State state = thread.getState();
+            if (state == Thread.State.WAITING || state == Thread.State.TIMED_WAITING) {
+                for (StackTraceElement frame : thread.getStackTrace()) {
+                    if (frame.getClassName().equals(outbound.getClass().getName())
+                            && frame.getMethodName().equals("blockTillUpdate")) {
+                        return;
+                    }
+                }
+            }
+            TimeUnit.MILLISECONDS.sleep(1);
+        } while (thread.isAlive() && System.nanoTime() < deadline);
+        throw new AssertionError("Upload did not enter native flow-control credit wait: " + thread.getState());
     }
 
     private static void awaitBlocked(Thread thread) throws InterruptedException {
@@ -1919,6 +2302,41 @@ class Http2ClientWindowUpdateTest {
         HEADERS,
         DATA,
         EMPTY_DATA
+    }
+
+    private static final class ResetListener implements Http2FrameListener {
+        private final List<Http2FrameHeader> headers = new CopyOnWriteArrayList<>();
+        private final List<Http2RstStream> resets = new CopyOnWriteArrayList<>();
+        private final List<Long> publishedResetCounts = new CopyOnWriteArrayList<>();
+        private final CountDownLatch notified = new CountDownLatch(2);
+        private final TestConnection test;
+
+        private ResetListener(TestConnection test) {
+            this.test = test;
+        }
+
+        @Override
+        public void frameHeader(SocketContext ctx, int streamId, Http2FrameHeader header) {
+            if (header.type() == Http2FrameType.RST_STREAM) {
+                headers.add(header);
+                recordPublishedResets(streamId);
+                notified.countDown();
+            }
+        }
+
+        @Override
+        public void frame(SocketContext ctx, int streamId, Http2RstStream rstStream) {
+            resets.add(rstStream);
+            recordPublishedResets(streamId);
+            notified.countDown();
+        }
+
+        private void recordPublishedResets(int streamId) {
+            publishedResetCounts.add(test.writer.frames().stream()
+                                             .filter(frame -> frame.header().type() == Http2FrameType.RST_STREAM
+                                                     && frame.header().streamId() == streamId)
+                                             .count());
+        }
     }
 
     private static final class TestConnection implements AutoCloseable {

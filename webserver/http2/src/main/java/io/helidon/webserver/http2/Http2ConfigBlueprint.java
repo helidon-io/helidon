@@ -91,9 +91,12 @@ interface Http2ConfigBlueprint extends ProtocolConfig, HttpConfig {
     int initialWindowSize();
 
     /**
-     * Outbound flow control blocking timeout configured as {@link java.time.Duration}
-     * or text in ISO-8601 format.
-     * Blocking timeout defines an interval to wait for the outbound window size changes(incoming window updates).
+     * Maximum time to complete an outbound DATA fragment after it first lacks flow-control credit.
+     * Configured as {@link java.time.Duration} or text in ISO-8601 format.
+     * When an outbound DATA fragment has insufficient flow-control credit, this timeout bounds completion of that
+     * fragment, including waits for stream and connection window updates and subsequent socket writes. Partial progress
+     * does not renew the timeout. Expiry aborts the connection and fails its unfinished streams. A later fragment receives
+     * its own timeout when it first stalls; writes with sufficient credit do not start this timeout.
      * Default value is {@code PT15S}.
      *
      * <table>

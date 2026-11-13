@@ -44,6 +44,8 @@ import io.helidon.http.HeaderValues;
 import io.helidon.http.Headers;
 import io.helidon.http.WritableHeaders;
 import io.helidon.http.http2.FlowControl;
+import io.helidon.http.http2.Http2ErrorCode;
+import io.helidon.http.http2.Http2Exception;
 import io.helidon.http.http2.Http2FrameData;
 import io.helidon.http.http2.Http2FrameHeader;
 import io.helidon.http.http2.Http2FrameTypes;
@@ -630,6 +632,12 @@ class GrpcProtocolHandler<REQ, RES> implements Http2SubProtocolSelector.SubProto
                 throw e;
             }
             // The deadline handler sends the final status after the writer exits.
+        } catch (Http2Exception e) {
+            if (!outbound.cancelled || e.code() != Http2ErrorCode.CANCEL || e.getCause() != null) {
+                throw e;
+            }
+            // Native fragment checks can observe our cancellation before the outbound wrapper does.
+            // Let the deadline handler publish its status without an additional HTTP/2 reset.
         } finally {
             pendingWrite.compareAndSet(outbound, null);
             if (interrupted) {

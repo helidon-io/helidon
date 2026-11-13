@@ -33,7 +33,6 @@ import java.util.function.LongConsumer;
 import io.helidon.common.Api;
 import io.helidon.common.buffers.BufferData;
 import io.helidon.common.buffers.DataReader;
-import io.helidon.common.buffers.DataWriter;
 import io.helidon.common.concurrency.limits.Limit;
 import io.helidon.common.parameters.Parameters;
 import io.helidon.common.socket.SocketWriterException;
@@ -55,7 +54,6 @@ import io.helidon.http.HttpTransportObserver.ConnectionOutcome;
 import io.helidon.http.Method;
 import io.helidon.http.WritableHeaders;
 import io.helidon.http.http2.ConnectionFlowControl;
-import io.helidon.http.http2.Http2ConnectionWriter;
 import io.helidon.http.http2.Http2ErrorCode;
 import io.helidon.http.http2.Http2Exception;
 import io.helidon.http.http2.Http2Flag;
@@ -135,7 +133,7 @@ public class Http2Connection implements ServerConnection, InterruptableTask<Void
     private final Http2Headers.DynamicTable requestDynamicTable;
     private final Http2HuffmanDecoder requestHuffman;
     private final Http2FrameListener receiveFrameListener;
-    private final Http2ConnectionWriter connectionWriter;
+    private final Http2ServerConnectionWriter connectionWriter;
     private final List<Http2SubProtocolSelector> subProviders;
     private final DataReader reader;
     private final Http2Settings serverSettings;
@@ -189,12 +187,19 @@ public class Http2Connection implements ServerConnection, InterruptableTask<Void
         this.receiveFrameListener = log.receiveLog()
                 ? Http2FrameListener.create(List.of(Http2LoggingFrameListener.create(log, "recv")))
                 : Http2FrameListener.create(List.of());
-        this.connectionWriter = new Http2ConnectionWriter(ctx,
-                                                          new ConnectionDataWriter(ctx.dataWriter()),
-                                                          log.sendLog()
-                                                                  ? List.of(streamAdmissionGate,
-                                                                            Http2LoggingFrameListener.create(log, "send"))
-                                                                  : List.of(streamAdmissionGate));
+        // Construction only retains the WINDOW_UPDATE callback; it cannot invoke the writer before assignment.
+        this.flowControl = ConnectionFlowControl.serverBuilder(this::writeWindowUpdateFrame)
+                .initialWindowSize(http2Config.initialWindowSize())
+                .blockTimeout(http2Config.flowControlTimeout())
+                .maxFrameSize(http2Config.maxFrameSize())
+                .build();
+        this.connectionWriter = new Http2ServerConnectionWriter(ctx,
+                                                               log.sendLog()
+                                                                       ? List.of(streamAdmissionGate,
+                                                                                 Http2LoggingFrameListener.create(log, "send"))
+                                                                       : List.of(streamAdmissionGate),
+                                                               flowControl,
+                                                               this);
         this.connectionChecks = new Http2ConnectionChecks(http2Config, this);
         this.subProviders = subProviders;
         this.requestDynamicTable = Http2Headers.DynamicTable.create(
@@ -206,13 +211,7 @@ public class Http2Connection implements ServerConnection, InterruptableTask<Void
         this.maxClientConcurrentStreams = http2Config.maxConcurrentStreams();
         this.locallyResetStreams = new LocallyResetStreams(maxLocallyResetStreams(http2Config));
 
-        // Flow control is initialized by RFC 9113 default values
-        this.flowControl = ConnectionFlowControl.serverBuilder(this::writeWindowUpdateFrame)
-                .initialWindowSize(http2Config.initialWindowSize())
-                .blockTimeout(http2Config.flowControlTimeout())
-                .maxFrameSize(http2Config.maxFrameSize())
-                .build();
-        long maxQueuedDataBytes = Math.max(1L, 2L * http2Config.initialWindowSize());
+        long maxQueuedDataBytes = 2L * Math.max(WindowSize.DEFAULT_WIN_SIZE, http2Config.initialWindowSize());
         this.inboundDataBudget = new InboundDataBudget(MAX_QUEUED_DATA_FRAMES, maxQueuedDataBytes);
         this.lastRequestTimestamp = DateTime.timestamp();
         this.connectionHeaders = WritableHeaders.create();
@@ -246,6 +245,7 @@ public class Http2Connection implements ServerConnection, InterruptableTask<Void
                  | InterruptedException
                  | SocketWriterException
                  | UncheckedIOException e) {
+            connectionWriter.throwIfTimedOut();
             throw e;
         } catch (Throwable e) {
             if (closing || state == State.FINISHED) {
@@ -261,7 +261,12 @@ public class Http2Connection implements ServerConnection, InterruptableTask<Void
                     transportObservation.stop(ctx.listenerContext().config().shutdownGracePeriod(), ctx::abortSocket);
                 }
             } finally {
-                streams.abortAll();
+                try {
+                    // Keep normal terminal-write grace, then fence deadlines before delayed stream cleanup.
+                    connectionWriter.closeFlowControl();
+                } finally {
+                    streams.abortAll();
+                }
             }
         }
     }
@@ -390,6 +395,11 @@ public class Http2Connection implements ServerConnection, InterruptableTask<Void
         }
     }
 
+    void closeAfterFlowControlTimeout() {
+        closing = true;
+        close(true);
+    }
+
     // jUnit Http2Config pkg only visible test accessor.
     Http2Config config() {
         return http2Config;
@@ -462,15 +472,10 @@ public class Http2Connection implements ServerConnection, InterruptableTask<Void
         }
         try {
             writeFinalGoAway(goAwayLastStreamId, errorCode, details);
-            if (transportObservation != null) {
-                HttpTransportObserverSupport.connectionOutcome(ctx, errorCode == Http2ErrorCode.NO_ERROR
-                        ? ConnectionOutcome.LOCAL_CLOSE : ConnectionOutcome.ERROR);
-            }
+            connectionWriter.connectionOutcome(errorCode == Http2ErrorCode.NO_ERROR
+                                                       ? ConnectionOutcome.LOCAL_CLOSE : ConnectionOutcome.ERROR);
         } catch (RuntimeException failure) {
-            if (transportObservation != null) {
-                HttpTransportObserverSupport.connectionOutcome(ctx, isTimeout(failure)
-                        ? ConnectionOutcome.TIMEOUT : ConnectionOutcome.ERROR);
-            }
+            connectionWriter.connectionOutcome(isTimeout(failure) ? ConnectionOutcome.TIMEOUT : ConnectionOutcome.ERROR);
             throw failure;
         } finally {
             streamAdmissionGate.fail();
@@ -1380,8 +1385,8 @@ public class Http2Connection implements ServerConnection, InterruptableTask<Void
 
     private void goAwayFrame() {
         Http2GoAway go = Http2GoAway.create(inProgressFrame());
-        HttpTransportObserverSupport.connectionOutcome(ctx, go.errorCode() == Http2ErrorCode.NO_ERROR
-                ? ConnectionOutcome.REMOTE_CLOSE : ConnectionOutcome.ERROR);
+        connectionWriter.connectionOutcome(go.errorCode() == Http2ErrorCode.NO_ERROR
+                                                   ? ConnectionOutcome.REMOTE_CLOSE : ConnectionOutcome.ERROR);
         receiveFrameListener.frame(ctx, 0, go);
         state = State.FINISHED;
         if (go.errorCode() != Http2ErrorCode.NO_ERROR) {
@@ -1900,44 +1905,6 @@ public class Http2Connection implements ServerConnection, InterruptableTask<Void
         }
     }
 
-    private final class ConnectionDataWriter implements DataWriter {
-        private final DataWriter delegate;
-
-        private ConnectionDataWriter(DataWriter delegate) {
-            this.delegate = delegate;
-        }
-
-        @Override
-        public void write(BufferData... buffers) {
-            delegate.write(buffers);
-        }
-
-        @Override
-        public void write(BufferData buffer) {
-            delegate.write(buffer);
-        }
-
-        @Override
-        public void writeNow(BufferData... buffers) {
-            delegate.writeNow(buffers);
-        }
-
-        @Override
-        public void writeNow(BufferData buffer) {
-            delegate.writeNow(buffer);
-        }
-
-        @Override
-        public void flush() {
-            delegate.flush();
-        }
-
-        @Override
-        public void close() {
-            Http2Connection.this.close(true);
-        }
-    }
-
     static class StreamContext {
         private final List<Http2FrameData> continuationData = new ArrayList<>();
         private final long maxHeaderBlockSize;
@@ -1999,4 +1966,5 @@ public class Http2Connection implements ServerConnection, InterruptableTask<Void
             headerBlockSize = 0;
         }
     }
+
 }

@@ -118,7 +118,7 @@ public class Http2ClientConnection {
     private final ConnectionObservation transportObservation;
     private final ResolvedClientTarget resolvedTarget;
     private final SocketContext ctx;
-    private final Http2ConnectionWriter writer;
+    private final ConnectionWriter writer;
     private final DataReader reader;
     private final DataWriter dataWriter;
     private final Consumer<Http2ClientConnection> closeListener;
@@ -184,7 +184,7 @@ public class Http2ClientConnection {
         this.ctx = connection.helidonSocket();
         this.dataWriter = connection.writer();
         this.reader = connection.reader();
-        this.writer = new Http2ConnectionWriter(connection.helidonSocket(), new ConnectionDataWriter(), List.of());
+        this.writer = new ConnectionWriter(connection.helidonSocket(), new ConnectionDataWriter());
         this.closeListener = closeListener;
     }
 
@@ -764,6 +764,7 @@ public class Http2ClientConnection {
 
     private void failActiveStreams(List<Http2ClientStream> activeStreams, RuntimeException failure) {
         activeStreams.forEach(stream -> stream.recordConnectionFailure(failure));
+        writer.closePublication();
         activeStreams.forEach(stream -> stream.connectionClosed(failure));
     }
 
@@ -1544,6 +1545,16 @@ public class Http2ClientConnection {
             if (maxHeaderBlockSize > 0 && headerBlockSize > maxHeaderBlockSize) {
                 throw new Http2Exception(Http2ErrorCode.ENHANCE_YOUR_CALM, "Header block too large.");
             }
+        }
+    }
+
+    private static final class ConnectionWriter extends Http2ConnectionWriter {
+        private ConnectionWriter(SocketContext context, DataWriter writer) {
+            super(context, writer, List.of());
+        }
+
+        private void closePublication() {
+            super.connectionClosed();
         }
     }
 

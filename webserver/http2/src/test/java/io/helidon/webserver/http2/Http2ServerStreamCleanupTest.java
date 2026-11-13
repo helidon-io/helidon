@@ -1,0 +1,216 @@
+/*
+ * Copyright (c) 2026 Oracle and/or its affiliates.
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+package io.helidon.webserver.http2;
+
+import java.io.FilterInputStream;
+import java.io.IOException;
+import java.io.InputStream;
+import java.io.UncheckedIOException;
+import java.util.List;
+import java.util.Optional;
+import java.util.concurrent.atomic.AtomicInteger;
+import java.util.function.Consumer;
+
+import io.helidon.common.buffers.BufferData;
+import io.helidon.common.concurrency.limits.FixedLimit;
+import io.helidon.http.DirectHandler;
+import io.helidon.http.HeaderNames;
+import io.helidon.http.HttpException;
+import io.helidon.http.HttpPrologue;
+import io.helidon.http.Method;
+import io.helidon.http.Status;
+import io.helidon.http.WritableHeaders;
+import io.helidon.http.encoding.ContentEncodingContext;
+import io.helidon.http.http2.ConnectionFlowControl;
+import io.helidon.http.http2.Http2Flag;
+import io.helidon.http.http2.Http2FrameHeader;
+import io.helidon.http.http2.Http2FrameTypes;
+import io.helidon.http.http2.Http2Headers;
+import io.helidon.http.http2.Http2Settings;
+import io.helidon.http.http2.Http2StreamState;
+import io.helidon.http.http2.Http2StreamWriter;
+import io.helidon.http.media.MediaContext;
+import io.helidon.webserver.CloseConnectionException;
+import io.helidon.webserver.ConnectionContext;
+import io.helidon.webserver.ListenerConfig;
+import io.helidon.webserver.Router;
+import io.helidon.webserver.http.DirectHandlers;
+import io.helidon.webserver.http.HttpRouting;
+
+import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.Timeout;
+
+import static org.hamcrest.MatcherAssert.assertThat;
+import static org.hamcrest.Matchers.is;
+import static org.hamcrest.Matchers.sameInstance;
+import static org.junit.jupiter.api.Assertions.assertThrows;
+import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.Mockito.doAnswer;
+import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.when;
+
+@Timeout(10)
+class Http2ServerStreamCleanupTest {
+    private static final int STREAM_ID = 1;
+
+    @Test
+    void terminalDecoderClosePreservesRoutingFailure() {
+        var closes = new AtomicInteger();
+        var closeFailure = new IOException("filter close failed");
+        var routingFailure = new CloseConnectionException("routing failed");
+        Http2ServerStream stream = stream(routing(closes, closeFailure, response -> {
+            response.send();
+            throw routingFailure;
+        }));
+
+        // CloseConnectionException is handled by run; a replacement UncheckedIOException escapes.
+        stream.run();
+
+        assertThat(stream.streamState(), is(Http2StreamState.CLOSED));
+        assertThat(closes.get(), is(1));
+        assertThat(routingFailure.getSuppressed().length, is(1));
+        assertThat(routingFailure.getSuppressed()[0].getCause(), sameInstance(closeFailure));
+    }
+
+    @Test
+    void terminalDecoderClosePreservesRoutingError() {
+        var closes = new AtomicInteger();
+        var closeFailure = new IOException("filter close failed");
+        var routingFailure = new AssertionError("routing failed");
+        Http2ServerStream stream = stream(routing(closes, closeFailure, response -> {
+            response.send();
+            throw routingFailure;
+        }));
+
+        assertThat(assertThrows(AssertionError.class, stream::run), sameInstance(routingFailure));
+        assertThat(closes.get(), is(1));
+        assertThat(routingFailure.getSuppressed().length, is(1));
+        assertThat(routingFailure.getSuppressed()[0].getCause(), sameInstance(closeFailure));
+    }
+
+    @Test
+    void terminalDecoderClosePreservesErrorHandlerFailure() {
+        var closes = new AtomicInteger();
+        var handlerCalls = new AtomicInteger();
+        var closeFailure = new IOException("filter close failed");
+        var handlerFailure = new UncheckedIOException(new IOException("error handler failed"));
+        Http2ServerStream stream = stream(routing(closes, closeFailure, _ -> {
+            throw new HttpException("routing failed", Status.BAD_REQUEST_400, false);
+        }));
+        DirectHandlers handlers = DirectHandlers.builder()
+                .addHandler(DirectHandler.EventType.OTHER, (_, _, _, _, _) -> {
+                    handlerCalls.incrementAndGet();
+                    stream.closeFromLocal();
+                    throw handlerFailure;
+                })
+                .build();
+        when(stream.connectionContext().listenerContext().directHandlers()).thenReturn(handlers);
+
+        assertThat(assertThrows(UncheckedIOException.class, stream::run), sameInstance(handlerFailure));
+        assertThat(handlerCalls.get(), is(1));
+        assertThat(closes.get(), is(1));
+        assertThat(handlerFailure.getSuppressed().length, is(1));
+        assertThat(handlerFailure.getSuppressed()[0].getCause(), sameInstance(closeFailure));
+    }
+
+    @Test
+    void terminalDecoderCloseFailureWithoutPrimaryEscapes() {
+        var closes = new AtomicInteger();
+        var closeFailure = new IOException("filter close failed");
+        Http2ServerStream stream = stream(routing(closes, closeFailure, Http2ServerResponse::send));
+
+        UncheckedIOException failure = assertThrows(UncheckedIOException.class, stream::run);
+
+        assertThat(failure.getCause(), sameInstance(closeFailure));
+        assertThat(closes.get(), is(1));
+    }
+
+    private static HttpRouting routing(AtomicInteger closes,
+                                       IOException closeFailure,
+                                       Consumer<Http2ServerResponse> action) {
+        HttpRouting routing = mock(HttpRouting.class);
+        doAnswer(invocation -> {
+            Http2ServerRequest request = invocation.getArgument(1);
+            request.streamFilter(input -> new FilterInputStream(input) {
+                @Override
+                public void close() throws IOException {
+                    closes.incrementAndGet();
+                    super.close();
+                    throw closeFailure;
+                }
+            });
+            try (InputStream input = request.content().inputStream()) {
+                assertThat(input.read(), is(1));
+            }
+            assertThat("Application close retains the filter for terminal cleanup", closes.get(), is(0));
+            action.accept(invocation.getArgument(2));
+            return null;
+        }).when(routing).route(any(), any(), any());
+        return routing;
+    }
+
+    private static Http2ServerStream stream(HttpRouting routing) {
+        var config = Http2Config.builder().initialWindowSize(8).build();
+        var listener = Http2TestFixtures.listenerContext(ListenerConfig.builder().maxPayloadSize(8).build());
+        when(listener.contentEncodingContext()).thenReturn(ContentEncodingContext.create());
+        when(listener.mediaContext()).thenReturn(MediaContext.create());
+        when(listener.directHandlers()).thenReturn(DirectHandlers.create());
+        var context = mock(ConnectionContext.class);
+        when(context.router()).thenReturn(Router.empty());
+        when(context.listenerContext()).thenReturn(listener);
+        when(context.sniContext()).thenReturn(Optional.empty());
+        var flowControl = ConnectionFlowControl.serverBuilder((_, _) -> { })
+                .initialWindowSize(config.initialWindowSize())
+                .maxFrameSize(config.maxFrameSize())
+                .build();
+        var streams = new Http2ConnectionStreams();
+        var stream = new Http2ServerStream(context,
+                                           streams,
+                                           new Http2StreamAdmissionGate(),
+                                           mock(Http2ServerStream.LocallyResetStreamTracker.class),
+                                           routing,
+                                           config,
+                                           List.of(),
+                                           STREAM_ID,
+                                           Http2Settings.create(),
+                                           Http2Settings.create(),
+                                           mock(Http2StreamWriter.class),
+                                           flowControl,
+                                           new InboundDataBudget(8, 64),
+                                           new Http2ConnectionChecks(config, mock(Http2Connection.class)));
+        streams.put(new Http2Connection.StreamContext(STREAM_ID, config.initialWindowSize(), stream));
+        stream.requestLimit(FixedLimit.create());
+        stream.prologue(HttpPrologue.create(Http2Connection.FULL_PROTOCOL,
+                                            Http2Connection.PROTOCOL,
+                                            Http2Connection.PROTOCOL_VERSION,
+                                            Method.POST,
+                                            "/",
+                                            false));
+        Http2Headers headers = Http2Headers.create(WritableHeaders.create().add(HeaderNames.CONTENT_LENGTH, "2"));
+        headers.method(Method.POST);
+        headers.path("/");
+        headers.scheme("http");
+        headers.authority("localhost");
+        stream.headers(headers, false);
+        stream.flowControl().inbound().decrementWindowSize(2);
+        stream.data(Http2FrameHeader.create(2, Http2FrameTypes.DATA,
+                                            Http2Flag.DataFlags.create(Http2Flag.END_OF_STREAM), STREAM_ID),
+                    BufferData.create(new byte[] {1, 2}), true);
+        assertThat("Request END_STREAM precedes the response", stream.streamState(), is(Http2StreamState.HALF_CLOSED_REMOTE));
+        return stream;
+    }
+}

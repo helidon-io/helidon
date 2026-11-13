@@ -18,6 +18,7 @@ package io.helidon.http.http2;
 import java.util.HashSet;
 import java.util.Set;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.TimeoutException;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.locks.Condition;
 import java.util.concurrent.locks.ReentrantLock;
@@ -137,6 +138,7 @@ abstract class WindowSizeImpl implements WindowSize {
         private final ConnectionFlowControl.Type type;
         private final int streamId;
         private final long timeoutMillis;
+        private final ConnectionFlowControl connectionFlowControl;
         private boolean connectionClosed;
         private volatile boolean streamClosed;
         private Set<ConnectionWindowWaiter> connectionWindowWaiters;
@@ -146,6 +148,7 @@ abstract class WindowSizeImpl implements WindowSize {
             this.type = type;
             this.streamId = streamId;
             this.timeoutMillis = connectionFlowControl.timeout().toMillis();
+            this.connectionFlowControl = connectionFlowControl;
         }
 
         @Override
@@ -286,6 +289,10 @@ abstract class WindowSizeImpl implements WindowSize {
                     }
                     if (timedOut) {
                         debugLog("%s OFC STR %d: Window depleted, waiting for update time-out.", null);
+                        if (connectionFlowControl.watchdogBound()) {
+                            throw new Http2Exception(Http2ErrorCode.FLOW_CONTROL, "Flow control update wait time-out.",
+                                                     new TimeoutException("Flow control update wait time-out."));
+                        }
                         throw new Http2Exception(Http2ErrorCode.FLOW_CONTROL, "Flow control update wait time-out.");
                     }
                     if (waiting) {

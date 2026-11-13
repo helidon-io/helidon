@@ -19,8 +19,10 @@ package io.helidon.webserver.http2;
 import java.io.FilterOutputStream;
 import java.io.IOException;
 import java.io.OutputStream;
+import java.io.UncheckedIOException;
 import java.nio.charset.StandardCharsets;
 import java.util.List;
+import java.util.concurrent.TimeoutException;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.stream.Stream;
@@ -43,9 +45,11 @@ import io.helidon.http.http2.Http2ErrorCode;
 import io.helidon.http.http2.Http2Exception;
 import io.helidon.http.http2.Http2Headers;
 import io.helidon.http.media.MediaContext;
+import io.helidon.webserver.CloseConnectionException;
 import io.helidon.webserver.ConnectionContext;
 import io.helidon.webserver.ListenerConfig;
 import io.helidon.webserver.ListenerContext;
+import io.helidon.webserver.ServerConnectionException;
 import io.helidon.webserver.WebServer;
 import io.helidon.webserver.http.DirectHandlers;
 
@@ -301,6 +305,37 @@ class Http2ServerResponseTest {
                 () -> assertThat(responseHeaders.getValue().httpHeaders().contentLength().orElseThrow(), is(6L)),
                 () -> assertThat(new String(responseEntity.getValue().readBytes(), StandardCharsets.UTF_8), is("xerror"))
         );
+    }
+
+    @Test
+    void bufferedSendPreservesFlowControlTimeoutCause() {
+        Http2ServerStream stream = mock(Http2ServerStream.class);
+        Http2ServerResponse response = createResponse(stream, Method.GET, ContentEncodingContext.create());
+        TimeoutException timeout = new TimeoutException("Flow-control fragment timed out");
+        Http2Exception failure = new Http2Exception(Http2ErrorCode.FLOW_CONTROL, "Flow-control fragment timed out", timeout);
+        when(stream.writeHeadersWithData(any(), eq(2), any(), eq(true))).thenThrow(failure);
+
+        CloseConnectionException observed = assertThrows(CloseConnectionException.class,
+                                                         () -> response.send(new byte[] {1, 2}));
+
+        assertAll(
+                () -> assertThat(observed.getClass(), sameInstance(CloseConnectionException.class)),
+                () -> assertThat(observed.getCause(), sameInstance(failure)),
+                () -> assertThat(observed.getCause().getCause(), sameInstance(timeout))
+        );
+    }
+
+    @Test
+    void bufferedSendPreservesOrdinaryIoFailure() {
+        Http2ServerStream stream = mock(Http2ServerStream.class);
+        Http2ServerResponse response = createResponse(stream, Method.GET, ContentEncodingContext.create());
+        UncheckedIOException failure = new UncheckedIOException(new IOException("transport failed without timeout"));
+        when(stream.writeHeadersWithData(any(), eq(2), any(), eq(true))).thenThrow(failure);
+
+        ServerConnectionException observed = assertThrows(ServerConnectionException.class,
+                                                          () -> response.send(new byte[] {1, 2}));
+
+        assertThat(observed.getCause(), sameInstance(failure));
     }
 
     @Test

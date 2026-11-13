@@ -65,7 +65,7 @@ HTTP/2 server configuration
 <td>
 <code>PT15S</code>
 </td>
-<td>Outbound flow control blocking timeout configured as <code>java.<wbr>time.<wbr>Duration</code> or text in ISO-8601 format</td>
+<td>Maximum time to complete an outbound DATA fragment after it first lacks flow-control credit</td>
 </tr>
 <tr>
 <td>

@@ -44,8 +44,10 @@ import org.junit.jupiter.params.provider.CsvSource;
 import org.junit.jupiter.params.provider.ValueSource;
 
 import static org.hamcrest.MatcherAssert.assertThat;
+import static org.hamcrest.Matchers.instanceOf;
 import static org.hamcrest.Matchers.is;
 import static org.hamcrest.Matchers.lessThanOrEqualTo;
+import static org.hamcrest.Matchers.sameInstance;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 
 class Http2ServerRequestEntityCloseTest {
@@ -57,6 +59,115 @@ class Http2ServerRequestEntityCloseTest {
     private static final MediaContext MEDIA_CONTEXT = MediaContext.builder()
             .mediaSupportsDiscoverServices(false)
             .build();
+
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void releasingUnlimitedPartialDecoderClosesItOnce(boolean applicationCloses) throws IOException {
+        AtomicInteger filterCloses = new AtomicInteger();
+        var fixture = new Fixture(BODY, stream -> stream, -1, 1024,
+                                  stream -> new FilterInputStream(stream) {
+                                      @Override
+                                      public void close() throws IOException {
+                                          filterCloses.incrementAndGet();
+                                          super.close();
+                                      }
+                                  });
+        InputStream input = fixture.entity.inputStream();
+        assertThat(input.read(), is((int) BODY[0]));
+        if (applicationCloses) {
+            input.close();
+        }
+
+        fixture.entity.releaseDecoder();
+        fixture.entity.releaseDecoder();
+
+        assertThat(fixture.decoderCloses.get(), is(1));
+        assertThat(filterCloses.get(), is(1));
+        assertThat("releasing the decoder must not request another upload buffer", fixture.requests.get(), is(1));
+        assertThat("decoder cleanup must not claim transport completion", fixture.completions.get(), is(0));
+        assertThat(fixture.entity.consumed(), is(false));
+    }
+
+    @Test
+    void releasingUnopenedDecoderDoesNotInitializeIt() {
+        AtomicInteger initializations = new AtomicInteger();
+        var fixture = new Fixture(BODY, stream -> {
+            initializations.incrementAndGet();
+            return stream;
+        });
+
+        fixture.entity.releaseDecoder();
+
+        assertThat(initializations.get(), is(0));
+        assertThat(fixture.decoderCloses.get(), is(0));
+        assertThat(fixture.requests.get(), is(0));
+    }
+
+    @Test
+    void releasingUnlimitedDecoderStopsReadsPerformedByClose() throws IOException {
+        AtomicInteger closeReads = new AtomicInteger();
+        var fixture = new Fixture(BODY, stream -> new FilterInputStream(stream) {
+            @Override
+            public void close() throws IOException {
+                closeReads.incrementAndGet();
+                assertThat("decoder close must see EOF rather than resume the upload", in.read(), is(-1));
+                super.close();
+            }
+        });
+        assertThat(fixture.entity.inputStream().read(), is((int) BODY[0]));
+
+        fixture.entity.releaseDecoder();
+
+        assertThat(closeReads.get(), is(1));
+        assertThat(fixture.decoderCloses.get(), is(1));
+        assertThat(fixture.requests.get(), is(1));
+        assertThat(fixture.completions.get(), is(0));
+    }
+
+    @Test
+    void releasingUnlimitedDecoderReportsCloseFailureOnlyOnce() throws IOException {
+        IOException closeFailure = new IOException("decoder close failed");
+        var fixture = new Fixture(BODY, stream -> failingClose(stream, closeFailure));
+        assertThat(fixture.entity.inputStream().read(), is((int) BODY[0]));
+
+        UncheckedIOException failure = assertThrows(UncheckedIOException.class, fixture.entity::releaseDecoder);
+
+        assertThat(failure.getCause(), sameInstance(closeFailure));
+        fixture.entity.releaseDecoder();
+        assertThat(fixture.decoderCloses.get(), is(1));
+        assertThat(fixture.requests.get(), is(1));
+        assertThat(fixture.completions.get(), is(0));
+    }
+
+    @Test
+    void malformedDecoderClosesWithoutResumingUpload() {
+        IOException malformed = new IOException("malformed encoded body");
+        AtomicInteger closeReads = new AtomicInteger();
+        var fixture = new Fixture(BODY, stream -> new FilterInputStream(stream) {
+            @Override
+            public int read() throws IOException {
+                in.read();
+                throw malformed;
+            }
+
+            @Override
+            public void close() throws IOException {
+                closeReads.incrementAndGet();
+                assertThat(in.read(), is(-1));
+                super.close();
+            }
+        });
+
+        HttpException failure = assertThrows(HttpException.class, () -> fixture.entity.inputStream().read());
+
+        assertThat(failure.status(), is(Status.BAD_REQUEST_400));
+        assertThat(failure.getCause(), sameInstance(malformed));
+        fixture.entity.releaseDecoder();
+        assertThat(closeReads.get(), is(1));
+        assertThat(fixture.decoderCloses.get(), is(1));
+        assertThat(fixture.requests.get(), is(1));
+        assertThat(fixture.completions.get(), is(0));
+    }
 
     @Test
     void closingDecodedStreamDoesNotFetchOrCompleteTheRawBody() throws IOException {
@@ -148,6 +259,88 @@ class Http2ServerRequestEntityCloseTest {
         assertThat(encoding + " raw completion never repeats", fixture.completions.get(), lessThanOrEqualTo(1));
     }
 
+    @Test
+    void consumePreservesPayloadLimitFailureWhenDecoderCloseFails() {
+        IOException closeFailure = new IOException("decoder close failed");
+        var fixture = new Fixture(BODY, stream -> failingClose(stream, closeFailure), 8, 1024);
+
+        HttpException failure = assertThrows(HttpException.class, fixture.entity::consume);
+
+        assertThat(failure.status(), is(Status.REQUEST_ENTITY_TOO_LARGE_413));
+        assertThat(failure.getSuppressed().length, is(1));
+        assertThat(failure.getSuppressed()[0], instanceOf(UncheckedIOException.class));
+        assertThat(failure.getSuppressed()[0].getCause(), sameInstance(closeFailure));
+        assertThat(fixture.decoderCloses.get(), is(1));
+    }
+
+    @Test
+    void consumeReportsDecoderCloseFailureAfterSuccessfulRead() {
+        IOException closeFailure = new IOException("decoder close failed");
+        var fixture = new Fixture(BODY, stream -> failingClose(stream, closeFailure), BODY.length + 1, 1024);
+
+        UncheckedIOException failure = assertThrows(UncheckedIOException.class, fixture.entity::consume);
+
+        assertThat(failure.getCause(), sameInstance(closeFailure));
+        assertThat(fixture.decoderCloses.get(), is(1));
+        fixture.entity.consume();
+        assertThat(fixture.decoderCloses.get(), is(1));
+    }
+
+    @Test
+    void consumePreservesErrorWhenDecoderCloseFails() {
+        AssertionError primary = new AssertionError("read failed");
+        IOException closeFailure = new IOException("decoder close failed");
+        var fixture = new Fixture(BODY, stream -> new FilterInputStream(stream) {
+            @Override
+            public int read() {
+                throw primary;
+            }
+
+            @Override
+            public void close() throws IOException {
+                throw closeFailure;
+            }
+        }, 8, 1024);
+
+        AssertionError failure = assertThrows(AssertionError.class, fixture.entity::consume);
+
+        assertThat(failure, sameInstance(primary));
+        assertThat(failure.getSuppressed().length, is(1));
+        assertThat(failure.getSuppressed()[0].getCause(), sameInstance(closeFailure));
+        assertThat(fixture.decoderCloses.get(), is(1));
+    }
+
+    @Test
+    void consumeAvoidsSuppressingTheSameFailureOnItself() {
+        AssertionError primary = new AssertionError("read and close failed");
+        var fixture = new Fixture(BODY, stream -> new FilterInputStream(stream) {
+            @Override
+            public int read() {
+                throw primary;
+            }
+
+            @Override
+            public void close() {
+                throw primary;
+            }
+        }, 8, 1024);
+
+        AssertionError failure = assertThrows(AssertionError.class, fixture.entity::consume);
+
+        assertThat(failure, sameInstance(primary));
+        assertThat(failure.getSuppressed().length, is(0));
+        assertThat(fixture.decoderCloses.get(), is(1));
+    }
+
+    private static InputStream failingClose(InputStream stream, IOException failure) {
+        return new FilterInputStream(stream) {
+            @Override
+            public void close() throws IOException {
+                throw failure;
+            }
+        };
+    }
+
     private static Fixture encodedFixture(String encoding, byte[] decoded, long maxPayloadSize) throws IOException {
         byte[] payload = decoded;
         if (!encoding.equals("identity")) {
@@ -186,6 +379,14 @@ class Http2ServerRequestEntityCloseTest {
         }
 
         private Fixture(byte[] payload, ContentDecoder decoder, long maxPayloadSize, long maxBufferedEntitySize) {
+            this(payload, decoder, maxPayloadSize, maxBufferedEntitySize, UnaryOperator.identity());
+        }
+
+        private Fixture(byte[] payload,
+                        ContentDecoder decoder,
+                        long maxPayloadSize,
+                        long maxBufferedEntitySize,
+                        UnaryOperator<InputStream> filter) {
             ContentDecoder trackedDecoder = stream -> {
                 decodedStream = new FilterInputStream(decoder.apply(stream)) {
                     @Override
@@ -196,7 +397,7 @@ class Http2ServerRequestEntityCloseTest {
                 };
                 return decodedStream;
             };
-            entity = Http2ServerRequestEntity.create(UnaryOperator.identity(),
+            entity = Http2ServerRequestEntity.create(filter,
                     trackedDecoder,
                     _ -> requests.incrementAndGet() == 1 && payload.length != 0
                             ? BufferData.create(payload) : BufferData.empty(),

@@ -74,10 +74,12 @@ import org.junit.jupiter.params.provider.CsvSource;
 import org.junit.jupiter.params.provider.ValueSource;
 
 import static org.hamcrest.MatcherAssert.assertThat;
+import static org.hamcrest.Matchers.anyOf;
 import static org.hamcrest.Matchers.hasSize;
 import static org.hamcrest.Matchers.instanceOf;
 import static org.hamcrest.Matchers.is;
 import static org.hamcrest.Matchers.nullValue;
+import static org.hamcrest.Matchers.sameInstance;
 import static org.junit.jupiter.api.Assertions.assertAll;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.Mockito.doAnswer;
@@ -209,6 +211,7 @@ class Http2WindowUpdateTest {
         try (ConnectionFixture fixture = new ConnectionFixture(Duration.ZERO, observed)) {
             CountDownLatch writeEntered = new CountDownLatch(1);
             CountDownLatch socketAborted = new CountDownLatch(1);
+            UncheckedIOException socketFailure = new UncheckedIOException(new SocketException("Socket closed"));
             doAnswer(_ -> {
                 socketAborted.countDown();
                 return null;
@@ -220,7 +223,7 @@ class Http2WindowUpdateTest {
                     awaitSocketAbort(socketAborted);
                 }
                 if (socketAborted.getCount() == 0) {
-                    throw new UncheckedIOException(new SocketException("Socket closed"));
+                    throw socketFailure;
                 }
             };
             fixture.input.add(requestHeaders());
@@ -237,7 +240,16 @@ class Http2WindowUpdateTest {
                 fixture.awaitEarlierWrite();
 
                 assertAll(
-                        () -> assertThat(fixture.failure.get(), instanceOf(ServerConnectionException.class)),
+                        () -> {
+                            Throwable failure = fixture.failure.get();
+                            if (earlierFrame && failure instanceof IllegalStateException writerFailure) {
+                                // GOAWAY can observe interruption or the earlier writer's recorded transport failure.
+                                assertThat(writerFailure.getCause(), anyOf(instanceOf(InterruptedException.class),
+                                                                          sameInstance(socketFailure)));
+                            } else {
+                                assertThat(failure, instanceOf(ServerConnectionException.class));
+                            }
+                        },
                         () -> assertThat(fixture.input, hasSize(2)),
                         () -> assertThat(fixture.connection.canInterrupt(), is(true)),
                         () -> assertThat(fixture.frames(Http2FrameType.GO_AWAY), hasSize(0)),

@@ -352,6 +352,61 @@ class Http2ServerStreamCloseTest {
     }
 
     @Test
+    void testConnectionCloseAfterSubProtocolPublicationResetsWithoutInit() throws Exception {
+        var entered = new CountDownLatch(1);
+        var release = new CountDownLatch(1);
+        var handler = mock(Http2SubProtocolSelector.SubProtocolHandler.class);
+        var resetThread = new AtomicReference<Thread>();
+        var finishThread = new AtomicReference<Thread>();
+        doAnswer(_ -> {
+            entered.countDown();
+            awaitIgnoringInterrupts(release);
+            return null;
+        }).when(handler).onStreamEvent(any());
+        doAnswer(_ -> {
+            resetThread.set(Thread.currentThread());
+            return null;
+        }).when(handler).rstStream(any());
+        doAnswer(_ -> {
+            finishThread.set(Thread.currentThread());
+            return null;
+        }).when(handler).streamFinished();
+        var stream = stream(handler);
+        stream.prologue(HttpPrologue.create("HTTP/2.0", "HTTP", "2.0", Method.POST, "/service/method", false));
+        stream.headers(headers(), false);
+        var failure = new AtomicReference<Throwable>();
+        var thread = Thread.ofVirtual().uncaughtExceptionHandler((_, e) -> failure.set(e)).start(stream);
+        try {
+            assertThat("handler published before notifier registration", entered.await(5, TimeUnit.SECONDS), is(true));
+            stream.abortConnection();
+            stream.abortConnection();
+            verify(handler).rstStream(new Http2RstStream(Http2ErrorCode.CANCEL));
+            verify(handler).close();
+            verify(handler, never()).init();
+            assertThat(resetThread.get(), sameInstance(Thread.currentThread()));
+            release.countDown();
+            thread.join(5_000);
+
+            assertThat("stream stopped", thread.isAlive(), is(false));
+            assertThat(failure.get(), nullValue());
+            assertThat(stream.streamState(), is(Http2StreamState.CLOSED));
+            verify(handler, never()).init();
+            verify(handler, times(1)).rstStream(any());
+            verify(handler, times(1)).close();
+            verify(handler).streamFinished();
+            assertThat(finishThread.get(), sameInstance(thread));
+            var order = inOrder(handler);
+            order.verify(handler).rstStream(new Http2RstStream(Http2ErrorCode.CANCEL));
+            order.verify(handler).close();
+            order.verify(handler).streamFinished();
+        } finally {
+            release.countDown();
+            thread.interrupt();
+            thread.join(5_000);
+        }
+    }
+
+    @Test
     void testFailingSubProtocolCloseDoesNotPreventTransportCleanup() throws Exception {
         var entered = new CountDownLatch(1);
         var handler = mock(Http2SubProtocolSelector.SubProtocolHandler.class);

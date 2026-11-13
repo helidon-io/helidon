@@ -20,11 +20,18 @@ import java.time.Duration;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicReference;
 
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 
 import static org.hamcrest.CoreMatchers.is;
+import static org.hamcrest.CoreMatchers.nullValue;
 import static org.hamcrest.MatcherAssert.assertThat;
+import static org.mockito.AdditionalAnswers.delegatesTo;
+import static org.mockito.Mockito.doAnswer;
+import static org.mockito.Mockito.mock;
 
 class DeadlineGuardTest {
 
@@ -38,15 +45,57 @@ class DeadlineGuardTest {
         }
     }
 
-    @Test
-    void closeCancelsTimeoutAction() throws Exception {
-        CountDownLatch invoked = new CountDownLatch(1);
-
-        DeadlineGuard guard = DeadlineGuard.create(Duration.ofMillis(100), invoked::countDown);
-        guard.close();
-
-        assertThat(guard.timedOut(), is(false));
-        assertThat(invoked.await(300, TimeUnit.MILLISECONDS), is(false));
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void closeCancelsTimeoutAction(boolean clearInterrupt) throws Exception {
+        Duration timeout = Duration.ofNanos(1);
+        Duration controlledTimeout = mock(Duration.class, delegatesTo(timeout));
+        CountDownLatch workerEntered = new CountDownLatch(1);
+        CountDownLatch releaseWorker = new CountDownLatch(1);
+        AtomicReference<Thread> worker = new AtomicReference<>();
+        AtomicReference<Throwable> workerFailure = new AtomicReference<>();
+        AtomicBoolean workerInterrupted = new AtomicBoolean();
+        AtomicBoolean invoked = new AtomicBoolean();
+        // Conversion happens on the timeout worker, before its sleep and timeout-state transition.
+        doAnswer(_ -> {
+            Thread.currentThread().setUncaughtExceptionHandler((_, failure) -> workerFailure.set(failure));
+            worker.set(Thread.currentThread());
+            workerEntered.countDown();
+            boolean interrupted = false;
+            while (true) {
+                try {
+                    releaseWorker.await();
+                    break;
+                } catch (InterruptedException _) {
+                    interrupted = true;
+                }
+            }
+            interrupted |= Thread.interrupted();
+            workerInterrupted.set(interrupted);
+            // Clearing the interrupt separately exercises the CLOSED-state check after a normal sleep.
+            if (interrupted && !clearInterrupt) {
+                Thread.currentThread().interrupt();
+            }
+            return timeout.toNanos();
+        }).when(controlledTimeout).toNanos();
+        DeadlineGuard guard = DeadlineGuard.create(controlledTimeout, () -> invoked.set(true));
+        try {
+            assertThat(workerEntered.await(5, TimeUnit.SECONDS), is(true));
+            guard.close();
+            releaseWorker.countDown();
+            assertThat(worker.get().join(Duration.ofSeconds(5)), is(true));
+            assertThat(workerFailure.get(), nullValue());
+            assertThat(workerInterrupted.get(), is(true));
+            assertThat(invoked.get(), is(false));
+            assertThat(guard.timedOut(), is(false));
+        } finally {
+            releaseWorker.countDown();
+            guard.close();
+            Thread timeoutWorker = worker.get();
+            if (timeoutWorker != null) {
+                assertThat(timeoutWorker.join(Duration.ofSeconds(5)), is(true));
+            }
+        }
     }
 
     @Test

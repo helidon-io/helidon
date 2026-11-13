@@ -160,6 +160,7 @@ abstract class FlowControlImpl implements FlowControl {
             this.type = type;
             this.connectionFlowControl = connectionFlowControl;
             this.streamWindowSize = new WindowSizeImpl.Outbound(type, streamId, connectionFlowControl);
+            connectionFlowControl.streamOpened(streamId, this);
         }
 
         @Override
@@ -214,6 +215,11 @@ abstract class FlowControlImpl implements FlowControl {
 
         @Override
         public void streamClosed() {
+            connectionFlowControl.streamClosed(streamId());
+            closeStreamWindow();
+        }
+
+        void closeStreamWindow() {
             streamWindowSize.streamClosed();
             WindowSizeImpl.Outbound.ConnectionWindowWaiter waiter = connectionWindowWaiter;
             if (waiter != null) {

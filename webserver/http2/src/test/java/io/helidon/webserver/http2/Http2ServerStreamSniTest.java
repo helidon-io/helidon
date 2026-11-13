@@ -68,6 +68,8 @@ import io.helidon.webserver.http2.spi.Http2SubProtocolSelector;
 import io.helidon.webserver.http2.spi.SubProtocolResult;
 
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 
 import static org.hamcrest.CoreMatchers.hasItems;
 import static org.hamcrest.CoreMatchers.is;
@@ -600,6 +602,27 @@ class Http2ServerStreamSniTest {
 
         assertThat(thrown, sameInstance(writeFailure));
         assertThat(writer.rstStreamCount, is(1));
+        assertThat(writer.rstStreamCodes, is(List.of(Http2ErrorCode.CANCEL)));
+        assertThat(streams.isActive(STREAM_ID), is(false));
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void incompleteRejectedResponseRetainsErrorReset(boolean error) {
+        Http2ConnectionStreams streams = new Http2ConnectionStreams();
+        Throwable writeFailure = error ? new AssertionError("test response write failure")
+                : new IllegalStateException("test response write failure");
+        RecordingConnectionWriter writer = new RecordingConnectionWriter(writeFailure);
+        Http2ServerStream stream = stream(streams, writer);
+        streams.put(new Http2Connection.StreamContext(STREAM_ID, 8192, stream));
+        streams.activate(STREAM_ID);
+        stream.prologue(PROLOGUE);
+        stream.headers(headersWithoutAuthority("1"), false);
+
+        Throwable thrown = assertThrows(writeFailure.getClass(), stream::run);
+
+        assertThat(thrown, sameInstance(writeFailure));
+        assertThat(writer.rstStreamCodes, is(List.of(Http2ErrorCode.CANCEL)));
         assertThat(streams.isActive(STREAM_ID), is(false));
     }
 
@@ -1920,10 +1943,11 @@ class Http2ServerStreamSniTest {
 
     private static final class RecordingConnectionWriter extends Http2ConnectionWriter {
         private final boolean blockTerminalCallback;
-        private final RuntimeException terminalWriteFailure;
+        private final Throwable terminalWriteFailure;
         private final CountDownLatch terminalCallbackReady = new CountDownLatch(1);
         private final CountDownLatch terminalCallbackMayRun = new CountDownLatch(1);
         private final CountDownLatch terminalCallbackCompleted = new CountDownLatch(1);
+        private final List<Http2ErrorCode> rstStreamCodes = new ArrayList<>();
         private Runnable beforeResetWrite = () -> { };
         private Runnable terminalCallback;
         private int rstStreamCount;
@@ -1936,11 +1960,11 @@ class Http2ServerStreamSniTest {
             this(blockTerminalCallback, null);
         }
 
-        private RecordingConnectionWriter(RuntimeException terminalWriteFailure) {
+        private RecordingConnectionWriter(Throwable terminalWriteFailure) {
             this(false, terminalWriteFailure);
         }
 
-        private RecordingConnectionWriter(boolean blockTerminalCallback, RuntimeException terminalWriteFailure) {
+        private RecordingConnectionWriter(boolean blockTerminalCallback, Throwable terminalWriteFailure) {
             super(mock(SocketContext.class), mock(DataWriter.class), List.of());
             this.blockTerminalCallback = blockTerminalCallback;
             this.terminalWriteFailure = terminalWriteFailure;
@@ -1951,6 +1975,7 @@ class Http2ServerStreamSniTest {
             if (frame.header().type() == Http2FrameTypes.RST_STREAM.type()) {
                 beforeResetWrite.run();
                 rstStreamCount++;
+                rstStreamCodes.add(Http2RstStream.create(frame.data()).errorCode());
             }
         }
 
@@ -2010,8 +2035,11 @@ class Http2ServerStreamSniTest {
         }
 
         private void failTerminalWrite() {
-            if (terminalWriteFailure != null) {
-                throw terminalWriteFailure;
+            if (terminalWriteFailure instanceof RuntimeException failure) {
+                throw failure;
+            }
+            if (terminalWriteFailure instanceof Error failure) {
+                throw failure;
             }
         }
 

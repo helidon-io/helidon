@@ -38,6 +38,7 @@ public class ConnectionFlowControl {
     private final Duration timeout;
     private final WindowSize.Inbound inboundConnectionWindowSize;
     private final WindowSizeImpl.Outbound outboundConnectionWindowSize;
+    private volatile FlowControlWatchdog watchdog;
 
     private volatile int maxFrameSize = WindowSize.DEFAULT_MAX_FRAME_SIZE;
     private volatile int initialWindowSize = WindowSize.DEFAULT_WIN_SIZE;
@@ -166,7 +167,37 @@ public class ConnectionFlowControl {
     }
 
     void connectionClosed() {
+        if (watchdog != null) {
+            watchdog.connectionClosed();
+        }
         outboundConnectionWindowSize.connectionClosed();
+    }
+
+    FlowControlWatchdog bindWatchdog() {
+        if (type != Type.SERVER) {
+            throw new IllegalArgumentException("Fragment watchdog requires SERVER flow control");
+        }
+        if (watchdog != null) {
+            throw new IllegalStateException("Flow control already bound");
+        }
+        watchdog = new FlowControlWatchdog(timeout.toMillis());
+        return watchdog;
+    }
+
+    boolean watchdogBound() {
+        return watchdog != null;
+    }
+
+    void streamOpened(int streamId, FlowControlImpl.Outbound outbound) {
+        if (watchdog != null) {
+            watchdog.streamOpened(streamId, outbound);
+        }
+    }
+
+    void streamClosed(int streamId) {
+        if (watchdog != null) {
+            watchdog.streamClosed(streamId);
+        }
     }
 
     WindowSizeImpl.Outbound.ConnectionWindowWaiter createConnectionWindowWaiter(BooleanSupplier streamClosed) {

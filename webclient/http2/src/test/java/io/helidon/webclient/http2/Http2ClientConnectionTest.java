@@ -66,6 +66,7 @@ import io.helidon.http.http2.Http2HuffmanEncoder;
 import io.helidon.http.http2.Http2RstStream;
 import io.helidon.http.http2.Http2Setting;
 import io.helidon.http.http2.Http2Settings;
+import io.helidon.http.http2.Http2StreamState;
 import io.helidon.http.http2.Http2Util;
 import io.helidon.http.http2.Http2WindowUpdate;
 import io.helidon.http.http2.WindowSize;
@@ -84,6 +85,7 @@ import io.helidon.webclient.api.WebClientServiceResponse;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.CsvSource;
+import org.junit.jupiter.params.provider.ValueSource;
 import org.mockito.ArgumentCaptor;
 import org.mockito.InOrder;
 
@@ -1868,6 +1870,48 @@ class Http2ClientConnectionTest {
         }
     }
 
+    @ParameterizedTest
+    @CsvSource({"false", "true"})
+    void fragmentedTerminalHeadersCompleteAndReleaseStream(boolean trailers) throws Exception {
+        try (MockedConnectionTestContext test = new MockedConnectionTestContext()) {
+            test.offerInbound(settingsFrame(1));
+            Http2ClientConnection connection = test.createConnection(false);
+            Http2ClientStream stream = connection.createStream(STREAM_CONFIG);
+            try {
+                stream.writeHeaders(requestHeaders(), true);
+                Http2Headers.DynamicTable table =
+                        Http2Headers.DynamicTable.create(Http2Setting.HEADER_TABLE_SIZE.defaultValue());
+                Http2HuffmanEncoder huffman = Http2HuffmanEncoder.create();
+                if (trailers) {
+                    test.offerInbound(encodedHeaderFrame(stream.streamId(), encodedResponseHeaders(false), table, huffman));
+                    assertThat(stream.readHeaders().status(), is(Status.OK_200));
+                }
+                Http2FrameData[] fragments = encodedSplitHeaderFrames(stream.streamId(),
+                        trailers ? encodedTrailers() : encodedResponseHeaders(false), table, huffman);
+                Http2FrameData first = fragments[0];
+                fragments[0] = new Http2FrameData(Http2FrameHeader.create(first.header().length(), Http2FrameTypes.HEADERS,
+                        Http2Flag.HeaderFlags.create(Http2Flag.END_OF_STREAM), stream.streamId()), first.data());
+                test.offerInbound(fragments);
+
+                if (trailers) {
+                    assertThat(stream.read().available(), is(0));
+                    assertThat(stream.trailers().get(TEST_WAIT_TIMEOUT.toMillis(), TimeUnit.MILLISECONDS)
+                                       .value(GRPC_STATUS_HEADER).orElseThrow(), is("0"));
+                } else {
+                    assertThat(stream.readHeaders().status(), is(Status.OK_200));
+                }
+                assertThat(stream.streamState(), is(Http2StreamState.CLOSED));
+                assertThat(test.transportClosed.get(), is(false));
+                Http2ClientStream sibling = connection.tryStream(STREAM_CONFIG);
+                assertThat("completed header block releases the stream reservation", sibling, notNullValue());
+                sibling.close();
+            } finally {
+                stream.close();
+                connection.close();
+            }
+        }
+    }
+
     @Test
     void closeBeforeWriteHeadersReleasesReservedStream() {
         try (MockedConnectionTestContext test = new MockedConnectionTestContext()) {
@@ -1886,24 +1930,27 @@ class Http2ClientConnectionTest {
         }
     }
 
-    @Test
-    void cancelReleasesReservedStreamAfterRstWrite() throws Exception {
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void cancelReleasesReservedStreamAfterRstWrite(boolean requestComplete) throws Exception {
         try (MockedConnectionTestContext test = new MockedConnectionTestContext()) {
             test.offerInbound(settingsFrame(1));
             Http2ClientConnection connection = test.createConnection(false);
             Http2ClientStream stream = connection.createStream(STREAM_CONFIG);
 
-            stream.writeHeaders(requestHeaders(), false);
-            assertNull(connection.tryStream(STREAM_CONFIG));
+            stream.writeHeaders(requestHeaders(), requestComplete);
+            assertThat(stream.streamState(),
+                       is(requestComplete ? Http2StreamState.HALF_CLOSED_LOCAL : Http2StreamState.OPEN));
+            assertThat(connection.tryStream(STREAM_CONFIG), nullValue());
 
             MockedConnectionTestContext.BlockedWrite blockedWrite = test.blockNextWriteNow();
             CompletableFuture<Void> cancel = CompletableFuture.runAsync(stream::cancel);
 
-            assertTrue(blockedWrite.awaitEntered());
+            assertThat(blockedWrite.awaitEntered(), is(true));
             try {
                 Http2ClientStream unexpectedStream = connection.tryStream(STREAM_CONFIG);
                 try {
-                    assertNull(unexpectedStream);
+                    assertThat(unexpectedStream, nullValue());
                 } finally {
                     if (unexpectedStream != null) {
                         unexpectedStream.close();
@@ -1916,7 +1963,7 @@ class Http2ClientConnectionTest {
             stream.close();
 
             Http2ClientStream recoveredStream = connection.tryStream(STREAM_CONFIG);
-            assertNotNull(recoveredStream);
+            assertThat(recoveredStream, notNullValue());
             recoveredStream.close();
             connection.close();
         }

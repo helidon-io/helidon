@@ -16,19 +16,27 @@
 
 package io.helidon.webclient.http2;
 
+import java.net.URI;
+import java.nio.charset.StandardCharsets;
 import java.time.Duration;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.ExecutionException;
 import java.util.concurrent.FutureTask;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicReference;
+import java.util.function.Consumer;
 
 import io.helidon.common.buffers.BufferData;
 import io.helidon.common.buffers.DataReader;
 import io.helidon.common.buffers.DataWriter;
 import io.helidon.common.socket.HelidonSocket;
+import io.helidon.http.ClientRequestHeaders;
+import io.helidon.http.HeaderNames;
+import io.helidon.http.Headers;
 import io.helidon.http.HttpTransportObserver;
 import io.helidon.http.HttpTransportObserver.ConnectionObservation;
 import io.helidon.http.HttpTransportObserver.ConnectionOutcome;
@@ -62,15 +70,20 @@ import io.helidon.http.http2.Http2WindowUpdate;
 import io.helidon.http.http2.StreamFlowControl;
 import io.helidon.http.http2.WindowSize;
 import io.helidon.webclient.api.ClientConnection;
+import io.helidon.webclient.api.ClientUri;
 import io.helidon.webclient.api.HttpTransportObserverSupport.ConnectionObservationContext;
+import io.helidon.webclient.api.WebClientServiceRequest;
+import io.helidon.webclient.api.WebClientServiceResponse;
 
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.CsvSource;
 import org.junit.jupiter.params.provider.EnumSource;
+import org.junit.jupiter.params.provider.ValueSource;
 
 import static org.hamcrest.MatcherAssert.assertThat;
 import static org.hamcrest.Matchers.hasSize;
+import static org.hamcrest.Matchers.instanceOf;
 import static org.hamcrest.Matchers.is;
 import static org.hamcrest.Matchers.not;
 import static org.hamcrest.Matchers.nullValue;
@@ -202,6 +215,99 @@ class Http2ClientPeerResetTest {
         }
     }
 
+    @ParameterizedTest
+    @EnumSource(value = Http2ErrorCode.class, names = {"CANCEL", "REFUSED_STREAM"})
+    void peerErrorResetFailsQueuedTrailersAfterRequestEnd(Http2ErrorCode errorCode) throws Exception {
+        try (Fixture fixture = new Fixture()) {
+            Http2ClientStream stream = fixture.openStream();
+            Http2ClientStream sibling = fixture.openStream();
+            fixture.queueResponseWithTrailers(stream);
+            stream.writeData(BufferData.empty(), true);
+            assertThat(stream.trailers().isDone(), is(false));
+            fixture.writes.clear();
+
+            fixture.receiveReset(stream, errorCode);
+
+            Http2Exception bodyFailure = assertThrows(Http2Exception.class, () -> stream.readOne(WAIT_TIMEOUT));
+            assertThat(bodyFailure.code(), is(errorCode));
+            ExecutionException trailersFailure = assertThrows(ExecutionException.class,
+                    () -> stream.trailers().get(WAIT_TIMEOUT.toMillis(), TimeUnit.MILLISECONDS));
+            assertThat(trailersFailure.getCause(), sameInstance(bodyFailure));
+            fixture.assertRetired(stream, sibling, StreamOutcome.COMPLETED);
+            fixture.completeSibling(sibling);
+            fixture.assertNoTargetDataOrReset(stream);
+        }
+    }
+
+    @Test
+    void peerResetTrailersCallbackDoesNotBlockStreamOrSibling() throws Exception {
+        try (Fixture fixture = new Fixture()) {
+            Http2ClientStream stream = fixture.openStream();
+            Http2ClientStream sibling = fixture.openStream();
+            fixture.queueResponseWithTrailers(stream);
+            fixture.writes.clear();
+            CountDownLatch callbackEntered = new CountDownLatch(1);
+            CountDownLatch releaseCallback = new CountDownLatch(1);
+            CompletableFuture<Throwable> callback = stream.trailers().handle((_, failure) -> {
+                fixture.assertRetired(stream, sibling, Http2ErrorCode.CANCEL);
+                callbackEntered.countDown();
+                try {
+                    assertThat(releaseCallback.await(WAIT_TIMEOUT.multipliedBy(6).toMillis(), TimeUnit.MILLISECONDS), is(true));
+                } catch (InterruptedException e) {
+                    Thread.currentThread().interrupt();
+                    throw new IllegalStateException("Interrupted while waiting to release trailers callback", e);
+                }
+                return failure;
+            });
+            FutureTask<Void> peerFrames = new FutureTask<>(() -> {
+                fixture.receiveReset(stream, Http2ErrorCode.CANCEL);
+                await(callbackEntered);
+                assertThat(stream.readHeaders(WAIT_TIMEOUT).status(), is(Status.OK_200));
+                fixture.completeSibling(sibling);
+                return null;
+            });
+            Thread frameReader = Thread.ofVirtual().start(peerFrames);
+            Http2Exception bodyFailure;
+            try {
+                await(callbackEntered);
+                peerFrames.get(WAIT_TIMEOUT.toMillis(), TimeUnit.MILLISECONDS);
+                assertThat(releaseCallback.getCount(), is(1L));
+                assertThat(callback.isDone(), is(false));
+                bodyFailure = assertThrows(Http2Exception.class, () -> stream.readOne(WAIT_TIMEOUT));
+                assertThat(bodyFailure.code(), is(Http2ErrorCode.CANCEL));
+                fixture.assertNoTargetDataOrReset(stream);
+            } finally {
+                releaseCallback.countDown();
+                frameReader.interrupt();
+                join(frameReader);
+            }
+            assertThat(callback.get(WAIT_TIMEOUT.toMillis(), TimeUnit.MILLISECONDS), sameInstance(bodyFailure));
+        }
+    }
+
+    @ParameterizedTest
+    @EnumSource(value = Http2ErrorCode.class, names = {"CANCEL", "REFUSED_STREAM"})
+    void latePeerErrorResetPreservesConsumedTrailers(Http2ErrorCode errorCode) throws Exception {
+        try (Fixture fixture = new Fixture()) {
+            Http2ClientStream stream = fixture.openStream();
+            fixture.queueResponseWithTrailers(stream);
+            stream.writeData(BufferData.empty(), true);
+            assertBody(stream, "queued response");
+            Headers trailers = stream.trailers().get(WAIT_TIMEOUT.toMillis(), TimeUnit.MILLISECONDS);
+            assertThat(trailers.get(HeaderNames.create("x-check")).get(), is("done"));
+            fixture.writes.clear();
+
+            fixture.receiveReset(stream, errorCode);
+
+            assertThat(stream.readHeaders(WAIT_TIMEOUT).status(), is(Status.OK_200));
+            assertThat(stream.read().available(), is(0));
+            assertThat(stream.trailers().get(WAIT_TIMEOUT.toMillis(), TimeUnit.MILLISECONDS), sameInstance(trailers));
+            assertThat(fixture.connection.stream(stream.streamId()), is(nullValue()));
+            assertThat(fixture.outcomes.getFirst(), is(List.of(StreamOutcome.COMPLETED)));
+            fixture.assertNoTargetDataOrReset(stream);
+        }
+    }
+
     @Test
     void latePeerResetPreservesCompletedResponseAndOutcome() {
         try (Fixture fixture = new Fixture()) {
@@ -219,6 +325,230 @@ class Http2ClientPeerResetTest {
             assertThat(stream.read().available(), is(0));
             assertThat(fixture.outcomes.getFirst(), is(List.of(StreamOutcome.COMPLETED)));
             fixture.assertNoTargetDataOrReset(stream);
+        }
+    }
+
+    @ParameterizedTest
+    @CsvSource({"true,NO_ERROR,false", "false,NO_ERROR,false", "true,CANCEL,false", "false,CANCEL,false",
+                "true,NO_ERROR,true", "false,NO_ERROR,true", "true,CANCEL,true", "false,CANCEL,true"})
+    void completedResponseBeforeFirstUploadDataPreservesOnlyNoErrorReset(boolean headersOnly,
+                                                                         Http2ErrorCode errorCode,
+                                                                         boolean outputStream) throws Exception {
+        try (Fixture fixture = new Fixture();
+             UploadCall call = new UploadCall(fixture, outputStream, stream -> {
+                 fixture.receive(headersFrame(stream.streamId(),
+                                               Http2Headers.create(WritableHeaders.create())
+                                                       .status(Status.UNSUPPORTED_MEDIA_TYPE_415), headersOnly));
+                 if (!headersOnly) {
+                     fixture.receive(dataFrame(stream.streamId(), "unsupported encoding", true));
+                 }
+                 fixture.receiveReset(stream, errorCode);
+                 assertThat(stream.streamState(), is(Http2StreamState.CLOSED));
+                 fixture.writes.clear();
+             })) {
+            if (errorCode == Http2ErrorCode.NO_ERROR) {
+                WebClientServiceResponse response = call.proceed();
+                assertThat(response.status(), is(Status.UNSUPPORTED_MEDIA_TYPE_415));
+                if (headersOnly) {
+                    assertThat(response.inputStream().isEmpty(), is(true));
+                } else {
+                    try (var input = response.inputStream().orElseThrow()) {
+                        assertThat(new String(input.readAllBytes(), StandardCharsets.UTF_8), is("unsupported encoding"));
+                    }
+                }
+            } else {
+                assertThrows(Http2Exception.class, call::proceed);
+            }
+            assertThat(fixture.outcomes.getFirst(),
+                       is(List.of(errorCode == Http2ErrorCode.NO_ERROR ? StreamOutcome.COMPLETED : StreamOutcome.RESET)));
+            fixture.assertNoTargetDataOrReset(call.stream);
+        }
+    }
+
+    @ParameterizedTest
+    @CsvSource({"true,NO_ERROR,false", "false,NO_ERROR,false", "true,CANCEL,false", "false,CANCEL,false",
+                "true,NO_ERROR,true", "false,NO_ERROR,true", "true,CANCEL,true", "false,CANCEL,true"})
+    void resetBeforeCompleteResponseStillFailsUploadCall(boolean responseHeaders,
+                                                         Http2ErrorCode errorCode,
+                                                         boolean outputStream) {
+        try (Fixture fixture = new Fixture();
+             UploadCall call = new UploadCall(fixture, outputStream, stream -> {
+                 if (responseHeaders) {
+                     fixture.receive(headersFrame(stream.streamId(),
+                                                   Http2Headers.create(WritableHeaders.create())
+                                                           .status(Status.UNSUPPORTED_MEDIA_TYPE_415), false));
+                     fixture.receive(dataFrame(stream.streamId(), "incomplete response", false));
+                 }
+                 fixture.receiveReset(stream, errorCode);
+                 fixture.writes.clear();
+             })) {
+            assertThrows(Http2Exception.class, call::proceed);
+            fixture.assertNoTargetDataOrReset(call.stream);
+        }
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void localCancellationBeforeNoErrorResetStillFailsUpload(boolean outputStream) {
+        try (Fixture fixture = new Fixture();
+             UploadCall call = new UploadCall(fixture, outputStream, stream -> {
+                 fixture.receive(headersFrame(stream.streamId(),
+                                               Http2Headers.create(WritableHeaders.create())
+                                                       .status(Status.UNSUPPORTED_MEDIA_TYPE_415), true));
+                 stream.cancel();
+                 fixture.receiveReset(stream, Http2ErrorCode.NO_ERROR);
+                 fixture.writes.clear();
+             })) {
+            Http2Exception failure = assertThrows(Http2Exception.class, call::proceed);
+            assertThat(failure, not(instanceOf(Http2UploadResetException.class)));
+            fixture.assertNoTargetDataOrReset(call.stream);
+        }
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void completedResponseDoesNotHideGenuineUploadTransportFailure(boolean outputStream) {
+        IllegalStateException transportFailure = new IllegalStateException("transport failed during upload");
+        try (Fixture fixture = new Fixture();
+             UploadCall call = new UploadCall(fixture, outputStream, stream -> {
+                 fixture.receive(headersFrame(stream.streamId(),
+                                               Http2Headers.create(WritableHeaders.create())
+                                                       .status(Status.UNSUPPORTED_MEDIA_TYPE_415), true));
+                 fixture.nextWriteFailure.set(transportFailure);
+                 fixture.writes.clear();
+             })) {
+            assertThat(assertThrows(IllegalStateException.class, call::proceed), sameInstance(transportFailure));
+            fixture.assertNoTargetDataOrReset(call.stream);
+        }
+    }
+
+    @ParameterizedTest
+    @CsvSource({"false,false", "false,true", "true,false", "true,true"})
+    void connectionFailureAndCompletedNoErrorResetPreserveFirstTerminalCause(boolean failureFirst,
+                                                                             boolean outputStream) throws Exception {
+        IllegalStateException connectionFailure = new IllegalStateException("connection failed after response");
+        try (Fixture fixture = new Fixture();
+             UploadCall call = new UploadCall(fixture, outputStream, stream -> {
+                 fixture.receive(headersFrame(stream.streamId(),
+                                               Http2Headers.create(WritableHeaders.create())
+                                                       .status(Status.UNSUPPORTED_MEDIA_TYPE_415), false));
+                 fixture.receive(dataFrame(stream.streamId(), "unsupported encoding", true));
+                 if (failureFirst) {
+                     stream.recordConnectionFailure(connectionFailure);
+                 }
+                 fixture.receiveReset(stream, Http2ErrorCode.NO_ERROR);
+                 stream.connectionClosed(connectionFailure);
+                 fixture.writes.clear();
+             })) {
+            if (failureFirst) {
+                assertThat(assertThrows(IllegalStateException.class, call::proceed), sameInstance(connectionFailure));
+            } else {
+                WebClientServiceResponse response = call.proceed();
+                assertThat(response.status(), is(Status.UNSUPPORTED_MEDIA_TYPE_415));
+                try (var input = response.inputStream().orElseThrow()) {
+                    assertThat(new String(input.readAllBytes(), StandardCharsets.UTF_8), is("unsupported encoding"));
+                }
+            }
+            fixture.assertNoTargetDataOrReset(call.stream);
+        }
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void completedNoErrorResponsePreservesUploadQueuedBehindSibling(boolean outputStream) throws Exception {
+        try (Fixture fixture = new Fixture()) {
+            BlockedWrite blocked = new BlockedWrite();
+            AtomicReference<Http2ClientStream> sibling = new AtomicReference<>();
+            FutureTask<Void> siblingWrite = new FutureTask<>(() -> {
+                sibling.get().writeData(BufferData.create("earlier request"), false);
+                return null;
+            });
+            Thread siblingThread = Thread.ofVirtual().unstarted(siblingWrite);
+            try (UploadCall call = new UploadCall(fixture, outputStream, stream -> {
+                sibling.set(fixture.openStream());
+                fixture.uploadStreamId = stream.streamId();
+                fixture.writes.clear();
+                fixture.nextWriteBlock.set(blocked);
+                siblingThread.start();
+                try {
+                    await(blocked.entered);
+                } catch (InterruptedException e) {
+                    Thread.currentThread().interrupt();
+                    throw new IllegalStateException("Interrupted before establishing writer contention", e);
+                }
+            })) {
+                FutureTask<WebClientServiceResponse> upload = new FutureTask<>(call::proceed);
+                Thread uploadThread = Thread.ofVirtual().start(upload);
+                try {
+                    await(fixture.uploadStarted);
+                    // Native maxFrameSize is reached after the client DATA state check, before writer serialization.
+                    fixture.receive(headersFrame(call.stream.streamId(),
+                                                  Http2Headers.create(WritableHeaders.create())
+                                                          .status(Status.UNSUPPORTED_MEDIA_TYPE_415), false));
+                    fixture.receive(dataFrame(call.stream.streamId(), "unsupported encoding", true));
+                    fixture.receiveReset(call.stream, Http2ErrorCode.NO_ERROR);
+                    assertThat(blocked.release.getCount(), is(1L));
+                    blocked.release.countDown();
+                    siblingWrite.get(WAIT_TIMEOUT.toMillis(), TimeUnit.MILLISECONDS);
+                    WebClientServiceResponse response = upload.get(WAIT_TIMEOUT.toMillis(), TimeUnit.MILLISECONDS);
+                    assertThat(response.status(), is(Status.UNSUPPORTED_MEDIA_TYPE_415));
+                    try (var input = response.inputStream().orElseThrow()) {
+                        assertThat(new String(input.readAllBytes(), StandardCharsets.UTF_8), is("unsupported encoding"));
+                    }
+                    fixture.assertNoTargetDataOrReset(call.stream);
+                    sibling.get().writeData(BufferData.empty(), true);
+                    fixture.receive(responseFrame(sibling.get().streamId(), false));
+                    fixture.receive(dataFrame(sibling.get().streamId(), "healthy response", true));
+                    assertBody(sibling.get(), "healthy response");
+                } finally {
+                    blocked.release.countDown();
+                    uploadThread.interrupt();
+                    siblingThread.interrupt();
+                    join(uploadThread);
+                    join(siblingThread);
+                }
+            } finally {
+                blocked.release.countDown();
+                siblingThread.interrupt();
+                join(siblingThread);
+            }
+        }
+    }
+
+    @ParameterizedTest
+    @CsvSource({"false,false", "false,true", "true,false", "true,true"})
+    void completedNoErrorResponsePreservesUploadWaitingForCredit(boolean connectionCredit,
+                                                                boolean outputStream) throws Exception {
+        try (Fixture fixture = new Fixture();
+             UploadCall call = new UploadCall(fixture, outputStream, stream -> {
+                 fixture.uploadStreamId = stream.streamId();
+                 if (connectionCredit) {
+                     fixture.connection.flowControl().outbound().decrementWindowSize(WindowSize.DEFAULT_WIN_SIZE);
+                 } else {
+                     stream.flowControl().outbound().resetStreamWindowSize(0);
+                 }
+                 fixture.writes.clear();
+             })) {
+            FutureTask<WebClientServiceResponse> upload = new FutureTask<>(call::proceed);
+            Thread uploadThread = Thread.ofVirtual().start(upload);
+            try {
+                await(fixture.creditWaitEntered);
+                fixture.queueResponseWithTrailers(call.stream);
+                fixture.receiveReset(call.stream, Http2ErrorCode.NO_ERROR);
+                WebClientServiceResponse response = upload.get(WAIT_TIMEOUT.toMillis(), TimeUnit.MILLISECONDS);
+                assertThat(response.status(), is(Status.OK_200));
+                try (var input = response.inputStream().orElseThrow()) {
+                    assertThat(new String(input.readAllBytes(), StandardCharsets.UTF_8), is("queued response"));
+                }
+                assertThat(call.stream.trailers().get(WAIT_TIMEOUT.toMillis(), TimeUnit.MILLISECONDS)
+                                   .get(HeaderNames.create("x-check")).get(), is("done"));
+                fixture.assertNoTargetDataOrReset(call.stream);
+                assertThat(fixture.outcomes.getFirst(), is(List.of(StreamOutcome.COMPLETED)));
+            } finally {
+                call.stream.close();
+                uploadThread.interrupt();
+                join(uploadThread);
+            }
         }
     }
 
@@ -241,6 +571,10 @@ class Http2ClientPeerResetTest {
 
     private static Http2FrameData responseFrame(int streamId, boolean endOfStream) {
         Http2Headers headers = Http2Headers.create(WritableHeaders.create()).status(Status.OK_200);
+        return headersFrame(streamId, headers, endOfStream);
+    }
+
+    private static Http2FrameData headersFrame(int streamId, Http2Headers headers, boolean endOfStream) {
         BufferData data = BufferData.create(256);
         headers.write(Http2Headers.DynamicTable.create(Http2Setting.HEADER_TABLE_SIZE.defaultValue()),
                       Http2HuffmanEncoder.create(),
@@ -275,6 +609,7 @@ class Http2ClientPeerResetTest {
         private final CountDownLatch creditWaitEntered = new CountDownLatch(1);
         private final CountDownLatch uploadStarted = new CountDownLatch(1);
         private final AtomicReference<BlockedWrite> nextWriteBlock = new AtomicReference<>();
+        private final AtomicReference<RuntimeException> nextWriteFailure = new AtomicReference<>();
         private final Http2ClientConfig config = Http2ClientConfig.create();
         private final Http2ClientConnection connection;
 
@@ -307,6 +642,10 @@ class Http2ClientPeerResetTest {
             when(((ConnectionObservationContext) physical).httpTransportObservation()).thenReturn(observation);
             DataWriter writer = mock(DataWriter.class);
             doAnswer(invocation -> {
+                RuntimeException failure = nextWriteFailure.getAndSet(null);
+                if (failure != null) {
+                    throw failure;
+                }
                 BlockedWrite blocked = nextWriteBlock.getAndSet(null);
                 if (blocked != null) {
                     blocked.entered.countDown();
@@ -386,6 +725,17 @@ class Http2ClientPeerResetTest {
             receive(new Http2RstStream(errorCode).toFrameData(null, stream.streamId(), Http2Flag.NoFlags.create()));
         }
 
+        private void queueResponseWithTrailers(Http2ClientStream stream) {
+            WritableHeaders<?> headers = WritableHeaders.create();
+            headers.set(HeaderNames.TRAILER, "x-check");
+            receive(headersFrame(stream.streamId(), Http2Headers.create(headers).status(Status.OK_200), false));
+            assertThat(stream.readHeaders(WAIT_TIMEOUT).status(), is(Status.OK_200));
+            receive(dataFrame(stream.streamId(), "queued response", false));
+            WritableHeaders<?> trailers = WritableHeaders.create();
+            trailers.set(HeaderNames.create("x-check"), "done");
+            receive(headersFrame(stream.streamId(), Http2Headers.create(trailers), true));
+        }
+
         private void completeSibling(Http2ClientStream sibling) {
             sibling.writeData(BufferData.create("healthy request"), true);
             receive(responseFrame(sibling.streamId(), false));
@@ -399,11 +749,15 @@ class Http2ClientPeerResetTest {
         }
 
         private void assertRetired(Http2ClientStream stream, Http2ClientStream sibling, Http2ErrorCode errorCode) {
+            assertRetired(stream, sibling,
+                          errorCode == Http2ErrorCode.REFUSED_STREAM ? StreamOutcome.REJECTED : StreamOutcome.RESET);
+        }
+
+        private void assertRetired(Http2ClientStream stream, Http2ClientStream sibling, StreamOutcome outcome) {
             assertThat(stream.streamState(), is(Http2StreamState.CLOSED));
             assertThat(connection.stream(stream.streamId()), is(nullValue()));
             assertThat(connection.stream(sibling.streamId()), sameInstance(sibling));
-            assertThat(outcomes.getFirst(), is(List.of(errorCode == Http2ErrorCode.REFUSED_STREAM
-                                                               ? StreamOutcome.REJECTED : StreamOutcome.RESET)));
+            assertThat(outcomes.getFirst(), is(List.of(outcome)));
         }
 
         private void assertNoTargetDataOrReset(Http2ClientStream stream) {
@@ -436,5 +790,54 @@ class Http2ClientPeerResetTest {
     private static final class BlockedWrite {
         private final CountDownLatch entered = new CountDownLatch(1);
         private final CountDownLatch release = new CountDownLatch(1);
+    }
+
+    private static final class UploadCall implements AutoCloseable {
+        private final Http2ClientImpl client;
+        private final Http2ClientStream stream;
+        private final ClientRequestHeaders headers;
+        private final WebClientServiceRequest request;
+        private final CompletableFuture<Void> peerFrames;
+        private final Http2CallChainBase chain;
+
+        private UploadCall(Fixture fixture, boolean outputStream, Consumer<Http2ClientStream> onHeaders) {
+            client = (Http2ClientImpl) Http2Client.create(builder -> builder.baseUri("http://localhost"));
+            Http2ClientRequestImpl clientRequest = (Http2ClientRequestImpl) client.post("/");
+            clientRequest.sendExpectContinue(false);
+            stream = fixture.connection.createStream(STREAM_CONFIG);
+            headers = ClientRequestHeaders.create(WritableHeaders.create());
+            headers.set(HeaderNames.HOST, "localhost");
+            headers.set(HeaderNames.CONTENT_ENCODING, "unsupported-coding");
+            request = mock(WebClientServiceRequest.class);
+            when(request.uri()).thenReturn(ClientUri.create(URI.create("http://localhost/")));
+            when(request.method()).thenReturn(Method.POST);
+            when(request.headers()).thenReturn(headers);
+            CompletableFuture<WebClientServiceRequest> sent = new CompletableFuture<>();
+            // Both real upload chains notify after publishing HEADERS and before their first DATA.
+            peerFrames = sent.thenAccept(_ -> onHeaders.accept(stream));
+            byte[] payload = "request body".getBytes(StandardCharsets.UTF_8);
+            chain = outputStream
+                    ? new Http2CallOutputStreamChain(client, clientRequest, sent, new CompletableFuture<>(), output -> {
+                        output.write(payload);
+                        output.close();
+                    })
+                    : new Http2CallEntityChain(client, clientRequest, sent, new CompletableFuture<>(), payload);
+        }
+
+        @Override
+        public void close() {
+            stream.close();
+            client.closeResource();
+        }
+
+        private WebClientServiceResponse proceed() {
+            try {
+                return chain.doProceed(request, headers, stream);
+            } finally {
+                // CompletableFuture completion would otherwise hide assertions in the peer-frame callback.
+                assertThat("request headers reached the peer before DATA", peerFrames.isDone(), is(true));
+                peerFrames.join();
+            }
+        }
     }
 }

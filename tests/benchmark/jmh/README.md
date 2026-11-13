@@ -226,6 +226,57 @@ The runner writes `target/http-transport-dispatch-jmh-t1.json` and `target/http-
 `http.transport.dispatch.jmh.resultPrefix` override the corresponding defaults. Timed waves above the 1,024-action budget,
 repeated invocations within an iteration, and modes other than single-shot with batch size one are rejected.
 
+## HTTP/2 bound server responses
+
+`Http2BoundServerJmhBenchmark.downloadBatch` sends requests through a real local server and its bound HTTP/2 writer.
+One JMH worker owns one persistent raw HTTP/2 connection. Each invocation completes a batch of either one or four
+responses. The four-stream case sends all request headers before reading responses, and a reusable handler barrier
+establishes overlapping server handlers on that same connection.
+
+| Scenario | Response bytes | Peer DATA frame limit | Initial stream credit |
+| --- | ---: | ---: | ---: |
+| `credited16k` | 262,144 | 16,384 | 1,048,576 |
+| `stalled16k` | 262,144 | 16,384 | 8,192 |
+| `credited1m` | 32,769 | 1,048,576 | 1,048,576 |
+
+Connection credit remains sufficient for the entire batch. In `stalled16k`, the client grants another 8,192 bytes only
+after every response reaches the previous credit boundary. Each response therefore requires 31 stream WINDOW_UPDATE
+frames. Trial setup additionally verifies that every server handler reaches a native flow-control wait before the first
+credit grant. Stack inspection is confined to setup; measured iterations use ordinary credit-driven response processing.
+The credited cases do not send stream WINDOW_UPDATE frames. The larger peer-frame case exposes the cost of a bound writer
+splitting a 32,769-byte response into 16 KiB fragments despite sufficient credit and a larger negotiated frame limit.
+
+Every operation checks stream IDs, status, complete payload bytes, and END_STREAM. Every server request checks the same
+socket identity. Wire buffers and payload-validation arrays are reused, avoiding client buffer allocation for each DATA
+frame. `BOUND_SETUP` and `BOUND_ITERATION` diagnostics report DATA-frame counts, stream-credit updates, handler overlap,
+and completed batches. Iteration rows distinguish warmup from measurement; use only measurement rows for normalization.
+
+After installing repository artifacts as described above, run from `tests/benchmark/jmh`:
+
+```shell
+mvn -B -ntp -Ptests -DskipTests package dependency:build-classpath \
+    -Dmdep.outputFile=target/runtime-classpath.txt
+java -cp "target/classes:$(cat target/runtime-classpath.txt)" org.openjdk.jmh.Main \
+    '.*Http2BoundServerJmhBenchmark.downloadBatch' \
+    -p scenario=credited16k,stalled16k,credited1m -p streams=1,4 \
+    -t 1 -f 4 -wi 5 -i 8 -w 1s -r 1s -bm thrpt -tu s -foe true \
+    -jvmArgs '-Xms1g -Xmx1g -XX:+UseG1GC' -prof gc \
+    -rf json -rff target/http2-bound-server.json
+```
+
+The class ends in `Benchmark`, so the ordinary method-name-only `JmhTest` baseline runner does not select this parameter
+matrix. JMH operations are **batches**: multiply throughput by `streams` for responses/second and divide normalized
+allocation by `streams` for bytes/response. Compare exact base and candidate with identical benchmark source, dependency
+versions, JVM configuration, and workload parameters. Alternate their fork order and retain all valid forks. Use short
+single-fork trials only for functional smoke checks.
+
+Results include the raw client, loopback transport, HPACK, payload validation, server dispatch, handler barrier, and writer
+work. The barrier and client credit pacing are part of both variants. More DATA frames add client parsing calls as well as
+server work, even though client buffers are reused. GC allocation is a JVM-wide estimate, not server-only allocation.
+Use separate matched JFR allocation and scheduling/lock profiles to inspect the server path and distinguish native credit
+waits, watchdog workers, and fixture-barrier waits. This workload does not measure TLS, remote-network latency, or gRPC
+serialization, and reports no fairness or independent-arrival latency metric.
+
 ## Troubleshooting
 
 When tests fails repeatedly without any code change, try regenerating baseline file

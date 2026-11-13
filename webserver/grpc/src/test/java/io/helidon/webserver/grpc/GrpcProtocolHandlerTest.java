@@ -61,6 +61,7 @@ import io.helidon.http.http2.ConnectionFlowControl;
 import io.helidon.http.http2.FlowControl;
 import io.helidon.http.http2.Http2ConnectionWriter;
 import io.helidon.http.http2.Http2ErrorCode;
+import io.helidon.http.http2.Http2Exception;
 import io.helidon.http.http2.Http2Flag;
 import io.helidon.http.http2.Http2FrameData;
 import io.helidon.http.http2.Http2FrameHeader;
@@ -151,6 +152,27 @@ class GrpcProtocolHandlerTest {
     @Test
     void testUnsignedMessageSizeAboveIntegerMax() {
         assertOversizedMessage((long) Integer.MAX_VALUE + 1, 4 * 1024 * 1024);
+    }
+
+    @Test
+    void nativeCancellationOwnedByGrpcKeepsDeadlineStatus() throws Exception {
+        assertNativeWriteFailure(true, new Http2Exception(Http2ErrorCode.CANCEL, "native stream closed"), true);
+    }
+
+    @Test
+    void nativeCancellationNotOwnedByGrpcStillPropagates() throws Exception {
+        assertNativeWriteFailure(false, new Http2Exception(Http2ErrorCode.CANCEL, "unrelated cancellation"), false);
+    }
+
+    @Test
+    void localCancellationDoesNotHideOtherWriteFailures() throws Exception {
+        for (RuntimeException failure : List.of(
+                new Http2Exception(Http2ErrorCode.FLOW_CONTROL, "flow-control expiry", new TimeoutException()),
+                new Http2Exception(Http2ErrorCode.INTERNAL, "protocol failure"),
+                new Http2Exception(Http2ErrorCode.CANCEL, "wrapped transport failure", new IOException("transport failed")),
+                new UncheckedIOException(new IOException("transport failed")))) {
+            assertNativeWriteFailure(true, failure, false);
+        }
     }
 
     @Test
@@ -2937,6 +2959,54 @@ class GrpcProtocolHandlerTest {
             executor.shutdownNow();
             handler.close();
             assertThat("DATA and demand workers stopped", executor.awaitTermination(5, TimeUnit.SECONDS), is(true));
+        }
+    }
+
+    private void assertNativeWriteFailure(boolean cancel, RuntimeException failure, boolean handled) throws Exception {
+        var scheduler = Executors.newSingleThreadScheduledExecutor();
+        try (var context = Context.ROOT.withDeadlineAfter(1, TimeUnit.HOURS, scheduler)) {
+            var callReference = new AtomicReference<ServerCall<String, String>>();
+            RecordingWriter writer = new RecordingWriter() {
+                @Override
+                public void writeData(Http2FrameData frame, FlowControl.Outbound outbound) {
+                    if (cancel) {
+                        // Exercise the actual context listener and its active cancellation wrapper.
+                        context.cancel(new TimeoutException("inherited deadline expired"));
+                    }
+                    throw failure;
+                }
+            };
+            var handler = deadlineHandler(null, (call, _) -> {
+                callReference.set(call);
+                return new ServerCall.Listener<>() { };
+            }, writer);
+            try {
+                context.run(handler::init);
+                ServerCall<String, String> call = callReference.get();
+                if (handled) {
+                    call.sendMessage("response");
+                } else {
+                    RuntimeException actual = assertThrows(RuntimeException.class, () -> call.sendMessage("response"));
+                    if (failure instanceof UncheckedIOException) {
+                        assertThat(actual, instanceOf(ServerConnectionException.class));
+                        assertThat(actual.getCause(), sameInstance(failure));
+                    } else {
+                        assertThat(actual, sameInstance(failure));
+                    }
+                }
+                if (cancel) {
+                    assertThat(writer.trailers.get(5, TimeUnit.SECONDS).httpHeaders()
+                                       .get(HeaderNames.create("grpc-status")).asInt().get(), is(4));
+                    assertThat(writer.trailerWrites.get(), is(1));
+                } else {
+                    assertThat(writer.trailerWrites.get(), is(0));
+                }
+            } finally {
+                handler.close();
+            }
+        } finally {
+            scheduler.shutdownNow();
+            assertThat(scheduler.awaitTermination(5, TimeUnit.SECONDS), is(true));
         }
     }
 
