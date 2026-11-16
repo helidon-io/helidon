@@ -282,6 +282,9 @@ abstract class WindowSizeImpl implements WindowSize {
         }
 
         void signalAllWaiters() {
+            if (!hasWaiters) {
+                return;
+            }
             updateLock.lock();
             try {
                 updated.signalAll();
@@ -294,6 +297,9 @@ abstract class WindowSizeImpl implements WindowSize {
         }
 
         void signalWaiter(FlowControlImpl.Outbound streamFlowControl) {
+            if (!hasWaiters) {
+                return;
+            }
             updateLock.lock();
             try {
                 ConnectionWaiters waitersForStream = connectionWaiters == null ? null : connectionWaiters.get(streamFlowControl);

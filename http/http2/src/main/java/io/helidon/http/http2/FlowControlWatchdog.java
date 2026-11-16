@@ -35,12 +35,18 @@ import java.util.function.Consumer;
 // Connection-owned native lifetime registry. No wrapper operations or transport callbacks run under its lock.
 final class FlowControlWatchdog {
     private final ReentrantLock lock = new ReentrantLock();
-    private final Map<Integer, Stream> streams = new HashMap<>();
+    private final ConnectionFlowControl connection;
     private final Set<Fragment> expiries = new HashSet<>();
     private final long timeoutNanos;
+    private Map<Integer, FlowControlImpl.Outbound> streams;
+    private FlowControlImpl.Outbound first;
+    private FlowControlImpl.Outbound last;
+    private int highWater = -1;
     private boolean closed;
+    private volatile boolean indexedFallback;
 
-    FlowControlWatchdog(long timeoutNanos) {
+    FlowControlWatchdog(ConnectionFlowControl connection, long timeoutNanos) {
+        this.connection = connection;
         this.timeoutNanos = Math.max(0, timeoutNanos);
     }
 
@@ -48,7 +54,20 @@ final class FlowControlWatchdog {
         lock.lock();
         try {
             if (!closed) {
-                streams.put(streamId, new Stream(this, outbound));
+                if (streams == null && streamId > highWater) {
+                    highWater = streamId;
+                    append(outbound);
+                } else {
+                    indexStreams();
+                    FlowControlImpl.Outbound previous = streams.put(streamId, outbound);
+                    if (previous != outbound) {
+                        if (previous != null) {
+                            unlink(previous);
+                        }
+                        append(outbound);
+                    }
+                }
+                outbound.markWatchdogRegistered();
                 return;
             }
         } finally {
@@ -57,13 +76,26 @@ final class FlowControlWatchdog {
         outbound.closeStreamWindow();
     }
 
-    void streamClosed(int streamId) {
+    void streamClosed(FlowControlImpl.Outbound nativeOutbound) {
+        // Read completed retirement before the monotonic fallback flag to preserve indexed ID-reuse semantics.
+        if (nativeOutbound.belongsTo(connection) && nativeOutbound.watchdogRetired() && !indexedFallback) {
+            return;
+        }
         lock.lock();
         try {
-            Stream stream = streams.remove(streamId);
-            if (stream != null) {
-                stream.outbound.publishClosure();
-                stream.cancel();
+            FlowControlImpl.Outbound outbound;
+            if (streams == null && nativeOutbound.belongsTo(connection) && nativeOutbound.watchdogRegistered()) {
+                // A repeated close cannot hide an ID replacement: reuse would already have built the index.
+                outbound = linked(nativeOutbound) ? nativeOutbound : null;
+            } else {
+                indexStreams();
+                outbound = streams.remove(nativeOutbound.streamId());
+            }
+            if (outbound != null) {
+                unlink(outbound);
+                outbound.publishClosure();
+                outbound.cancelWatchdogStream();
+                outbound.markWatchdogRetired();
             }
         } finally {
             lock.unlock();
@@ -76,12 +108,19 @@ final class FlowControlWatchdog {
         lock.lock();
         try {
             closed = true;
-            for (Stream stream : streams.values()) {
-                stream.outbound.publishClosure();
-                stream.cancel();
-                wake.add(stream.outbound);
+            while (first != null) {
+                FlowControlImpl.Outbound outbound = first;
+                unlink(outbound);
+                wake.add(outbound);
             }
-            streams.clear();
+            for (FlowControlImpl.Outbound outbound : wake) {
+                outbound.publishClosure();
+                outbound.cancelWatchdogStream();
+                outbound.markWatchdogRetired();
+            }
+            if (streams != null) {
+                streams.clear();
+            }
         } finally {
             lock.unlock();
         }
@@ -115,13 +154,32 @@ final class FlowControlWatchdog {
 
     Fragment start(int streamId, long started, AtomicReference<Throwable> terminalFailure,
                    Consumer<Http2Exception> onTimeout) {
+        return start(streamId, started, null, terminalFailure, onTimeout);
+    }
+
+    Fragment start(int streamId,
+                   long started,
+                   FlowControl.Outbound flowControl,
+                   AtomicReference<Throwable> terminalFailure,
+                   Consumer<Http2Exception> onTimeout) {
         lock.lock();
         try {
-            Stream stream = streams.get(streamId);
-            if (closed || stream == null) {
+            FlowControlImpl.Outbound outbound;
+            if (streams == null
+                    && flowControl instanceof FlowControlImpl.Outbound nativeOutbound
+                    && nativeOutbound.belongsTo(connection)
+                    && nativeOutbound.watchdogRegistered()
+                    && nativeOutbound.streamId() == streamId) {
+                outbound = linked(nativeOutbound) ? nativeOutbound : null;
+            } else {
+                indexStreams();
+                outbound = streams.get(streamId);
+            }
+            if (closed || outbound == null) {
                 // The caller rechecks its outbound controller outside this lock for canonical cancellation.
                 return null;
             }
+            Stream stream = outbound.watchdogStream(this);
             Fragment fragment = new Fragment(this, stream, started, terminalFailure, onTimeout);
             stream.fragments.add(fragment);
             try {
@@ -134,6 +192,47 @@ final class FlowControlWatchdog {
             return fragment;
         } finally {
             lock.unlock();
+        }
+    }
+
+    private boolean linked(FlowControlImpl.Outbound outbound) {
+        return first == outbound || outbound.watchdogPrevious() != null || outbound.watchdogNext() != null;
+    }
+
+    private void append(FlowControlImpl.Outbound outbound) {
+        outbound.watchdogPrevious(last);
+        outbound.watchdogNext(null);
+        if (last == null) {
+            first = outbound;
+        } else {
+            last.watchdogNext(outbound);
+        }
+        last = outbound;
+    }
+
+    private void unlink(FlowControlImpl.Outbound outbound) {
+        if (outbound.watchdogPrevious() == null) {
+            first = outbound.watchdogNext();
+        } else {
+            outbound.watchdogPrevious().watchdogNext(outbound.watchdogNext());
+        }
+        if (outbound.watchdogNext() == null) {
+            last = outbound.watchdogPrevious();
+        } else {
+            outbound.watchdogNext().watchdogPrevious(outbound.watchdogPrevious());
+        }
+        outbound.watchdogPrevious(null);
+        outbound.watchdogNext(null);
+    }
+
+    private void indexStreams() {
+        indexedFallback = true;
+        if (streams == null) {
+            Map<Integer, FlowControlImpl.Outbound> indexed = new HashMap<>();
+            for (FlowControlImpl.Outbound outbound = first; outbound != null; outbound = outbound.watchdogNext()) {
+                indexed.put(outbound.streamId(), outbound);
+            }
+            streams = indexed;
         }
     }
 
@@ -257,21 +356,19 @@ final class FlowControlWatchdog {
         }
     }
 
-    private static final class Stream {
+    static final class Stream {
         private final FlowControlWatchdog owner;
-        private final FlowControlImpl.Outbound outbound;
         // A retained native start can precede registration; insertion order does not imply deadline order.
         private final Set<Fragment> fragments = new LinkedHashSet<>();
         private Deque<Fragment> pending;
         private Thread worker;
         private boolean closed;
 
-        private Stream(FlowControlWatchdog owner, FlowControlImpl.Outbound outbound) {
+        Stream(FlowControlWatchdog owner) {
             this.owner = owner;
-            this.outbound = outbound;
         }
 
-        private void cancel() {
+        void cancel() {
             closed = true;
             for (Fragment fragment : fragments) {
                 fragment.state = State.CANCELLED;

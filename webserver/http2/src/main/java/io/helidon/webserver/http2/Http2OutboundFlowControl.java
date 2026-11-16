@@ -16,11 +16,10 @@
 
 package io.helidon.webserver.http2;
 
-import java.util.HashSet;
 import java.util.List;
-import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.locks.ReentrantLock;
+import java.util.concurrent.locks.StampedLock;
 
 import io.helidon.http.http2.Http2ErrorCode;
 import io.helidon.http.http2.Http2Exception;
@@ -99,8 +98,9 @@ final class Http2OutboundFlowControl {
     private class StreamState {
         private final int streamId;
         private final StreamFlowControl streamFlowControl;
-        private final ReentrantLock lock = new ReentrantLock();
-        private final Set<WriteState> writers = new HashSet<>();
+        private final StampedLock lock = new StampedLock();
+        // Guarded by lock, including each writer's finished flag.
+        private int activeWriters;
         private StreamLifecycle flowControlState = StreamLifecycle.OPEN;
         // Guarded by lock; only an actual failed writer needs the diagnostic exception.
         private Http2Exception failure;
@@ -111,34 +111,36 @@ final class Http2OutboundFlowControl {
         }
 
         private WriteState writerStarted() {
-            lock.lock();
+            long stamp = lock.writeLock();
             try {
                 if (flowControlState != StreamLifecycle.OPEN) {
                     throw new Http2Exception(Http2ErrorCode.STREAM_CLOSED,
                                              "Flow-control state is closed for stream " + streamId);
                 }
                 WriteState writeState = new WriteState(this);
-                writers.add(writeState);
+                activeWriters++;
                 return writeState;
             } finally {
-                lock.unlock();
+                lock.unlockWrite(stamp);
             }
         }
 
         private void writerFinished(WriteState writeState) {
             boolean removeState = false;
-            lock.lock();
+            long stamp = lock.writeLock();
             try {
-                if (!writers.remove(writeState)) {
+                if (writeState.finished) {
                     return;
                 }
-                if (flowControlState == StreamLifecycle.STREAM_CLOSED && writers.isEmpty()) {
+                writeState.finished = true;
+                activeWriters--;
+                if (flowControlState == StreamLifecycle.STREAM_CLOSED && activeWriters == 0) {
                     removeState = true;
-                } else if (flowControlState == StreamLifecycle.CONNECTION_CLOSED && writers.isEmpty()) {
+                } else if (flowControlState == StreamLifecycle.CONNECTION_CLOSED && activeWriters == 0) {
                     removeState = true;
                 }
             } finally {
-                lock.unlock();
+                lock.unlockWrite(stamp);
             }
             if (removeState) {
                 flowControlStreamStates.remove(streamId, this);
@@ -147,17 +149,17 @@ final class Http2OutboundFlowControl {
 
         private void streamFinished() {
             boolean removeState = false;
-            lock.lock();
+            long stamp = lock.writeLock();
             try {
                 if (flowControlState != StreamLifecycle.OPEN) {
                     return;
                 }
                 flowControlState = StreamLifecycle.STREAM_CLOSED;
-                if (writers.isEmpty()) {
+                if (activeWriters == 0) {
                     removeState = true;
                 }
             } finally {
-                lock.unlock();
+                lock.unlockWrite(stamp);
             }
             if (removeState) {
                 flowControlStreamStates.remove(streamId, this);
@@ -167,7 +169,7 @@ final class Http2OutboundFlowControl {
         }
 
         private void connectionClosed() {
-            lock.lock();
+            long stamp = lock.writeLock();
             try {
                 if (flowControlState != StreamLifecycle.CONNECTION_CLOSED) {
                     flowControlState = StreamLifecycle.CONNECTION_CLOSED;
@@ -175,14 +177,14 @@ final class Http2OutboundFlowControl {
                     failure = null;
                 }
             } finally {
-                lock.unlock();
+                lock.unlockWrite(stamp);
             }
             streamFlowControl.outbound().streamClosed();
             flowControlStreamStates.remove(streamId, this);
         }
 
         private Http2Exception failure() {
-            lock.lock();
+            long stamp = lock.writeLock();
             try {
                 if (flowControlState == StreamLifecycle.OPEN) {
                     return null;
@@ -194,7 +196,7 @@ final class Http2OutboundFlowControl {
                 }
                 return failure;
             } finally {
-                lock.unlock();
+                lock.unlockWrite(stamp);
             }
         }
 
@@ -202,6 +204,7 @@ final class Http2OutboundFlowControl {
 
     final class WriteState {
         private final StreamState streamState;
+        private boolean finished;
 
         private WriteState(StreamState streamState) {
             this.streamState = streamState;

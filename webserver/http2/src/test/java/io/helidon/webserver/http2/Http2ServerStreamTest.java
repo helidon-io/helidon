@@ -484,7 +484,6 @@ class Http2ServerStreamTest {
         when(listenerContext.config()).thenReturn(WebServer.builder().maxPayloadSize(maxPayloadSize).buildPrototype());
         when(listenerContext.mediaContext()).thenReturn(MediaContext.create());
         when(ctx.listenerContext()).thenReturn(listenerContext);
-        streams.activate(STREAM_ID);
         Http2Config config = Http2Config.create();
         Http2OutboundFlowControl outboundFlowControl = new Http2OutboundFlowControl();
         Http2ServerStream stream = new Http2ServerStream(ctx,
@@ -505,6 +504,8 @@ class Http2ServerStreamTest {
                                                          checks,
                                                          null);
         outboundFlowControl.registerStream(STREAM_ID, stream.flowControl());
+        streams.put(new Http2Connection.StreamContext(STREAM_ID, 8192, stream));
+        streams.activate(STREAM_ID);
         stream.prologue(HttpPrologue.create(Http2Connection.FULL_PROTOCOL, Http2Connection.PROTOCOL,
                                             Http2Connection.PROTOCOL_VERSION, Method.POST, "/service/method", false));
         stream.requestLimit(FixedLimit.create());

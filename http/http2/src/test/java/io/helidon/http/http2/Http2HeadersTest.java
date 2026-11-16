@@ -733,6 +733,44 @@ class Http2HeadersTest {
         assertThat(exception.code(), is(Http2ErrorCode.PROTOCOL));
     }
 
+    @ParameterizedTest
+    @ValueSource(strings = {"", "0", "65536", "2147483647"})
+    void testAuthorityOnlyRequestAcceptsPortBoundariesAndLeadingZeros(String port) {
+        for (String prefix : new String[] {"", "0".repeat(4096)}) {
+            String authority = "victim.example:" + prefix + port;
+            Http2Headers headers = Http2Headers.create(WritableHeaders.create())
+                    .method(Method.GET)
+                    .scheme("http")
+                    .path("/")
+                    .authority(authority);
+
+            headers.validateRequest();
+
+            assertThat(headers.authority(), is(authority));
+        }
+    }
+
+    @ParameterizedTest
+    @CsvSource({"2147483647x, Port is not numeric", "2147483648x, Port is out of range",
+            "2147483648, Port is out of range", "9223372036854775807, Port is out of range",
+            "+1, Port is not numeric", "-1, Port is not numeric", "' 1', Port is not numeric",
+            "'1 ', Port is not numeric", "\u0661, Port is not numeric", "\uff11, Port is not numeric"})
+    void testAuthorityOnlyRequestPreservesPortFailureOrder(String port, String message) {
+        for (String prefix : new String[] {"", "0".repeat(4096)}) {
+            Http2Headers headers = Http2Headers.create(WritableHeaders.create())
+                    .method(Method.GET)
+                    .scheme("http")
+                    .path("/")
+                    .authority("victim.example:" + prefix + port);
+
+            Http2Exception exception = assertThrows(Http2Exception.class, headers::validateRequest);
+
+            assertThat(exception.code(), is(Http2ErrorCode.PROTOCOL));
+            assertThat(exception.getMessage(), is("Invalid :authority pseudo header"));
+            assertThat(exception.getCause().getMessage(), is(message));
+        }
+    }
+
     @Test
     void testRequestRejectsNonLatinPortDigit() {
         Http2Headers headers = Http2Headers.create(WritableHeaders.create())

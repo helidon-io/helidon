@@ -607,17 +607,17 @@ public class Http2Headers {
                 UriValidator.validateNonIpLiteral(hostAndPort, 0, hostEnd);
             }
             if (portDelimiter >= 0) {
-                int port = 0;
+                long port = 0;
                 for (int i = portDelimiter + 1; i < hostAndPort.length(); i++) {
                     char c = hostAndPort.charAt(i);
                     if (c < '0' || c > '9') {
                         throw new IllegalArgumentException("Port is not numeric");
                     }
                     int digit = c - '0';
-                    if (port > (Integer.MAX_VALUE - digit) / 10) {
+                    port = port * 10 + digit;
+                    if (port > Integer.MAX_VALUE) {
                         throw new IllegalArgumentException("Port is out of range");
                     }
-                    port = port * 10 + digit;
                 }
             }
         } catch (IllegalArgumentException e) {

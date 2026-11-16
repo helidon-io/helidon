@@ -16,17 +16,20 @@
 
 package io.helidon.http.http2;
 
+import java.time.Duration;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
+import java.util.concurrent.FutureTask;
 import java.util.concurrent.TimeUnit;
 
 import io.helidon.http.http2.ConnectionFlowControl.Type;
 
 import org.junit.jupiter.api.Timeout;
 import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.CsvSource;
 import org.junit.jupiter.params.provider.EnumSource;
 
 import static org.hamcrest.MatcherAssert.assertThat;
@@ -37,6 +40,73 @@ import static org.junit.jupiter.api.Assertions.assertThrows;
 
 @Timeout(15)
 class Http2FlowControlClosureTest {
+    @ParameterizedTest
+    @EnumSource(Type.class)
+    void connectionClosureBeforeWaitRejectsWithoutCredit(Type type) {
+        ConnectionFlowControl connection = connection(type);
+        FlowControl.Outbound outbound = connection.createStreamFlowControl(1, 65535, 16384).outbound();
+        connection.outbound().resetWindowSize(0);
+        outbound.resetStreamWindowSize(0);
+        outbound.connectionClosed();
+        Http2Exception failure = assertThrows(Http2Exception.class, outbound::getRemainingWindowSize);
+        assertThat(failure.code(), is(Http2ErrorCode.CANCEL));
+        assertThat(assertThrows(Http2Exception.class, outbound::blockTillUpdate), sameInstance(failure));
+    }
+
+    @ParameterizedTest(name = "{0}, depleted connection={1}, connection close={2}")
+    @CsvSource({"CLIENT, false, false", "CLIENT, true, false", "SERVER, false, false", "SERVER, true, false",
+                "CLIENT, false, true", "CLIENT, true, true", "SERVER, false, true", "SERVER, true, true"})
+    void closureRacingWaitEntryWakesWithoutCredit(Type type, boolean depletedConnection, boolean connectionClose)
+            throws Exception {
+        for (int attempt = 0; attempt < 64; attempt++) {
+            var builder = switch (type) {
+            case CLIENT -> ConnectionFlowControl.clientBuilder((_, _) -> { });
+            case SERVER -> ConnectionFlowControl.serverBuilder((_, _) -> { });
+            };
+            ConnectionFlowControl connection = builder.blockTimeout(Duration.ofSeconds(40)).build();
+            FlowControl.Outbound outbound = connection.createStreamFlowControl(1, 65535, 16384).outbound();
+            if (depletedConnection) {
+                connection.outbound().resetWindowSize(0);
+            } else {
+                outbound.resetStreamWindowSize(0);
+            }
+            CountDownLatch ready = new CountDownLatch(2);
+            CountDownLatch release = new CountDownLatch(1);
+            FutureTask<Http2Exception> observation = new FutureTask<>(() -> {
+                ready.countDown();
+                assertThat(release.await(5, TimeUnit.SECONDS), is(true));
+                return assertThrows(Http2Exception.class, outbound::blockTillUpdate);
+            });
+            FutureTask<Void> close = new FutureTask<>(() -> {
+                ready.countDown();
+                assertThat(release.await(5, TimeUnit.SECONDS), is(true));
+                if (connectionClose) {
+                    outbound.connectionClosed();
+                } else {
+                    outbound.streamClosed();
+                }
+                return null;
+            });
+            Thread waiter = Thread.ofVirtual().unstarted(observation);
+            Thread closer = Thread.ofVirtual().unstarted(close);
+            try {
+                waiter.start();
+                closer.start();
+                assertThat("Waiter and closure reached the barrier", ready.await(5, TimeUnit.SECONDS), is(true));
+                release.countDown();
+                close.get(5, TimeUnit.SECONDS);
+                Http2Exception failure = assertThrows(Http2Exception.class, outbound::getRemainingWindowSize);
+                assertThat(failure.code(), is(Http2ErrorCode.CANCEL));
+                assertThat(observation.get(5, TimeUnit.SECONDS), sameInstance(failure));
+            } finally {
+                release.countDown();
+                outbound.connectionClosed();
+                assertThat(waiter.join(Duration.ofSeconds(5)), is(true));
+                assertThat(closer.join(Duration.ofSeconds(5)), is(true));
+            }
+        }
+    }
+
     @ParameterizedTest
     @EnumSource(Type.class)
     void concurrentFirstObserversShareOneFailurePerStream(Type type) throws Exception {

@@ -1668,7 +1668,7 @@ public class Http2Connection implements ServerConnection, InterruptableTask<Void
             } finally {
                 // 5.1 - In HALF-CLOSED state we need to wait for either RST-STREAM or DATA with endStream flag
                 if (stream.streamState() == Http2StreamState.CLOSED) {
-                    streams.remove(stream.streamId());
+                    streams.remove(stream);
                 }
             }
         }

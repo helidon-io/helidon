@@ -1,5 +1,5 @@
 /*
- * Copyright (c) 2023 Oracle and/or its affiliates.
+ * Copyright (c) 2023, 2026 Oracle and/or its affiliates.
  *
  * Licensed under the Apache License, Version 2.0 (the "License");
  * you may not use this file except in compliance with the License.
@@ -21,87 +21,93 @@ import java.util.List;
 import java.util.function.Consumer;
 import java.util.function.Supplier;
 
+import io.helidon.common.LazyValue;
+
 class ServerResponseTrailersImpl implements ServerResponseTrailers {
-    private final WritableHeaders<?> delegate;
+    private final LazyValue<WritableHeaders<?>> delegate;
+
+    ServerResponseTrailersImpl() {
+        delegate = LazyValue.create(WritableHeaders::create);
+    }
 
     ServerResponseTrailersImpl(WritableHeaders<?> delegate) {
-        this.delegate = delegate;
+        this.delegate = LazyValue.create(delegate);
     }
 
     @Override
     public List<String> all(HeaderName name, Supplier<List<String>> defaultSupplier) {
-        return delegate.all(name, defaultSupplier);
+        return delegate.get().all(name, defaultSupplier);
     }
 
     @Override
     public boolean contains(HeaderName name) {
-        return delegate.contains(name);
+        return delegate.get().contains(name);
     }
 
     @Override
     public boolean contains(Header value) {
-        return delegate.contains(value);
+        return delegate.get().contains(value);
     }
 
     @Override
     public Header get(HeaderName name) {
-        return delegate.get(name);
+        return delegate.get().get(name);
     }
 
     @Override
     public int size() {
-        return delegate.size();
+        return delegate.get().size();
     }
 
     @Override
     public List<HttpMediaType> acceptedTypes() {
-        return delegate.acceptedTypes();
+        return delegate.get().acceptedTypes();
     }
 
     @Override
     public ServerResponseTrailers setIfAbsent(Header header) {
-        delegate.setIfAbsent(header);
+        delegate.get().setIfAbsent(header);
         return this;
     }
 
     @Override
     public ServerResponseTrailers add(Header header) {
-        delegate.add(header);
+        delegate.get().add(header);
         return this;
     }
 
     @Override
     public ServerResponseTrailers remove(HeaderName name) {
-        delegate.remove(name);
+        delegate.get().remove(name);
         return this;
     }
 
     @Override
     public ServerResponseTrailers remove(HeaderName name, Consumer<Header> removedConsumer) {
-        delegate.remove(name, removedConsumer);
+        delegate.get().remove(name, removedConsumer);
         return this;
     }
 
     @Override
     public ServerResponseTrailers set(Header header) {
-        delegate.set(header);
+        delegate.get().set(header);
         return this;
     }
 
     @Override
     public ServerResponseTrailers clear() {
-        delegate.clear();
+        delegate.get().clear();
         return this;
     }
 
     @Override
     public ServerResponseTrailers from(Headers headers) {
-        delegate.from(headers);
+        delegate.get().from(headers);
         return this;
     }
 
     @Override
     public Iterator<Header> iterator() {
-        return delegate.iterator();
+        return delegate.get().iterator();
     }
 }

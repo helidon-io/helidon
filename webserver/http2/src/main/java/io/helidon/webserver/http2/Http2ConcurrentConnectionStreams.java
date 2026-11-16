@@ -24,14 +24,14 @@ sealed interface Http2ConcurrentConnectionStreams permits Http2ConnectionStreams
     /**
      * Contention expected between connection dispatch thread and stream threads.
      *
-     * @param streamId id of the stream to be removed at nearest maintenance
+     * @param stream native stream to be removed at nearest maintenance
      */
-    void remove(int streamId);
+    void remove(Http2ServerStream stream);
 
     /**
      * Stop counting a stream as active while retaining its context for late frames.
      *
-     * @param streamId id of the stream to deactivate
+     * @param stream native stream to deactivate
      */
-    void deactivate(int streamId);
+    void deactivate(Http2ServerStream stream);
 }

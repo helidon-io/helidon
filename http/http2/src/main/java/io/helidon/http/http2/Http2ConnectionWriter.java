@@ -622,7 +622,7 @@ public class Http2ConnectionWriter implements Http2StreamWriter {
         Objects.requireNonNull(dataFrame);
         Objects.requireNonNull(flowControl);
         Objects.requireNonNull(onEndStreamFrameWritten);
-        HeaderDataWriteState observation = new HeaderDataWriteState(flowControl);
+        HeaderDataWriteState observation = null;
         // Executed on stream thread
         int dataLength = dataFrame.header().length();
         int maxFrameSize = flowControl.maxFrameSize();
@@ -646,6 +646,7 @@ public class Http2ConnectionWriter implements Http2StreamWriter {
                                               BufferData.create(splitFrames[0].data(), splitFrames[1].data()));
             }
             if (!separateData && splitFrames.length != 1) {
+                observation = new HeaderDataWriteState(flowControl);
                 observation.start();
                 if (splitFrames.length == 2
                         && flowControl.getRemainingWindowSize() < splitFrames[0].header().length()) {
@@ -1299,7 +1300,7 @@ public class Http2ConnectionWriter implements Http2StreamWriter {
                         if (watchdog != null) {
                             try {
                                 fragment = watchdog.start(frame.header().streamId(), stallStartedNanos,
-                                                          terminalFailure, this::expireFlowControl);
+                                                          flowControl, terminalFailure, this::expireFlowControl);
                             } catch (RuntimeException | Error failure) {
                                 // Registration rolls back on worker startup failure; the bound writer cannot continue.
                                 failWriter(failure);

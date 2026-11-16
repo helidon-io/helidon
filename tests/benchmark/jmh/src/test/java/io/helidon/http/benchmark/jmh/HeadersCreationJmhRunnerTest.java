@@ -35,7 +35,7 @@ class HeadersCreationJmhRunnerTest {
         Options options = new OptionsBuilder()
                 .include("^" + Pattern.quote(HeadersCreationJmhBenchmark.class.getName())
                                  + "\\.(create|createAndCheckMissingCustomHeader|createAndRemoveMissingCustomHeader|"
-                                 + "createAndClear)$")
+                                 + "createAndClear|createWithLayout|populatedSize|iteratePopulated|clearAndRefill)$")
                 .forks(Integer.getInteger("headers.creation.jmh.forks", 3))
                 .threads(1)
                 .resultFormat(ResultFormatType.JSON)
