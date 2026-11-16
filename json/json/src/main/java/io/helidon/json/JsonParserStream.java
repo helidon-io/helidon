@@ -183,6 +183,9 @@ final class JsonParserStream extends JsonParserBase {
         expectLowSurrogate = false;
         ensure(1);
         byte b = this.buffer[++currentIndex];
+        if (b == '"') {
+            throw createException("Expected a single character");
+        }
         char c;
         if (b == '\\') {
             c = processEscapedSequence();
@@ -197,7 +200,8 @@ final class JsonParserStream extends JsonParserBase {
         if (expectLowSurrogate) {
             throw createException("Low surrogate must follow the high surrogate.");
         }
-        if (nextToken() != '\"') {
+        ensure(1);
+        if (buffer[++currentIndex] != '"') {
             throw createException("End of a string expected", currentByte());
         }
         return c;

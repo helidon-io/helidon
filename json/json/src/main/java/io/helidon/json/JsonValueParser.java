@@ -176,7 +176,11 @@ class JsonValueParser extends JsonParserBase {
 
     @Override
     public char readChar() {
-        return current.asString().value().charAt(0);
+        String value = current.asString().value();
+        if (value.length() != 1) {
+            throw createException("Expected a single character");
+        }
+        return value.charAt(0);
     }
 
     @Override
