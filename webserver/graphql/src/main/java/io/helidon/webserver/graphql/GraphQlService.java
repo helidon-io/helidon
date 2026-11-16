@@ -17,8 +17,10 @@
 package io.helidon.webserver.graphql;
 
 import java.util.LinkedHashMap;
+import java.util.List;
 import java.util.Map;
 import java.util.Objects;
+import java.util.Optional;
 import java.util.concurrent.ExecutorService;
 import java.util.function.Supplier;
 
@@ -30,6 +32,8 @@ import io.helidon.config.Config;
 import io.helidon.cors.CrossOriginConfig;
 import io.helidon.graphql.server.GraphQlConstants;
 import io.helidon.graphql.server.InvocationHandler;
+import io.helidon.http.HeaderNames;
+import io.helidon.http.Status;
 import io.helidon.webserver.cors.CorsEnabledServiceHelper;
 import io.helidon.webserver.http.Handler;
 import io.helidon.webserver.http.HttpRules;
@@ -38,6 +42,12 @@ import io.helidon.webserver.http.SecureHandler;
 import io.helidon.webserver.http.ServerRequest;
 import io.helidon.webserver.http.ServerResponse;
 
+import graphql.language.Document;
+import graphql.language.OperationDefinition;
+import graphql.parser.InvalidSyntaxException;
+import graphql.parser.Parser;
+import graphql.parser.ParserEnvironment;
+import graphql.parser.ParserOptions;
 import graphql.schema.GraphQLSchema;
 import jakarta.json.bind.Jsonb;
 import jakarta.json.bind.JsonbBuilder;
@@ -107,6 +117,36 @@ public class GraphQlService implements HttpService {
                 .post(context, protect(this::graphQlPost));
     }
 
+    private static boolean mutationOperation(String query, String operationName) {
+        Document document;
+        try {
+            document = Parser.parse(ParserEnvironment.newParserEnvironment()
+                                            .document(query)
+                                            .parserOptions(ParserOptions.getDefaultOperationParserOptions())
+                                            .build());
+        } catch (InvalidSyntaxException e) {
+            // Preserve GraphQL execution's existing syntax-error response. Java 21 requires a named exception binding.
+            return false;
+        }
+
+        return operationDefinition(document, operationName)
+                .map(OperationDefinition::getOperation)
+                .filter(OperationDefinition.Operation.MUTATION::equals)
+                .isPresent();
+    }
+
+    private static Optional<OperationDefinition> operationDefinition(Document document, String operationName) {
+        if (operationName != null) {
+            return document.getOperationDefinition(operationName);
+        }
+
+        List<OperationDefinition> definitions = document.getDefinitionsOfType(OperationDefinition.class);
+        if (definitions.size() == 1) {
+            return Optional.of(definitions.getFirst());
+        }
+        return Optional.empty();
+    }
+
     private Handler protect(Handler handler) {
         if (permitAll) {
             return handler;
@@ -127,7 +167,17 @@ public class GraphQlService implements HttpService {
     private void graphQlGet(ServerRequest req, ServerResponse res) {
         UriQuery queryParams = req.query();
         String query = queryParams.first("query").orElseThrow(() -> new IllegalStateException("Query must be defined"));
-        String operationName = queryParams.first("operationName").orElse(null);
+        String operationName = queryParams.first("operationName")
+                .filter(it -> !it.isEmpty())
+                .orElse(null);
+
+        if (mutationOperation(query, operationName)) {
+            res.header(HeaderNames.ALLOW, "POST")
+                    .status(Status.METHOD_NOT_ALLOWED_405)
+                    .send();
+            return;
+        }
+
         Map<String, Object> variables = queryParams.first("variables")
                 .map(this::toVariableMap)
                 .orElseGet(Map::of);
