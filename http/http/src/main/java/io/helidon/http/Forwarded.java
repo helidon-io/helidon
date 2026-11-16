@@ -130,6 +130,26 @@ public class Forwarded {
         throw new IllegalArgumentException("Invalid Forwarded header");
     }
 
+    static void validateHost(String authority) {
+        int portDelimiter = hostPortDelimiter(authority);
+        String host = portDelimiter < 0 ? authority : authority.substring(0, portDelimiter);
+
+        try {
+            UriValidator.validateHost(host);
+            if (portDelimiter >= 0) {
+                String port = authority.substring(portDelimiter + 1);
+                for (int i = 0; i < port.length(); i++) {
+                    char c = port.charAt(i);
+                    if (c < '0' || c > '9') {
+                        throw new IllegalArgumentException("Port is not numeric");
+                    }
+                }
+            }
+        } catch (IllegalArgumentException e) {
+            throw new IllegalArgumentException("Invalid Forwarded header", e);
+        }
+    }
+
     /**
      * {@code by} directive of the forwarded header.
      *
@@ -164,26 +184,6 @@ public class Forwarded {
      */
     public Optional<String> proto() {
         return proto;
-    }
-
-    private static void validateHost(String authority) {
-        int portDelimiter = hostPortDelimiter(authority);
-        String host = portDelimiter < 0 ? authority : authority.substring(0, portDelimiter);
-
-        try {
-            UriValidator.validateHost(host);
-            if (portDelimiter >= 0) {
-                String port = authority.substring(portDelimiter + 1);
-                for (int i = 0; i < port.length(); i++) {
-                    char c = port.charAt(i);
-                    if (c < '0' || c > '9') {
-                        throw new IllegalArgumentException("Port is not numeric");
-                    }
-                }
-            }
-        } catch (IllegalArgumentException e) {
-            throw new IllegalArgumentException("Invalid Forwarded header", e);
-        }
     }
 
     private static List<String> split(String string, char delimiter) {

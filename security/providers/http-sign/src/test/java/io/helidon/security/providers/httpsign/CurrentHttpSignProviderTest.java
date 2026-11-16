@@ -26,6 +26,7 @@ import java.util.Map;
 import java.util.Optional;
 import java.util.TreeMap;
 
+import io.helidon.common.uri.UriPath;
 import io.helidon.common.configurable.Resource;
 import io.helidon.common.pki.Keys;
 import io.helidon.common.uri.UriQuery;
@@ -163,6 +164,63 @@ abstract class CurrentHttpSignProviderTest {
                     assertThat(principal.getName(), is("aSetOfTrustedServices"));
                     assertThat(principal.abacAttribute(HttpSignProvider.ATTRIB_NAME_KEY_ID), is(Optional.of("myServiceKeyId")));
                 }, () -> fail("User must be filled"));
+    }
+
+    @Test
+    void testInboundSignatureHmacWithAbsoluteRequestTarget() {
+        Map<String, List<String>> headers = new TreeMap<>(String.CASE_INSENSITIVE_ORDER);
+        headers.put("host", List.of("example.org"));
+        headers.put("date", List.of(INBOUND_DATE));
+        headers.put("authorization", List.of("basic dXNlcm5hbWU6cGFzc3dvcmQ="));
+
+        SecurityEnvironment signingEnv = SecurityEnvironment.builder(inboundTime())
+                .targetUri(URI.create("http://example.org/signed%2Fpath?x=1"))
+                .requestedPath(UriPath.create("http://example.org/signed%2Fpath"))
+                .requestedQuery(Optional.of(UriQuery.create("x=1")))
+                .headers(headers)
+                .build();
+        headers.put("Signature",
+                    List.of(signatureHeader(signingEnv,
+                                            OutboundTargetDefinition.builder("myServiceKeyId")
+                                                    .hmacSecret("MyPasswordForHmac")
+                                                    .signedHeaders(signedHeaders())
+                                                    .build(),
+                                            false)));
+
+        SecurityContext context = mock(SecurityContext.class);
+        ProviderRequest request = mock(ProviderRequest.class);
+        when(request.securityContext()).thenReturn(context);
+        when(request.endpointConfig()).thenReturn(EndpointConfig.create());
+
+        SecurityEnvironment received = SecurityEnvironment.builder(inboundTime())
+                .targetUri(URI.create("http://example.org/signed%2Fpath?x=1"))
+                .requestedPath(UriPath.create("http://example.org/signed%2Fpath"))
+                .requestedQuery(Optional.of(UriQuery.create("x=1")))
+                .headers(headers)
+                .build();
+        when(request.env()).thenReturn(received);
+        HttpSignProvider provider = getProvider();
+        AuthenticationResponse accepted = provider.authenticate(request);
+        assertThat(accepted.status(), is(SecurityResponse.SecurityStatus.SUCCESS));
+
+        SecurityEnvironment differentHost = SecurityEnvironment.builder(inboundTime())
+                .targetUri(URI.create("http://other.example.org/signed%2Fpath?x=1"))
+                .requestedPath(UriPath.create("http://other.example.org/signed%2Fpath"))
+                .requestedQuery(Optional.of(UriQuery.create("x=1")))
+                .headers(headers)
+                .build();
+        when(request.env()).thenReturn(differentHost);
+        AuthenticationResponse rejectedHost = provider.authenticate(request);
+        assertThat(rejectedHost.status(), is(SecurityResponse.SecurityStatus.FAILURE));
+
+        SecurityEnvironment replayed = SecurityEnvironment.builder(inboundTime())
+                .targetUri(URI.create("http://example.org/other?x=1"))
+                .requestedPath(UriPath.create("http://example.org/other")).requestedQuery(Optional.of(UriQuery.create("x=1")))
+                .headers(headers)
+                .build();
+        when(request.env()).thenReturn(replayed);
+        AuthenticationResponse rejected = provider.authenticate(request);
+        assertThat(rejected.status(), is(SecurityResponse.SecurityStatus.FAILURE));
     }
 
     @Test

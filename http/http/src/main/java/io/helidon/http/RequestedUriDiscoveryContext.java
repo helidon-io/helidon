@@ -86,6 +86,8 @@ public interface RequestedUriDiscoveryContext {
     /**
      * Creates a {@link io.helidon.common.uri.UriInfo} object for a request with an explicit request-target scheme based on
      * the discovery settings and the specified request-related information.
+     * A scheme supplied by trusted discovery takes precedence; otherwise the explicit request scheme takes precedence
+     * over inference from a forwarded port.
      * <p>
      * The default implementation preserves binary compatibility for existing custom implementations by validating the
      * supplied arguments and delegating without the explicit scheme to
@@ -477,12 +479,12 @@ public interface RequestedUriDiscoveryContext {
                 Discover final values to be used
                 */
                 if (scheme == null) {
-                    if (port == 80) {
+                    if (requestScheme != null) {
+                        scheme = requestScheme;
+                    } else if (port == 80) {
                         scheme = "http";
                     } else if (port == 443) {
                         scheme = "https";
-                    } else if (requestScheme != null) {
-                        scheme = requestScheme;
                     } else {
                         scheme = isSecure ? "https" : "http";
                     }
@@ -558,8 +560,27 @@ public interface RequestedUriDiscoveryContext {
                     }
                     host = headers.first(HeaderNames.X_FORWARDED_HOST).orElse(null);
                     try {
-                        port = headers.first(HeaderNames.X_FORWARDED_PORT).map(Integer::parseInt).orElse(-1);
-                    } catch (NumberFormatException e) {
+                        String forwardedPort = headers.first(HeaderNames.X_FORWARDED_PORT).orElse(null);
+                        if (forwardedPort != null) {
+                            port = Integer.parseInt(forwardedPort);
+                            if (port < 0 || port > 65535) {
+                                throw new IllegalArgumentException("Invalid forwarded port");
+                            }
+                        }
+                        if (host != null) {
+                            Forwarded.validateHost(host);
+                            String authority = normalizeForwardedAuthority(host);
+                            int delimiter = Forwarded.hostPortDelimiter(authority);
+                            if (delimiter >= 0) {
+                                int hostPort = Integer.parseInt(authority.substring(delimiter + 1));
+                                if (port != -1 && port != hostPort) {
+                                    throw new IllegalArgumentException("Conflicting forwarded ports");
+                                }
+                                port = hostPort;
+                            }
+                            host = UriInfo.builder().authority(authority).build().host();
+                        }
+                    } catch (IllegalArgumentException e) {
                         throw new BadRequestException("Invalid requested URI discovery metadata", e);
                     }
                     path = headers.first(HeaderNames.X_FORWARDED_PREFIX)
