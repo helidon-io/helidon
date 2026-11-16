@@ -32,14 +32,13 @@ import java.util.function.Supplier;
 class HeadersImpl<T extends WritableHeaders<T>> implements WritableHeaders<T> {
     static final int KNOWN_HEADER_SIZE = HeaderNameEnum.values().length;
 
-    /*
-     Optimization for most commonly used header names
-     */
-    private final Header[] knownHeaders = new Header[KNOWN_HEADER_SIZE];
+    private long knownHeaderIndices;
+    private BitSet highKnownHeaderIndices;
 
     // custom (unknown) headers are slower
     private Map<HeaderName, Header> customHeaders = null;
-    private final BitSet knownHeaderIndices = new BitSet(KNOWN_HEADER_SIZE);
+    // Empty and custom-only headers do not need storage for known header names.
+    private Header[] knownHeaders;
 
     HeadersImpl() {
     }
@@ -88,7 +87,9 @@ class HeadersImpl<T extends WritableHeaders<T>> implements WritableHeaders<T> {
 
     @Override
     public int size() {
-        return (customHeaders == null ? 0 : customHeaders.size()) + knownHeaderIndices.cardinality();
+        return (customHeaders == null ? 0 : customHeaders.size())
+                + Long.bitCount(knownHeaderIndices)
+                + (highKnownHeaderIndices == null ? 0 : highKnownHeaderIndices.cardinality());
     }
 
     @Override
@@ -176,16 +177,31 @@ class HeadersImpl<T extends WritableHeaders<T>> implements WritableHeaders<T> {
         if (index == -1) {
             customHeaders().put(name, usedHeader);
         } else {
+            if (knownHeaders == null) {
+                knownHeaders = new Header[KNOWN_HEADER_SIZE];
+            }
             knownHeaders[index] = usedHeader;
-            knownHeaderIndices.set(index);
+            if (index < Long.SIZE) {
+                knownHeaderIndices |= 1L << index;
+            } else {
+                if (highKnownHeaderIndices == null) {
+                    highKnownHeaderIndices = new BitSet(KNOWN_HEADER_SIZE - Long.SIZE);
+                }
+                highKnownHeaderIndices.set(index - Long.SIZE);
+            }
         }
         return (T) this;
     }
 
     @Override
     public T clear() {
-        Arrays.fill(knownHeaders, null);
-        knownHeaderIndices.clear();
+        if (knownHeaders != null) {
+            Arrays.fill(knownHeaders, null);
+        }
+        knownHeaderIndices = 0;
+        if (highKnownHeaderIndices != null) {
+            highKnownHeaderIndices.clear();
+        }
         if (customHeaders != null) {
             customHeaders.clear();
         }
@@ -235,9 +251,16 @@ class HeadersImpl<T extends WritableHeaders<T>> implements WritableHeaders<T> {
     public Header doRemove(HeaderName name) {
         int index = name.index();
         if (index > -1) {
+            if (knownHeaders == null || index >= knownHeaders.length) {
+                return null;
+            }
             Header value = knownHeaders[index];
             knownHeaders[index] = null;
-            knownHeaderIndices.clear(index);
+            if (index < Long.SIZE) {
+                knownHeaderIndices &= ~(1L << index);
+            } else if (highKnownHeaderIndices != null) {
+                highKnownHeaderIndices.clear(index - Long.SIZE);
+            }
             return value;
         }
         return customHeaders == null ? null : customHeaders.remove(name);
@@ -247,7 +270,7 @@ class HeadersImpl<T extends WritableHeaders<T>> implements WritableHeaders<T> {
         int index = name.index();
 
         if (index > -1) {
-            return knownHeaders[index];
+            return knownHeaders == null || index >= knownHeaders.length ? null : knownHeaders[index];
         }
 
         return customHeaders == null ? null : customHeaders.get(name);
@@ -260,12 +283,26 @@ class HeadersImpl<T extends WritableHeaders<T>> implements WritableHeaders<T> {
         return customHeaders;
     }
 
+    private int nextKnownHeaderIndex(int fromIndex) {
+        if (fromIndex < Long.SIZE) {
+            long remaining = knownHeaderIndices & (-1L << fromIndex);
+            if (remaining != 0) {
+                return Long.numberOfTrailingZeros(remaining);
+            }
+        }
+        if (highKnownHeaderIndices == null) {
+            return -1;
+        }
+        int highIndex = highKnownHeaderIndices.nextSetBit(Math.max(0, fromIndex - Long.SIZE));
+        return highIndex < 0 ? -1 : highIndex + Long.SIZE;
+    }
+
     private class HeaderIterator implements Iterator<Header> {
         private final Iterator<Header> customHeadersIterator = customHeaders == null || customHeaders.isEmpty()
                 ? Collections.emptyIterator()
                 : customHeaders.values().iterator();
 
-        private int nextKnown = knownHeaderIndices.nextSetBit(0);
+        private int nextKnown = nextKnownHeaderIndex(0);
 
         @Override
         public boolean hasNext() {
@@ -279,7 +316,7 @@ class HeadersImpl<T extends WritableHeaders<T>> implements WritableHeaders<T> {
         public Header next() {
             if (nextKnown >= 0) {
                 Header header = knownHeaders[nextKnown];
-                nextKnown = knownHeaderIndices.nextSetBit(nextKnown + 1);
+                nextKnown = nextKnownHeaderIndex(nextKnown + 1);
                 return header;
             }
 
