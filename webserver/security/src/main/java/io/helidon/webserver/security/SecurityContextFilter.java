@@ -16,15 +16,21 @@
 
 package io.helidon.webserver.security;
 
+import java.net.URI;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 import java.util.TreeMap;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.regex.Pattern;
 
 import io.helidon.common.context.Context;
 import io.helidon.common.uri.UriEncoding;
 import io.helidon.common.uri.UriInfo;
+import io.helidon.common.uri.UriPath;
+import io.helidon.http.BadRequestException;
+import io.helidon.http.Method;
+import io.helidon.http.RequestedUriDiscoveryContext;
 import io.helidon.security.EndpointConfig;
 import io.helidon.security.Security;
 import io.helidon.security.SecurityContext;
@@ -41,6 +47,10 @@ import io.helidon.webserver.http.RoutingResponse;
  */
 class SecurityContextFilter implements Filter {
     private static final AtomicInteger SECURITY_COUNTER = new AtomicInteger();
+    private static final Pattern ENCODED_PREFIX_ESCAPE = Pattern.compile("%25(?=[0-9A-Fa-f]{2})");
+    private static final RequestedUriDiscoveryContext DEFAULT_DISCOVERY = RequestedUriDiscoveryContext.builder()
+            .enabled(false)
+            .build();
 
     private final Security security;
     private final SecurityHandler defaultHandler;
@@ -63,6 +73,56 @@ class SecurityContextFilter implements Filter {
 
         //make sure there is no context
         if (context.get(SecurityContext.class).isEmpty()) {
+            UriPath requestedPath = req.prologue().uriPath();
+            // CONNECT authorities have no slash; preserve prefixes for CONNECT requests that carry a path.
+            String rawTarget = requestedPath.rawPath();
+            boolean hasPath = !rawTarget.equals("*")
+                    && (!req.prologue().method().equals(Method.CONNECT) || rawTarget.indexOf('/') >= 0);
+            String transport = req.isSecure() ? "https" : "http";
+            String encodedPath;
+            try {
+                String requestPath = requestedPath.path();
+                encodedPath = UriEncoding.encodeUri(requestPath.isEmpty() ? "/" : requestPath);
+                String serverPath = req.path().absolute().path();
+                UriInfo discovered;
+                if (req.prologue().protocolVersion().equals("2.0")) {
+                    // HTTP/2 carries the request scheme independently of the connection transport.
+                    discovered = req.requestedUri();
+                } else {
+                    // A forwarded port alone does not establish an external scheme.
+                    discovered = req.listenerContext().config().requestedUriDiscoveryContext().orElse(DEFAULT_DISCOVERY)
+                            .uriInfo(req.remotePeer().address(), req.localPeer().address(), serverPath, transport,
+                                     req.headers(), req.query(), req.isSecure());
+                }
+                // Discovery encodes the decoded server path and supplies a slash for an empty path.
+                // Reuse the prologue encoding unless a filter changed the path or UriPath must escape a leading scheme.
+                String encodedServerPath = serverPath.equals(requestPath)
+                        && (serverPath.isEmpty() || serverPath.startsWith("/"))
+                        ? encodedPath
+                        : UriPath.createFromDecoded(serverPath.isEmpty() ? "/" : serverPath).rawPath();
+                String path = discovered.path().rawPath();
+                if (hasPath && path.endsWith(encodedServerPath)) {
+                    // Only configured, trusted discovery can supply a prefix. Retain the original path encoding.
+                    String prefix = path.substring(0, path.length() - encodedServerPath.length());
+                    if (!prefix.isEmpty()) {
+                        // Undo discovery's escaping of existing percent triplets, retaining escapes for spaces
+                        // and literal percent signs.
+                        prefix = ENCODED_PREFIX_ESCAPE.matcher(prefix).replaceAll("%");
+                        String rawPath = requestedPath.rawPath();
+                        String origin = "";
+                        if (!rawPath.startsWith("/")) {
+                            URI target = URI.create(rawPath);
+                            if (target.isAbsolute() && target.getRawAuthority() != null) {
+                                origin = target.getScheme() + "://" + target.getRawAuthority();
+                            }
+                            rawPath = target.getRawPath();
+                        }
+                        requestedPath = UriPath.create(origin + prefix + (rawPath == null || rawPath.isEmpty() ? "/" : rawPath));
+                    }
+                }
+            } catch (IllegalArgumentException e) {
+                throw new BadRequestException("Invalid requested URI", e);
+            }
             String originalUri = req.prologue().uriPath().rawPath();
             if (originalUri.regionMatches(true, 0, "http://", 0, 7)
                     || originalUri.regionMatches(true, 0, "https://", 0, 8)) {
@@ -74,10 +134,8 @@ class SecurityContextFilter implements Filter {
                 originalUri = "/";
             }
             UriInfo requestedUri = req.requestedUri();
-            String requestPath = req.prologue().uriPath().path();
-            String encodedPath = UriEncoding.encodeUri(requestPath.isEmpty() ? "/" : requestPath);
             String discoveredPath = requestedUri.path().rawPath();
-            if (discoveredPath.endsWith(encodedPath)) {
+            if (hasPath && discoveredPath.endsWith(encodedPath)) {
                 // Keep the trusted discovery prefix without decoding and re-encoding the original request path.
                 originalUri = discoveredPath.substring(0, discoveredPath.length() - encodedPath.length()) + originalUri;
             }
@@ -89,12 +147,12 @@ class SecurityContextFilter implements Filter {
                     .path(req.path().path())
                     .method(req.prologue().method().text())
                     .requestedMethod(req.prologue().method().text())
-                    .requestedPath(req.prologue().uriPath())
+                    .requestedPath(requestedPath)
                     .requestedQuery(req.prologue().hasQuery() ? Optional.of(req.query()) : Optional.empty())
                     .addAttribute("remotePeer", req.remotePeer())
                     .addAttribute("userIp", req.remotePeer().host())
                     .addAttribute("userPort", req.remotePeer().port())
-                    .transport(req.isSecure() ? "https" : "http")
+                    .transport(transport)
                     .header(Security.HEADER_ORIG_URI, originalUri)
                     .headers(allHeaders)
                     .queryParams(req.query())

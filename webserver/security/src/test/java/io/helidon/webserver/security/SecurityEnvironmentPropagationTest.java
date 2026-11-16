@@ -16,12 +16,14 @@
 
 package io.helidon.webserver.security;
 
+import java.net.InetSocketAddress;
 import java.net.URI;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
 import java.util.concurrent.atomic.AtomicReference;
 
+import io.helidon.common.configurable.AllowList;
 import io.helidon.common.context.Context;
 import io.helidon.common.context.Contexts;
 import io.helidon.common.socket.PeerInfo;
@@ -35,11 +37,15 @@ import io.helidon.common.uri.UriPath;
 import io.helidon.common.uri.UriQuery;
 import io.helidon.config.Config;
 import io.helidon.config.ConfigSources;
+import io.helidon.http.BadRequestException;
 import io.helidon.http.HeaderNames;
+import io.helidon.http.HttpException;
 import io.helidon.http.HttpPrologue;
 import io.helidon.http.Method;
+import io.helidon.http.RequestedUriDiscoveryContext;
 import io.helidon.http.RoutedPath;
 import io.helidon.http.ServerRequestHeaders;
+import io.helidon.http.Status;
 import io.helidon.http.WritableHeaders;
 import io.helidon.security.AuditEvent;
 import io.helidon.security.AuthorizationResponse;
@@ -51,16 +57,22 @@ import io.helidon.security.spi.AuditProvider;
 import io.helidon.service.registry.Interception;
 import io.helidon.service.registry.InterceptionContext;
 import io.helidon.service.registry.ServiceInfo;
+import io.helidon.webserver.ListenerConfig;
+import io.helidon.webserver.ListenerContext;
 import io.helidon.webserver.http.FilterChain;
 import io.helidon.webserver.http.RoutingRequest;
 import io.helidon.webserver.http.RoutingResponse;
 import io.helidon.webserver.http.ServerResponse;
 
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.CsvSource;
+import org.junit.jupiter.params.provider.ValueSource;
 
 import static org.hamcrest.CoreMatchers.is;
 import static org.hamcrest.CoreMatchers.nullValue;
 import static org.hamcrest.MatcherAssert.assertThat;
+import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.mockito.Mockito.clearInvocations;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.never;
@@ -95,63 +107,88 @@ class SecurityEnvironmentPropagationTest {
         verify(chain).proceed();
     }
 
+    @ParameterizedTest
+    @CsvSource({
+            "/original?x=%2f+%20, /rerouted, /edge/original",
+            "name%3Aresource?x=%2f, name:resource, name%3Aresource",
+            "/caf%C3%A9;lang=fr?x=%2f, /café, /edge/caf%C3%A9;lang=fr",
+            "http://example.org?, '', http://example.org/edge/",
+            "/resource%2Fpart, /resource/part, /edge/resource%2Fpart"
+    })
+    void testTrustedPrefixPreservesBoundaryPathWithRoutedPath(String target,
+                                                            String routedPath,
+                                                            String expectedRequestedPath) {
+        Context context = Context.create();
+        HttpPrologue prologue = prologue(Method.GET, target);
+        RoutingRequest request = request(context, prologue, prologue.query(), routedPath);
+        RequestedUriDiscoveryContext discovery = RequestedUriDiscoveryContext.builder()
+                .enabled(true)
+                .addDiscoveryType(RequestedUriDiscoveryContext.RequestedUriDiscoveryType.X_FORWARDED)
+                .trustedProxies(AllowList.builder().allowAll(true).build())
+                .build();
+        ListenerContext listener = mock(ListenerContext.class);
+        when(listener.config()).thenReturn(ListenerConfig.builder().requestedUriDiscoveryContext(discovery).build());
+        when(request.listenerContext()).thenReturn(listener);
+        WritableHeaders<?> headers = WritableHeaders.create();
+        headers.set(HeaderNames.HOST, "example.org");
+        headers.set(HeaderNames.X_FORWARDED_FOR, "192.0.2.1, 127.0.0.1");
+        headers.set(HeaderNames.X_FORWARDED_PREFIX, "/edge");
+        ServerRequestHeaders requestHeaders = ServerRequestHeaders.create(headers);
+        when(request.headers()).thenReturn(requestHeaders);
+        UriInfo requestedUri = discovery.uriInfo(request.remotePeer().address(),
+                                                request.localPeer().address(),
+                                                routedPath,
+                                                "http",
+                                                requestHeaders,
+                                                prologue.query(),
+                                                false);
+        when(request.requestedUri()).thenReturn(requestedUri);
+        FilterChain chain = mock(FilterChain.class);
+        SecurityContextFilter filter = new SecurityContextFilter(Security.builder().build(), SecurityHandler.create());
+
+        filter.filter(chain, request, mock(RoutingResponse.class));
+
+        SecurityEnvironment env = context.get(SecurityContext.class).orElseThrow().env();
+        assertThat(env.requestedPath().rawPath(), is(expectedRequestedPath));
+        assertThat(env.path().orElseThrow(), is(routedPath));
+        assertThat(env.requestedQuery().isPresent(), is(prologue.hasQuery()));
+        if (prologue.hasQuery()) {
+            assertThat(env.requestedQuery().orElseThrow().rawValue(), is(prologue.query().rawValue()));
+        }
+        verify(chain).proceed();
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"1.1", "2.0"})
+    void testMalformedPathRemainsBadRequestWhenValidationDisabled(String protocolVersion) {
+        Context context = Context.create();
+        HttpPrologue prologue = HttpPrologue.create("HTTP/" + protocolVersion, "HTTP", protocolVersion,
+                                                   Method.GET, "/bad%ZZ", false);
+        RoutingRequest request = request(context, prologue, prologue.query(), "/bad%ZZ");
+        FilterChain chain = mock(FilterChain.class);
+        SecurityContextFilter filter = new SecurityContextFilter(Security.builder().build(), SecurityHandler.create());
+
+        BadRequestException exception = assertThrows(BadRequestException.class,
+                                                    () -> filter.filter(chain, request, mock(RoutingResponse.class)));
+
+        assertThat(exception.status(), is(Status.BAD_REQUEST_400));
+        assertThat(context.get(SecurityContext.class).isEmpty(), is(true));
+        verify(chain, never()).proceed();
+    }
+
     @Test
     void testFilterCapturedBoundaryRequestValuesReachHttpSecurityInterceptor() throws Exception {
-        AtomicReference<SecurityEnvironment> authorizedEnv = new AtomicReference<>();
-        Security security = Security.builder()
-                .addAuthorizationProvider(providerRequest -> {
-                    authorizedEnv.set(providerRequest.env());
-                    return AuthorizationResponse.permit();
-                })
-                .build();
-        Context context = Context.create();
-        HttpPrologue boundaryPrologue = prologue(Method.POST, RAW_BOUNDARY_PATH + "?");
-        RoutingRequest boundaryRequest = request(context,
-                                                 boundaryPrologue,
-                                                 boundaryPrologue.query(),
-                                                 DECODED_BOUNDARY_PATH);
-        SecurityContextFilter filter = new SecurityContextFilter(security, SecurityHandler.create());
+        assertEnvironmentPropagation(false, "http", false);
+    }
 
-        filter.filter(mock(FilterChain.class), boundaryRequest, mock(RoutingResponse.class));
+    @Test
+    void testCleartextTransportCannotAuthorizeHttpsTarget() throws Exception {
+        assertEnvironmentPropagation(false, "https", true);
+    }
 
-        HttpPrologue currentPrologue = prologue(Method.GET, "/rerouted?changed=true");
-        RoutingRequest request = request(context, currentPrologue, UriQuery.create("changed=true"), "/rerouted");
-        ServerResponse response = mock(ServerResponse.class);
-        AtomicReference<Object[]> chainArgs = new AtomicReference<>();
-        Interception.Interceptor.Chain<Void> chain = args -> {
-            chainArgs.set(args);
-            return null;
-        };
-        HttpSecurityInterceptor interceptor = new HttpSecurityInterceptor(security,
-                                                                         Config.empty(),
-                                                                         List.of(),
-                                                                         List.of());
-        InterceptionContext interceptionContext = mock(InterceptionContext.class);
-        ServiceInfo serviceInfo = mock(ServiceInfo.class);
-        TypedElementInfo elementInfo = TypedElementInfo.builder()
-                .kind(ElementKind.METHOD)
-                .elementName("test")
-                .typeName(TypeNames.STRING)
-                .addAnnotation(Annotation.create(AUTHORIZED))
-                .build();
-
-        when(serviceInfo.serviceType()).thenReturn(TypeName.create(SecurityEnvironmentPropagationTest.class));
-        when(interceptionContext.serviceInfo()).thenReturn(serviceInfo);
-        when(interceptionContext.elementInfo()).thenReturn(elementInfo);
-        when(interceptionContext.typeAnnotations()).thenReturn(List.of());
-
-        interceptor.proceed(interceptionContext, chain, request, response);
-
-        SecurityEnvironment env = authorizedEnv.get();
-        assertThat(env.method(), is("GET"));
-        assertThat(env.path().orElseThrow(), is("/rerouted"));
-        assertThat(env.queryParams().rawValue(), is("changed=true"));
-        assertThat(env.requestedMethod(), is("POST"));
-        assertThat(env.requestedPath().rawPath(), is(RAW_BOUNDARY_PATH));
-        assertThat(env.requestedQuery().isPresent(), is(true));
-        assertThat(env.requestedQuery().orElseThrow().rawValue(), is(""));
-        assertThat(chainArgs.get()[0], is(request));
-        assertThat(chainArgs.get()[1], is(response));
+    @Test
+    void testTlsTransportAuthorizesHttpTarget() throws Exception {
+        assertEnvironmentPropagation(true, "http", true);
     }
 
     @Test
@@ -378,6 +415,88 @@ class SecurityEnvironmentPropagationTest {
         assertThat(auditParam(event, "path"), is("/graphql"));
     }
 
+    private static void assertEnvironmentPropagation(boolean secure, String targetScheme, boolean requireHttps)
+            throws Exception {
+        AtomicReference<SecurityEnvironment> authorizedEnv = new AtomicReference<>();
+        Security security = Security.builder()
+                .addAuthorizationProvider(providerRequest -> {
+                    authorizedEnv.set(providerRequest.env());
+                    return !requireHttps || "https".equals(providerRequest.env().transport())
+                            ? AuthorizationResponse.permit()
+                            : AuthorizationResponse.deny();
+                })
+                .build();
+        Context context = Context.create();
+        HttpPrologue boundaryPrologue = prologue(Method.POST, RAW_BOUNDARY_PATH + "?");
+        RoutingRequest boundaryRequest = request(context,
+                                                 boundaryPrologue,
+                                                 boundaryPrologue.query(),
+                                                 DECODED_BOUNDARY_PATH);
+        when(boundaryRequest.isSecure()).thenReturn(secure);
+        SecurityContextFilter filter = new SecurityContextFilter(security, SecurityHandler.create());
+
+        filter.filter(mock(FilterChain.class), boundaryRequest, mock(RoutingResponse.class));
+
+        String transport = secure ? "https" : "http";
+        assertThat(context.get(SecurityContext.class).orElseThrow().env().transport(), is(transport));
+
+        HttpPrologue currentPrologue = prologue(Method.GET, "/rerouted?changed=true");
+        RoutingRequest request = request(context, currentPrologue, UriQuery.create("changed=true"), "/rerouted");
+        when(request.isSecure()).thenReturn(secure);
+        when(request.requestedUri()).thenReturn(UriInfo.builder()
+                                                       .scheme(targetScheme)
+                                                       .host("example.org")
+                                                       .port("https".equals(targetScheme) ? 443 : 80)
+                                                       .path(UriPath.create("/rerouted"))
+                                                       .query(UriQuery.create("changed=true"))
+                                                       .build());
+        ServerResponse response = mock(ServerResponse.class);
+        AtomicReference<Object[]> chainArgs = new AtomicReference<>();
+        Interception.Interceptor.Chain<Void> chain = args -> {
+            chainArgs.set(args);
+            return null;
+        };
+        HttpSecurityInterceptor interceptor = new HttpSecurityInterceptor(security,
+                                                                         Config.empty(),
+                                                                         List.of(),
+                                                                         List.of());
+        InterceptionContext interceptionContext = mock(InterceptionContext.class);
+        ServiceInfo serviceInfo = mock(ServiceInfo.class);
+        TypedElementInfo elementInfo = TypedElementInfo.builder()
+                .kind(ElementKind.METHOD)
+                .elementName("test")
+                .typeName(TypeNames.STRING)
+                .addAnnotation(Annotation.create(AUTHORIZED))
+                .build();
+
+        when(serviceInfo.serviceType()).thenReturn(TypeName.create(SecurityEnvironmentPropagationTest.class));
+        when(interceptionContext.serviceInfo()).thenReturn(serviceInfo);
+        when(interceptionContext.elementInfo()).thenReturn(elementInfo);
+        when(interceptionContext.typeAnnotations()).thenReturn(List.of());
+
+        if (requireHttps && !secure) {
+            HttpException exception = assertThrows(HttpException.class,
+                                                  () -> interceptor.proceed(interceptionContext, chain, request, response));
+            assertThat(exception.status(), is(Status.FORBIDDEN_403));
+            assertThat(chainArgs.get(), is(nullValue()));
+        } else {
+            interceptor.proceed(interceptionContext, chain, request, response);
+            assertThat(chainArgs.get()[0], is(request));
+            assertThat(chainArgs.get()[1], is(response));
+        }
+
+        SecurityEnvironment env = authorizedEnv.get();
+        assertThat(env.transport(), is(transport));
+        assertThat(env.targetUri().getScheme(), is(targetScheme));
+        assertThat(env.method(), is("GET"));
+        assertThat(env.path().orElseThrow(), is("/rerouted"));
+        assertThat(env.queryParams().rawValue(), is("changed=true"));
+        assertThat(env.requestedMethod(), is("POST"));
+        assertThat(env.requestedPath().rawPath(), is(RAW_BOUNDARY_PATH));
+        assertThat(env.requestedQuery().isPresent(), is(true));
+        assertThat(env.requestedQuery().orElseThrow().rawValue(), is(""));
+    }
+
     private static Object auditParam(AuditEvent event, String name) {
         Objects.requireNonNull(event, "Audit event was not captured");
         return event.params()
@@ -396,6 +515,11 @@ class SecurityEnvironmentPropagationTest {
         RoutingRequest request = mock(RoutingRequest.class);
         RoutedPath routedPath = mock(RoutedPath.class);
         PeerInfo remotePeer = mock(PeerInfo.class);
+        ListenerContext listener = mock(ListenerContext.class);
+        when(listener.config()).thenReturn(ListenerConfig.builder().build());
+        when(request.listenerContext()).thenReturn(listener);
+        when(remotePeer.address()).thenReturn(new InetSocketAddress("127.0.0.1", 8080));
+        when(request.localPeer()).thenReturn(remotePeer);
         WritableHeaders<?> headers = WritableHeaders.create();
 
         headers.set(HeaderNames.HOST, "example.org");

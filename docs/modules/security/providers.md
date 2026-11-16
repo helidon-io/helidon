@@ -697,6 +697,34 @@ Use `sign-headers` to require additional signed fields such as `digest`,
 selectors use the temporary compatibility described above; this does not
 change `(request-target)` canonicalization.
 
+For an absolute-form request target, such as `http://example.org/path`,
+`(request-target)` retains the complete raw target, including its scheme and
+authority, to preserve scheme binding and compatibility with existing signatures.
+This differs from the draft's path-only form; signatures for origin-form and
+absolute-form targets are not interchangeable. The `host` field must also be
+present, signed and match the target authority. This requirement applies even
+when `sign-headers` or `inboundRequiredHeaders` omits `host`, including
+method-specific overrides.
+
+When trusted requested-URI discovery supplies a proxy prefix, inbound signature
+verification includes that prefix in the signing target. For example, with a
+trusted `X-Forwarded-Prefix: /edge`, the received target `/admin/a%2Fb?x=1`
+is verified as `/edge/admin/a%2Fb?x=1`. An absolute-form target
+`http://example.org/admin/a%2Fb?x=1` is verified as
+`http://example.org/edge/admin/a%2Fb?x=1`: its original scheme and authority
+remain part of the signature. The original path encoding and raw query are
+preserved. Existing percent-encoded triplets in a prefix are preserved verbatim,
+including their case: `/app%2Fmount` remains `/app%2Fmount`. Characters requiring
+escaping are still encoded, so `/app space` becomes `/app%20space`; a percent
+sign not followed by two hexadecimal digits is encoded as `%25`. An empty
+absolute-form path receives a single path separator, so `http://example.org`
+with prefix `/edge` is verified as `http://example.org/edge/`.
+
+Clients upgrading from verification against the backend-visible target must
+sign the target including the trusted proxy prefix. Configure requested-URI
+discovery and trusted proxies consistently with the proxy's path rewriting;
+untrusted forwarded headers do not establish a signing prefix.
+
 If a request carries the signature in the `Authorization` header, that header
 value cannot be combined with any other authorization scheme. Use the standalone
 `Signature` header when another `Authorization` value must be sent with the same

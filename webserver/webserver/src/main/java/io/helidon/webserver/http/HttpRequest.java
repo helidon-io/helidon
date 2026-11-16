@@ -103,6 +103,7 @@ public interface HttpRequest {
      * URI as requested by the originating client (to the best of our ability to compute it).
      * By default, Helidon reconstructs the URI using the effective request authority, request path, and connection scheme.
      * For an HTTP/1 absolute-form request-target, its scheme and authority take precedence over the {@code Host} header.
+     * For HTTP/2, the scheme comes from the {@code :scheme} pseudo-header independently of the connection transport.
      * If requested URI discovery is enabled by configuration, headers from trusted proxies (such as
      * {@link io.helidon.http.HeaderNames#FORWARDED}) may override the corresponding URI components.
      *

@@ -174,7 +174,7 @@ class HttpSecurityInterceptor implements Interception.EntryPointInterceptor, Htt
 
         String resourceType = ctx.serviceInfo().serviceType().fqName();
         var securityEnvironment = SecurityEnvironment.builder(security.serverTime())
-                .transport(requestedUri.scheme())
+                .transport(currentEnvironment.transport())
                 .path(requestedUri.path().path())
                 .targetUri(requestedUri.toUri())
                 .method(prologue.method().text())
