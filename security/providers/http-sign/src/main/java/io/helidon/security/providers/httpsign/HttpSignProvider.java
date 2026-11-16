@@ -483,8 +483,11 @@ public final class HttpSignProvider implements AuthenticationProvider, OutboundS
         }
 
         /**
-         * Override the default inbound required headers (e.g. headers that MUST be signed and
-         * headers that MUST be signed IF present).
+         * Override the default inbound required headers, except that absolute-form request targets always require a signed
+         * {@code host} header.
+         * The configuration specifies headers that must be signed and headers that must be signed if present.
+         * For an absolute-form target, such as {@code http://example.org/path}, {@code host} must be present, signed and
+         * match the target authority, even when this configuration or a method-specific override omits it.
          * <p>
          * Defaults:
          * <ul>

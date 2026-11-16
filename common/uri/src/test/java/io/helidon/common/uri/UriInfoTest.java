@@ -21,11 +21,14 @@ import java.util.stream.Stream;
 
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.CsvSource;
 import org.junit.jupiter.params.provider.MethodSource;
+import org.junit.jupiter.params.provider.ValueSource;
 
 import static org.hamcrest.CoreMatchers.is;
 import static org.hamcrest.MatcherAssert.assertThat;
 import static org.junit.jupiter.api.Assertions.assertAll;
+import static org.junit.jupiter.api.Assertions.assertThrows;
 
 class UriInfoTest {
     @Test
@@ -69,6 +72,37 @@ class UriInfoTest {
 
         assertThat(uriInfo.authority(), is("example.org:443"));
         assertThat(ipv6Info.authority(), is("[::1]:80"));
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"[fe80::1%65]", "[fe80::1%6a]", "[fe80::1%6A]", "[fe80::1%be0]", "[fe80::ABCD%eth0]",
+                           "[fe80::ABCD%25eth0]", "[2001:db8::1]"})
+    void preservesIpv6ScopeIdentifier(String host) {
+        UriInfo uriInfo = UriInfo.builder().authority(host + ":8080").build();
+        assertAll(
+                () -> assertThat(uriInfo.host(), is(host)),
+                () -> assertThat(uriInfo.authority(), is(host + ":8080")),
+                () -> assertThat(uriInfo.toUri().getHost(), is(host))
+        );
+    }
+
+    @ParameterizedTest
+    @CsvSource({"%65xample.org, example.org", "API%2fname, API%2Fname", "user%40host, user%40host",
+                "service%3a443, service%3A443", "name%2cpart, name%2Cpart", "%7ename, ~name"})
+    void registeredNameDecodingPreservesAuthorityBoundaries(String authority, String expectedHost) {
+        UriInfo uriInfo = UriInfo.builder().authority(authority).build();
+        assertAll(
+                () -> assertThat(uriInfo.host(), is(expectedHost)),
+                () -> assertThat(uriInfo.authority(), is(expectedHost + ":80")),
+                () -> assertThat(uriInfo.toUri().getRawAuthority(), is(expectedHost + ":80"))
+        );
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"[fe%38::1]", "[fe80::1%25eth%30]"})
+    void malformedIpv6LiteralIsNotRepairedByHostDecoding(String host) {
+        UriInfo uriInfo = UriInfo.builder().authority(host + ":8080").build();
+        assertThrows(IllegalArgumentException.class, uriInfo::toUri);
     }
 
     @Test
