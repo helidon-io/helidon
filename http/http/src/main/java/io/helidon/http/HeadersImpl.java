@@ -261,43 +261,29 @@ class HeadersImpl<T extends WritableHeaders<T>> implements WritableHeaders<T> {
     }
 
     private class HeaderIterator implements Iterator<Header> {
-        private final boolean noCustom = (customHeaders == null || customHeaders.isEmpty());
+        private final Iterator<Header> customHeadersIterator = customHeaders == null || customHeaders.isEmpty()
+                ? Collections.emptyIterator()
+                : customHeaders.values().iterator();
 
-        private boolean inKnown = true;
-        private int last = -1;
-        private Iterator<Header> customHeadersIterator;
+        private int nextKnown = knownHeaderIndices.nextSetBit(0);
 
         @Override
         public boolean hasNext() {
-            if (inKnown) {
-                last = knownHeaderIndices.nextSetBit(last + 1);
-                if (last >= 0) {
-                    return true;
-                }
-                inKnown = false;
-                if (noCustom) {
-                    return false;
-                }
-                ensureCustom();
+            if (nextKnown >= 0) {
+                return true;
             }
-
             return customHeadersIterator.hasNext();
         }
 
         @Override
         public Header next() {
-            if (last >= 0) {
-                return knownHeaders[last];
+            if (nextKnown >= 0) {
+                Header header = knownHeaders[nextKnown];
+                nextKnown = knownHeaderIndices.nextSetBit(nextKnown + 1);
+                return header;
             }
 
-            ensureCustom();
             return customHeadersIterator.next();
-        }
-
-        private void ensureCustom() {
-            if (customHeadersIterator == null) {
-                customHeadersIterator = customHeaders.values().iterator();
-            }
         }
     }
 }
