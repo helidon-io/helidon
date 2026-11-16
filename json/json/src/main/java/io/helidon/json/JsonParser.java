@@ -310,7 +310,8 @@ public interface JsonParser {
      * Reads a char value from the current position. The value has to start and end with the {@code "}.
      * <p>
      * This method expects the next token to be a string and returns
-     * the string content as a Java char value. It has to be one character.
+     * the string content as a Java char value. The decoded string must contain exactly one Java {@code char}.
+     * Whitespace inside the string is significant and is not skipped.
      * </p>
      *
      * @return the char value
