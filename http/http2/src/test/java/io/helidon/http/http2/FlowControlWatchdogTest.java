@@ -39,8 +39,218 @@ import static org.hamcrest.Matchers.not;
 import static org.hamcrest.Matchers.nullValue;
 import static org.hamcrest.Matchers.sameInstance;
 import static org.junit.jupiter.api.Assertions.assertThrows;
+import static org.mockito.Mockito.mock;
 
 class FlowControlWatchdogTest {
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void connectionCloseClosesEveryNativeWindowBeforeAnyFragmentStarts(boolean indexed) {
+        try (Fixture fixture = new Fixture(Duration.ofDays(1))) {
+            var second = (FlowControlImpl.Outbound) fixture.connection.createStreamFlowControl(3, 65535, 16384).outbound();
+            if (indexed) {
+                assertThrows(Http2Exception.class, () -> fixture.start(Integer.MAX_VALUE, _ -> { }));
+            }
+            var third = (FlowControlImpl.Outbound) fixture.connection.createStreamFlowControl(5, 65535, 16384).outbound();
+            fixture.connection.connectionClosed();
+            for (var outbound : List.of((FlowControlImpl.Outbound) fixture.outbound, second, third)) {
+                // Exercise each native stream window independently of the already-closed shared connection window.
+                var window = (WindowSize.Outbound) outbound.streamWindowSize();
+                Http2Exception failure = assertThrows(Http2Exception.class, window::blockTillUpdate);
+                assertThat(failure.code(), is(Http2ErrorCode.CANCEL));
+            }
+        }
+    }
+
+    @Test
+    void nativeFragmentSurvivesIndexingAndSiblingRetirement() {
+        try (Fixture fixture = new Fixture(Duration.ofDays(1))) {
+            var sibling = fixture.connection.createStreamFlowControl(3, 65535, 16384).outbound();
+            var nativeFragment = fixture.start(1, _ -> { });
+            var indexedFragment = fixture.watchdog.start(3, new AtomicReference<>(), _ -> { });
+            fixture.outbound.streamClosed();
+            fixture.outbound.streamClosed();
+            assertThat(assertThrows(Http2Exception.class, nativeFragment::check).code(), is(Http2ErrorCode.CANCEL));
+            indexedFragment.check();
+            sibling.streamClosed();
+            assertThat(assertThrows(Http2Exception.class, indexedFragment::check).code(), is(Http2ErrorCode.CANCEL));
+        }
+    }
+
+    @Test
+    void repeatedNativeRetirementDoesNotAffectLaterMonotonicStreams() {
+        try (Fixture fixture = new Fixture(Duration.ofDays(1))) {
+            fixture.outbound.streamClosed();
+            fixture.outbound.streamClosed();
+            assertThat(assertThrows(Http2Exception.class, () -> fixture.start(1, _ -> { })).code(),
+                       is(Http2ErrorCode.CANCEL));
+            var next = fixture.connection.createStreamFlowControl(3, 65535, 16384).outbound();
+            var fragment = fixture.watchdog.start(3, next, new AtomicReference<>(), _ -> { });
+            fixture.outbound.streamClosed();
+            fragment.complete();
+            next.streamClosed();
+        }
+    }
+
+    @Test
+    void closingDisplacedNativeRetiresCurrentDuplicateId() {
+        try (Fixture fixture = new Fixture(Duration.ofDays(1))) {
+            var replacement = fixture.connection.createStreamFlowControl(1, 65535, 16384).outbound();
+            var fragment = fixture.watchdog.start(1, replacement, new AtomicReference<>(), _ -> { });
+            fixture.outbound.streamClosed();
+            assertThat(assertThrows(Http2Exception.class, fragment::check).code(), is(Http2ErrorCode.CANCEL));
+            assertThrows(Http2Exception.class, () -> fixture.watchdog.start(1, replacement, new AtomicReference<>(), _ -> { }));
+            replacement.streamClosed();
+        }
+    }
+
+    @Test
+    void retiredIdReuseStillUsesCurrentMappingForOldNativeHandle() {
+        try (Fixture fixture = new Fixture(Duration.ofDays(1))) {
+            fixture.outbound.streamClosed();
+            fixture.connection.createStreamFlowControl(3, 65535, 16384);
+            var reused = fixture.connection.createStreamFlowControl(1, 65535, 16384).outbound();
+            var fragment = fixture.start(1, _ -> { });
+            reused.streamClosed();
+            assertThat(assertThrows(Http2Exception.class, fragment::check).code(), is(Http2ErrorCode.CANCEL));
+        }
+    }
+
+    @ParameterizedTest
+    @ValueSource(ints = {0, -1})
+    void firstNonmonotonicRegistrationRetainsExistingNativeLifetimes(int streamId) {
+        try (Fixture fixture = new Fixture(Duration.ofDays(1))) {
+            var lower = (FlowControlImpl.Outbound) fixture.connection.createStreamFlowControl(streamId, 65535, 16384).outbound();
+            fixture.start(1, _ -> { }).complete();
+            fixture.watchdog.start(streamId, lower, new AtomicReference<>(), _ -> { }).complete();
+            fixture.connection.connectionClosed();
+            for (var outbound : List.of((FlowControlImpl.Outbound) fixture.outbound, lower)) {
+                var window = (WindowSize.Outbound) outbound.streamWindowSize();
+                assertThat(assertThrows(Http2Exception.class, window::blockTillUpdate).code(), is(Http2ErrorCode.CANCEL));
+            }
+        }
+    }
+
+    @Test
+    @Timeout(10)
+    void wonExpiryAndQueuedCallbackSurviveIndexingAndConnectionClose() throws Exception {
+        try (Fixture fixture = new Fixture(Duration.ofDays(1))) {
+            CountDownLatch entered = new CountDownLatch(1);
+            CountDownLatch release = new CountDownLatch(1);
+            AtomicInteger callbacks = new AtomicInteger();
+            AtomicReference<Thread> worker = new AtomicReference<>();
+            try {
+                var first = fixture.start(1, _ -> {
+                    worker.set(Thread.currentThread());
+                    entered.countDown();
+                    await(release);
+                    callbacks.incrementAndGet();
+                });
+                Http2Exception firstFailure = assertThrows(Http2Exception.class, first::timedOut);
+                await(entered);
+                var indexed = fixture.watchdog.start(1, new AtomicReference<>(), _ -> callbacks.incrementAndGet());
+                Http2Exception indexedFailure = assertThrows(Http2Exception.class, indexed::timedOut);
+                fixture.connection.connectionClosed();
+                release.countDown();
+                fixture.drain();
+                assertThat(callbacks.get(), is(2));
+                assertThat(first.failure(), sameInstance(firstFailure));
+                assertThat(indexed.failure(), sameInstance(indexedFailure));
+                assertThat(worker.get().join(Duration.ofSeconds(5)), is(true));
+            } finally {
+                release.countDown();
+            }
+        }
+    }
+
+    @Test
+    void duplicateSameNativeAndNonmonotonicIdsRemainLiveUntilConnectionClose() {
+        try (Fixture fixture = new Fixture(Duration.ofDays(1))) {
+            fixture.watchdog.streamOpened(1, (FlowControlImpl.Outbound) fixture.outbound);
+            var later = fixture.connection.createStreamFlowControl(7, 65535, 16384).outbound();
+            var lower = fixture.connection.createStreamFlowControl(3, 65535, 16384).outbound();
+            var negative = fixture.connection.createStreamFlowControl(-1, 65535, 16384).outbound();
+            for (var outbound : List.of(later, lower, negative)) {
+                var nativeOutbound = (FlowControlImpl.Outbound) outbound;
+                fixture.watchdog.start(nativeOutbound.streamId(), outbound, new AtomicReference<>(), _ -> { }).complete();
+            }
+            fixture.connection.connectionClosed();
+            for (var outbound : List.of(fixture.outbound, later, lower, negative)) {
+                var window = (WindowSize.Outbound) ((FlowControlImpl.Outbound) outbound).streamWindowSize();
+                assertThat(assertThrows(Http2Exception.class, window::blockTillUpdate).code(), is(Http2ErrorCode.CANCEL));
+            }
+        }
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"wrapper", "foreign", "mismatched"})
+    void fallbackHintsResolveTheOriginalFrameId(String kind) {
+        try (Fixture fixture = new Fixture(Duration.ofDays(1));
+             Fixture foreign = new Fixture(Duration.ofDays(1))) {
+            var sibling = fixture.connection.createStreamFlowControl(3, 65535, 16384).outbound();
+            FlowControl.Outbound hint = switch (kind) {
+                case "wrapper" -> mock(FlowControl.Outbound.class);
+                case "foreign" -> foreign.outbound;
+                case "mismatched" -> sibling;
+                default -> throw new AssertionError(kind);
+            };
+            var fragment = fixture.watchdog.start(1, hint, new AtomicReference<>(), _ -> { });
+            fixture.outbound.streamClosed();
+            assertThat(assertThrows(Http2Exception.class, fragment::check).code(), is(Http2ErrorCode.CANCEL));
+            fixture.watchdog.start(3, sibling, new AtomicReference<>(), _ -> { }).complete();
+        }
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void nativeCreatedBeforeBindingRetainsIdBasedStartAndRetirement(boolean startWithOldHandle) {
+        var connection = ConnectionFlowControl.serverBuilder((_, _) -> { }).blockTimeout(Duration.ofDays(1)).build();
+        var old = connection.createStreamFlowControl(1, 65535, 16384).outbound();
+        var watchdog = connection.bindWatchdog();
+        var current = connection.createStreamFlowControl(1, 65535, 16384).outbound();
+        try {
+            var fragment = watchdog.start(1, startWithOldHandle ? old : current, new AtomicReference<>(), _ -> { });
+            old.streamClosed();
+            assertThat(assertThrows(Http2Exception.class, fragment::check).code(), is(Http2ErrorCode.CANCEL));
+        } finally {
+            current.streamClosed();
+            old.streamClosed();
+            connection.connectionClosed();
+        }
+    }
+
+    @Test
+    void connectionCloseExcludesDisplacedNativeJustAsIdReplacementDoes() {
+        try (Fixture fixture = new Fixture(Duration.ofDays(1))) {
+            var replacement = (FlowControlImpl.Outbound) fixture.connection.createStreamFlowControl(1, 65535, 16384).outbound();
+            fixture.connection.connectionClosed();
+            var currentWindow = (WindowSize.Outbound) replacement.streamWindowSize();
+            assertThat(assertThrows(Http2Exception.class, currentWindow::blockTillUpdate).code(), is(Http2ErrorCode.CANCEL));
+            // Replacement removed the old registry value; its independent window still has credit and is open.
+            var oldWindow = (WindowSize.Outbound) ((FlowControlImpl.Outbound) fixture.outbound).streamWindowSize();
+            oldWindow.blockTillUpdate();
+            fixture.outbound.streamClosed();
+        }
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void closeBeforeFirstFragmentRejectsLateRegistration(boolean connectionClose) {
+        try (Fixture fixture = new Fixture(Duration.ofDays(1))) {
+            if (connectionClose) {
+                fixture.connection.connectionClosed();
+            } else {
+                fixture.outbound.streamClosed();
+            }
+            AtomicReference<Throwable> terminal = new AtomicReference<>();
+            AtomicInteger callbacks = new AtomicInteger();
+            Http2Exception failure = assertThrows(Http2Exception.class,
+                    () -> fixture.watchdog.start(1, terminal, _ -> callbacks.incrementAndGet()));
+            assertThat(failure.code(), is(Http2ErrorCode.CANCEL));
+            assertThat(terminal.get(), nullValue());
+            assertThat(callbacks.get(), is(0));
+        }
+    }
+
     @ParameterizedTest
     @ValueSource(booleans = {false, true})
     @Timeout(10)
@@ -425,7 +635,7 @@ class FlowControlWatchdogTest {
         }
 
         private FlowControlWatchdog.Fragment start(int streamId, Consumer<Http2Exception> onTimeout) {
-            return watchdog.start(streamId, new AtomicReference<>(), onTimeout);
+            return watchdog.start(streamId, outbound, new AtomicReference<>(), onTimeout);
         }
 
         private Thread expireAndObserveWorker() throws Exception {

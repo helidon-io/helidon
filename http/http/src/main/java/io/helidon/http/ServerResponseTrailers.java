@@ -30,7 +30,7 @@ public interface ServerResponseTrailers extends WritableHeaders<ServerResponseTr
      * @return new server response trailers
      */
     static ServerResponseTrailers create() {
-        return new ServerResponseTrailersImpl(WritableHeaders.create());
+        return new ServerResponseTrailersImpl();
     }
 
     /**

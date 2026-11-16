@@ -20,6 +20,8 @@ import java.io.IOException;
 import java.io.InputStream;
 import java.io.OutputStream;
 import java.io.UncheckedIOException;
+import java.lang.invoke.MethodHandles;
+import java.lang.invoke.VarHandle;
 import java.net.SocketException;
 import java.util.ArrayDeque;
 import java.util.List;
@@ -90,6 +92,7 @@ import static java.lang.System.Logger.Level.TRACE;
  * Server HTTP/2 stream implementation.
  */
 class Http2ServerStream extends Http2SubProtocolWriter implements Runnable, Http2Stream {
+    private static final VarHandle COUNTED_ACTIVE;
     private static final DataFrame TERMINATING_FRAME =
             new DataFrame(Http2FrameHeader.create(0,
                                                   Http2FrameTypes.DATA,
@@ -101,6 +104,14 @@ class Http2ServerStream extends Http2SubProtocolWriter implements Runnable, Http
     private static final System.Logger LOGGER = System.getLogger(Http2Stream.class.getName());
     private static final Set<Http2StreamState> DATA_RECEIVABLE_STATES =
             Set.of(Http2StreamState.OPEN, Http2StreamState.HALF_CLOSED_LOCAL);
+
+    static {
+        try {
+            COUNTED_ACTIVE = MethodHandles.lookup().findVarHandle(Http2ServerStream.class, "countedActive", boolean.class);
+        } catch (ReflectiveOperationException e) {
+            throw new ExceptionInInitializerError(e);
+        }
+    }
 
     private final ConnectionContext ctx;
     private final Http2Config http2Config;
@@ -136,6 +147,8 @@ class Http2ServerStream extends Http2SubProtocolWriter implements Runnable, Http
     private boolean windowUpdatesClosed;
     private volatile boolean discardRequestData;
     private volatile boolean connectionAborted;
+    // Admission accounting is independent of protocol and terminal-write state.
+    private volatile boolean countedActive;
     // used from this instance and from connection
     private volatile Http2StreamState state = Http2StreamState.IDLE;
     private volatile Http2SubProtocolSelector.SubProtocolHandler subProtocolHandler;
@@ -249,8 +262,18 @@ class Http2ServerStream extends Http2SubProtocolWriter implements Runnable, Http
             return;
         }
         if (!DATA_RECEIVABLE_STATES.contains(state)) {
-            throw new Http2Exception(Http2ErrorCode.PROTOCOL, "Received data for stream "
-                    + streamId + " in state " + state);
+            resetCompletionLock.lock();
+            try {
+                if (resetStreamSent && ignoreInboundDataAfterReset) {
+                    return;
+                }
+                if (!DATA_RECEIVABLE_STATES.contains(state)) {
+                    throw new Http2Exception(Http2ErrorCode.PROTOCOL, "Received data for stream "
+                            + streamId + " in state " + state);
+                }
+            } finally {
+                resetCompletionLock.unlock();
+            }
         }
     }
 
@@ -660,6 +683,18 @@ class Http2ServerStream extends Http2SubProtocolWriter implements Runnable, Http
         return streamId;
     }
 
+    boolean activateCount() {
+        return COUNTED_ACTIVE.compareAndSet(this, false, true);
+    }
+
+    boolean deactivateCount() {
+        return COUNTED_ACTIVE.compareAndSet(this, true, false);
+    }
+
+    boolean countedActive() {
+        return countedActive;
+    }
+
     @Override
     public Http2StreamState streamState() {
         return state;
@@ -774,7 +809,7 @@ class Http2ServerStream extends Http2SubProtocolWriter implements Runnable, Http
                     if (resetSent) {
                         locallyResetStreamTracker.localComplete(this.streamId);
                     }
-                    streams.remove(this.streamId);
+                    streams.remove(this);
                 }
                 if (resetSent && connectionWriter != null) {
                     streamAdmissionGate.completePublication();
@@ -997,7 +1032,7 @@ class Http2ServerStream extends Http2SubProtocolWriter implements Runnable, Http
                 transportObservation.remoteEnd();
             }
             if (state == Http2StreamState.CLOSED) {
-                streams.remove(streamId);
+                streams.remove(this);
             }
             // we need to notify that there is no data coming
             inboundData.finish();
@@ -1202,7 +1237,7 @@ class Http2ServerStream extends Http2SubProtocolWriter implements Runnable, Http
                     cancelSubProtocol(rst);
                     locallyResetStreamTracker.localComplete(this.streamId);
                 }
-                streams.remove(this.streamId);
+                streams.remove(this);
                 if (trackedReset) {
                     streamAdmissionGate.completePublication();
                 }
@@ -1279,7 +1314,7 @@ class Http2ServerStream extends Http2SubProtocolWriter implements Runnable, Http
         try {
             if (state == Http2StreamState.HALF_CLOSED_REMOTE || state == Http2StreamState.CLOSED) {
                 state = Http2StreamState.CLOSED;
-                streams.deactivate(this.streamId);
+                streams.deactivate(this);
             } else {
                 state = Http2StreamState.HALF_CLOSED_LOCAL;
             }
@@ -1303,7 +1338,7 @@ class Http2ServerStream extends Http2SubProtocolWriter implements Runnable, Http
             } finally {
                 resetCompletionLock.unlock();
             }
-            streams.remove(streamId);
+            streams.remove(this);
         } catch (RuntimeException | Error e) {
             streamAdmissionGate.fail();
             throw e;
@@ -1431,7 +1466,7 @@ class Http2ServerStream extends Http2SubProtocolWriter implements Runnable, Http
                     locallyResetStreamTracker.localComplete(this.streamId);
                 }
                 state = Http2StreamState.CLOSED;
-                streams.remove(this.streamId);
+                streams.remove(this);
                 if (trackedReset) {
                     streamAdmissionGate.completePublication();
                 }
@@ -1467,8 +1502,8 @@ class Http2ServerStream extends Http2SubProtocolWriter implements Runnable, Http
             boolean resetRequestBody = forceReset || !remoteAlreadyComplete();
             if (resetRequestBody) {
                 locallyResetStreamState();
+                ignoreInboundDataAfterReset = true;
             }
-            ignoreInboundDataAfterReset = resetRequestBody;
             abortInboundData();
             return resetRequestBody;
         } finally {
@@ -1866,7 +1901,7 @@ class Http2ServerStream extends Http2SubProtocolWriter implements Runnable, Http
             } finally {
                 runnerLock.unlock();
             }
-            streams.remove(streamId);
+            streams.remove(this);
             abortInboundData();
         });
         selectedSubProtocol.onStreamEvent(inboundData::requestEvent);

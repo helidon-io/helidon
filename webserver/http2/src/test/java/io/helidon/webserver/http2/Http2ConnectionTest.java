@@ -106,6 +106,7 @@ import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.CALLS_REAL_METHODS;
 import static org.mockito.Mockito.doAnswer;
+import static org.mockito.Mockito.doCallRealMethod;
 import static org.mockito.Mockito.doThrow;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.never;
@@ -494,6 +495,10 @@ class Http2ConnectionTest {
         Http2ConnectionStreams streams = new Http2ConnectionStreams();
         Http2ServerStream first = mock(Http2ServerStream.class);
         Http2ServerStream second = mock(Http2ServerStream.class);
+        doCallRealMethod().when(first).activateCount();
+        doCallRealMethod().when(first).deactivateCount();
+        doCallRealMethod().when(second).activateCount();
+        doCallRealMethod().when(second).deactivateCount();
         when(first.streamId()).thenReturn(1);
         when(second.streamId()).thenReturn(3);
         streams.put(new Http2Connection.StreamContext(1, 8192, first));

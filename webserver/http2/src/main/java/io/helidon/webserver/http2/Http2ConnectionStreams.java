@@ -20,8 +20,6 @@ import java.util.Collection;
 import java.util.HashMap;
 import java.util.Map;
 import java.util.Queue;
-import java.util.Set;
-import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ConcurrentLinkedQueue;
 import java.util.concurrent.atomic.AtomicInteger;
 
@@ -33,17 +31,23 @@ import java.util.concurrent.atomic.AtomicInteger;
 final class Http2ConnectionStreams implements Http2ConcurrentConnectionStreams {
     private final Map<Integer, Http2Connection.StreamContext> streams = new HashMap<>(1000);
     private final Queue<Integer> forRemoval = new ConcurrentLinkedQueue<>();
-    private final Set<Integer> activeStreamIds = ConcurrentHashMap.newKeySet();
     private final AtomicInteger activeStreams = new AtomicInteger();
     private volatile boolean closed;
 
     @Override
-    public void remove(int streamId) {
+    public void remove(Http2ServerStream stream) {
         if (closed) {
             return;
         }
-        deactivate(streamId);
-        forRemoval.add(streamId);
+        deactivate(stream);
+        forRemoval.add(stream.streamId());
+    }
+
+    void remove(int streamId) {
+        Http2Connection.StreamContext ctx = streams.get(streamId);
+        if (ctx != null) {
+            remove(ctx.stream());
+        }
     }
 
     void put(Http2Connection.StreamContext ctx) {
@@ -51,20 +55,22 @@ final class Http2ConnectionStreams implements Http2ConcurrentConnectionStreams {
     }
 
     void activate(int streamId) {
-        if (activeStreamIds.add(streamId)) {
+        Http2Connection.StreamContext ctx = streams.get(streamId);
+        if (!closed && ctx != null && ctx.stream().activateCount()) {
             activeStreams.incrementAndGet();
         }
     }
 
     @Override
-    public void deactivate(int streamId) {
-        if (activeStreamIds.remove(streamId)) {
+    public void deactivate(Http2ServerStream stream) {
+        if (stream.deactivateCount()) {
             activeStreams.decrementAndGet();
         }
     }
 
     boolean isActive(int streamId) {
-        return activeStreamIds.contains(streamId);
+        Http2Connection.StreamContext ctx = streams.get(streamId);
+        return !closed && ctx != null && ctx.stream().countedActive();
     }
 
     Http2Connection.StreamContext get(int streamId) {
@@ -76,11 +82,11 @@ final class Http2ConnectionStreams implements Http2ConcurrentConnectionStreams {
     }
 
     boolean isEmpty() {
-        return activeStreams.get() == 0;
+        return closed || activeStreams.get() == 0;
     }
 
     int size() {
-        return activeStreams.get();
+        return closed ? 0 : activeStreams.get();
     }
 
     void doMaintenance() {
@@ -96,10 +102,11 @@ final class Http2ConnectionStreams implements Http2ConcurrentConnectionStreams {
             return;
         }
         closed = true;
-        streams.values().forEach(ctx -> ctx.stream().abortConnection());
+        streams.values().forEach(ctx -> {
+            deactivate(ctx.stream());
+            ctx.stream().abortConnection();
+        });
         streams.clear();
         forRemoval.clear();
-        activeStreamIds.clear();
-        activeStreams.set(0);
     }
 }

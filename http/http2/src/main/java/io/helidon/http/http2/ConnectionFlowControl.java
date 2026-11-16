@@ -180,7 +180,7 @@ public class ConnectionFlowControl {
         if (watchdog != null) {
             throw new IllegalStateException("Flow control already bound");
         }
-        watchdog = new FlowControlWatchdog(timeout.toMillis());
+        watchdog = new FlowControlWatchdog(this, timeout.toMillis());
         return watchdog;
     }
 
@@ -194,9 +194,9 @@ public class ConnectionFlowControl {
         }
     }
 
-    void streamClosed(int streamId) {
+    void streamClosed(FlowControlImpl.Outbound outbound) {
         if (watchdog != null) {
-            watchdog.streamClosed(streamId);
+            watchdog.streamClosed(outbound);
         }
     }
 

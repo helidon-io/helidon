@@ -151,7 +151,14 @@ abstract class FlowControlImpl implements FlowControl {
         private final ConnectionFlowControl.Type type;
         private final ConnectionFlowControl connectionFlowControl;
         private final WindowSizeImpl.Outbound streamWindowSize;
+        // Intrusive native lifetime state, accessed only under the connection watchdog lock.
+        private FlowControlImpl.Outbound watchdogPrevious;
+        private FlowControlImpl.Outbound watchdogNext;
+        // Historical registration survives unlinking, unlike current list membership.
+        private boolean watchdogRegistered;
         private volatile WindowSizeImpl.Outbound.ConnectionWindowWaiter connectionWindowWaiter;
+        // Created and accessed only under the connection watchdog's lock.
+        private FlowControlWatchdog.Stream watchdogStream;
 
         Outbound(ConnectionFlowControl.Type type,
                  int streamId,
@@ -215,7 +222,7 @@ abstract class FlowControlImpl implements FlowControl {
 
         @Override
         public void streamClosed() {
-            connectionFlowControl.streamClosed(streamId());
+            connectionFlowControl.streamClosed(this);
             closeStreamWindow();
         }
 
@@ -225,6 +232,47 @@ abstract class FlowControlImpl implements FlowControl {
             if (waiter != null) {
                 connectionFlowControl.streamClosed(waiter);
             }
+        }
+
+        FlowControlWatchdog.Stream watchdogStream(FlowControlWatchdog owner) {
+            if (watchdogStream == null) {
+                watchdogStream = new FlowControlWatchdog.Stream(owner);
+            }
+            return watchdogStream;
+        }
+
+        void cancelWatchdogStream() {
+            if (watchdogStream != null) {
+                watchdogStream.cancel();
+            }
+        }
+
+        boolean belongsTo(ConnectionFlowControl owner) {
+            return connectionFlowControl == owner;
+        }
+
+        FlowControlImpl.Outbound watchdogPrevious() {
+            return watchdogPrevious;
+        }
+
+        void watchdogPrevious(FlowControlImpl.Outbound previous) {
+            watchdogPrevious = previous;
+        }
+
+        FlowControlImpl.Outbound watchdogNext() {
+            return watchdogNext;
+        }
+
+        void watchdogNext(FlowControlImpl.Outbound next) {
+            watchdogNext = next;
+        }
+
+        boolean watchdogRegistered() {
+            return watchdogRegistered;
+        }
+
+        void markWatchdogRegistered() {
+            watchdogRegistered = true;
         }
 
         @Override

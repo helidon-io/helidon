@@ -1291,7 +1291,8 @@ public class Http2ConnectionWriter implements Http2StreamWriter {
                     frames = flowControl.cut(current);
                     if (frames.length != 1 && fragment == null) {
                         try {
-                            fragment = watchdog.start(frame.header().streamId(), terminalFailure, this::expireFlowControl);
+                            fragment = watchdog.start(frame.header().streamId(), flowControl,
+                                                      terminalFailure, this::expireFlowControl);
                         } catch (Http2Exception e) {
                             // Native stream closure can win after cut but before registration. It is stream-local.
                             throw e;

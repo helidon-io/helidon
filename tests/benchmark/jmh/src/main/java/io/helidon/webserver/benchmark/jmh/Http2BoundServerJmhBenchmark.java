@@ -79,7 +79,7 @@ public class Http2BoundServerJmhBenchmark {
     /**
      * Response size, peer frame limit, and peer stream-credit workload.
      */
-    @Param({"credited16k", "stalled16k", "credited1m"})
+    @Param({"creditedTiny", "credited16k", "stalled16k", "credited1m"})
     public String scenario;
 
     /**
@@ -122,12 +122,13 @@ public class Http2BoundServerJmhBenchmark {
             throw new IllegalArgumentException("Use one JMH worker and one or four streams");
         }
         stalled = scenario.equals("stalled16k");
-        if (!stalled && !scenario.equals("credited16k") && !scenario.equals("credited1m")) {
+        boolean tiny = scenario.equals("creditedTiny");
+        if (!stalled && !tiny && !scenario.equals("credited16k") && !scenario.equals("credited1m")) {
             throw new IllegalArgumentException("Unknown scenario: " + scenario);
         }
         boolean largeFrames = scenario.equals("credited1m");
         peerFrameSize = largeFrames ? 1024 * 1024 : 16384;
-        payload = new byte[largeFrames ? 32769 : 262144];
+        payload = new byte[tiny ? 1 : largeFrames ? 32769 : 262144];
         for (int i = 0; i < payload.length; i++) {
             payload[i] = (byte) (i * 31 + 7);
         }

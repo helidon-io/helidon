@@ -22,6 +22,7 @@ import java.time.Duration;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.FutureTask;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicReference;
 
@@ -65,6 +66,8 @@ import static org.hamcrest.MatcherAssert.assertThat;
 import static org.hamcrest.Matchers.nullValue;
 import static org.hamcrest.Matchers.sameInstance;
 import static org.junit.jupiter.api.Assertions.assertThrows;
+import static org.mockito.Mockito.doAnswer;
+import static org.mockito.Mockito.doCallRealMethod;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.when;
 
@@ -86,7 +89,7 @@ class ConnectionStreamTest {
         CountDownLatch removed = new CountDownLatch(streams.contexts().size());
         for (Http2Connection.StreamContext ctx : streams.contexts()) {
             Thread.ofVirtual().start(() -> {
-                streams.remove(ctx.stream().streamId());
+                streams.remove(ctx.stream());
                 removed.countDown();
             });
         }
@@ -119,7 +122,7 @@ class ConnectionStreamTest {
 
         streams.put(ctx);
         streams.activate(1);
-        streams.deactivate(1);
+        streams.deactivate(s);
 
         assertThat(streams.size(), Matchers.is(0));
         assertThat(streams.isEmpty(), Matchers.is(true));
@@ -149,6 +152,103 @@ class ConnectionStreamTest {
 
         assertThat(streams.size(), Matchers.is(1));
         assertThat(streams.isEmpty(), Matchers.is(false));
+    }
+
+    @Test
+    void concurrentDuplicateRemovalKeepsSiblingActiveAfterMaintenance() throws Exception {
+        Http2ConnectionStreams streams = new Http2ConnectionStreams();
+        Http2ServerStream first = mockStream(1);
+        Http2ServerStream second = mockStream(3);
+        streams.put(new Http2Connection.StreamContext(1, 8192, first));
+        streams.put(new Http2Connection.StreamContext(3, 8192, second));
+        streams.activate(1);
+        streams.activate(3);
+        CountDownLatch ready = new CountDownLatch(12);
+        CountDownLatch release = new CountDownLatch(1);
+        List<FutureTask<Void>> removals = new ArrayList<>();
+        try {
+            for (int i = 0; i < 12; i++) {
+                FutureTask<Void> removal = new FutureTask<>(() -> {
+                    ready.countDown();
+                    assertThat(release.await(5, TimeUnit.SECONDS), Matchers.is(true));
+                    streams.remove(first);
+                    return null;
+                });
+                removals.add(removal);
+                Thread.ofVirtual().start(removal);
+            }
+            assertThat(ready.await(5, TimeUnit.SECONDS), Matchers.is(true));
+        } finally {
+            release.countDown();
+            for (FutureTask<Void> removal : removals) {
+                removal.get(5, TimeUnit.SECONDS);
+            }
+        }
+        streams.doMaintenance();
+        streams.remove(first);
+        streams.deactivate(first);
+        streams.doMaintenance();
+        assertThat(streams.get(1), nullValue());
+        assertThat(streams.isActive(3), Matchers.is(true));
+        assertThat(streams.size(), Matchers.is(1));
+    }
+
+    @Test
+    void absentDispatcherOperationsDoNotChangeAdmissionCount() {
+        Http2ConnectionStreams streams = new Http2ConnectionStreams();
+        Http2ServerStream stream = mockStream(1);
+        streams.put(new Http2Connection.StreamContext(1, 8192, stream));
+        streams.activate(1);
+        streams.remove(3);
+        streams.activate(3);
+        streams.doMaintenance();
+        assertThat(streams.isActive(3), Matchers.is(false));
+        assertThat(streams.isActive(1), Matchers.is(true));
+        assertThat(streams.size(), Matchers.is(1));
+    }
+
+    @Test
+    void abortWhileWinningDeactivationIsPendingClosesAdmission() throws Exception {
+        Http2ConnectionStreams streams = new Http2ConnectionStreams();
+        Http2ServerStream first = mockStream(1);
+        Http2ServerStream second = mockStream(3);
+        streams.put(new Http2Connection.StreamContext(1, 8192, first));
+        streams.put(new Http2Connection.StreamContext(3, 8192, second));
+        streams.activate(1);
+        streams.activate(3);
+        CountDownLatch deactivated = new CountDownLatch(1);
+        CountDownLatch release = new CountDownLatch(1);
+        doAnswer(invocation -> {
+            boolean won = (boolean) invocation.callRealMethod();
+            if (won) {
+                deactivated.countDown();
+                assertThat(release.await(5, TimeUnit.SECONDS), Matchers.is(true));
+            }
+            return won;
+        }).when(first).deactivateCount();
+        FutureTask<Void> removal = new FutureTask<>(() -> {
+            streams.remove(first);
+            return null;
+        });
+        Thread.ofVirtual().start(removal);
+        try {
+            assertThat(deactivated.await(5, TimeUnit.SECONDS), Matchers.is(true));
+            streams.abortAll();
+            assertThat(streams.isEmpty(), Matchers.is(true));
+            assertThat(streams.size(), Matchers.is(0));
+            assertThat(streams.isActive(1), Matchers.is(false));
+            assertThat(streams.isActive(3), Matchers.is(false));
+            assertThat(streams.contexts().isEmpty(), Matchers.is(true));
+        } finally {
+            release.countDown();
+            removal.get(5, TimeUnit.SECONDS);
+        }
+        streams.activate(1);
+        streams.remove(first);
+        streams.doMaintenance();
+        streams.abortAll();
+        assertThat(streams.size(), Matchers.is(0));
+        assertThat(streams.contexts().isEmpty(), Matchers.is(true));
     }
 
     @Test
@@ -518,6 +618,9 @@ class ConnectionStreamTest {
     private static Http2ServerStream mockStream(int streamId) {
         Http2ServerStream s = mock(Http2ServerStream.class);
         when(s.streamId()).thenReturn(streamId);
+        doCallRealMethod().when(s).activateCount();
+        doCallRealMethod().when(s).deactivateCount();
+        doCallRealMethod().when(s).countedActive();
         return s;
     }
 

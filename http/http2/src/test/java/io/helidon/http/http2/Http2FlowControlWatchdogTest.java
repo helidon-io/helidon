@@ -157,20 +157,27 @@ class Http2FlowControlWatchdogTest {
         }
     }
 
-    @Test
-    void closeBetweenCutAndRegistrationDoesNotFailSibling() {
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void closeBetweenCutAndFirstRegistrationRejectsFragment(boolean connectionClose) {
         Fixture fixture = new Fixture(BUDGET, 0);
         FlowControl.Outbound wrapper = fixture.wrapper();
         doAnswer(invocation -> {
             Http2FrameData[] frames = fixture.outbound.cut(invocation.getArgument(0));
-            fixture.outbound.streamClosed();
+            if (connectionClose) {
+                fixture.writer.connectionClosed();
+            } else {
+                fixture.outbound.streamClosed();
+            }
             return frames;
         }).when(wrapper).cut(any(Http2FrameData.class));
 
         Http2Exception failure = assertThrows(Http2Exception.class,
                                               () -> fixture.writer.writeData(frame(1, 4), wrapper));
         assertThat(failure.code(), is(Http2ErrorCode.CANCEL));
-        fixture.writeSibling();
+        if (!connectionClose) {
+            fixture.writeSibling();
+        }
         verify(fixture.transport, never()).close();
         fixture.writer.connectionClosed();
     }
@@ -465,11 +472,12 @@ class Http2FlowControlWatchdogTest {
         doAnswer(invocation -> {
             FlowControlWatchdog.Fragment fragment = nativeWatchdog.start(invocation.getArgument(0),
                                                                           invocation.getArgument(1),
-                                                                          invocation.getArgument(2));
+                                                                          invocation.getArgument(2),
+                                                                          invocation.getArgument(3));
             registrations.incrementAndGet();
             original.compareAndSet(null, fragment);
             return fragment;
-        }).when(watchdog).start(anyInt(), any(), any());
+        }).when(watchdog).start(anyInt(), any(), any(), any());
         DataWriter transport = mock(DataWriter.class);
         TestWriter writer = new TestWriter(transport, connection);
         FlowControl.Outbound outbound = nativeConnection.createStreamFlowControl(1, 65535, 16384).outbound();
@@ -598,6 +606,40 @@ class Http2FlowControlWatchdogTest {
                 assertThat(completed.get(), is(2));
                 assertThat(writes.get(), is(3));
                 assertThat(fixture.writer.timeoutCount.get(), is(0));
+                fixture.writeSibling();
+            }
+        } finally {
+            release.countDown();
+            fixture.writer.connectionClosed();
+            write.get(5, TimeUnit.SECONDS);
+        }
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    @Timeout(10)
+    void closeWhileFirstRegistrationReturnsCancelsFragment(boolean connectionClose) throws Exception {
+        CountDownLatch registered = new CountDownLatch(1);
+        CountDownLatch release = new CountDownLatch(1);
+        ConnectionFlowControl connection = controlledConnection(_ -> {
+            registered.countDown();
+            await(release);
+        });
+        Fixture fixture = new Fixture(connection, 0, List.of());
+        FutureTask<Throwable> write = start(() -> fixture.writer.writeData(frame(1, 4), fixture.wrapper()));
+        try {
+            assertThat(registered.await(5, TimeUnit.SECONDS), is(true));
+            if (connectionClose) {
+                fixture.writer.connectionClosed();
+            } else {
+                fixture.outbound.streamClosed();
+            }
+            release.countDown();
+            Throwable failure = write.get(5, TimeUnit.SECONDS);
+            assertThat(failure, instanceOf(Http2Exception.class));
+            assertThat(((Http2Exception) failure).code(), is(Http2ErrorCode.CANCEL));
+            assertThat(fixture.writer.timeoutCount.get(), is(0));
+            if (!connectionClose) {
                 fixture.writeSibling();
             }
         } finally {
@@ -804,10 +846,11 @@ class Http2FlowControlWatchdogTest {
         doAnswer(invocation -> {
             FlowControlWatchdog.Fragment registered = nativeWatchdog.start(invocation.getArgument(0),
                                                                            invocation.getArgument(1),
-                                                                           invocation.getArgument(2));
+                                                                           invocation.getArgument(2),
+                                                                           invocation.getArgument(3));
             onRegistration.accept(registered);
             return registered;
-        }).when(watchdog).start(anyInt(), any(), any());
+        }).when(watchdog).start(anyInt(), any(), any(), any());
         return connection;
     }
 

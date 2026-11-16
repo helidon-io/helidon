@@ -72,6 +72,7 @@ public class Http1ResponseTrailersJmhBenchmark {
     private BenchmarkContext ctx;
     private Http1ServerRequest plainRequest;
     private Http1ServerRequest trailerRequest;
+    private WritableHeaders<?> copySource;
     private CountingWriter writer;
 
     @Setup
@@ -99,6 +100,7 @@ public class Http1ResponseTrailersJmhBenchmark {
                                                    WritableHeaders.create().set(HeaderValues.TE_TRAILERS),
                                                    2,
                                                    outcome);
+        copySource = WritableHeaders.create().set(INITIAL_TRAILER);
 
         var recording = new RecordingWriter();
         writer = recording;
@@ -112,6 +114,17 @@ public class Http1ResponseTrailersJmhBenchmark {
         if (!accessed.trailers().get(INITIAL_TRAILER.headerName()).get().equals("initial")) {
             throw new IllegalStateException("Trailer accessor did not preserve the supplied value");
         }
+        var copied = (ServerResponseTrailers) copyExistingTrailers();
+        copySource.set(COMPLETED_TRAILER);
+        if (!copied.get(INITIAL_TRAILER.headerName()).get().equals("initial")) {
+            throw new IllegalStateException("Trailer copy did not preserve the source value at creation");
+        }
+        copied.set(HeaderNames.CONTENT_TYPE, "text/plain");
+        if (copySource.contains(HeaderNames.CONTENT_TYPE)
+                || !copySource.get(INITIAL_TRAILER.headerName()).get().equals("complete")) {
+            throw new IllegalStateException("Trailer copy changed its source headers");
+        }
+        copySource.set(INITIAL_TRAILER);
         writer = new CountingWriter();
     }
 
@@ -132,6 +145,13 @@ public class Http1ResponseTrailersJmhBenchmark {
         var response = newResponse(trailerRequest);
         response.trailers().set(INITIAL_TRAILER);
         return response;
+    }
+
+    @Benchmark
+    public Object copyExistingTrailers() {
+        var trailers = ServerResponseTrailers.create(copySource);
+        trailers.setIfAbsent(COMPLETED_TRAILER);
+        return trailers;
     }
 
     @Benchmark
