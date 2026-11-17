@@ -297,6 +297,26 @@ class Http2ConnectionTest {
         );
     }
 
+    @ParameterizedTest
+    @ValueSource(ints = {1, 3})
+    void lateResetForAbsentClosedStreamKeepsConnectionUsable(int resetStreamId) {
+        ResetResponseConnection fixture = new ResetResponseConnection();
+        fixture.request(3, false);
+        fixture.acknowledgeNextPing();
+        fixture.input.add(() -> frameBytes(new Http2RstStream(Http2ErrorCode.CANCEL)
+                .toFrameData(Http2Settings.create(), resetStreamId, Http2Flag.NoFlags.create())));
+        fixture.request(5, true);
+
+        assertThrows(CloseConnectionException.class, () -> fixture.connection.handle(FixedLimit.create()));
+
+        assertAll(
+                () -> assertThat(fixture.requests, is(2)),
+                () -> assertThat(fixture.resetStreamIds, contains(3)),
+                () -> assertThat(fixture.pingCount, is(1)),
+                () -> assertThat(fixture.goAways, empty())
+        );
+    }
+
     @Test
     void higherStreamCanOpenAfterPriorContextRetires() {
         ResetResponseConnection fixture = new ResetResponseConnection();
