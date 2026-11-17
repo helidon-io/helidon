@@ -18,9 +18,14 @@ package io.helidon.config;
 
 import java.io.File;
 import java.io.IOException;
+import java.nio.file.FileSystemException;
 import java.nio.file.Files;
+import java.nio.file.Path;
 import java.nio.file.Paths;
 import java.util.List;
+import java.util.Map;
+import java.util.concurrent.LinkedBlockingQueue;
+import java.util.concurrent.TimeUnit;
 
 import io.helidon.common.testing.junit5.RestoreSystemPropertiesExt;
 import io.helidon.config.spi.ConfigNode.ObjectNode;
@@ -31,6 +36,8 @@ import org.glassfish.grizzly.http.util.HttpStatus;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.extension.ExtendWith;
 import org.junit.jupiter.api.io.TempDir;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 
 import static com.xebialabs.restito.builder.stub.StubHttp.whenHttp;
 import static com.xebialabs.restito.semantics.Action.status;
@@ -125,6 +132,50 @@ public class ConfigSourceMetaConfigTest {
         Config config = justFrom(source);
 
         assertThat(config.get("app.page-size").asInt().get(), is(10));
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"bare", "relative-parent", "absolute"})
+    void testFileWatcherReload(String pathForm) throws IOException, InterruptedException {
+        Path file = Files.createTempFile(Path.of(""), "config-watcher-", ".properties");
+        try {
+            Files.writeString(file, "watcher-test=before\n");
+            Path watchedPath = switch (pathForm) {
+                case "bare" -> file.getFileName();
+                case "relative-parent" -> Path.of(".").resolve(file.getFileName());
+                case "absolute" -> file.toAbsolutePath();
+                default -> throw new IllegalArgumentException(pathForm);
+            };
+            Config metaConfig = justFrom(ConfigSources.create(Map.of(
+                    "type", "file",
+                    "properties.path", watchedPath.toString(),
+                    "properties.change-watcher.type", "file",
+                    "properties.change-watcher.properties.initial-delay-millis", "0",
+                    "properties.change-watcher.properties.delay-millis", "10")).build());
+            FileConfigSource source = (FileConfigSource) singleSource(metaConfig);
+            var watcher = source.changeWatcher().orElseThrow();
+            try {
+                Config config = builderFrom(source).changesExecutor(Runnable::run).build();
+                assertThat(config.get("watcher-test").asString().get(), is("before"));
+                var changes = new LinkedBlockingQueue<String>();
+                config.onChange(changed -> changes.add(changed.get("watcher-test").asString().orElse("")));
+
+                for (String expected : List.of("after", "again")) {
+                    long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(15);
+                    String observed;
+                    do {
+                        // Registration is asynchronous. Retry the write until a real event reloads the value.
+                        Files.writeString(file, "watcher-test=" + expected + "\n");
+                        observed = changes.poll(100, TimeUnit.MILLISECONDS);
+                    } while (!expected.equals(observed) && System.nanoTime() < deadline);
+                    assertThat("Reload from " + pathForm + " path", observed, is(expected));
+                }
+            } finally {
+                watcher.stop();
+            }
+        } finally {
+            deleteWatchedFile(file);
+        }
     }
 
     @Test
@@ -228,6 +279,22 @@ public class ConfigSourceMetaConfigTest {
         assertThat(config.get("key").asString().get(), is("inlined-value"));
         assertThat(config.get("server.port").asInt().get(), is(8014));
         assertThat(config.get("server.host").asString().get(), is("localhost"));
+    }
+
+    private static void deleteWatchedFile(Path file) throws IOException, InterruptedException {
+        long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(15);
+        while (true) {
+            try {
+                Files.deleteIfExists(file);
+                return;
+            } catch (FileSystemException e) {
+                // An in-flight reload can still hold the file open after the watcher is stopped.
+                if (System.nanoTime() >= deadline) {
+                    throw e;
+                }
+                TimeUnit.MILLISECONDS.sleep(20);
+            }
+        }
     }
 
     private ConfigSource singleSource(Config metaConfig) {
