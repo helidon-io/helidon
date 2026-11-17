@@ -38,6 +38,7 @@ import java.util.Objects;
 import java.util.Optional;
 import java.util.Set;
 
+import io.helidon.common.configurable.AllowList;
 import io.helidon.common.media.type.MediaType;
 import io.helidon.common.media.type.MediaTypes;
 
@@ -69,6 +70,12 @@ abstract class FileBasedContentHandler extends StaticContentHandler {
         }
 
         return fileName.toString();
+    }
+
+    static boolean isHiddenPathDenied(Path root, Path path, Path realRoot, Path realPath, AllowList hiddenPaths)
+            throws IOException {
+        return isHiddenPathDenied(root, path, hiddenPaths)
+                || (!(root.equals(realRoot) && path.equals(realPath)) && isHiddenPathDenied(realRoot, realPath, hiddenPaths));
     }
 
     static byte[] readAllBytes(Path path, boolean followLinks, Path secureRoot) throws IOException {
@@ -155,6 +162,21 @@ abstract class FileBasedContentHandler extends StaticContentHandler {
         } catch (IllegalArgumentException | UnsupportedOperationException e) {
             return Files.readAttributes(fallbackPath, BasicFileAttributes.class);
         }
+    }
+
+    private static boolean isHiddenPathDenied(Path root, Path path, AllowList hiddenPaths) throws IOException {
+        for (Path current = path; current != null && !current.equals(root); current = current.getParent()) {
+            if (Files.isHidden(current)) {
+                String name = root.relativize(current).toString().replace(root.getFileSystem().getSeparator(), "/");
+                if (Files.isDirectory(current)) {
+                    name += "/";
+                }
+                if (!hiddenPaths.test(name)) {
+                    return true;
+                }
+            }
+        }
+        return false;
     }
 
     private static void validateSecureRoot(Path secureRoot) throws IOException {
