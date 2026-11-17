@@ -513,7 +513,7 @@ public class Http2ConnectionWriter implements Http2StreamWriter {
                 ? null
                 : outboundDynamicTable.copy();
         try {
-            splitFrames = flowControl.cut(dataFrame);
+            splitFrames = cutData(dataFrame, flowControl);
             Http2FrameData writableFrame = switch (splitFrames.length) {
             case 1 -> dataFrame;
             case 2 -> splitFrames[0];
@@ -641,6 +641,13 @@ public class Http2ConnectionWriter implements Http2StreamWriter {
         }
     }
 
+    private static Http2FrameData[] cutData(Http2FrameData frame, FlowControl.Outbound flowControl) {
+        // Native writes own the remainder until publication; custom controllers retain their cut contract.
+        return flowControl instanceof FlowControlImpl.Outbound
+                ? frame.cutRetainingRemainder(flowControl.getRemainingWindowSize())
+                : flowControl.cut(frame);
+    }
+
     private static void runEndStreamCallback(Http2FrameData frame, Runnable onEndStreamFrameWritten) {
         if (frame.header().type() == Http2FrameType.DATA
                 && frame.header().flags(Http2FrameTypes.DATA).endOfStream()) {
@@ -727,11 +734,11 @@ public class Http2ConnectionWriter implements Http2StreamWriter {
             if (maxFrameSize > 0 && dataLength <= maxFrameSize && dataLength <= MAX_BATCHED_FRAME_PAYLOAD_LENGTH
                     && flowControl.getRemainingWindowSize() >= dataLength) {
                 // Cancellation during credit checks or cutting has not changed shared writer state.
-                Http2FrameData[] frames = flowControl.cut(dataFrame);
+                Http2FrameData[] frames = cutData(dataFrame, flowControl);
                 combine = frames.length == 1;
                 if (frames.length == 2) {
                     // SETTINGS can shrink a window between the optimistic credit check and cut. A partial cut has
-                    // consumed the original buffer; retain both pieces before publishing HEADERS and checking again.
+                    // advanced the original buffer; retain both pieces before publishing HEADERS and checking again.
                     dataFrame = new Http2FrameData(dataFrame.header(), BufferData.create(frames[0].data(), frames[1].data()));
                 }
             }
@@ -1233,7 +1240,7 @@ public class Http2ConnectionWriter implements Http2StreamWriter {
                 if (beforeCut != null) {
                     beforeCut.accept(context);
                 }
-                splitFrames = flowControl.cut(currFrame);
+                splitFrames = cutData(currFrame, flowControl);
                 if (splitFrames.length == 1) {
                     // windows are wide enough
                     if (beforeFinalFrame != null && currFrame.header().flags(Http2FrameTypes.DATA).endOfStream()) {
@@ -1288,7 +1295,7 @@ public class Http2ConnectionWriter implements Http2StreamWriter {
                     if (beforeCut != null) {
                         beforeCut.accept(context);
                     }
-                    frames = flowControl.cut(current);
+                    frames = cutData(current, flowControl);
                     if (frames.length != 1 && fragment == null) {
                         try {
                             fragment = watchdog.start(frame.header().streamId(), flowControl,
