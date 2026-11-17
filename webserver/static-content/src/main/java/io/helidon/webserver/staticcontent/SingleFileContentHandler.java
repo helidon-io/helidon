@@ -23,6 +23,7 @@ import java.nio.file.Path;
 import java.util.Optional;
 import java.util.concurrent.atomic.AtomicReference;
 
+import io.helidon.common.configurable.AllowList;
 import io.helidon.http.ForbiddenException;
 import io.helidon.http.Method;
 import io.helidon.webserver.http.ServerRequest;
@@ -33,6 +34,7 @@ class SingleFileContentHandler extends FileBasedContentHandler {
 
     private final boolean cacheInMemory;
     private final Path path;
+    private final AllowList hiddenPaths;
     // The configured file is pinned for the handler instance lifetime, including stop/start cycles.
     private final AtomicReference<Path> realPath = new AtomicReference<>();
 
@@ -41,6 +43,7 @@ class SingleFileContentHandler extends FileBasedContentHandler {
 
         this.cacheInMemory = config.cachedFiles().contains(".") || config.cachedFiles().contains("/");
         this.path = config.location().toAbsolutePath().normalize();
+        this.hiddenPaths = config.hiddenPaths();
     }
 
     @Override
@@ -125,7 +128,9 @@ class SingleFileContentHandler extends FileBasedContentHandler {
                                                                  resolvedPath,
                                                                  detectType(fileName(path)),
                                                                  false,
-                                                                 resolvedPath.getParent());
+                                                                 resolvedPath.getParent(),
+                                                                 path.getParent(),
+                                                                 hiddenPaths);
             cacheHandler(".", handler);
             return Optional.of(handler);
         } catch (IOException e) {
@@ -156,7 +161,9 @@ class SingleFileContentHandler extends FileBasedContentHandler {
                                                             resolvedSidecar.get(),
                                                             detectType(logicalFileName),
                                                             false,
-                                                            pinnedPath.getParent()));
+                                                            pinnedPath.getParent(),
+                                                            sidecar.getParent(),
+                                                            hiddenPaths));
             });
         } catch (URISyntaxException e) {
             throw new IOException(e);
@@ -178,6 +185,9 @@ class SingleFileContentHandler extends FileBasedContentHandler {
                 return Optional.empty();
             }
             if (currentRealPath.equals(pinnedRealPath)) {
+                if (isHiddenPathDenied(path.getParent(), path, currentRealPath.getParent(), currentRealPath, hiddenPaths)) {
+                    throw new ForbiddenException("File is not accessible");
+                }
                 return Optional.of(currentRealPath);
             }
             return Optional.empty();

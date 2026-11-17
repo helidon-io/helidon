@@ -24,6 +24,7 @@ import java.util.Map;
 import java.util.TreeMap;
 
 import io.helidon.builder.api.Prototype;
+import io.helidon.common.configurable.AllowList;
 import io.helidon.common.media.type.MediaType;
 import io.helidon.common.media.type.MediaTypes;
 import io.helidon.config.Config;
@@ -31,6 +32,10 @@ import io.helidon.http.HttpToken;
 
 final class StaticContentConfigSupport {
     private StaticContentConfigSupport() {
+    }
+
+    static AllowList defaultHiddenPaths() {
+        return AllowList.builder().addAllowed(".well-known/").build();
     }
 
     static Map<String, String> defaultPreCompressedEncodings() {
