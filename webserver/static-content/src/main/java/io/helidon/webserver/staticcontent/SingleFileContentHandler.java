@@ -21,6 +21,8 @@ import java.nio.file.Path;
 import java.util.Optional;
 import java.util.concurrent.atomic.AtomicReference;
 
+import io.helidon.common.configurable.AllowList;
+import io.helidon.http.ForbiddenException;
 import io.helidon.http.Method;
 import io.helidon.http.ServerResponseHeaders;
 import io.helidon.webserver.http.ServerRequest;
@@ -31,6 +33,7 @@ class SingleFileContentHandler extends FileBasedContentHandler {
 
     private final boolean cacheInMemory;
     private final Path path;
+    private final AllowList hiddenPaths;
     // The configured file is pinned for the handler instance lifetime, including stop/start cycles.
     private final AtomicReference<Path> realPath = new AtomicReference<>();
 
@@ -39,6 +42,7 @@ class SingleFileContentHandler extends FileBasedContentHandler {
 
         this.cacheInMemory = config.cachedFiles().contains(".") || config.cachedFiles().contains("/");
         this.path = config.location().toAbsolutePath().normalize();
+        this.hiddenPaths = config.hiddenPaths();
     }
 
     @Override
@@ -70,6 +74,8 @@ class SingleFileContentHandler extends FileBasedContentHandler {
         } catch (IOException e) {
             LOGGER.log(System.Logger.Level.WARNING, "Failed to add file to in-memory cache, path: " + path, e);
             cacheFileHandler();
+        } catch (ForbiddenException e) {
+            LOGGER.log(System.Logger.Level.WARNING, "Failed to resolve static content file during startup: " + path, e);
         }
         super.populateCacheOnStart();
     }
@@ -99,7 +105,9 @@ class SingleFileContentHandler extends FileBasedContentHandler {
                                                       ServerResponseHeaders::lastModified,
                                                       this::contentPath,
                                                       false,
-                                                      it -> Optional.ofNullable(realPath.get()).map(Path::getParent));
+                                                      it -> Optional.ofNullable(realPath.get()).map(Path::getParent),
+                                                      path.getParent(),
+                                                      hiddenPaths);
         cacheHandler(".", handler);
 
         return handler;
@@ -120,6 +128,9 @@ class SingleFileContentHandler extends FileBasedContentHandler {
                 return Optional.empty();
             }
             if (currentRealPath.equals(pinnedRealPath)) {
+                if (isHiddenPathDenied(path.getParent(), path, currentRealPath.getParent(), currentRealPath, hiddenPaths)) {
+                    throw new ForbiddenException("File is not accessible");
+                }
                 return Optional.of(currentRealPath);
             }
             return Optional.empty();

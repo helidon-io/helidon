@@ -18,21 +18,32 @@ package io.helidon.webserver.staticcontent;
 
 import java.io.ByteArrayOutputStream;
 import java.io.IOException;
+import java.lang.reflect.InvocationTargetException;
 import java.net.MalformedURLException;
 import java.net.URI;
 import java.net.URISyntaxException;
 import java.net.URL;
 import java.nio.charset.StandardCharsets;
+import java.nio.file.DirectoryStream;
 import java.nio.file.FileSystem;
 import java.nio.file.FileSystems;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.Paths;
 import java.nio.file.attribute.BasicFileAttributes;
+import java.nio.file.attribute.DosFileAttributeView;
+import java.nio.file.spi.FileSystemProvider;
+import java.util.ArrayList;
+import java.util.Comparator;
+import java.util.HashMap;
+import java.util.IdentityHashMap;
+import java.util.Iterator;
+import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
 import java.util.stream.Stream;
+import java.util.stream.StreamSupport;
 import java.util.zip.ZipEntry;
 import java.util.zip.ZipOutputStream;
 
@@ -58,6 +69,10 @@ import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 import org.mockito.ArgumentCaptor;
+import org.mockito.ArgumentMatchers;
+import org.mockito.Mockito;
+import org.mockito.invocation.Invocation;
+import org.mockito.invocation.InvocationOnMock;
 
 import static io.helidon.common.testing.http.junit5.HttpHeaderMatcher.hasHeader;
 import static io.helidon.common.testing.junit5.OptionalMatcher.optionalEmpty;
@@ -368,6 +383,65 @@ class CachedHandlerTest {
         verify(res, never()).status(Status.PARTIAL_CONTENT_206);
         verify(res).send(bytesCaptor.capture());
         assertThat("Response body", new String(bytesCaptor.getValue(), StandardCharsets.UTF_8), is("Content"));
+    }
+
+    @Test
+    void testFsInMemoryDirectorySkipsHiddenChildAndCachesRemainingSiblings(@TempDir Path tempDir) throws IOException {
+        Path root = Files.createDirectory(tempDir.resolve("root"));
+        Path assets = Files.createDirectory(root.resolve("assets"));
+        Path hidden = Files.writeString(assets.resolve(".hidden.txt"), "Hidden content");
+        Path visible = Files.writeString(assets.resolve("visible.txt"), "Original snapshot");
+        if (!Files.isHidden(hidden)) {
+            DosFileAttributeView attributes = Files.getFileAttributeView(hidden, DosFileAttributeView.class);
+            assumeTrue(attributes != null, "Hidden attributes unavailable");
+            attributes.setHidden(true);
+        }
+        assumeTrue(Files.isHidden(hidden), "Fixture must be hidden on this filesystem");
+
+        OrderedDirectoryFileSystem ordered = new OrderedDirectoryFileSystem(root.getFileSystem(), hidden);
+        FileSystemContentHandler handler = (FileSystemContentHandler) StaticContentFeature.createService(
+                FileSystemHandlerConfig.builder()
+                        .location(ordered.wrap(root))
+                        .cachedFiles(Set.of("assets"))
+                        .build());
+        try {
+            handler.beforeStart();
+            assertThat("Hidden child must not enter the memory cache",
+                       handler.cacheInMemory("assets/.hidden.txt"),
+                       optionalEmpty());
+            assertThrows(ForbiddenException.class,
+                         () -> handler.doHandle(Method.GET,
+                                                "assets/.hidden.txt",
+                                                request("/assets/.hidden.txt", ServerRequestHeaders.create()),
+                                                response(ServerResponseHeaders.create(), new ByteArrayOutputStream()),
+                                                false));
+
+            Files.writeString(visible, "Changed source");
+            ByteArrayOutputStream changedBody = new ByteArrayOutputStream();
+            assertThat(handler.doHandle(Method.GET,
+                                        "assets/visible.txt",
+                                        request("/assets/visible.txt", ServerRequestHeaders.create()),
+                                        response(ServerResponseHeaders.create(), changedBody),
+                                        false),
+                       is(true));
+            assertThat("Visible sibling must retain its startup snapshot after source mutation",
+                       changedBody.toString(StandardCharsets.UTF_8),
+                       is("Original snapshot"));
+
+            Files.delete(visible);
+            ByteArrayOutputStream deletedBody = new ByteArrayOutputStream();
+            assertThat(handler.doHandle(Method.GET,
+                                        "assets/visible.txt",
+                                        request("/assets/visible.txt", ServerRequestHeaders.create()),
+                                        response(ServerResponseHeaders.create(), deletedBody),
+                                        false),
+                       is(true));
+            assertThat("Visible sibling must retain its startup snapshot after source removal",
+                       deletedBody.toString(StandardCharsets.UTF_8),
+                       is("Original snapshot"));
+        } finally {
+            handler.afterStop();
+        }
     }
 
     @Test
@@ -897,6 +971,135 @@ class CachedHandlerTest {
                 .limit(10)
                 .parallel()
                 .toList();
+    }
+
+    private static ServerRequest request(String rawPath, ServerRequestHeaders headers) {
+        ServerRequest request = mock(ServerRequest.class);
+        when(request.headers()).thenReturn(headers);
+        when(request.prologue()).thenReturn(HttpPrologue.create("http/1.1",
+                                                                "http",
+                                                                "1.1",
+                                                                Method.GET,
+                                                                rawPath,
+                                                                false));
+        return request;
+    }
+
+    private static ServerResponse response(ServerResponseHeaders headers, ByteArrayOutputStream outputStream)
+            throws IOException {
+        ServerResponse response = mock(ServerResponse.class);
+        when(response.headers()).thenReturn(headers);
+        when(response.outputStream()).thenReturn(outputStream);
+        Mockito.doAnswer(invocation -> {
+            outputStream.writeBytes(invocation.getArgument(0));
+            return null;
+        }).when(response).send(ArgumentMatchers.any(byte[].class));
+        return response;
+    }
+
+    /**
+     * Delegates filesystem operations to real files while placing one child first in directory iteration.
+     * Wrapped paths are interned so path identity and equality remain consistent throughout the handler.
+     */
+    private static class OrderedDirectoryFileSystem {
+        private final Map<Path, Path> wrappedPaths = new HashMap<>();
+        private final Map<Path, Path> realPaths = new IdentityHashMap<>();
+        private final FileSystem fileSystem;
+        private final Path first;
+
+        OrderedDirectoryFileSystem(FileSystem delegate, Path first) {
+            this.first = first;
+            FileSystemProvider provider = mock(FileSystemProvider.class, invocation -> {
+                if (invocation.getMethod().getName().equals("newDirectoryStream")) {
+                    return directoryStream(real(invocation.getArgument(0)), invocation.getArgument(1));
+                }
+                return forward(invocation, delegate.provider());
+            });
+            fileSystem = mock(FileSystem.class, invocation -> {
+                if (invocation.getMethod().getName().equals("provider")) {
+                    return provider;
+                }
+                return forward(invocation, delegate);
+            });
+        }
+
+        Path wrap(Path path) {
+            if (path == null) {
+                return null;
+            }
+            return wrappedPaths.computeIfAbsent(path, delegate -> {
+                Path wrapped = mock(Path.class, invocation -> {
+                    if (invocation.getMethod().getName().equals("getFileSystem")) {
+                        return fileSystem;
+                    }
+                    return forward(invocation, delegate);
+                });
+                realPaths.put(wrapped, delegate);
+                return wrapped;
+            });
+        }
+
+        private Path real(Path path) {
+            return realPaths.getOrDefault(path, path);
+        }
+
+        private Object forward(InvocationOnMock invocation, Object delegate) throws Throwable {
+            Object[] arguments = ((Invocation) invocation).getRawArguments().clone();
+            for (int i = 0; i < arguments.length; i++) {
+                if (arguments[i] instanceof Path path) {
+                    arguments[i] = real(path);
+                }
+            }
+            try {
+                Object result = invocation.getMethod().invoke(delegate, arguments);
+                if (result instanceof Path path) {
+                    return wrap(path);
+                }
+                if (result instanceof Iterator<?> iterator) {
+                    return new Iterator<Path>() {
+                        @Override
+                        public boolean hasNext() {
+                            return iterator.hasNext();
+                        }
+
+                        @Override
+                        public Path next() {
+                            return wrap((Path) iterator.next());
+                        }
+                    };
+                }
+                return result;
+            } catch (InvocationTargetException e) {
+                throw e.getCause();
+            }
+        }
+
+        private DirectoryStream<Path> directoryStream(Path directory, DirectoryStream.Filter<? super Path> filter)
+                throws IOException {
+            List<Path> entries;
+            try (DirectoryStream<Path> stream = Files.newDirectoryStream(directory)) {
+                entries = StreamSupport.stream(stream.spliterator(), false)
+                        .sorted(Comparator.comparingInt(path -> path.equals(first) ? 0 : 1))
+                        .map(this::wrap)
+                        .toList();
+            }
+            List<Path> accepted = new ArrayList<>();
+            for (Path entry : entries) {
+                if (filter.accept(entry)) {
+                    accepted.add(entry);
+                }
+            }
+            return new DirectoryStream<>() {
+                @Override
+                public Iterator<Path> iterator() {
+                    return accepted.iterator();
+                }
+
+                @Override
+                public void close() {
+                }
+            };
+        }
     }
 
     private static class TestClassLoader extends ClassLoader {

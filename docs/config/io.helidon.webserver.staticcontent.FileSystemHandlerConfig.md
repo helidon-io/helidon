@@ -30,6 +30,20 @@ File system based static content handler configuration
 </tr>
 <tr>
 <td>
+<a id="hidden-paths"></a>
+<a href="io.helidon.common.configurable.AllowList.md">
+<code>hidden-<wbr>paths</code>
+</a>
+</td>
+<td>
+<code>Allow<wbr>List</code>
+</td>
+<td>
+</td>
+<td>Hidden filesystem paths that may be served, defaulting to the exact <code>.well-<wbr>known/</code> directory directly under the configured root; custom configuration replaces this default, and deny rules override allow rules</td>
+</tr>
+<tr>
+<td>
 <code>content-<wbr>types</code>
 </td>
 <td>

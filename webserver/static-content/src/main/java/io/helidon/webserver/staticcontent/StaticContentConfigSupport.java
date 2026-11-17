@@ -19,12 +19,17 @@ package io.helidon.webserver.staticcontent;
 import java.nio.file.Path;
 
 import io.helidon.builder.api.Prototype;
+import io.helidon.common.configurable.AllowList;
 import io.helidon.common.media.type.MediaType;
 import io.helidon.common.media.type.MediaTypes;
 import io.helidon.config.Config;
 
 final class StaticContentConfigSupport {
     private StaticContentConfigSupport() {
+    }
+
+    static AllowList defaultHiddenPaths() {
+        return AllowList.builder().addAllowed(".well-known/").build();
     }
 
     static class BaseMethods {

@@ -27,6 +27,7 @@ import java.util.function.BiConsumer;
 import java.util.function.Function;
 
 import io.helidon.common.LruCache;
+import io.helidon.common.configurable.AllowList;
 import io.helidon.common.media.type.MediaType;
 import io.helidon.http.ForbiddenException;
 import io.helidon.http.HeaderNames;
@@ -45,8 +46,22 @@ record CachedHandlerPath(Path path,
                          BiConsumer<ServerResponseHeaders, Instant> setLastModifiedHeader,
                          Function<Path, Optional<Path>> pathResolver,
                          boolean followLinks,
-                         Function<Path, Optional<Path>> secureRootResolver) implements CachedHandler {
+                         Function<Path, Optional<Path>> secureRootResolver,
+                         Path sourceRoot,
+                         AllowList hiddenPaths) implements CachedHandler {
     private static final System.Logger LOGGER = System.getLogger(CachedHandlerPath.class.getName());
+    private static final AllowList NO_HIDDEN_PATHS = AllowList.builder().build();
+
+    CachedHandlerPath(Path path,
+                      MediaType mediaType,
+                      IoFunction<Path, Optional<Instant>> lastModified,
+                      BiConsumer<ServerResponseHeaders, Instant> setLastModifiedHeader,
+                      Function<Path, Optional<Path>> pathResolver,
+                      boolean followLinks,
+                      Function<Path, Optional<Path>> secureRootResolver) {
+        this(path, mediaType, lastModified, setLastModifiedHeader, pathResolver, followLinks, secureRootResolver,
+             null, NO_HIDDEN_PATHS);
+    }
 
     @Override
     public boolean handle(LruCache<String, CachedHandler> cache,
@@ -77,8 +92,7 @@ record CachedHandlerPath(Path path,
         }
         if (!attributes.isRegularFile()
                 || !Files.isReadable(resolvedPath)
-                || Files.isHidden(path)
-                || Files.isHidden(resolvedPath)) {
+                || isHiddenPathDenied(resolvedPath, secureRoot)) {
             // check if file still exists (the tmp may have been removed, file may have been removed
             // there is still a race change, but we do not want to keep cached records for invalid files
             cache.remove(requestedResource);
@@ -142,5 +156,12 @@ record CachedHandlerPath(Path path,
         }
 
         return true;
+    }
+
+    private boolean isHiddenPathDenied(Path resolvedPath, Path secureRoot) throws IOException {
+        if (sourceRoot == null) {
+            return Files.isHidden(path) || Files.isHidden(resolvedPath);
+        }
+        return FileBasedContentHandler.isHiddenPathDenied(sourceRoot, path, secureRoot, resolvedPath, hiddenPaths);
     }
 }

@@ -1057,6 +1057,59 @@ server:
 See [Static Content Feature Configuration Reference][static-content-f] for
 details of configuration options.
 
+#### Hidden Files and Directories
+
+Static filesystem handlers reject hidden files and directories with
+`403 Forbidden`. By default, only `.well-known/` directly below the static root
+is allowed. Hidden status follows the filesystem provider: dot-prefixed names
+on Unix and the hidden attribute on Windows.
+
+Use `hidden-paths` ([`AllowList`](../../config/io.helidon.common.configurable.AllowList.md)) to permit other hidden paths.
+Custom rules replace the default, and deny rules override allow rules.
+These rules affect only hidden paths; they do not filter visible resources.
+
+Rules use root-relative paths with `/` separators and a trailing `/` for
+directories. Every hidden component of the requested and resolved paths,
+including symlink targets, must be allowed. An exact `.public/` rule permits
+that directory and visible descendants; a prefix rule also permits hidden descendants.
+
+This example retains `.well-known/` and allows the `.public/` subtree except
+`.public/.private/`:
+
+```yaml [application.yaml]
+server:
+  features:
+    static-content:
+      path:
+        - context: "/files"
+          location: "/srv/static"
+          hidden-paths:
+            allow:
+              exact: [".well-known/"]
+              prefix: [".public/"]
+            deny:
+              prefix: [".public/.private/"]
+```
+
+For Java configuration, use `hiddenPaths`:
+
+```java
+builder.addFeature(StaticContentFeature.builder()
+    .addPath(path -> path.location(Path.of("/srv/static"))
+        .context("/files")
+        .hiddenPaths(hidden -> hidden.addAllowed(".well-known/")
+            .addAllowedPrefix(".public/")
+            .addDeniedPrefix(".public/.private/")))
+    .build());
+```
+
+Configured root directories are exempt, and root confinement still applies.
+For a single-file location, rules match the configured and resolved filenames
+relative to their parents.
+
+`cached-files` entries are checked before entering the memory cache. Once
+cached, they remain snapshots even if their source becomes hidden or is removed.
+
 ### Media Types Support
 
 WebServer and WebClient share the HTTP media support of Helidon, and any
