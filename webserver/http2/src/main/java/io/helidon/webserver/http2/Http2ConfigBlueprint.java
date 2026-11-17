@@ -34,7 +34,7 @@ import io.helidon.webserver.spi.ProtocolConfigProvider;
 @Prototype.Blueprint(decorator = Http2ConfigBuilderDecorator.class)
 @Prototype.Configured(root = false, value = Http2ConnectionProvider.CONFIG_NAME)
 @Prototype.Provides(ProtocolConfigProvider.class)
-@Prototype.IncludeDefaultMethods({"maxBufferedEntitySize", "log", "altSvc"})
+@Prototype.IncludeDefaultMethods({"maxBufferedEntitySize", "log", "altSvc", "maxHeaderFieldCount"})
 @Api.Stable
 interface Http2ConfigBlueprint extends ProtocolConfig, HttpConfig {
     /**
@@ -53,7 +53,8 @@ interface Http2ConfigBlueprint extends ProtocolConfig, HttpConfig {
      * {@code SETTINGS_MAX_HEADER_LIST_SIZE} setting.
      * <p>
      * This setting is sent to the peer as an HTTP/2 protocol hint. Helidon's local request header size
-     * enforcement is configured by {@link #maxHeadersSize()}.
+     * enforcement is configured by {@link #maxHeadersSize()}, and the local request header field count
+     * enforcement is configured by {@link #maxHeaderFieldCount()}.
      * <p>
      * See RFC 9113 section 6.5.2 for details.
      * Default is 8192.
@@ -63,6 +64,20 @@ interface Http2ConfigBlueprint extends ProtocolConfig, HttpConfig {
     @Option.Configured
     @Option.DefaultInt(8192)
     long maxHeaderListSize();
+
+    /**
+     * Maximum number of decoded request header fields, including pseudo-header fields and repeated fields;
+     * must be greater than zero. Zero and negative values are rejected when building the configuration.
+     * This limit is enforced independently of {@link #maxHeadersSize()} for each header or trailer field section.
+     * Default is {@code 1024}.
+     *
+     * @return maximum number of decoded request header fields
+     */
+    @Option.Configured
+    @Option.DefaultInt(1024)
+    default int maxHeaderFieldCount() {
+        return 1024;
+    }
 
     /**
      * Maximum number of concurrent streams that the server will allow.
@@ -207,6 +222,9 @@ interface Http2ConfigBlueprint extends ProtocolConfig, HttpConfig {
     class Http2ConfigDecorator implements Prototype.BuilderDecorator<Http2Config.BuilderBase<?, ?>> {
         @Override
         public void decorate(Http2Config.BuilderBase<?, ?> target) {
+            if (target.maxHeaderFieldCount() <= 0) {
+                throw new IllegalArgumentException("Max header field count must be greater than 0");
+            }
             if (target.name().isEmpty()) {
                 target.name("@default");
             }

@@ -1196,7 +1196,12 @@ public class Http2Connection implements ServerConnection, InterruptableTask<Void
     private LongConsumer decodedHeaderSizeConsumer() {
         long[] decodedHeadersSize = new long[1];
         int maxHeadersSize = http2Config.maxHeadersSize();
+        int maxHeaderFieldCount = http2Config.maxHeaderFieldCount();
+        int[] decodedHeaderCount = new int[1];
         return decodedSize -> {
+            if (++decodedHeaderCount[0] > maxHeaderFieldCount) {
+                throw new Http2Exception(Http2ErrorCode.ENHANCE_YOUR_CALM, "Request Header Fields Too Large");
+            }
             decodedHeadersSize[0] += decodedSize;
             if (maxHeadersSize > 0 && decodedHeadersSize[0] > maxHeadersSize) {
                 throw new Http2Exception(Http2ErrorCode.ENHANCE_YOUR_CALM,
