@@ -16,6 +16,8 @@
 
 package io.helidon.webserver.http2;
 
+import java.util.concurrent.atomic.AtomicLong;
+
 import io.helidon.http.http2.Http2ErrorCode;
 import io.helidon.webserver.CloseConnectionException;
 
@@ -26,9 +28,9 @@ class Http2ConnectionChecks {
     private final long rapidResetCheckPeriod;
     private final int maxRapidResets;
     private final int maxServerSideResets;
+    private final AtomicLong serverSideResetCounter = new AtomicLong();
     private int rapidResetCnt = 0;
     private long rapidResetPeriodStart = 0;
-    private long serverSideResetCounter = 0;
 
     Http2ConnectionChecks(Http2Config http2Config, Http2Connection connection) {
         this.rapidResetCheckPeriod = http2Config.rapidResetCheckPeriod().toNanos();
@@ -56,11 +58,11 @@ class Http2ConnectionChecks {
     }
 
     /**
-     * Made you reset counter. Not thread safe, expected to run on dispatcher thread.
+     * Made you reset counter. Called from the dispatcher and stream worker threads.
      * Uses the configured reset threshold as a connection lifetime limit for server-side resets.
      */
     void madeYouResetCheck() {
-        if (maxServerSideResets != -1 && ++serverSideResetCounter > maxServerSideResets) {
+        if (maxServerSideResets != -1 && serverSideResetCounter.incrementAndGet() > maxServerSideResets) {
             closeConnection("MadeYouReset attack detected!");
         }
     }
