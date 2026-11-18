@@ -17,12 +17,12 @@
 package io.helidon.security.providers.httpauth;
 
 import java.nio.ByteBuffer;
-import java.security.InvalidKeyException;
+import java.security.GeneralSecurityException;
+import java.security.MessageDigest;
+import java.security.MessageDigestSpi;
 import java.security.NoSuchAlgorithmException;
 import java.security.Provider;
 import java.security.SecureRandom;
-import java.security.spec.InvalidKeySpecException;
-import java.security.spec.KeySpec;
 import java.util.Arrays;
 import java.util.Base64;
 import java.util.List;
@@ -34,7 +34,6 @@ import java.util.concurrent.atomic.AtomicInteger;
 import javax.crypto.Cipher;
 import javax.crypto.SecretKey;
 import javax.crypto.SecretKeyFactory;
-import javax.crypto.SecretKeyFactorySpi;
 import javax.crypto.spec.GCMParameterSpec;
 import javax.crypto.spec.PBEKeySpec;
 import javax.crypto.spec.SecretKeySpec;
@@ -46,6 +45,7 @@ import io.helidon.security.Security;
 import io.helidon.security.SecurityContext;
 import io.helidon.security.SecurityResponse;
 
+import org.hamcrest.CustomTypeSafeMatcher;
 import org.junit.jupiter.api.AfterAll;
 import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.Test;
@@ -56,20 +56,41 @@ import static org.hamcrest.CoreMatchers.not;
 import static org.hamcrest.CoreMatchers.nullValue;
 import static org.hamcrest.MatcherAssert.assertThat;
 
-@Isolated("Counts process-wide PBKDF2 calls through a temporary JCA provider")
+@Isolated("Counts process-wide SHA-256 work through a temporary JCA provider")
 class HttpDigestNonceTest {
     private static final String PBKDF2 = "PBKDF2WithHmacSHA256";
-    private static final String COUNTING_PROVIDER = "HttpDigestNonceTest-PBKDF2";
+    private static final String SHA_256 = "SHA-256";
+    private static final int NON_PBKDF2_HASH_ALLOWANCE = 16;
+    private static final String COUNTING_PROVIDER = "HttpDigestNonceTest-SHA256";
     private static final String SERVER_SECRET = "test-server-secret";
-    private static final AtomicInteger DERIVATIONS = new AtomicInteger();
+    private static final AtomicInteger HASH_OPERATIONS = new AtomicInteger();
 
     private static Provider delegateProvider;
+    private static int pbkdf2HashOperations;
 
     @BeforeAll
-    static void installCountingProvider() throws NoSuchAlgorithmException {
-        delegateProvider = SecretKeyFactory.getInstance(PBKDF2).getProvider();
-        assertThat(java.security.Security.getProvider(COUNTING_PROVIDER), nullValue());
-        assertThat(java.security.Security.insertProviderAt(new CountingProvider(), 1), is(1));
+    static void installCountingProvider() throws GeneralSecurityException {
+        delegateProvider = MessageDigest.getInstance(SHA_256).getProvider();
+        PBEKeySpec keySpec = new PBEKeySpec(SERVER_SECRET.toCharArray(), new byte[16], 10_000, 256);
+        try {
+            byte[] expected = SecretKeyFactory.getInstance(PBKDF2).generateSecret(keySpec).getEncoded();
+            assertThat(java.security.Security.getProvider(COUNTING_PROVIDER), nullValue());
+            assertThat(java.security.Security.insertProviderAt(new CountingProvider(), 1), is(1));
+
+            // MessageDigest providers do not require JCE signing. Observe real work in the JDK's PBKDF2 implementation.
+            HASH_OPERATIONS.set(0);
+            byte[] actual = SecretKeyFactory.getInstance(PBKDF2).generateSecret(keySpec).getEncoded();
+            assertThat(actual, is(expected));
+            pbkdf2HashOperations = HASH_OPERATIONS.get();
+            assertThat(pbkdf2HashOperations, new CustomTypeSafeMatcher<Integer>("at least 10,000 SHA-256 operations") {
+                @Override
+                protected boolean matchesSafely(Integer value) {
+                    return value >= 10_000;
+                }
+            });
+        } finally {
+            keySpec.clearPassword();
+        }
     }
 
     @AfterAll
@@ -78,48 +99,55 @@ class HttpDigestNonceTest {
     }
 
     @Test
+    void providerConstructionDerivesNonceKeyOnce() {
+        HASH_OPERATIONS.set(0);
+        security(SERVER_SECRET, false);
+        assertPbkdf2Work(1);
+    }
+
+    @Test
     void challengeDoesNotRunPbkdf2() {
         Security security = security(SERVER_SECRET, false);
-        DERIVATIONS.set(0);
+        HASH_OPERATIONS.set(0);
 
         AuthenticationResponse response = authenticate(security);
 
         assertChallenge(response);
-        assertThat(DERIVATIONS.get(), is(0));
+        assertPbkdf2Work(0);
     }
 
     @Test
     void forgedNonceDoesNotRunPbkdf2() {
         Security security = security(SERVER_SECRET, false);
-        DERIVATIONS.set(0);
+        HASH_OPERATIONS.set(0);
 
         AuthenticationResponse response = authenticate(security, encodedNonce(52));
 
         assertChallenge(response);
-        assertThat(DERIVATIONS.get(), is(0));
+        assertPbkdf2Work(0);
     }
 
     @Test
     void validNonceDoesNotRunPbkdf2() {
         Security security = security(SERVER_SECRET, false);
         String nonce = challengeNonce(authenticate(security));
-        DERIVATIONS.set(0);
+        HASH_OPERATIONS.set(0);
 
         AuthenticationResponse response = authenticate(security, nonce);
 
         assertThat(response.status(), is(SecurityResponse.SecurityStatus.SUCCESS));
-        assertThat(DERIVATIONS.get(), is(0));
+        assertPbkdf2Work(0);
     }
 
     @Test
     void optionalProviderDoesNotRunPbkdf2ForForgedNonce() {
         Security security = security(SERVER_SECRET, true);
-        DERIVATIONS.set(0);
+        HASH_OPERATIONS.set(0);
 
         AuthenticationResponse response = authenticate(security, encodedNonce(52));
 
         assertThat(response.status(), is(SecurityResponse.SecurityStatus.ABSTAIN));
-        assertThat(DERIVATIONS.get(), is(0));
+        assertPbkdf2Work(0);
     }
 
     @Test
@@ -160,9 +188,9 @@ class HttpDigestNonceTest {
                                      encodedNonce(1024),
                                      "%".repeat(72));
         for (String nonce : nonces) {
-            DERIVATIONS.set(0);
+            HASH_OPERATIONS.set(0);
             assertChallenge(authenticate(security, nonce));
-            assertThat(DERIVATIONS.get(), is(0));
+            assertPbkdf2Work(0);
         }
     }
 
@@ -181,12 +209,12 @@ class HttpDigestNonceTest {
     void legacyNonceIsChallengedWithoutPbkdf2() throws Exception {
         Security security = security(SERVER_SECRET, false);
         String nonce = legacyNonce();
-        DERIVATIONS.set(0);
+        HASH_OPERATIONS.set(0);
 
         AuthenticationResponse response = authenticate(security, nonce);
 
         assertChallenge(response);
-        assertThat(DERIVATIONS.get(), is(0));
+        assertPbkdf2Work(0);
         assertThat(authenticate(security, challengeNonce(response)).status(),
                    is(SecurityResponse.SecurityStatus.SUCCESS));
     }
@@ -195,38 +223,38 @@ class HttpDigestNonceTest {
     void legacyWriterProducesNoncesOlderNodesCanRead() throws Exception {
         Security legacyWriter = security(SERVER_SECRET, false, true, false);
         String issuedByOldNode = legacyNonce();
-        DERIVATIONS.set(0);
+        HASH_OPERATIONS.set(0);
 
         long beforeChallenge = System.currentTimeMillis();
         String issuedByNewNode = challengeNonce(authenticate(legacyWriter));
 
-        assertThat(DERIVATIONS.get(), is(1));
+        assertPbkdf2Work(1);
         long issuedAt = decryptLegacyNonce(issuedByNewNode);
         assertThat(issuedAt >= beforeChallenge, is(true));
         assertThat(issuedAt <= System.currentTimeMillis(), is(true));
 
-        DERIVATIONS.set(0);
+        HASH_OPERATIONS.set(0);
         assertThat(authenticate(legacyWriter, issuedByOldNode).status(), is(SecurityResponse.SecurityStatus.SUCCESS));
-        assertThat(DERIVATIONS.get(), is(1));
+        assertPbkdf2Work(1);
 
-        DERIVATIONS.set(0);
+        HASH_OPERATIONS.set(0);
         assertThat(authenticate(legacyWriter, issuedByNewNode).status(), is(SecurityResponse.SecurityStatus.SUCCESS));
-        assertThat(DERIVATIONS.get(), is(1));
+        assertPbkdf2Work(1);
     }
 
     @Test
     void fastWriterCanReadLegacyNoncesWithFallback() throws Exception {
         String oldNonce = legacyNonce();
         Security fallback = security(SERVER_SECRET, false, false, true);
-        DERIVATIONS.set(0);
+        HASH_OPERATIONS.set(0);
 
         assertThat(authenticate(fallback, oldNonce).status(), is(SecurityResponse.SecurityStatus.SUCCESS));
-        assertThat(DERIVATIONS.get(), is(1));
+        assertPbkdf2Work(1);
 
         String fastNonce = challengeNonce(authenticate(fallback));
-        DERIVATIONS.set(0);
+        HASH_OPERATIONS.set(0);
         assertThat(authenticate(fallback, fastNonce).status(), is(SecurityResponse.SecurityStatus.SUCCESS));
-        assertThat(DERIVATIONS.get(), is(0));
+        assertPbkdf2Work(0);
     }
 
     @Test
@@ -235,26 +263,26 @@ class HttpDigestNonceTest {
         String fastNonce = challengeNonce(authenticate(fastWriter));
         Security legacyOnly = security(SERVER_SECRET, false, true, false);
         Security legacyFallback = security(SERVER_SECRET, false, true, true);
-        DERIVATIONS.set(0);
+        HASH_OPERATIONS.set(0);
 
         assertChallenge(authenticate(legacyOnly, fastNonce));
-        assertThat(DERIVATIONS.get(), is(2));
+        assertPbkdf2Work(2);
 
-        DERIVATIONS.set(0);
+        HASH_OPERATIONS.set(0);
         assertThat(authenticate(legacyFallback, fastNonce).status(), is(SecurityResponse.SecurityStatus.SUCCESS));
-        assertThat(DERIVATIONS.get(), is(1));
+        assertPbkdf2Work(1);
     }
 
     @Test
     void fallbackExposesLegacyWorkOnlyForCorrectlySizedNonces() {
         Security fallback = security(SERVER_SECRET, false, false, true);
-        DERIVATIONS.set(0);
+        HASH_OPERATIONS.set(0);
 
         assertChallenge(authenticate(fallback, encodedNonce(27)));
-        assertThat(DERIVATIONS.get(), is(0));
+        assertPbkdf2Work(0);
 
         assertChallenge(authenticate(fallback, encodedNonce(52)));
-        assertThat(DERIVATIONS.get(), is(1));
+        assertPbkdf2Work(1);
     }
 
     @Test
@@ -303,13 +331,26 @@ class HttpDigestNonceTest {
     void optionalProviderAbstainsWithoutChallengeForLegacyNonce() throws Exception {
         Security optional = security(SERVER_SECRET, true);
         String nonce = legacyNonce();
-        DERIVATIONS.set(0);
+        HASH_OPERATIONS.set(0);
 
         AuthenticationResponse response = authenticate(optional, nonce);
 
         assertThat(response.status(), is(SecurityResponse.SecurityStatus.ABSTAIN));
         assertThat(response.responseHeaders().containsKey("WWW-Authenticate"), is(false));
-        assertThat(DERIVATIONS.get(), is(0));
+        assertPbkdf2Work(0);
+    }
+
+    private static void assertPbkdf2Work(int expectedDerivations) {
+        int minimum = expectedDerivations * pbkdf2HashOperations;
+        // Fast nonce HMACs also use SHA-256, but do not perform thousands of iterations.
+        int maximum = minimum + NON_PBKDF2_HASH_ALLOWANCE;
+        assertThat(HASH_OPERATIONS.get(), new CustomTypeSafeMatcher<Integer>("SHA-256 operations in ["
+                                                                                    + minimum + ", " + maximum + "]") {
+            @Override
+            protected boolean matchesSafely(Integer value) {
+                return value >= minimum && value <= maximum;
+            }
+        });
     }
 
     private static Security security(String serverSecret, boolean optional) {
@@ -430,32 +471,51 @@ class HttpDigestNonceTest {
 
     private static final class CountingProvider extends Provider {
         private CountingProvider() {
-            super(COUNTING_PROVIDER, "1.0", "Counts PBKDF2 invocations for nonce processing tests");
-            put("SecretKeyFactory." + PBKDF2, CountingKeyFactory.class.getName());
+            super(COUNTING_PROVIDER, "1.0", "Counts SHA-256 work for nonce processing tests");
+            put("MessageDigest." + SHA_256, CountingDigest.class.getName());
         }
     }
 
-    public static final class CountingKeyFactory extends SecretKeyFactorySpi {
-        private final SecretKeyFactory delegate;
+    public static final class CountingDigest extends MessageDigestSpi implements Cloneable {
+        private final MessageDigest delegate;
 
-        public CountingKeyFactory() throws NoSuchAlgorithmException {
-            delegate = SecretKeyFactory.getInstance(PBKDF2, delegateProvider);
+        public CountingDigest() throws NoSuchAlgorithmException {
+            delegate = MessageDigest.getInstance(SHA_256, delegateProvider);
+        }
+
+        private CountingDigest(MessageDigest delegate) {
+            this.delegate = delegate;
         }
 
         @Override
-        protected SecretKey engineGenerateSecret(KeySpec keySpec) throws InvalidKeySpecException {
-            DERIVATIONS.incrementAndGet();
-            return delegate.generateSecret(keySpec);
+        protected int engineGetDigestLength() {
+            return delegate.getDigestLength();
         }
 
         @Override
-        protected KeySpec engineGetKeySpec(SecretKey key, Class<?> keySpec) throws InvalidKeySpecException {
-            return delegate.getKeySpec(key, keySpec);
+        protected void engineUpdate(byte input) {
+            delegate.update(input);
         }
 
         @Override
-        protected SecretKey engineTranslateKey(SecretKey key) throws InvalidKeyException {
-            return delegate.translateKey(key);
+        protected void engineUpdate(byte[] input, int offset, int length) {
+            delegate.update(input, offset, length);
+        }
+
+        @Override
+        protected byte[] engineDigest() {
+            HASH_OPERATIONS.incrementAndGet();
+            return delegate.digest();
+        }
+
+        @Override
+        protected void engineReset() {
+            delegate.reset();
+        }
+
+        @Override
+        public Object clone() throws CloneNotSupportedException {
+            return new CountingDigest((MessageDigest) delegate.clone());
         }
     }
 }
