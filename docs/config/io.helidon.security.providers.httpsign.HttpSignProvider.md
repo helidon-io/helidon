@@ -119,7 +119,7 @@ HTTP header signature provider
 </td>
 <td>
 </td>
-<td>Override the default inbound required headers, except that absolute-form request targets always require a signed <code>host</code> header.</td>
+<td>Override the default inbound required headers, except that absolute-form request targets always require a signed <code>host</code> header</td>
 </tr>
 </tbody>
 </table>
