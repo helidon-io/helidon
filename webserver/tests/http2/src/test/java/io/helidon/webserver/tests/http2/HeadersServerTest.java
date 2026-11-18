@@ -831,7 +831,7 @@ public class HeadersServerTest {
                                             3),
                     validBlock));
 
-            Http2Headers response = connection.assertHeaders(3, TIMEOUT);
+            Http2Headers response = ResetPingSupport.headers(connection, 3, TIMEOUT);
             assertThat(response.status(), is(Status.OK_200));
             assertThat(response.httpHeaders().get(HeaderNames.create("x-method-proof")).get(), is("decoded"));
         }
@@ -875,7 +875,7 @@ public class HeadersServerTest {
                               Http2Flag.HeaderFlags.create(Http2Flag.END_OF_HEADERS | Http2Flag.END_OF_STREAM),
                               FlowControl.Outbound.NOOP);
 
-        assertThat(connection.assertHeaders(3, TIMEOUT).status(), is(Status.OK_200));
+        assertThat(ResetPingSupport.headers(connection, 3, TIMEOUT).status(), is(Status.OK_200));
     }
 
     private static void writeLiteralWithIndexedName(BufferData target, int index, String value) {

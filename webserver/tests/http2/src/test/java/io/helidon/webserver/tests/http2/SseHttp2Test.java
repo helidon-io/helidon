@@ -485,7 +485,7 @@ class SseHttp2Test {
             await("Invalid-window-update post-reset SSE handler completion", reset.completed);
             assertThat("SSE write after local reset must fail", reset.failure.get(), notNullValue());
 
-            Http2FrameData postResetFrame = connection.awaitNextFrame(Duration.ofMillis(500));
+            Http2FrameData postResetFrame = ResetPingSupport.nextFrame(connection, Duration.ofMillis(500), true);
             String postResetFrameDescription = postResetFrame == null
                     ? "none"
                     : postResetFrame.header().type() + " on stream " + postResetFrame.header().streamId()

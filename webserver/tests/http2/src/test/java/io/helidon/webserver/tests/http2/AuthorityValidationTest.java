@@ -331,7 +331,7 @@ class AuthorityValidationTest {
                                              3,
                                              Http2Flag.HeaderFlags.create(Http2Flag.END_OF_HEADERS | Http2Flag.END_OF_STREAM),
                                              FlowControl.Outbound.NOOP);
-            assertThat(connection.assertHeaders(3, TIMEOUT).status(), is(Status.OK_200));
+            assertThat(ResetPingSupport.headers(connection, 3, TIMEOUT).status(), is(Status.OK_200));
         }
     }
 }

@@ -26,7 +26,9 @@ import io.helidon.http.HttpTransportObserver.ConnectionOutcome;
 import io.helidon.http.http2.ConnectionFlowControl;
 import io.helidon.http.http2.Http2ConnectionWriter;
 import io.helidon.http.http2.Http2Exception;
+import io.helidon.http.http2.Http2FrameData;
 import io.helidon.http.http2.Http2FrameListener;
+import io.helidon.http.http2.Http2FrameType;
 import io.helidon.webserver.ConnectionContext;
 import io.helidon.webserver.HttpTransportObserverSupport;
 
@@ -48,6 +50,25 @@ final class Http2ServerConnectionWriter extends Http2ConnectionWriter {
         super(context, new ConnectionDataWriter(context.dataWriter(), connection), listeners, flowControl);
         this.context = context;
         this.connection = connection;
+    }
+
+    @Override
+    public void write(Http2FrameData frame) {
+        super.write(frame);
+        if (frame.header().type() == Http2FrameType.RST_STREAM) {
+            try {
+                connection.resetSent(frame.header().streamId());
+            } catch (RuntimeException | Error failure) {
+                try {
+                    connection.close(true);
+                } catch (RuntimeException | Error closeFailure) {
+                    if (closeFailure != failure) {
+                        failure.addSuppressed(closeFailure);
+                    }
+                }
+                throw failure;
+            }
+        }
     }
 
     @Override

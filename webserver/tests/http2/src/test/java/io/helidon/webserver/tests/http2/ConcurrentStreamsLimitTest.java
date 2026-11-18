@@ -691,9 +691,13 @@ class ConcurrentStreamsLimitTest {
                                                      BufferData.empty()));
             }
 
-            h2conn.assertGoAway(Http2ErrorCode.ENHANCE_YOUR_CALM,
-                                "Too much subsequent empty frames received.",
-                                TIMEOUT);
+            // Keep the reset unacknowledged while testing the dropped CONTINUATION limit.
+            Http2FrameData frame = ResetPingSupport.nextFrame(h2conn, TIMEOUT, false);
+            assertThat("Timed out waiting for GOAWAY", frame, notNullValue());
+            assertThat(frame.header().type(), is(Http2FrameType.GO_AWAY));
+            Http2GoAway goAway = Http2GoAway.create(frame.data());
+            assertThat(goAway.errorCode(), is(Http2ErrorCode.ENHANCE_YOUR_CALM));
+            assertThat(goAway.details(), is("Too much subsequent empty frames received."));
         }
     }
 

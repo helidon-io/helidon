@@ -22,27 +22,90 @@ import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicReference;
 
+import io.helidon.common.buffers.BufferData;
 import io.helidon.common.buffers.DataWriter;
 import io.helidon.http.HttpTransportObserver.ConnectionOutcome;
 import io.helidon.http.http2.ConnectionFlowControl;
+import io.helidon.http.http2.Http2ErrorCode;
+import io.helidon.http.http2.Http2Flag;
+import io.helidon.http.http2.Http2FrameData;
+import io.helidon.http.http2.Http2RstStream;
 import io.helidon.webserver.ConnectionContext;
 import io.helidon.webserver.HttpTransportObserverSupport.ConnectionObservationContext;
 
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.Timeout;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
+import org.mockito.InOrder;
 
 import static org.hamcrest.MatcherAssert.assertThat;
 import static org.hamcrest.Matchers.is;
 import static org.hamcrest.Matchers.nullValue;
+import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.Mockito.doAnswer;
+import static org.mockito.Mockito.doThrow;
+import static org.mockito.Mockito.inOrder;
 import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 import static org.mockito.Mockito.withSettings;
 
 @Timeout(15)
 class Http2ServerConnectionWriterTest {
+    @Test
+    void publishedResetNotifiesConnectionAfterTransportWrite() {
+        DataWriter transport = mock(DataWriter.class);
+        Http2Connection connection = mock(Http2Connection.class);
+        Http2ServerConnectionWriter writer = writer(transport, connection);
+        try {
+            writer.write(reset());
+            InOrder order = inOrder(transport, connection);
+            order.verify(transport).writeNow(any(BufferData.class));
+            order.verify(connection).resetSent(7);
+        } finally {
+            writer.closeFlowControl();
+        }
+    }
+
+    @Test
+    void failedResetDoesNotNotifyConnection() {
+        DataWriter transport = mock(DataWriter.class);
+        Http2Connection connection = mock(Http2Connection.class);
+        IllegalStateException failure = new IllegalStateException("reset write failed");
+        doThrow(failure).when(transport).writeNow(any(BufferData.class));
+        Http2ServerConnectionWriter writer = writer(transport, connection);
+        try {
+            assertThat(assertThrows(IllegalStateException.class, () -> writer.write(reset())), is(failure));
+            verify(connection, never()).resetSent(7);
+        } finally {
+            writer.closeFlowControl();
+        }
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void failedResetPingClosesConnectionAndPreservesFailure(boolean closeFails) {
+        DataWriter transport = mock(DataWriter.class);
+        Http2Connection connection = mock(Http2Connection.class);
+        IllegalStateException failure = new IllegalStateException("reset ping failed");
+        IllegalStateException closeFailure = new IllegalStateException("close failed");
+        doThrow(failure).when(connection).resetSent(7);
+        if (closeFails) {
+            doThrow(closeFailure).when(connection).close(true);
+        }
+        Http2ServerConnectionWriter writer = writer(transport, connection);
+        try {
+            assertThat(assertThrows(IllegalStateException.class, () -> writer.write(reset())), is(failure));
+            verify(connection).close(true);
+            assertThat(failure.getSuppressed(), is(closeFails ? new Throwable[] {closeFailure} : new Throwable[0]));
+        } finally {
+            writer.closeFlowControl();
+        }
+    }
+
     @Test
     void teardownWaitsForInFlightOutcomeAndPublishesOnlyOnce() throws InterruptedException {
         var context = mock(ConnectionContext.class, withSettings().extraInterfaces(ConnectionObservationContext.class));
@@ -92,6 +155,19 @@ class Http2ServerConnectionWriterTest {
                 assertThat("teardown cleanup", teardown.join(Duration.ofSeconds(5)), is(true));
             }
         }
+    }
+
+    private static Http2ServerConnectionWriter writer(DataWriter transport, Http2Connection connection) {
+        ConnectionContext context = mock(ConnectionContext.class);
+        when(context.dataWriter()).thenReturn(transport);
+        return new Http2ServerConnectionWriter(context,
+                                               List.of(),
+                                               ConnectionFlowControl.serverBuilder((_, _) -> { }).build(),
+                                               connection);
+    }
+
+    private static Http2FrameData reset() {
+        return new Http2RstStream(Http2ErrorCode.CANCEL).toFrameData(null, 7, Http2Flag.NoFlags.create());
     }
 
     private static void awaitWaiting(Thread thread) {

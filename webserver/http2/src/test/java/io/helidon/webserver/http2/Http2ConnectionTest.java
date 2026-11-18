@@ -1215,7 +1215,14 @@ class Http2ConnectionTest {
         Http2Connection connection = new Http2Connection(ctx, Http2Config.create(), List.of());
         assertThrows(CloseConnectionException.class, () -> connection.handle(FixedLimit.create()));
 
-        BufferData resetData = writtenFrames.get(writtenFrames.size() - 1);
+        BufferData pingData = writtenFrames.getLast();
+        Http2FrameHeader pingHeader = Http2FrameHeader.create(pingData);
+        assertThat(pingHeader.type(), is(Http2FrameType.PING));
+        assertThat(pingHeader.streamId(), is(0));
+        assertThat(pingHeader.length(), is(Long.BYTES));
+        assertThat(pingHeader.flags(Http2FrameTypes.PING).ack(), is(false));
+
+        BufferData resetData = writtenFrames.get(writtenFrames.size() - 2);
         byte[] headerBytes = new byte[Http2FrameHeader.LENGTH];
         resetData.read(headerBytes);
         Http2FrameHeader frameHeader = Http2FrameHeader.create(BufferData.create(headerBytes));

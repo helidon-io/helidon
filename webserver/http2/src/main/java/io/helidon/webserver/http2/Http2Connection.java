@@ -21,10 +21,7 @@ import java.net.SocketException;
 import java.time.Duration;
 import java.time.ZonedDateTime;
 import java.util.ArrayList;
-import java.util.HashMap;
-import java.util.LinkedHashMap;
 import java.util.List;
-import java.util.Map;
 import java.util.OptionalLong;
 import java.util.Set;
 import java.util.concurrent.locks.ReentrantLock;
@@ -123,7 +120,7 @@ public class Http2Connection implements ServerConnection, InterruptableTask<Void
     private static final Http2Headers EMPTY_INBOUND_HEADERS = Http2Headers.create(WritableHeaders.create());
     private static final Http2Stream DROPPED_INBOUND_HEADERS_STREAM = new DroppedInboundHeadersStream();
     private final Http2ConnectionStreams streams = new Http2ConnectionStreams();
-    private final LocallyResetStreams locallyResetStreams;
+    private final Http2LocallyResetStreams locallyResetStreams;
     private final PendingDroppedHeaders locallyResetHeaders;
     private final ReentrantLock streamAdmissionLock = new ReentrantLock();
     private final Http2StreamAdmissionGate streamAdmissionGate = new Http2StreamAdmissionGate();
@@ -209,7 +206,7 @@ public class Http2Connection implements ServerConnection, InterruptableTask<Void
         this.reader = ctx.dataReader();
         this.sendErrorDetails = http2Config.sendErrorDetails();
         this.maxClientConcurrentStreams = http2Config.maxConcurrentStreams();
-        this.locallyResetStreams = new LocallyResetStreams(maxLocallyResetStreams(http2Config));
+        this.locallyResetStreams = new Http2LocallyResetStreams(maxLocallyResetStreams(http2Config));
 
         long maxQueuedDataBytes = 2L * Math.max(WindowSize.DEFAULT_WIN_SIZE, http2Config.initialWindowSize());
         this.inboundDataBudget = new InboundDataBudget(MAX_QUEUED_DATA_FRAMES, maxQueuedDataBytes);
@@ -398,6 +395,14 @@ public class Http2Connection implements ServerConnection, InterruptableTask<Void
     void closeAfterFlowControlTimeout() {
         closing = true;
         close(true);
+    }
+
+    void resetSent(int streamId) {
+        long pingId = locallyResetStreams.registerPing(streamId);
+        if (pingId != 0) {
+            Http2Ping resetPing = Http2Ping.create(BufferData.create(Long.BYTES).writeInt64(pingId));
+            connectionWriter.write(resetPing.toFrameData());
+        }
     }
 
     // jUnit Http2Config pkg only visible test accessor.
@@ -1352,7 +1357,11 @@ public class Http2Connection implements ServerConnection, InterruptableTask<Void
                                      "Received ping with wrong size. Should be 8 bytes, is " + frameHeader.length());
         }
         if (frameHeader.flags(Http2FrameTypes.PING).ack()) {
-            // ignore - ACK for an unsent ping (we do not send pings for now)
+            int resetStreamId = locallyResetStreams.acknowledge(inProgressFrame().readLong());
+            if (resetStreamId != 0) {
+                streams.doMaintenance();
+                locallyResetStreams.remoteComplete(resetStreamId);
+            }
             state = State.READ_FRAME;
         } else {
             ping = Http2Ping.create(inProgressFrame());
@@ -1472,15 +1481,9 @@ public class Http2Connection implements ServerConnection, InterruptableTask<Void
                 throw new Http2Exception(Http2ErrorCode.STREAM_CLOSED, "Stream closed");
             }
             if (streamId < lastStreamId) {
-                // check if the newer streams are in idle state (if yes, this is OK)
-                for (StreamContext context : streams.contexts()) {
-                    if (context.streamId > streamId && context.stream().streamState() != Http2StreamState.IDLE) {
-                        throw new Http2Exception(Http2ErrorCode.PROTOCOL,
-                                                 "Stream " + streamId
-                                                         + " was never created and has lower ID than last: "
-                                                         + lastStreamId);
-                    }
-                }
+                // Removing a stream context does not make its identifier available for reuse.
+                throw new Http2Exception(Http2ErrorCode.PROTOCOL,
+                                         "Stream " + streamId + " has lower ID than last: " + lastStreamId);
             }
 
             // 5.1.2 MAX_CONCURRENT_STREAMS limit check - stream error of type PROTOCOL_ERROR or REFUSED_STREAM
@@ -1628,156 +1631,6 @@ public class Http2Connection implements ServerConnection, InterruptableTask<Void
                 if (stream.streamState() == Http2StreamState.CLOSED) {
                     streams.remove(stream);
                 }
-            }
-        }
-    }
-
-    private static final class LocallyResetStreams implements Http2ServerStream.LocallyResetStreamTracker {
-        private final ReentrantLock lock = new ReentrantLock();
-        private final Map<Integer, StreamState> streams = new HashMap<>();
-        private final Map<Integer, Boolean> completedStreams = new LinkedHashMap<>();
-        private final int maxTracked;
-        private volatile boolean empty = true;
-        private volatile boolean overflow;
-
-        private LocallyResetStreams(int maxTracked) {
-            this.maxTracked = maxTracked;
-        }
-
-        @Override
-        public void add(int streamId, Http2ServerStream.LocallyResetStreamState streamState) {
-            lock.lock();
-            try {
-                if (streams.containsKey(streamId)) {
-                    return;
-                }
-                completedStreams.remove(streamId);
-                streams.put(streamId, new StreamState(streamId, false, false, streamState));
-                empty = false;
-                trim();
-            } finally {
-                lock.unlock();
-            }
-        }
-
-        private boolean contains(int streamId) {
-            if (empty) {
-                return false;
-            }
-            lock.lock();
-            try {
-                return streams.containsKey(streamId);
-            } finally {
-                lock.unlock();
-            }
-        }
-
-        private void checkOverflow() {
-            if (overflow) {
-                throw new Http2Exception(Http2ErrorCode.ENHANCE_YOUR_CALM,
-                                         "Too many locally reset streams.");
-            }
-        }
-
-        @Override
-        public void remoteComplete(int streamId) {
-            complete(streamId, false);
-        }
-
-        @Override
-        public void localComplete(int streamId) {
-            complete(streamId, true);
-        }
-
-        private boolean remoteReset(int streamId) {
-            lock.lock();
-            try {
-                if (streams.containsKey(streamId)) {
-                    completeLocked(streamId, false);
-                    return true;
-                }
-                return completedStreams.containsKey(streamId);
-            } finally {
-                lock.unlock();
-            }
-        }
-
-        private boolean complete(int streamId, boolean local) {
-            lock.lock();
-            try {
-                return completeLocked(streamId, local);
-            } finally {
-                lock.unlock();
-            }
-        }
-
-        private boolean completeLocked(int streamId, boolean local) {
-            StreamState current = streams.get(streamId);
-            if (current == null) {
-                return false;
-            }
-            StreamState updated = local ? current.withLocalComplete() : current.withRemoteComplete();
-            if (updated.complete()) {
-                streams.remove(streamId);
-                completedStreams.put(streamId, Boolean.TRUE);
-                while (completedStreams.size() > maxTracked) {
-                    Integer oldest = completedStreams.keySet().iterator().next();
-                    completedStreams.remove(oldest);
-                }
-            } else {
-                streams.put(streamId, updated);
-            }
-            trim();
-            return true;
-        }
-
-        private boolean discardData(int streamId, int length) {
-            lock.lock();
-            try {
-                StreamState current = streams.get(streamId);
-                if (current == null) {
-                    return true;
-                }
-                return current.discardState.discardData(length);
-            } finally {
-                lock.unlock();
-            }
-        }
-
-        private boolean discardHeaders(int streamId, long length) {
-            lock.lock();
-            try {
-                StreamState current = streams.get(streamId);
-                if (current == null) {
-                    return true;
-                }
-                return current.discardState.discardHeaders(length);
-            } finally {
-                lock.unlock();
-            }
-        }
-
-        private void trim() {
-            if (streams.size() > maxTracked) {
-                overflow = true;
-            }
-            empty = streams.isEmpty();
-        }
-
-        private record StreamState(int streamId,
-                                   boolean localComplete,
-                                   boolean remoteComplete,
-                                   Http2ServerStream.LocallyResetStreamState discardState) {
-            private StreamState withLocalComplete() {
-                return new StreamState(streamId, true, remoteComplete, discardState);
-            }
-
-            private StreamState withRemoteComplete() {
-                return new StreamState(streamId, localComplete, true, discardState);
-            }
-
-            private boolean complete() {
-                return localComplete && remoteComplete;
             }
         }
     }

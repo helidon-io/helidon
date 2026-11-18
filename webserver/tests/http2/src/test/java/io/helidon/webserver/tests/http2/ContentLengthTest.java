@@ -475,7 +475,7 @@ class ContentLengthTest {
 
         int responseFrames = 0;
         while (responseFrames < 2) {
-            Http2FrameData frame = h2conn.awaitNextFrame(TIMEOUT);
+            Http2FrameData frame = ResetPingSupport.nextFrame(h2conn, TIMEOUT, true);
             assertThat(frame, notNullValue());
             if (frame.header().type() == Http2FrameType.WINDOW_UPDATE) {
                 assertThat(frame.header().streamId(), is(0));

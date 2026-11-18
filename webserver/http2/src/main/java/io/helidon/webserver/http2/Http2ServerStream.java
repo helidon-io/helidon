@@ -790,26 +790,11 @@ class Http2ServerStream extends Http2SubProtocolWriter implements Runnable, Http
                             }
                         }
                     }
-                    if (resetSent) {
-                        resetCompletionLock.lock();
-                        try {
-                            if (!remoteAlreadyComplete()) {
-                                ignoreInboundDataAfterReset = true;
-                                resetStreamSent = true;
-                                locallyResetStreamTracker.add(this.streamId, locallyResetStreamState());
-                                if (remoteCompleteAfterReset) {
-                                    locallyResetStreamTracker.remoteComplete(this.streamId);
-                                }
-                            }
-                        } finally {
-                            resetCompletionLock.unlock();
-                        }
-                    }
                     state = Http2StreamState.CLOSED;
-                    if (resetSent) {
-                        locallyResetStreamTracker.localComplete(this.streamId);
-                    }
                     streams.remove(this);
+                }
+                if (resetSent) {
+                    locallyResetStreamTracker.localComplete(this.streamId);
                 }
                 if (resetSent && connectionWriter != null) {
                     streamAdmissionGate.completePublication();
@@ -1486,6 +1471,13 @@ class Http2ServerStream extends Http2SubProtocolWriter implements Runnable, Http
                 return false;
             }
             resetStreamSent = true;
+            if (!remoteAlreadyComplete()) {
+                ignoreInboundDataAfterReset = true;
+                locallyResetStreamTracker.add(streamId, locallyResetStreamState());
+                if (remoteCompleteAfterReset) {
+                    locallyResetStreamTracker.remoteComplete(streamId);
+                }
+            }
             return true;
         } finally {
             resetCompletionLock.unlock();
