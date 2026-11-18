@@ -22,6 +22,7 @@ import java.net.InetAddress;
 import java.nio.charset.StandardCharsets;
 import java.time.Duration;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.List;
 import java.util.Optional;
 import java.util.concurrent.CompletableFuture;
@@ -33,6 +34,7 @@ import java.util.concurrent.LinkedBlockingQueue;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicReference;
 
@@ -140,6 +142,105 @@ class Http2ClientConnectionTest {
             return Duration.ofSeconds(1);
         }
     };
+
+    @Test
+    void interruptedDataConsumerPreservesClaimedConnectionCreditAndSiblingProgress() throws Exception {
+        int frameSize = 16 * 1024;
+        int connectionWindow = 4 * frameSize;
+        byte[] payload = new byte[frameSize];
+        Arrays.fill(payload, (byte) 0x5a);
+        try (MockedConnectionTestContext test = new MockedConnectionTestContext()) {
+            Http2ClientProtocolConfig protocolConfig = Http2ClientProtocolConfig.builder()
+                    .from(test.client.protocolConfig())
+                    .initialWindowSize(connectionWindow)
+                    .build();
+            Http2ClientConfig clientConfig = Http2ClientConfig.builder().protocolConfig(protocolConfig).buildPrototype();
+            when(test.client.protocolConfig()).thenReturn(protocolConfig);
+            when(test.client.clientConfig()).thenReturn(clientConfig);
+            AtomicInteger interruptStream = new AtomicInteger(-1);
+            Thread consumer = Thread.currentThread();
+            when(test.client.recvListener()).thenReturn(new Http2FrameListener() {
+                @Override
+                public void frame(SocketContext ctx, int streamId, BufferData data) {
+                    if (Thread.currentThread() == consumer && streamId == interruptStream.get()
+                            && data.available() == frameSize) {
+                        // The native read has dequeued DATA but has not yet returned its receive credit.
+                        consumer.interrupt();
+                    }
+                }
+            });
+            test.offerInbound(settingsFrame(10));
+            Http2ClientConnection connection = test.createConnection(false);
+            try {
+                assertThat(connection.flowControl().incrementInboundConnectionWindowSize(0), is((long) connectionWindow));
+                List<Http2ClientStream> streams = new ArrayList<>();
+                Http2Headers.DynamicTable inboundTable =
+                        Http2Headers.DynamicTable.create(Http2Setting.HEADER_TABLE_SIZE.defaultValue());
+                Http2HuffmanEncoder huffman = Http2HuffmanEncoder.create();
+                for (int i = 0; i < 4; i++) {
+                    Http2ClientStream stream = connection.createStream(STREAM_CONFIG);
+                    streams.add(stream);
+                    stream.writeHeaders(requestHeaders(), true);
+                    test.offerInbound(encodedHeaderFrame(stream.streamId(), encodedResponseHeaders(false), inboundTable, huffman));
+                    assertThat(stream.readHeaders(TEST_WAIT_TIMEOUT).status(), is(Status.OK_200));
+                    Http2FrameData data = dataFrame(stream.streamId(), payload, false);
+                    connection.handle(data.header(), data.data());
+                }
+                assertThat(connection.flowControl().incrementInboundConnectionWindowSize(0), is(0L));
+                test.writtenFrames.clear();
+                test.trackConnectionCredit = true;
+                assertThat(streams.get(0).read().readBytes(), is(payload));
+                assertThat(streams.get(1).read().readBytes(), is(payload));
+                Http2ClientStream interruptedStream = streams.get(2);
+                interruptStream.set(interruptedStream.streamId());
+                try {
+                    assertThat(interruptedStream.read().readBytes(), is(payload));
+                    assertThat("receive-credit publication must preserve the caller's interrupt", consumer.isInterrupted(), is(true));
+                } finally {
+                    Thread.interrupted();
+                    interruptStream.set(-1);
+                }
+                assertThat(streams.get(3).read().readBytes(), is(payload));
+                // The first 48 KiB batch is claimed on the third read; the fourth 16 KiB remains pending.
+                awaitConnectionWindowUpdateCredit(test, 3L * frameSize);
+                assertThat(connection.flowControl().incrementInboundConnectionWindowSize(0), is((long) connectionWindow));
+                interruptedStream.close();
+                assertThat(connection.stream(interruptedStream.streamId()), nullValue());
+                assertThat(test.transportClosed.get(), is(false));
+
+                Http2ClientStream sibling = connection.createStream(STREAM_CONFIG);
+                sibling.writeHeaders(requestHeaders(), true);
+                assertThat(test.awaitWrittenFrame(Http2FrameType.HEADERS).header().streamId(), is(sibling.streamId()));
+                assertThat("draining unrelated frames must not hide duplicated connection credit",
+                           test.connectionWindowUpdateCredit.get(), is(3L * frameSize));
+                test.offerInbound(encodedHeaderFrame(sibling.streamId(), encodedResponseHeaders(false), inboundTable, huffman));
+                assertThat(sibling.readHeaders(TEST_WAIT_TIMEOUT).status(), is(Status.OK_200));
+                for (int i = 0; i < 2; i++) {
+                    Http2FrameData data = dataFrame(sibling.streamId(), payload, i == 1);
+                    connection.handle(data.header(), data.data());
+                    assertThat(sibling.read().readBytes(), is(payload));
+                }
+                awaitConnectionWindowUpdateCredit(test, 6L * frameSize);
+                // Synthetic stream credit is a mock-transport barrier after all real credit producers have returned.
+                // It follows queued connection updates without changing their cumulative total.
+                connection.writer().write(new Http2WindowUpdate(1).toFrameData(Http2Settings.create(),
+                        streams.getFirst().streamId(), Http2Flag.NoFlags.create()));
+                assertThat("the writer must publish the final observation barrier",
+                           test.connectionCreditBarrierPublished.await(TEST_WAIT_TIMEOUT.toMillis(), TimeUnit.MILLISECONDS),
+                           is(true));
+                assertThat("six consumed frames return exactly six frames of connection credit",
+                           test.connectionWindowUpdateCredit.get(), is(6L * frameSize));
+                assertThat(connection.flowControl().incrementInboundConnectionWindowSize(0), is((long) connectionWindow));
+                assertThat(test.transportClosed.get(), is(false));
+                sibling.close();
+                streams.forEach(Http2ClientStream::close);
+            } finally {
+                Thread.interrupted();
+                interruptStream.set(-1);
+                connection.closeNow();
+            }
+        }
+    }
 
     @Test
     void pendingInboundHeadersDoNotRetainEmptyContinuations() {
@@ -3767,6 +3868,19 @@ class Http2ClientConnectionTest {
         }
     }
 
+    private static void awaitConnectionWindowUpdateCredit(MockedConnectionTestContext test, long expected)
+            throws InterruptedException {
+        long deadline = System.nanoTime() + TEST_WAIT_TIMEOUT.toNanos();
+        long credit = 0;
+        while (credit < expected) {
+            Long observed = test.connectionCreditPublications.poll(Math.max(0, deadline - System.nanoTime()),
+                                                                  TimeUnit.NANOSECONDS);
+            assertThat("claimed connection credit must reach the transport", observed, notNullValue());
+            credit = observed;
+        }
+        assertThat("claimed connection credit must not be duplicated", test.connectionWindowUpdateCredit.get(), is(expected));
+    }
+
     private static void awaitTerminalConnectionState(Http2ClientConnection connection) throws InterruptedException {
         Http2ClientProtocolConfig noPing = Http2ClientProtocolConfig.builder()
                 .ping(false)
@@ -3895,6 +4009,9 @@ class Http2ClientConnectionTest {
         private final AtomicLong transportClosedAt = new AtomicLong();
         private final LinkedBlockingQueue<byte[]> inboundFrames = new LinkedBlockingQueue<>();
         private final LinkedBlockingQueue<BufferData> writtenFrames = new LinkedBlockingQueue<>();
+        private final AtomicLong connectionWindowUpdateCredit = new AtomicLong();
+        private final LinkedBlockingQueue<Long> connectionCreditPublications = new LinkedBlockingQueue<>();
+        private final CountDownLatch connectionCreditBarrierPublished = new CountDownLatch(1);
         // The client preface is the first writeNow call; the initial SETTINGS ACK is the second.
         private final CountDownLatch initialWriteNowCallsCompleted = new CountDownLatch(2);
         private final AtomicBoolean failWrites = new AtomicBoolean();
@@ -3907,6 +4024,7 @@ class Http2ClientConnectionTest {
         private final Http2ClientConfig clientConfig;
         private final Http2ClientImpl client;
         private final ClientConnection clientConnection;
+        private volatile boolean trackConnectionCredit;
 
         private MockedConnectionTestContext() {
             this(mock(ClientConnection.class), -1, null, null);
@@ -3971,6 +4089,7 @@ class Http2ClientConnectionTest {
                     for (int i = 0; i < bytes.length; i++) {
                         bytes[i] = (byte) frame.get(i);
                     }
+                    recordConnectionCredit(BufferData.create(bytes));
                     writtenFrames.add(BufferData.create(bytes));
                     initialWriteNowCallsCompleted.countDown();
                 }
@@ -3981,10 +4100,15 @@ class Http2ClientConnectionTest {
                 maybeBlockWriteNow();
                 synchronized (writeObservationLock) {
                     requireOpenTransport();
+                    // Mockito exposes each vararg element as an individual invocation argument.
+                    BufferData[] buffers = Arrays.stream(invocation.getArguments())
+                            .map(BufferData.class::cast)
+                            .toArray(BufferData[]::new);
+                    recordConnectionCredit(buffers);
                     initialWriteNowCallsCompleted.countDown();
                 }
                 return null;
-            }).when(dataWriter).writeNow(any(BufferData[].class));
+            }).when(dataWriter).writeNow((BufferData[]) any());
 
             when(client.protocolConfig()).thenReturn(protocolConfig);
             when(client.clientConfig()).thenReturn(clientConfig);
@@ -4023,6 +4147,48 @@ class Http2ClientConnectionTest {
         private <T extends Http2ClientConnection> T createConnection(ConnectionFactory<T> connectionFactory,
                                                                      boolean sendSettings) {
             return Http2ClientConnection.create(connectionFactory.create(client, clientConnection), client, sendSettings);
+        }
+
+        private void recordConnectionCredit(BufferData... buffers) {
+            if (!trackConnectionCredit) {
+                return;
+            }
+            BufferData encoded = BufferData.growing(128);
+            for (BufferData buffer : buffers) {
+                for (int i = 0; i < buffer.available(); i++) {
+                    encoded.write(buffer.get(i));
+                }
+            }
+            if (encoded.available() >= Http2Util.PREFACE_LENGTH) {
+                byte[] prefix = new byte[Http2Util.PREFACE_LENGTH];
+                encoded.copy().read(prefix);
+                if (Http2Util.isPreface(prefix)) {
+                    encoded.skip(Http2Util.PREFACE_LENGTH);
+                }
+            }
+            long increment = 0;
+            boolean barrier = false;
+            while (encoded.available() > 0) {
+                Http2FrameHeader header = Http2FrameHeader.create(encoded);
+                assertThat("credit return must not close the connection", header.type(), not(Http2FrameType.GO_AWAY));
+                byte[] payload = new byte[header.length()];
+                encoded.read(payload);
+                if (header.type() == Http2FrameType.WINDOW_UPDATE) {
+                    int update = Http2WindowUpdate.create(BufferData.create(payload)).windowSizeIncrement();
+                    if (header.streamId() == 0) {
+                        increment += update;
+                    } else if (header.streamId() == 1 && update == 1) {
+                        barrier = true;
+                    }
+                }
+            }
+            // Publish only after parsing the entire write, including any frames following the barrier.
+            if (increment != 0) {
+                connectionCreditPublications.add(connectionWindowUpdateCredit.addAndGet(increment));
+            }
+            if (barrier) {
+                connectionCreditBarrierPublished.countDown();
+            }
         }
 
         private void offerInbound(Http2FrameData... frameData) {

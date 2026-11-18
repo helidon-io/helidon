@@ -20,6 +20,7 @@ import java.util.Set;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicIntegerFieldUpdater;
 import java.util.concurrent.locks.Condition;
 import java.util.concurrent.locks.ReentrantLock;
 import java.util.function.BiConsumer;
@@ -120,7 +121,11 @@ abstract class WindowSizeImpl implements WindowSize {
             // with a flow-control window increment of 0 as a stream error
             if (increment > 0) {
                 long result = super.incrementWindowSize(increment);
-                strategy.windowUpdate(this.type, this.streamId, increment);
+                int update = strategy.claimUpdate(this.type, this.streamId, increment);
+                if (update > 0) {
+                    // A callback can publish before failing; do not replay its claimed credit.
+                    strategy.windowUpdateWriter().accept(strategy.streamId(), new Http2WindowUpdate(update));
+                }
                 return result;
             }
             return super.getRemainingWindowSize();
@@ -413,13 +418,7 @@ abstract class WindowSizeImpl implements WindowSize {
             this.windowUpdateWriter = windowUpdateWriter;
         }
 
-        // Strategy implementation factory
-        private static Strategy create(Context context, int streamId, BiConsumer<Integer, Http2WindowUpdate> windowUpdateWriter) {
-            return CREATORS[Type.select(context).ordinal()]
-                    .create(context, streamId, windowUpdateWriter);
-        }
-
-        abstract void windowUpdate(ConnectionFlowControl.Type type, int increment, int i);
+        abstract int claimUpdate(ConnectionFlowControl.Type type, int streamId, int increment);
 
         Context context() {
             return context;
@@ -433,6 +432,12 @@ abstract class WindowSizeImpl implements WindowSize {
             return windowUpdateWriter;
         }
 
+        // Strategy implementation factory
+        private static Strategy create(Context context, int streamId, BiConsumer<Integer, Http2WindowUpdate> windowUpdateWriter) {
+            return CREATORS[Type.select(context).ordinal()]
+                    .create(context, streamId, windowUpdateWriter);
+        }
+
         private enum Type {
             /**
              * Simple WINDOW_UPDATE strategy.
@@ -441,7 +446,7 @@ abstract class WindowSizeImpl implements WindowSize {
             SIMPLE,
             /**
              * Buffer space bisection strategy.
-             * Sends update frames when at least half of the buffer space is consumed.
+             * Returns credit once more than half of the initial window has been restored.
              */
             BISECTION;
 
@@ -472,23 +477,26 @@ abstract class WindowSizeImpl implements WindowSize {
             }
 
             @Override
-            void windowUpdate(ConnectionFlowControl.Type type, int streamId, int increment) {
+            int claimUpdate(ConnectionFlowControl.Type type, int streamId, int increment) {
                 if (LOGGER_INBOUND.isLoggable(DEBUG)) {
                     LOGGER_INBOUND.log(DEBUG, String.format("%s IFC STR %d: Send WINDOW_UPDATE %s", type, streamId, increment));
                 }
-                windowUpdateWriter().accept(streamId(), new Http2WindowUpdate(increment));
+                return increment;
             }
 
         }
 
         /**
          * Buffer space bisection strategy.
-         * Sends update frames when at least half of the buffer space is consumed.
+         * Claims returned credit once it exceeds half of the initial window.
          */
         private static final class Bisection extends Strategy {
 
+            private static final AtomicIntegerFieldUpdater<Bisection> DELAYED_INCREMENT =
+                    AtomicIntegerFieldUpdater.newUpdater(Bisection.class, "delayedIncrement");
+
             private final int watermark;
-            private int delayedIncrement;
+            private volatile int delayedIncrement;
 
             private Bisection(Context context, int streamId, BiConsumer<Integer, Http2WindowUpdate> windowUpdateWriter) {
                 super(context, streamId, windowUpdateWriter);
@@ -497,20 +505,24 @@ abstract class WindowSizeImpl implements WindowSize {
             }
 
             @Override
-            void windowUpdate(ConnectionFlowControl.Type type, int streamId, int increment) {
+            int claimUpdate(ConnectionFlowControl.Type type, int streamId, int increment) {
+                int pendingIncrement = DELAYED_INCREMENT.addAndGet(this, increment);
                 if (LOGGER_INBOUND.isLoggable(DEBUG)) {
                     LOGGER_INBOUND.log(DEBUG, String.format("%s IFC STR %d: Deferred WINDOW_UPDATE %d, total %d, watermark %d",
-                                                            type, streamId, increment, delayedIncrement, watermark));
+                                                            type, streamId, increment, pendingIncrement, watermark));
                 }
-                delayedIncrement += increment;
-                if (delayedIncrement > watermark) {
-                    if (LOGGER_INBOUND.isLoggable(DEBUG)) {
-                        LOGGER_INBOUND.log(DEBUG, String.format("%s IFC STR %d: Send WINDOW_UPDATE %d, watermark %d",
-                                                                type, streamId, delayedIncrement, watermark));
+                while (pendingIncrement > watermark) {
+                    // Claim before invoking the writer, so overlapping returns cannot publish the same credit twice.
+                    if (DELAYED_INCREMENT.compareAndSet(this, pendingIncrement, 0)) {
+                        if (LOGGER_INBOUND.isLoggable(DEBUG)) {
+                            LOGGER_INBOUND.log(DEBUG, String.format("%s IFC STR %d: Send WINDOW_UPDATE %d, watermark %d",
+                                                                    type, streamId, pendingIncrement, watermark));
+                        }
+                        return pendingIncrement;
                     }
-                    windowUpdateWriter().accept(streamId(), new Http2WindowUpdate(delayedIncrement));
-                    delayedIncrement = 0;
+                    pendingIncrement = delayedIncrement;
                 }
+                return 0;
             }
 
         }

@@ -149,23 +149,24 @@ public class Http2ConnectionWriter implements Http2StreamWriter {
         // during a blocking transport write, otherwise an inbound flow-control callback could stop duplex progress.
         boolean locked = false;
         int streamId = frame.header().streamId();
+        windowUpdateLock.lock();
         try {
-            windowUpdateLock.lock();
-            try {
-                throwIfTerminalFailure();
-                if (streamId != 0 && streamId == resetStreamId) {
-                    return;
-                }
-                locked = streamLock.tryLock(0, TimeUnit.NANOSECONDS);
-                if (!locked) {
-                    Http2WindowUpdate windowUpdate = Http2WindowUpdate.create(frame.data());
-                    pendingWindowUpdates.merge(streamId, (long) windowUpdate.windowSizeIncrement(), Long::sum);
-                }
-            } finally {
-                windowUpdateLock.unlock();
+            throwIfTerminalFailure();
+            if (streamId != 0 && streamId == resetStreamId) {
+                return;
             }
-        } catch (InterruptedException e) {
-            throw new IllegalStateException("Interrupted", e);
+            try {
+                locked = streamLock.tryLock(0, TimeUnit.NANOSECONDS);
+            } catch (InterruptedException _) {
+                // Credit may already be claimed. Hand it off without losing the caller's interruption.
+                Thread.currentThread().interrupt();
+            }
+            if (!locked) {
+                Http2WindowUpdate windowUpdate = Http2WindowUpdate.create(frame.data());
+                pendingWindowUpdates.merge(streamId, (long) windowUpdate.windowSizeIncrement(), Long::sum);
+            }
+        } finally {
+            windowUpdateLock.unlock();
         }
         if (locked) {
             try {
