@@ -25,6 +25,8 @@ security:
     - abac:
       # Adds ABAC Provider - it does not require any configuration
     - oidc:
+        # This integration fixture uses a local HTTP server.
+        cookie-secure: false
         frontend-uri-allow-list:
           allow:
             pattern: "http://localhost:[0-9]+"
