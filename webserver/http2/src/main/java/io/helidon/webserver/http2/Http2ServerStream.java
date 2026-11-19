@@ -125,6 +125,7 @@ class Http2ServerStream implements Runnable, Http2Stream {
     private volatile Thread streamThread;
     private volatile boolean locallyReset;
     private volatile boolean peerReset;
+    private volatile boolean connectionAborted;
     // used from this instance and from connection
     private volatile Http2StreamState state = Http2StreamState.IDLE;
     private volatile Http2SubProtocolSelector.SubProtocolHandler subProtocolHandler;
@@ -426,7 +427,7 @@ class Http2ServerStream implements Runnable, Http2Stream {
                     connectionFlowControl.incrementInboundConnectionWindowSize(drainedLength);
                 }
                 Http2RstStream rst = new Http2RstStream(errorCode);
-                writer.write(rst.toFrameData(serverSettings, streamId, Http2Flag.NoFlags.create()));
+                writeResetStream(rst, serverSettings);
             }
             // no sense in throwing an exception, as this is invoked from an executor service directly
         } catch (Http2Exception e) {
@@ -500,6 +501,7 @@ class Http2ServerStream implements Runnable, Http2Stream {
     }
 
     void closeFromConnection() {
+        connectionAborted = true;
         state = Http2StreamState.CLOSED;
         Thread requestThread = streamThread;
         if (requestThread != null && requestThread != Thread.currentThread()) {
@@ -732,8 +734,26 @@ class Http2ServerStream implements Runnable, Http2Stream {
         }
         if (resetRequestBody) {
             Http2RstStream rst = new Http2RstStream(Http2ErrorCode.NO_ERROR);
-            writer.write(rst.toFrameData(clientSettings, streamId, Http2Flag.NoFlags.create()));
-            connectionAttackVectorMetrics.madeYouResetCheck();
+            if (writeResetStream(rst, clientSettings)) {
+                connectionAttackVectorMetrics.madeYouResetCheck();
+            }
+        }
+    }
+
+    private boolean writeResetStream(Http2RstStream reset, Http2Settings settings) {
+        if (connectionAborted) {
+            return false;
+        }
+        try {
+            writer.write(reset.toFrameData(settings, streamId, Http2Flag.NoFlags.create()));
+            return true;
+        } catch (IllegalStateException e) {
+            if (connectionAborted && e.getCause() instanceof InterruptedException) {
+                // Connection teardown interrupts the runner, including a pending writer-lock acquisition.
+                Thread.currentThread().interrupt();
+                return false;
+            }
+            throw e;
         }
     }
 
@@ -741,7 +761,7 @@ class Http2ServerStream implements Runnable, Http2Stream {
         if (state != Http2StreamState.CLOSED) {
             return false;
         }
-        boolean interrupted = Thread.interrupted();
+        boolean interrupted = Thread.currentThread().isInterrupted();
         return peerReset || interrupted;
     }
 
@@ -781,12 +801,15 @@ class Http2ServerStream implements Runnable, Http2Stream {
         }
 
         Http2RstStream rst = new Http2RstStream(errorCode);
+        boolean resetWritten;
         try {
-            writer.write(rst.toFrameData(clientSettings, streamId, Http2Flag.NoFlags.create()));
+            resetWritten = writeResetStream(rst, clientSettings);
         } catch (SocketWriterException | UncheckedIOException e) {
             throw new ServerConnectionException("Failed to write reset stream", e);
         }
-        connectionAttackVectorMetrics.madeYouResetCheck();
+        if (resetWritten) {
+            connectionAttackVectorMetrics.madeYouResetCheck();
+        }
     }
 
     private void releaseRequestAfterResponse() {
