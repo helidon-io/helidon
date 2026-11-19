@@ -23,7 +23,9 @@ import java.io.UncheckedIOException;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Optional;
+import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.Consumer;
 
 import io.helidon.common.buffers.BufferData;
@@ -39,6 +41,7 @@ import io.helidon.http.encoding.ContentEncodingContext;
 import io.helidon.http.http2.ConnectionFlowControl;
 import io.helidon.http.http2.FlowControl;
 import io.helidon.http.http2.Http2ErrorCode;
+import io.helidon.http.http2.Http2Exception;
 import io.helidon.http.http2.Http2Flag;
 import io.helidon.http.http2.Http2FrameData;
 import io.helidon.http.http2.Http2FrameHeader;
@@ -58,6 +61,8 @@ import io.helidon.webserver.http.HttpRouting;
 
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.Timeout;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 
 import static org.hamcrest.MatcherAssert.assertThat;
 import static org.hamcrest.Matchers.is;
@@ -67,12 +72,133 @@ import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.doAnswer;
 import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
 @Timeout(10)
 class Http2ServerStreamCleanupTest {
     private static final int STREAM_ID = 1;
+
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void abortedResetDoesNotConsumePublishedResetQuota(boolean protocolError) {
+        var reference = new AtomicReference<Http2ServerStream>();
+        var routing = mock(HttpRouting.class);
+        doAnswer(_ -> {
+            if (protocolError) {
+                reference.get().resetProtocolError(0, true);
+            } else {
+                throw new Http2Exception(Http2ErrorCode.PROTOCOL, "reject stream");
+            }
+            return null;
+        }).when(routing).route(any(), any(), any());
+        var writer = mock(Http2StreamWriter.class);
+        doAnswer(_ -> {
+            CompletableFuture.runAsync(reference.get()::abortConnection).join();
+            assertThat(Thread.interrupted(), is(true));
+            throw new IllegalStateException("Interrupted", new InterruptedException());
+        }).when(writer).write(any(Http2FrameData.class));
+        var connection = mock(Http2Connection.class);
+        var stream = stream(routing, writer, Http2Config.builder().initialWindowSize(8).maxRapidResets(0).build(), connection);
+        reference.set(stream);
+        try {
+            stream.run();
+
+            assertThat(Thread.currentThread().isInterrupted(), is(true));
+            assertThat(stream.streamState(), is(Http2StreamState.CLOSED));
+            verify(writer).write(any(Http2FrameData.class));
+            verify(connection, never()).writeGoAwayAndFinish(any(), any());
+        } finally {
+            Thread.interrupted();
+        }
+    }
+
+    @Test
+    void connectionAbortDoesNotWriteResetFromInterruptedRunner() {
+        var reference = new AtomicReference<Http2ServerStream>();
+        var routing = mock(HttpRouting.class);
+        doAnswer(_ -> {
+            CompletableFuture.runAsync(reference.get()::abortConnection).join();
+            throw new CloseConnectionException("connection aborted");
+        }).when(routing).route(any(), any(), any());
+        var writer = mock(Http2StreamWriter.class);
+        var stream = stream(routing, writer);
+        reference.set(stream);
+        try {
+            stream.run();
+
+            assertThat(Thread.currentThread().isInterrupted(), is(true));
+            assertThat(stream.streamState(), is(Http2StreamState.CLOSED));
+            verify(writer, never()).write(any(Http2FrameData.class));
+        } finally {
+            Thread.interrupted();
+        }
+    }
+
+    @Test
+    void connectionAbortDuringResetPreservesInterruption() {
+        var reference = new AtomicReference<Http2ServerStream>();
+        var routing = mock(HttpRouting.class);
+        doAnswer(_ -> {
+            throw new CloseConnectionException("reset stream");
+        }).when(routing).route(any(), any(), any());
+        var writer = mock(Http2StreamWriter.class);
+        doAnswer(_ -> {
+            CompletableFuture.runAsync(reference.get()::abortConnection).join();
+            // lockInterruptibly clears the flag when it throws.
+            assertThat(Thread.interrupted(), is(true));
+            throw new IllegalStateException("Interrupted", new InterruptedException());
+        }).when(writer).write(any(Http2FrameData.class));
+        var stream = stream(routing, writer);
+        reference.set(stream);
+        try {
+            stream.run();
+
+            assertThat(Thread.currentThread().isInterrupted(), is(true));
+            assertThat(stream.streamState(), is(Http2StreamState.CLOSED));
+            verify(writer).write(any(Http2FrameData.class));
+        } finally {
+            Thread.interrupted();
+        }
+    }
+
+    @Test
+    void resetInterruptionWithoutConnectionAbortEscapes() {
+        var routing = mock(HttpRouting.class);
+        doAnswer(_ -> {
+            throw new CloseConnectionException("reset stream");
+        }).when(routing).route(any(), any(), any());
+        var writer = mock(Http2StreamWriter.class);
+        var failure = new IllegalStateException("Interrupted", new InterruptedException());
+        doAnswer(_ -> {
+            throw failure;
+        }).when(writer).write(any(Http2FrameData.class));
+
+        assertThat(assertThrows(IllegalStateException.class, stream(routing, writer)::run), sameInstance(failure));
+    }
+
+    @Test
+    void connectionAbortDoesNotHideUnrelatedResetFailure() {
+        var reference = new AtomicReference<Http2ServerStream>();
+        var routing = mock(HttpRouting.class);
+        doAnswer(_ -> {
+            throw new CloseConnectionException("reset stream");
+        }).when(routing).route(any(), any(), any());
+        var writer = mock(Http2StreamWriter.class);
+        var failure = new IllegalStateException("unrelated writer failure");
+        doAnswer(_ -> {
+            CompletableFuture.runAsync(reference.get()::abortConnection).join();
+            throw failure;
+        }).when(writer).write(any(Http2FrameData.class));
+        var stream = stream(routing, writer);
+        reference.set(stream);
+        try {
+            assertThat(assertThrows(IllegalStateException.class, stream::run), sameInstance(failure));
+        } finally {
+            Thread.interrupted();
+        }
+    }
 
     @Test
     void terminalDecoderClosePreservesRoutingFailure() {
@@ -275,7 +401,17 @@ class Http2ServerStreamCleanupTest {
     }
 
     private static Http2ServerStream stream(HttpRouting routing) {
-        var config = Http2Config.builder().initialWindowSize(8).build();
+        return stream(routing, mock(Http2StreamWriter.class));
+    }
+
+    private static Http2ServerStream stream(HttpRouting routing, Http2StreamWriter writer) {
+        return stream(routing, writer, Http2Config.builder().initialWindowSize(8).build(), mock(Http2Connection.class));
+    }
+
+    private static Http2ServerStream stream(HttpRouting routing,
+                                           Http2StreamWriter writer,
+                                           Http2Config config,
+                                           Http2Connection connection) {
         var listener = Http2TestFixtures.listenerContext(ListenerConfig.builder().maxPayloadSize(8).build());
         when(listener.contentEncodingContext()).thenReturn(ContentEncodingContext.create());
         when(listener.mediaContext()).thenReturn(MediaContext.create());
@@ -302,11 +438,11 @@ class Http2ServerStreamCleanupTest {
                                            STREAM_ID,
                                            Http2Settings.create(),
                                            Http2Settings.create(),
-                                           mock(Http2StreamWriter.class),
+                                           writer,
                                            flowControl,
                                            inboundFlowControl,
                                            new InboundDataBudget(8, 64),
-                                           new Http2ConnectionChecks(config, mock(Http2Connection.class)),
+                                           new Http2ConnectionChecks(config, connection),
                                            null);
         outboundFlowControl.registerStream(STREAM_ID, stream.flowControl());
         streams.put(new Http2Connection.StreamContext(STREAM_ID, config.initialWindowSize(), stream));
