@@ -750,8 +750,7 @@ class Http2ServerStream extends Http2SubProtocolWriter implements Runnable, Http
             boolean sendReset = claimResetStreamSent();
             if (sendReset) {
                 try {
-                    writeResetStream(rst, serverSettings);
-                    resetSent = true;
+                    resetSent = writeResetStream(rst, serverSettings);
                 } catch (SocketWriterException | UncheckedIOException writeFailure) {
                     connectionFailed = true;
                     throw writeFailure;
@@ -783,8 +782,7 @@ class Http2ServerStream extends Http2SubProtocolWriter implements Runnable, Http
                         boolean sendReset = claimResetStreamSent();
                         if (sendReset) {
                             try {
-                                writeResetStream(new Http2RstStream(Http2ErrorCode.INTERNAL), serverSettings);
-                                resetSent = true;
+                                resetSent = writeResetStream(new Http2RstStream(Http2ErrorCode.INTERNAL), serverSettings);
                             } catch (SocketWriterException | UncheckedIOException writeFailure) {
                                 ctx.log(LOGGER, DEBUG, "Failed to reset stream %d after handler failure", streamId);
                             }
@@ -1208,12 +1206,13 @@ class Http2ServerStream extends Http2SubProtocolWriter implements Runnable, Http
             }
             if (sendReset) {
                 try {
-                    writeResetStream(rst, clientSettings);
-                    resetWritten = true;
+                    resetWritten = writeResetStream(rst, clientSettings);
                 } catch (SocketWriterException | UncheckedIOException e) {
                     throw new ServerConnectionException("Failed to write reset stream", e);
                 }
-                connectionAttackVectorMetrics.madeYouResetCheck();
+                if (resetWritten) {
+                    connectionAttackVectorMetrics.madeYouResetCheck();
+                }
             }
         } finally {
             boolean trackedReset = resetWritten && connectionWriter != null;
@@ -1440,8 +1439,7 @@ class Http2ServerStream extends Http2SubProtocolWriter implements Runnable, Http
                 resetCompletionLock.unlock();
             }
             if (sendReset) {
-                writeResetStream(resetCode);
-                resetWritten = true;
+                resetWritten = writeResetStream(resetCode);
             }
         } finally {
             boolean trackedReset = resetWritten && connectionWriter != null;
@@ -1467,7 +1465,7 @@ class Http2ServerStream extends Http2SubProtocolWriter implements Runnable, Http
     private boolean claimResetStreamSent() {
         resetCompletionLock.lock();
         try {
-            if (remoteResetReceived || resetStreamSent) {
+            if (connectionAborted || remoteResetReceived || resetStreamSent) {
                 return false;
             }
             resetStreamSent = true;
@@ -1529,17 +1527,24 @@ class Http2ServerStream extends Http2SubProtocolWriter implements Runnable, Http
         return resetState;
     }
 
-    private void writeResetStream(Http2ErrorCode resetCode) {
+    private boolean writeResetStream(Http2ErrorCode resetCode) {
         Http2RstStream rst = new Http2RstStream(resetCode);
+        boolean written;
         try {
-            writeResetStream(rst, clientSettings);
+            written = writeResetStream(rst, clientSettings);
         } catch (SocketWriterException | UncheckedIOException e) {
             throw new ServerConnectionException("Failed to write reset stream", e);
         }
-        connectionAttackVectorMetrics.madeYouResetCheck();
+        if (written) {
+            connectionAttackVectorMetrics.madeYouResetCheck();
+        }
+        return written;
     }
 
-    private void writeResetStream(Http2RstStream reset, Http2Settings settings) {
+    private boolean writeResetStream(Http2RstStream reset, Http2Settings settings) {
+        if (connectionAborted) {
+            return false;
+        }
         resetCompletionLock.lock();
         try {
             windowUpdatesClosed = true;
@@ -1552,10 +1557,16 @@ class Http2ServerStream extends Http2SubProtocolWriter implements Runnable, Http
             if (transportObservation != null) {
                 transportObservation.localReset();
             }
+            return true;
         } catch (RuntimeException | Error e) {
             streamFailed();
             if (connectionWriter != null) {
                 streamAdmissionGate.fail();
+            }
+            if (connectionAborted && e instanceof IllegalStateException && e.getCause() instanceof InterruptedException) {
+                // Connection teardown interrupts the runner, including a pending writer-lock acquisition.
+                Thread.currentThread().interrupt();
+                return false;
             }
             throw e;
         } finally {
