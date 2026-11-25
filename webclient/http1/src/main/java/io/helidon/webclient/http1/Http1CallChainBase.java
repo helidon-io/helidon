@@ -182,8 +182,64 @@ abstract class Http1CallChainBase implements WebClientService.TransportChain {
         return serviceResponse;
     }
 
-    static boolean isChunkedEntityDiscarded(InputStream inputStream) {
-        return inputStream instanceof CloseOnceInputStream closeOnce && closeOnce.chunkedInputStream.discarded;
+    static boolean isEntityDiscarded(InputStream inputStream) {
+        InputStream wireStream = inputStream instanceof CloseOnceInputStream closeOnce ? closeOnce.wireInputStream : inputStream;
+        return switch (wireStream) {
+            case ContentLengthInputStream contentLength -> contentLength.discarded;
+            case ChunkedInputStream chunked -> chunked.discarded;
+            case EverythingInputStream everything -> everything.discarded;
+            case null, default -> false;
+        };
+    }
+
+    static boolean canCompleteEntityWithoutReading(InputStream inputStream) {
+        if (inputStream instanceof ContentLengthInputStream contentLength) {
+            return contentLength.remainingLength == 0;
+        }
+        if (inputStream instanceof CloseOnceInputStream closeOnce) {
+            return switch (closeOnce.wireInputStream) {
+                case ContentLengthInputStream contentLength -> contentLength.remainingLength == 0;
+                case ChunkedInputStream chunked -> chunked.canCompleteWithoutReading();
+                default -> false;
+            };
+        }
+        return false;
+    }
+
+    static boolean readPendingFinalChunk(InputStream inputStream) {
+        InputStream wireStream = inputStream instanceof CloseOnceInputStream closeOnce ? closeOnce.wireInputStream : inputStream;
+        return wireStream instanceof ChunkedInputStream chunked && chunked.readPendingFinalChunk();
+    }
+
+    static EntityReadTrackingStream entityReadTracker(InputStream inputStream) {
+        if (inputStream instanceof CloseOnceInputStream closeOnce
+                && closeOnce.delegate instanceof EntityReadTrackingStream tracker) {
+            return tracker;
+        }
+        return null;
+    }
+
+    static void discardEntity(InputStream inputStream) {
+        switch (inputStream) {
+            case CloseOnceInputStream closeOnce -> closeOnce.discard();
+            case ContentLengthInputStream contentLength -> {
+                contentLength.finished = true;
+                contentLength.discarded = true;
+                contentLength.currentBuffer = null;
+            }
+            case ChunkedInputStream chunked -> {
+                chunked.finished = true;
+                chunked.discarded = true;
+                chunked.currentBuffer = null;
+            }
+            case EverythingInputStream everything -> {
+                everything.finished = true;
+                everything.discarded = true;
+                everything.currentBuffer = null;
+            }
+            case null, default -> {
+            }
+        }
     }
 
     static void writeHeaders(ClientConnection connection,
@@ -610,7 +666,6 @@ abstract class Http1CallChainBase implements WebClientService.TransportChain {
         } else {
             decoder = ContentDecoder.NO_OP;
         }
-        InputStream inputStream;
         if (isChunkedFinalTransferCoding(responseHeaders)) {
             var chunkedInputStream = new ChunkedInputStream(connection,
                                                           reader,
@@ -627,25 +682,38 @@ abstract class Http1CallChainBase implements WebClientService.TransportChain {
                 }
                 throw e;
             }
-            return new CloseOnceInputStream(transportObservation == null
-                                                    ? decodedStream : transportObservation.inputStream(decodedStream),
-                                            chunkedInputStream);
-        } else if (!responseHeaders.contains(HeaderNames.TRANSFER_ENCODING)
+            if (transportObservation != null) {
+                decodedStream = transportObservation.inputStream(decodedStream);
+            }
+            if (responseHeaders.contains(HeaderNames.TRAILER)) {
+                decodedStream = new EntityReadTrackingStream(decodedStream);
+            }
+            return new CloseOnceInputStream(decodedStream, chunkedInputStream);
+        }
+
+        InputStream wireStream;
+        if (!responseHeaders.contains(HeaderNames.TRANSFER_ENCODING)
                 && responseHeaders.contains(HeaderNames.CONTENT_LENGTH)) {
             long length = responseHeaders.contentLength().getAsLong();
-            inputStream = new ContentLengthInputStream(helidonSocket,
-                                                       reader,
-                                                       whenComplete,
-                                                       response,
-                                                       length,
-                                                       recvListener,
-                                                       transportObservation);
+            wireStream = new ContentLengthInputStream(helidonSocket,
+                                                      reader,
+                                                      whenComplete,
+                                                      response,
+                                                      length,
+                                                      recvListener,
+                                                      transportObservation);
         } else {
-            // we assume the rest of the connection is entity (valid for HTTP/1.0, HTTP CONNECT method etc.
-            inputStream = new EverythingInputStream(helidonSocket, reader, whenComplete, response, recvListener,
+            // A close-delimited entity occupies the rest of the connection.
+            wireStream = new EverythingInputStream(helidonSocket, reader, whenComplete, response, recvListener,
                                                    transportObservation);
         }
-        return decoder.apply(inputStream);
+        InputStream decodedStream = decoder.apply(wireStream);
+        if (decodedStream == wireStream && transportObservation == null) {
+            return wireStream;
+        }
+        return new CloseOnceInputStream(transportObservation == null
+                                                ? decodedStream : transportObservation.inputStream(decodedStream),
+                                        wireStream);
     }
 
     static int readChunkSize(DataReader reader) {
@@ -755,6 +823,7 @@ abstract class Http1CallChainBase implements WebClientService.TransportChain {
 
         private BufferData currentBuffer;
         private boolean finished;
+        private boolean discarded;
         private long remainingLength;
 
         ContentLengthInputStream(HelidonSocket socket,
@@ -860,6 +929,7 @@ abstract class Http1CallChainBase implements WebClientService.TransportChain {
 
         private BufferData currentBuffer;
         private boolean finished;
+        private boolean discarded;
 
         EverythingInputStream(HelidonSocket helidonSocket,
                               DataReader reader,
@@ -951,6 +1021,7 @@ abstract class Http1CallChainBase implements WebClientService.TransportChain {
         private int chunkRemaining;
         private boolean chunkTerminatorPending;
         private boolean bufferedTerminatorValidated;
+        private boolean payloadRead;
 
         private boolean discarded;
 
@@ -1004,9 +1075,8 @@ abstract class Http1CallChainBase implements WebClientService.TransportChain {
         @Override
         public void close() throws IOException {
             if (!finished && failure == null) {
-                if (currentBuffer != null
-                        && currentBuffer.consumed()
-                        && chunkRemaining == 0) {
+                if ((currentBuffer != null && currentBuffer.consumed() && chunkRemaining == 0)
+                        || (!payloadRead && canCompleteWithoutReading())) {
                     try {
                         consumeChunkTerminator();
                     } catch (RuntimeException e) {
@@ -1031,6 +1101,67 @@ abstract class Http1CallChainBase implements WebClientService.TransportChain {
                 }
                 entityProcessedRunnable.run();
             }
+        }
+
+        private boolean canCompleteWithoutReading() {
+            if (hasPendingPayloadOrFailure()) {
+                return false;
+            }
+            int available = reader.available();
+            if (available == 0) {
+                return false;
+            }
+            BufferData buffered = reader.getBuffer(available);
+            if (!finished && chunkTerminatorPending) {
+                if (buffered.available() < 2 || buffered.read() != Bytes.CR_BYTE || buffered.read() != Bytes.LF_BYTE) {
+                    return false;
+                }
+            }
+            if (!finished) {
+                int sizeLineLength = buffered.indexOf(Bytes.CR_BYTE);
+                if (sizeLineLength < 0 || sizeLineLength >= 256 || buffered.available() < sizeLineLength + 2) {
+                    return false;
+                }
+                try {
+                    if (parseChunkSizeLine(buffered.readString(sizeLineLength, StandardCharsets.US_ASCII)) != 0) {
+                        return false;
+                    }
+                } catch (RuntimeException _) {
+                    return false;
+                }
+                if (buffered.read() != Bytes.CR_BYTE || buffered.read() != Bytes.LF_BYTE) {
+                    return false;
+                }
+            }
+            int ending = 0x0D0A;
+            while (buffered.available() > 0) {
+                ending = (ending << 8) | buffered.read();
+                if (ending == 0x0D0A0D0A) {
+                    return true;
+                }
+            }
+            return false;
+        }
+
+        private boolean readPendingFinalChunk() {
+            // The streaming reader may have completed a replacement body supplied by a service.
+            if (!payloadRead || hasPendingPayloadOrFailure()) {
+                return false;
+            }
+            if (finished) {
+                return true;
+            }
+            consumeChunkTerminator();
+            chunkRemaining = readChunkSize(reader);
+            if (chunkRemaining != 0) {
+                return false;
+            }
+            finish();
+            return true;
+        }
+
+        private boolean hasPendingPayloadOrFailure() {
+            return failure != null || discarded || chunkRemaining != 0 || (currentBuffer != null && !currentBuffer.consumed());
         }
 
         private void consumeExpectedFinalChunk() {
@@ -1075,6 +1206,7 @@ abstract class Http1CallChainBase implements WebClientService.TransportChain {
                     bufferedTerminatorValidated = true;
                 }
                 currentBuffer = reader.readBuffer(toRead);
+                payloadRead = true;
                 chunkRemaining -= toRead;
                 chunkTerminatorPending = chunkRemaining == 0;
                 if (chunkTerminatorPending && reader.available() >= 2) {
@@ -1131,18 +1263,26 @@ abstract class Http1CallChainBase implements WebClientService.TransportChain {
 
     private static final class CloseOnceInputStream extends FilterInputStream {
         private final AtomicBoolean closed = new AtomicBoolean();
-        private final ChunkedInputStream chunkedInputStream;
+        private final InputStream delegate;
+        private final InputStream wireInputStream;
 
-        private CloseOnceInputStream(InputStream inputStream, ChunkedInputStream chunkedInputStream) {
+        private CloseOnceInputStream(InputStream inputStream, InputStream wireInputStream) {
             super(inputStream);
-            this.chunkedInputStream = chunkedInputStream;
+            this.delegate = inputStream;
+            this.wireInputStream = wireInputStream;
         }
 
         @Override
         public void close() throws IOException {
             if (closed.compareAndSet(false, true)) {
-                super.close();
+                delegate.close();
             }
+        }
+
+        private void discard() {
+            discardEntity(wireInputStream);
+            // Cancellation exposes EOF without asking an unfinished decoder to read more compressed bytes.
+            in = InputStream.nullInputStream();
         }
     }
 
