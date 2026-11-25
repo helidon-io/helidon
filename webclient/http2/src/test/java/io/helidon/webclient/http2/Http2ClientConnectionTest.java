@@ -16,7 +16,9 @@
 
 package io.helidon.webclient.http2;
 
+import java.io.FilterInputStream;
 import java.io.IOException;
+import java.io.InputStream;
 import java.io.UncheckedIOException;
 import java.net.InetAddress;
 import java.nio.charset.StandardCharsets;
@@ -33,7 +35,9 @@ import java.util.concurrent.LinkedBlockingQueue;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
+import java.util.function.BiFunction;
 
 import io.helidon.common.Size;
 import io.helidon.common.buffers.BufferData;
@@ -2346,7 +2350,8 @@ class Http2ClientConnectionTest {
                                                              stream,
                                                              new CompletableFuture<>(),
                                                              status,
-                                                             ClientResponseHeaders.create(headers.httpHeaders()));
+                                                             ClientResponseHeaders.create(headers.httpHeaders()),
+                                                             true);
             assertThat(outputStreamResponse.headers().get(HeaderNames.CONTENT_LENGTH).get(), is("123"));
             assertThat(outputStreamResponse.inputStream().isPresent(), is(false));
 
@@ -2595,7 +2600,7 @@ class Http2ClientConnectionTest {
     }
 
     @ParameterizedTest(name = "termination: {0}, queued end: {1}")
-    @CsvSource({"peer reset, none", "peer reset, DATA", "peer reset, HEADERS", "stream.cancel, none"})
+    @CsvSource({"peer reset, none", "peer reset, DATA", "peer reset, HEADERS", "stream.cancel, none", "response.close, none"})
     void multipartTrailerCancellationRestoresQueuedConnectionCreditExactlyOnce(String termination, String queuedEnd)
             throws Exception {
         boolean peerReset = termination.equals("peer reset");
@@ -2680,7 +2685,11 @@ class Http2ClientConnectionTest {
                                                              encodedResponseHeaders(false), inboundTable, huffman));
                         return siblingStream.readHeaders().status();
                     });
-                    multipartStream.cancel();
+                    if (termination.equals("response.close")) {
+                        publicResponse(test, multipartStream, headers, new CompletableFuture<>(), (input, _) -> input).close();
+                    } else {
+                        multipartStream.cancel();
+                    }
                     assertThat("Direct cancellation settles the advertised trailer future", trailers.isCompletedExceptionally(),
                                is(true));
                     var failure = assertThrows(CompletionException.class, trailers::join);
@@ -2728,6 +2737,128 @@ class Http2ClientConnectionTest {
             } finally {
                 multipartStream.close();
                 siblingStream.close();
+                connection.close();
+            }
+        }
+    }
+
+    private static Http2ClientResponseImpl publicResponse(MockedConnectionTestContext test,
+                                                          Http2ClientStream stream,
+                                                          Http2Headers headers,
+                                                          CompletableFuture<WebClientServiceResponse> serviceComplete,
+                                                          BiFunction<InputStream, WebClientServiceResponse, InputStream> decorate) {
+        var responseComplete = new CompletableFuture<Void>();
+        var chain = new Http2CallEntityChain(test.client, mock(Http2ClientRequestImpl.class), new CompletableFuture<>(),
+                                             serviceComplete, BufferData.EMPTY_BYTES);
+        chain.stream(stream);
+        var serviceResponse = Http2CallChainBase.createServiceResponse(mock(WebClientServiceRequest.class),
+                                                                      test.clientConfig,
+                                                                      stream,
+                                                                      serviceComplete,
+                                                                      Status.OK_200,
+                                                                      ClientResponseHeaders.create(headers.httpHeaders()),
+                                                                      false);
+        responseComplete.thenRun(() -> serviceComplete.complete(serviceResponse));
+        return new Http2ClientResponseImpl(test.clientConfig, "h2", serviceResponse.status(), null,
+                                           serviceResponse.headers(), serviceResponse.trailers(),
+                                           decorate.apply(serviceResponse.inputStream().orElseThrow(), serviceResponse),
+                                           null, null, stream,
+                                           responseComplete, chain::closeResponse, Long.MAX_VALUE, false, null);
+    }
+
+    @ParameterizedTest(name = "reentrant response close: {0}")
+    @ValueSource(booleans = {false, true})
+    void overlappingResponseCloseWaitsForCancellationCleanup(boolean reentrant) throws Exception {
+        try (MockedConnectionTestContext test = new MockedConnectionTestContext()) {
+            var responseRef = new AtomicReference<Http2ClientResponseImpl>();
+            var closeDuringReset = new AtomicBoolean();
+            var cleanupDuringReset = new AtomicBoolean();
+            var serviceComplete = new CompletableFuture<WebClientServiceResponse>();
+            var decoratorCloses = new AtomicInteger();
+            if (reentrant) {
+                when(test.client.sendListener()).thenReturn(new Http2FrameListener() {
+                    @Override
+                    public void frame(SocketContext ctx, int streamId, Http2RstStream reset) {
+                        responseRef.get().close();
+                        cleanupDuringReset.set(decoratorCloses.get() != 0 || serviceComplete.isDone());
+                        closeDuringReset.set(true);
+                    }
+                });
+            }
+
+            test.offerInbound(settingsFrame(1));
+            Http2ClientConnection connection = test.createConnection(false);
+            Http2ClientStream stream = connection.createStream(STREAM_CONFIG);
+            try {
+                stream.writeHeaders(requestHeaders(), true);
+                var headers = Http2Headers.create(WritableHeaders.create().set(HeaderNames.TRAILER, "x-result")).status(Status.OK_200);
+                var inboundTable = Http2Headers.DynamicTable.create(Http2Setting.HEADER_TABLE_SIZE.defaultValue());
+                test.offerInbound(encodedHeaderFrame(stream.streamId(), headers, inboundTable, Http2HuffmanEncoder.create()));
+                assertThat(stream.readHeaders().status(), is(Status.OK_200));
+
+                long initialWindow = connection.flowControl().incrementInboundConnectionWindowSize(0);
+                Http2FrameData queued = dataFrame(stream.streamId(), new byte[] {'x'}, false);
+                assertThat(connection.handle(queued.header(), queued.data()), is(true));
+                assertThat(connection.flowControl().incrementInboundConnectionWindowSize(0), is(initialWindow - 1));
+
+                var decoratorWindow = new AtomicReference<Long>();
+                var decoratorTrailersSettled = new AtomicBoolean();
+                Http2ClientResponseImpl response = publicResponse(test, stream, headers, serviceComplete, (input, service) ->
+                        new FilterInputStream(input) {
+                            @Override
+                            public void close() throws IOException {
+                                decoratorCloses.incrementAndGet();
+                                decoratorWindow.set(connection.flowControl().incrementInboundConnectionWindowSize(0));
+                                decoratorTrailersSettled.set(service.trailers().isCompletedExceptionally());
+                                super.close();
+                            }
+                        });
+                responseRef.set(response);
+                var serviceCalls = new AtomicInteger();
+                var serviceChecked = serviceComplete.thenAccept(service -> {
+                    serviceCalls.incrementAndGet();
+                    assertThat("Service completion sees refunded connection credit",
+                               connection.flowControl().incrementInboundConnectionWindowSize(0), is(initialWindow));
+                    assertThat("Service completion sees settled mapped trailers", service.trailers().isCompletedExceptionally(),
+                               is(true));
+                    var failure = assertThrows(CompletionException.class, service.trailers()::join);
+                    assertThat(failure.getCause(), instanceOf(Http2Exception.class));
+                    assertThat(((Http2Exception) failure.getCause()).code(), is(Http2ErrorCode.CANCEL));
+                });
+
+                if (reentrant) {
+                    CompletableFuture.runAsync(stream::cancel).get(TEST_WAIT_TIMEOUT.toMillis(), TimeUnit.MILLISECONDS);
+                    assertThat("The reset listener called response.close()", closeDuringReset.get(), is(true));
+                    assertThat("Reentrant close leaves callbacks pending inside the reset listener", cleanupDuringReset.get(), is(false));
+                } else {
+                    var blockedReset = test.blockNextWriteNow();
+                    var cancel = CompletableFuture.runAsync(stream::cancel);
+                    try {
+                        assertThat(blockedReset.awaitEntered(), is(true));
+                        CompletableFuture.runAsync(response::close).get(TEST_WAIT_TIMEOUT.toMillis(), TimeUnit.MILLISECONDS);
+                        assertThat("Concurrent close leaves the decorator open while reset is blocked", decoratorCloses.get(), is(0));
+                        assertThat("Concurrent close leaves the service pending while reset is blocked", serviceComplete.isDone(),
+                                   is(false));
+                    } finally {
+                        blockedReset.release();
+                        cancel.get(TEST_WAIT_TIMEOUT.toMillis(), TimeUnit.MILLISECONDS);
+                    }
+                }
+
+                serviceChecked.get(TEST_WAIT_TIMEOUT.toMillis(), TimeUnit.MILLISECONDS);
+                long deadline = System.nanoTime() + TEST_WAIT_TIMEOUT.toNanos();
+                while (connection.stream(stream.streamId()) != null && System.nanoTime() < deadline) {
+                    Thread.sleep(1);
+                }
+                assertThat("Deferred response close removes the stream from the connection",
+                           connection.stream(stream.streamId()), nullValue());
+                assertThat("Decorator cleanup sees refunded connection credit", decoratorWindow.get(), is(initialWindow));
+                assertThat("Decorator cleanup sees settled mapped trailers", decoratorTrailersSettled.get(), is(true));
+                response.close();
+                assertThat(decoratorCloses.get(), is(1));
+                assertThat(serviceCalls.get(), is(1));
+            } finally {
+                stream.close();
                 connection.close();
             }
         }

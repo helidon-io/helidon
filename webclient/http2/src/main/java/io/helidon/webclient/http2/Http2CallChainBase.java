@@ -25,12 +25,10 @@ import java.util.Optional;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.Consumer;
-import java.util.function.Function;
 
 import io.helidon.common.buffers.BufferData;
 import io.helidon.http.ClientRequestHeaders;
 import io.helidon.http.ClientResponseHeaders;
-import io.helidon.http.ClientResponseTrailers;
 import io.helidon.http.Header;
 import io.helidon.http.HeaderNames;
 import io.helidon.http.HeaderValues;
@@ -42,8 +40,10 @@ import io.helidon.http.encoding.ContentDecoder;
 import io.helidon.http.encoding.ContentEncodingContext;
 import io.helidon.http.http2.Http2Exception;
 import io.helidon.http.http2.Http2Headers;
+import io.helidon.http.media.ReadableEntity;
 import io.helidon.webclient.api.ClientConnection;
 import io.helidon.webclient.api.ClientConnectionTarget;
+import io.helidon.webclient.api.ClientResponseEntity;
 import io.helidon.webclient.api.ClientUri;
 import io.helidon.webclient.api.ConnectionKey;
 import io.helidon.webclient.api.HttpClientConfig;
@@ -93,19 +93,34 @@ abstract class Http2CallChainBase implements WebClientService.TransportChain {
                                                           Http2ClientStream stream,
                                                           CompletableFuture<WebClientServiceResponse> whenComplete,
                                                           Status responseStatus,
-                                                          ClientResponseHeaders clientResponseHeaders) {
+                                                          ClientResponseHeaders clientResponseHeaders,
+                                                          boolean streamingUpload) {
         WebClientServiceResponse.Builder builder = WebClientServiceResponse.builder();
+        boolean advertisedTrailers = clientResponseHeaders.contains(HeaderNames.TRAILER);
 
         // we need an instance to create it, so let's just use a reference
         AtomicReference<WebClientServiceResponse> response = new AtomicReference<>();
         if (stream.hasEntity()) {
             ContentDecoder decoder = contentDecoder(clientResponseHeaders, clientConfig);
-            builder.inputStream(decoder.apply(new RequestingInputStream(stream, whenComplete, response)));
+            var wireInput = new RequestingInputStream(stream, whenComplete, response);
+            InputStream decoded = decoder.apply(wireInput);
+            // A decoder can still supply bytes to a forwarding service after the wire input is exhausted.
+            if (advertisedTrailers || decoded != wireInput) {
+                var tracked = new EntityReadTrackingStream(decoded);
+                stream.decodedInputStream(tracked);
+                decoded = tracked;
+            }
+            builder.inputStream(decoded);
+        }
+        if (advertisedTrailers) {
+            builder.trailers(stream.responseTrailers());
+        } else if (!streamingUpload) {
+            // Streaming uploads use the builder's empty trailers when none are advertised.
+            builder.trailers(CompletableFuture.failedFuture(new IllegalStateException("No trailers are expected.")));
         }
         WebClientServiceResponse serviceResponse = builder
                 .serviceRequest(serviceRequest)
                 .whenComplete(whenComplete)
-                .connection(stream)
                 .status(responseStatus)
                 .headers(clientResponseHeaders)
                 .connection(stream)
@@ -117,6 +132,18 @@ abstract class Http2CallChainBase implements WebClientService.TransportChain {
 
     static Http2Headers readHeaders(Http2ClientStream stream) {
         return readHeaders(stream, null);
+    }
+
+    static boolean canCompleteEntityWithoutReading(InputStream inputStream) {
+        return inputStream instanceof RequestingInputStream requesting
+                && (requesting.finished || (!requesting.hasPendingPayload() && requesting.stream.entityFullyRead()));
+    }
+
+    static boolean readPendingTrailers(InputStream inputStream, boolean waitForTrailers) {
+        // Only wait after the original stream supplied DATA to the entity reader.
+        return inputStream instanceof RequestingInputStream requesting
+                && !requesting.hasPendingPayload()
+                && requesting.stream.readPendingTrailers(waitForTrailers && requesting.currentBuffer != null);
     }
 
     static Http2Headers readHeaders(Http2ClientStream stream, Duration readTimeout) {
@@ -357,15 +384,17 @@ abstract class Http2CallChainBase implements WebClientService.TransportChain {
         this.responseStatus = response.status();
 
         WebClientServiceResponse.Builder builder = WebClientServiceResponse.builder();
-        if (response.entity().hasEntity()) {
-            builder.inputStream(response.inputStream());
+        ReadableEntity entity = response.entity();
+        var resource = new Http1ResponseResource(response, entity);
+        if (resource.inputStream() != null) {
+            builder.inputStream(resource.inputStream());
         }
         return builder
                 .serviceRequest(serviceRequest)
                 .whenComplete(whenComplete)
                 .status(response.status())
                 .headers(response.headers())
-                .connection(new Http2CallEntityChain.Http1ResponseResource(response))
+                .connection(resource)
                 .build();
     }
 
@@ -383,31 +412,7 @@ abstract class Http2CallChainBase implements WebClientService.TransportChain {
         this.responseStatus = headers.status();
         captureProtocolResponse(responseStatus, responseHeaders);
 
-        WebClientServiceResponse.Builder builder = WebClientServiceResponse.builder();
-
-        // we need an instance to create it, so let's just use a reference
-        AtomicReference<WebClientServiceResponse> response = new AtomicReference<>();
-        if (stream.hasEntity()) {
-            ContentDecoder decoder = contentDecoder(responseHeaders, clientConfig);
-            builder.inputStream(decoder.apply(new RequestingInputStream(stream, whenComplete, response)));
-        }
-
-        if (responseHeaders.contains(HeaderNames.TRAILER)) {
-            builder.trailers(stream.trailers().thenApply(ClientResponseTrailers::create));
-        } else {
-            builder.trailers(CompletableFuture.failedFuture(new IllegalStateException("No trailers are expected.")));
-        }
-
-        WebClientServiceResponse serviceResponse = builder
-                .serviceRequest(serviceRequest)
-                .whenComplete(whenComplete)
-                .status(responseStatus)
-                .headers(responseHeaders)
-                .connection(stream)
-                .build();
-
-        response.set(serviceResponse);
-        return serviceResponse;
+        return createServiceResponse(serviceRequest, clientConfig, stream, whenComplete, responseStatus, responseHeaders, false);
     }
 
     protected void captureProtocolResponse(Status status, ClientResponseHeaders headers) {
@@ -605,7 +610,7 @@ abstract class Http2CallChainBase implements WebClientService.TransportChain {
     }
 
     private static class RequestingInputStream extends InputStream {
-        private final Function<Integer, BufferData> bufferFunction;
+        private final Http2ClientStream stream;
         private final Runnable entityProcessedRunnable;
 
         private BufferData currentBuffer;
@@ -614,7 +619,8 @@ abstract class Http2CallChainBase implements WebClientService.TransportChain {
         RequestingInputStream(Http2ClientStream stream,
                               CompletableFuture<WebClientServiceResponse> whenComplete,
                               AtomicReference<WebClientServiceResponse> response) {
-            this.bufferFunction = stream::read;
+            this.stream = stream;
+            stream.responseInputStream(this);
             // we can only get the response at the time of completion, as the instance is created after this constructor
             // returns
             this.entityProcessedRunnable = () -> whenComplete.complete(response.get());
@@ -649,20 +655,45 @@ abstract class Http2CallChainBase implements WebClientService.TransportChain {
                 currentBuffer = null;
             }
             if (currentBuffer == null) {
-                currentBuffer = bufferFunction.apply(estimate);
+                currentBuffer = stream.read(estimate);
                 if (currentBuffer == null || currentBuffer == BufferData.empty()) {
                     entityProcessedRunnable.run();
                     finished = true;
                 }
             }
         }
+
+        private boolean hasPendingPayload() {
+            return currentBuffer != null && !currentBuffer.consumed();
+        }
     }
 
     protected static class Http1ResponseResource implements ReleasableResource {
         private final HttpClientResponse response;
+        private final ReadableEntity entity;
+        private final InputStream inputStream;
 
-        Http1ResponseResource(HttpClientResponse response) {
+        Http1ResponseResource(HttpClientResponse response, ReadableEntity entity) {
             this.response = response;
+            this.entity = entity;
+            if (entity.hasEntity()) {
+                InputStream input = entity.inputStream();
+                this.inputStream = response.headers().contains(HeaderNames.TRAILER) ? new EntityReadTrackingStream(input) : input;
+            } else {
+                this.inputStream = null;
+            }
+        }
+
+        InputStream inputStream() {
+            return inputStream;
+        }
+
+        void closeStreaming(Runnable closeStream, boolean completed) {
+            try (HttpClientResponse _ = response) {
+                if (entity instanceof ClientResponseEntity clientEntity) {
+                    clientEntity.closeStreaming(closeStream, completed);
+                }
+            }
         }
 
         @Override

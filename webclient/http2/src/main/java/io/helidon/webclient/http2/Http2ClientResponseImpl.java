@@ -41,6 +41,8 @@ import io.helidon.webclient.api.WebClientServiceRequest;
 import io.helidon.webclient.api.WebClientServiceResponse;
 
 class Http2ClientResponseImpl implements Http2ClientResponse {
+    private static final System.Logger LOGGER = System.getLogger(Http2ClientResponseImpl.class.getName());
+
     private final HttpClientConfig httpClientConfig;
     private final String protocolId;
     private final Status responseStatus;
@@ -51,6 +53,7 @@ class Http2ClientResponseImpl implements Http2ClientResponse {
     private final Runnable closeResponseRunnable;
     private final CompletableFuture<ClientResponseTrailers> responseTrailers;
     private final InputStream inputStream;
+    private final EntityReadTrackingStream decodedInput;
     private final MediaContext mediaContext;
     private final ClientUri lastEndpointUri;
     private final boolean hasRequestEntity;
@@ -58,6 +61,7 @@ class Http2ClientResponseImpl implements Http2ClientResponse {
     private final AtomicBoolean closed = new AtomicBoolean(false);
     private final long maxBufferedEntitySize;
     private boolean entityRequested;
+    private boolean canProbeEntity = true;
 
     Http2ClientResponseImpl(HttpClientConfig httpClientConfig,
                             String protocolId,
@@ -84,6 +88,19 @@ class Http2ClientResponseImpl implements Http2ClientResponse {
         this.mediaContext = mediaContext;
         this.lastEndpointUri = lastEndpointUri;
         this.stream = stream;
+        this.decodedInput = switch (stream) {
+            case Http2ClientStream nativeStream -> nativeStream.decodedInputStream();
+            case Http2CallChainBase.Http1ResponseResource fallback
+                    when fallback.inputStream() instanceof EntityReadTrackingStream tracked -> tracked;
+            case null, default -> null;
+        };
+        if (decodedInput != null) {
+            canProbeEntity = inputStream == decodedInput;
+        } else if (stream instanceof Http2ClientStream nativeStream) {
+            // Services can consume the wire body before returning an independent multipart input.
+            InputStream original = nativeStream.responseInputStream();
+            canProbeEntity = inputStream == original || !Http2CallChainBase.canCompleteEntityWithoutReading(original);
+        }
         this.complete = complete;
         this.closeResponseRunnable = closeResponseRunnable;
         this.maxBufferedEntitySize = maxBufferedEntitySize;
@@ -145,7 +162,8 @@ class Http2ClientResponseImpl implements Http2ClientResponse {
                 requestHeaders,
                 responseHeaders,
                 mediaContext,
-                maxBufferedEntitySize);
+                maxBufferedEntitySize,
+                this::closeStreamingEntity);
     }
 
     Http2ClientStream stream() {
@@ -176,6 +194,36 @@ class Http2ClientResponseImpl implements Http2ClientResponse {
                 .build();
     }
 
+    private void closeStreamingEntity(Runnable completionProbe, boolean completed) {
+        try (Http2ClientResponse _ = this) {
+            if (!closed.get()) {
+                if (stream instanceof Http2CallChainBase.Http1ResponseResource fallback) {
+                    Runnable closeSelected = canProbeEntity ? completionProbe : this::closeInputStream;
+                    fallback.closeStreaming(closeSelected, completed && canProbeEntity);
+                } else if (stream instanceof Http2ClientStream http2Stream) {
+                    try {
+                        InputStream wireInput = http2Stream.responseInputStream();
+                        boolean wireComplete = Http2CallChainBase.canCompleteEntityWithoutReading(wireInput)
+                                || (completed && Http2CallChainBase.readPendingTrailers(wireInput, canProbeEntity));
+                        // The end of the wire body does not establish EOF on an independent service-supplied input.
+                        if (wireComplete && canProbeEntity) {
+                            completionProbe.run();
+                        }
+                    } catch (RuntimeException | Error failure) {
+                        try {
+                            http2Stream.cancelIfTrailersPending(failure);
+                        } catch (RuntimeException | Error cancelFailure) {
+                            if (cancelFailure != failure) {
+                                failure.addSuppressed(cancelFailure);
+                            }
+                        }
+                        throw failure;
+                    }
+                }
+            }
+        }
+    }
+
     private BufferData readBytes(int estimate) {
         if (closed.get()) {
             throw new IllegalStateException("Response is closed");
@@ -184,7 +232,12 @@ class Http2ClientResponseImpl implements Http2ClientResponse {
             // Empty buffer is considered as a fully consumed entity
             // so estimate can't be less than 1
             byte[] buffer = new byte[estimate > 0 ? estimate : 16];
+            // Count origin reads made by the selected entity. Prefetch in a service can precede an independent replacement.
+            long originalBytes = decodedInput == null ? 0 : decodedInput.bytesRead();
             int read = inputStream.read(buffer);
+            if (decodedInput != null && decodedInput.bytesRead() != originalBytes) {
+                canProbeEntity = true;
+            }
             if (read < 1) {
                 return BufferData.empty();
             }
@@ -206,24 +259,65 @@ class Http2ClientResponseImpl implements Http2ClientResponse {
 
     @Override
     public void close() {
-        if (!closed.getAndSet(true)) {
+        close(null);
+    }
+
+    private void close(RuntimeException entityFailure) {
+        if (closed.getAndSet(true)) {
+            return;
+        }
+        if (stream instanceof Http2ClientStream http2Stream) {
+            CompletableFuture<Void> pending;
             try {
-                // HTTP/1 fallback retains ownership of its entity stream.
-                if (inputStream != null && !(stream instanceof Http2CallChainBase.Http1ResponseResource)) {
-                    inputStream.close();
+                pending = http2Stream.cancelIfTrailersPending(entityFailure);
+            } catch (RuntimeException | Error failure) {
+                try {
+                    closeResources();
+                } catch (RuntimeException | Error closeFailure) {
+                    if (closeFailure != failure) {
+                        failure.addSuppressed(closeFailure);
+                    }
                 }
-            } catch (IOException e) {
-                throw new UncheckedIOException(e);
-            } finally {
-                complete.complete(null);
-                closeResponseRunnable.run();
+                throw failure;
             }
+            if (pending != null) {
+                // The reset listener may itself have called close. Let cancellation finish before notifying services.
+                pending.handleAsync((_, _) -> {
+                    closeResources();
+                    return null;
+                }, Thread::startVirtualThread).exceptionally(failure -> {
+                    LOGGER.log(System.Logger.Level.WARNING, "Deferred HTTP/2 response close failed", failure);
+                    return null;
+                });
+                return;
+            }
+        }
+        closeResources();
+    }
+
+    private void closeResources() {
+        try {
+            // HTTP/1 fallback retains ownership of its entity stream.
+            if (inputStream != null && !(stream instanceof Http2CallChainBase.Http1ResponseResource)) {
+                closeInputStream();
+            }
+        } finally {
+            complete.complete(null);
+            closeResponseRunnable.run();
+        }
+    }
+
+    private void closeInputStream() {
+        try {
+            inputStream.close();
+        } catch (IOException e) {
+            throw new UncheckedIOException(e);
         }
     }
 
     private void closeAfterEntityFailure(RuntimeException failure) {
         try {
-            close();
+            close(failure);
         } catch (RuntimeException closeFailure) {
             if (closeFailure != failure) {
                 failure.addSuppressed(closeFailure);
