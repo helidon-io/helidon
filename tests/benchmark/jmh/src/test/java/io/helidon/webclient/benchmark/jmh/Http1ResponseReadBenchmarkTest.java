@@ -43,7 +43,7 @@ class Http1ResponseReadBenchmarkTest {
             handlers.shutdown();
 
             assertThrows(RejectedExecutionException.class,
-                         () -> Http1ResponseReadJmhBenchmark.submitResponseHandler(accepted, handlers, sockets, () -> { }));
+                         () -> Http1BenchmarkResponder.submitResponseHandler(accepted, handlers, sockets, () -> { }));
 
             assertThat(accepted.isClosed(), is(true));
             assertThat(sockets, is(Set.of()));

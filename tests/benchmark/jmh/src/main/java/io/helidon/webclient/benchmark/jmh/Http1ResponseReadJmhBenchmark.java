@@ -29,14 +29,9 @@ import java.nio.charset.StandardCharsets;
 import java.time.Duration;
 import java.util.Arrays;
 import java.util.Set;
-import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ExecutionException;
-import java.util.concurrent.ExecutorService;
-import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
-import java.util.concurrent.atomic.AtomicLong;
-import java.util.concurrent.atomic.AtomicReference;
 import java.util.zip.GZIPInputStream;
 import java.util.zip.GZIPOutputStream;
 
@@ -102,30 +97,10 @@ public class Http1ResponseReadJmhBenchmark {
     private byte[] body;
     private byte[] destination;
     private long expectedSignature;
-    private RawResponder responder;
+    private Http1BenchmarkResponder responder;
     private Http1Client client;
     private String originalConnection;
     private String latestConnection;
-
-    static void submitResponseHandler(Socket socket, ExecutorService handlers, Set<Socket> sockets, Runnable handler)
-            throws IOException {
-        try {
-            socket.setTcpNoDelay(true);
-            socket.setSoTimeout((int) TIMEOUT.toMillis());
-            sockets.add(socket);
-            handlers.submit(handler);
-        } catch (IOException | RuntimeException | Error failure) {
-            // The acceptor owns the socket until the handler has been submitted successfully.
-            try {
-                socket.close();
-            } catch (IOException closeFailure) {
-                failure.addSuppressed(closeFailure);
-            } finally {
-                sockets.remove(socket);
-            }
-            throw failure;
-        }
-    }
 
     @Setup
     public void setup() throws IOException {
@@ -135,7 +110,7 @@ public class Http1ResponseReadJmhBenchmark {
         expectedSignature = signature(body.length, body[0] & 0xff, body[body.length - 1] & 0xff);
         byte[] wireBody = selected.gzip() ? gzip(body) : body;
         try {
-            responder = new RawResponder(wireBody, selected);
+            responder = RawResponse.start(wireBody, selected);
             client = Http1Client.builder()
                     .baseUri((selected.tls() ? "https" : "http") + "://localhost:" + responder.port())
                     .tls(selected.tls() ? clientTls() : Tls.builder().enabled(false).build())
@@ -473,64 +448,26 @@ public class Http1ResponseReadJmhBenchmark {
         }
     }
 
-    private static final class RawResponder implements AutoCloseable {
+    private record RawResponse(byte[] wireBody, Scenario scenario) {
         private static final byte[] CRLF = {'\r', '\n'};
         private static final byte[] FINAL_CHUNK = {'0', '\r', '\n', '\r', '\n'};
         private static final int CHUNK_BYTES = 8192;
 
-        private final byte[] wireBody;
-        private final Scenario scenario;
-        private final ServerSocket listener;
-        private final ExecutorService handlers = Executors.newVirtualThreadPerTaskExecutor();
-        private final Set<Socket> sockets = ConcurrentHashMap.newKeySet();
-        private final AtomicLong connections = new AtomicLong();
-        private final AtomicReference<Throwable> failure = new AtomicReference<>();
-        private final Thread acceptor;
-        private volatile boolean stopping;
-
-        private RawResponder(byte[] wireBody, Scenario scenario) throws IOException {
-            this.wireBody = wireBody;
-            this.scenario = scenario;
-            listener = scenario.tls() ? serverTls().createServerSocket() : new ServerSocket();
-            listener.bind(new InetSocketAddress("localhost", 0));
-            acceptor = Thread.ofPlatform().daemon(true).name("http1-response-benchmark-accept").start(this::accept);
-        }
-
-        @Override
-        public void close() throws IOException {
-            stopping = true;
-            IOException closeFailure = null;
+        private static Http1BenchmarkResponder start(byte[] wireBody, Scenario scenario) throws IOException {
+            ServerSocket listener = scenario.tls() ? serverTls().createServerSocket() : new ServerSocket();
             try {
+                listener.bind(new InetSocketAddress("localhost", 0));
+                return new Http1BenchmarkResponder(listener,
+                                                   "http1-response-benchmark-accept",
+                                                   TIMEOUT,
+                                                   new RawResponse(wireBody, scenario)::respond);
+            } catch (IOException | RuntimeException | Error failure) {
                 try {
                     listener.close();
-                } catch (IOException e) {
-                    closeFailure = e;
+                } catch (IOException closeFailure) {
+                    failure.addSuppressed(closeFailure);
                 }
-                for (Socket socket : sockets) {
-                    try {
-                        socket.close();
-                    } catch (IOException e) {
-                        if (closeFailure == null) {
-                            closeFailure = e;
-                        } else {
-                            closeFailure.addSuppressed(e);
-                        }
-                    }
-                }
-            } finally {
-                handlers.shutdownNow();
-                try {
-                    acceptor.join(TIMEOUT.toMillis());
-                    if (acceptor.isAlive() || !handlers.awaitTermination(TIMEOUT.toMillis(), TimeUnit.MILLISECONDS)) {
-                        throw new IllegalStateException("Raw responder did not stop");
-                    }
-                } catch (InterruptedException e) {
-                    Thread.currentThread().interrupt();
-                    throw new IllegalStateException("Interrupted while closing raw responder", e);
-                }
-            }
-            if (closeFailure != null) {
-                throw closeFailure;
+                throw failure;
             }
         }
 
@@ -553,32 +490,8 @@ public class Http1ResponseReadJmhBenchmark {
             throw new IOException("Benchmark request headers exceed 32 KiB");
         }
 
-        private int port() {
-            return listener.getLocalPort();
-        }
-
-        private void checkHealthy() {
-            if (failure.get() != null) {
-                throw new IllegalStateException("Raw benchmark responder failed", failure.get());
-            }
-        }
-
-        private void accept() {
-            try {
-                while (!stopping) {
-                    Socket socket = listener.accept();
-                    long connection = connections.incrementAndGet();
-                    submitResponseHandler(socket, handlers, sockets, () -> respond(socket, connection));
-                }
-            } catch (IOException | RuntimeException e) {
-                if (!stopping) {
-                    failure.compareAndSet(null, e);
-                }
-            }
-        }
-
-        private void respond(Socket socket, long connection) {
-            try (socket; InputStream input = new BufferedInputStream(socket.getInputStream())) {
+        private void respond(Socket socket, long connection) throws IOException {
+            try (InputStream input = new BufferedInputStream(socket.getInputStream())) {
                 OutputStream output = socket.getOutputStream();
                 byte[] headers = ("HTTP/1.1 200 OK\r\nContent-Type: text/plain; charset=us-ascii\r\n"
                         + "X-Benchmark-Connection: " + connection + "\r\n"
@@ -606,12 +519,6 @@ public class Http1ResponseReadJmhBenchmark {
                         break;
                     }
                 }
-            } catch (IOException | RuntimeException e) {
-                if (!stopping) {
-                    failure.compareAndSet(null, e);
-                }
-            } finally {
-                sockets.remove(socket);
             }
         }
     }
