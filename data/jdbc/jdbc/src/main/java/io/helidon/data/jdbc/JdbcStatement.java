@@ -19,7 +19,7 @@ import java.sql.JDBCType;
 import java.util.List;
 import java.util.Objects;
 import java.util.Optional;
-import java.util.function.Consumer;
+import java.util.function.Function;
 import java.util.stream.Stream;
 
 /**
@@ -212,13 +212,13 @@ final class JdbcStatement implements JdbcClient.Statement {
         return runner.list(operation(plan), mapper);
     }
 
-    <T> void useStream(JdbcClient.RowMapper<T> mapper, JdbcPreparationPlan plan,
-                   Consumer<Stream<T>> action) {
+    <T, R> R handle(JdbcClient.RowMapper<T> mapper, JdbcPreparationPlan plan,
+                    Function<Stream<T>, R> calculation) {
         ensureMutable();
         if (plan.resultKind() != JdbcPreparationPlan.ResultKind.QUERY) {
             throw new UnsupportedOperationException("Generated keys do not support streaming.");
         }
-        runner.useStream(operation(plan), mapper, action);
+        return runner.handle(operation(plan), mapper, calculation);
     }
 
     void ensureMutable() {

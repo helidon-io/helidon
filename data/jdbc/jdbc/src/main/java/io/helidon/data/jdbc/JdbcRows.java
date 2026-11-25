@@ -19,6 +19,7 @@ import java.util.List;
 import java.util.Objects;
 import java.util.Optional;
 import java.util.function.Consumer;
+import java.util.function.Function;
 import java.util.stream.Stream;
 
 /**
@@ -88,9 +89,18 @@ final class JdbcRows<T> implements JdbcClient.Rows<T> {
     }
 
     @Override
-    public void useStream(Consumer<Stream<T>> action) {
+    public <R> R handle(Function<Stream<T>, R> calculation) {
+        Objects.requireNonNull(calculation, "The stream calculation must not be null.");
+        return statement.handle(mapper, plan, calculation);
+    }
+
+    @Override
+    public void process(Consumer<Stream<T>> action) {
         Objects.requireNonNull(action, "The stream consumer must not be null.");
-        statement.useStream(mapper, plan, action);
+        statement.handle(mapper, plan, stream -> {
+            action.accept(stream);
+            return Boolean.TRUE;
+        });
     }
 
     @Override

@@ -20,9 +20,7 @@ import java.util.HashSet;
 import java.util.List;
 import java.util.Locale;
 import java.util.Set;
-import java.util.function.Consumer;
 import java.util.stream.BaseStream;
-import java.util.stream.Stream;
 
 import io.helidon.codegen.CodegenException;
 import io.helidon.codegen.RoundContext;
@@ -124,21 +122,36 @@ final class JdbcMethodPlan {
         if (controls.isEmpty()) {
             result = returnPlan(method);
         } else {
-            if (controls.size() != 1 || !method.typeName().equals(TypeNames.PRIMITIVE_VOID)
+            if (reference != null) {
+                throw failure(method, "Configured SQL queries do not support streaming controls.");
+            }
+            if (controls.size() != 1
                     || method.hasAnnotation(JdbcCodegenTypes.JDBC_GENERATED_KEYS)
                     || JdbcExecutionSelection.create(method) == JdbcExecutionSelection.UPDATE) {
-                throw failure(method, "A streaming query must return void, declare exactly one Consumer<Stream<T>> parameter, "
-                        + "and request neither UPDATE execution nor generated keys.");
+                throw failure(method, "A streaming query must declare exactly one Function<Stream<T>, R> or "
+                        + "Consumer<Stream<T>> control and request neither UPDATE execution nor generated keys.");
             }
             TypeName control = controls.getFirst().typeName();
-            if (!control.equals(TypeName.create(Consumer.class))) {
-                throw failure(method, "A streaming control must declare Consumer<Stream<T>> directly.");
+            boolean calculation = control.equals(JdbcCodegenTypes.FUNCTION);
+            if (!calculation && !control.equals(TypeNames.CONSUMER)) {
+                throw failure(method, "A streaming control must declare Function<Stream<T>, R> or Consumer<Stream<T>> directly.");
             }
-            TypeName stream = singleTypeArgument(method, control);
-            if (!stream.equals(TypeName.create(Stream.class))) {
-                throw failure(method, "A streaming control must declare Consumer<Stream<T>>.");
+            int argumentCount = calculation ? 2 : 1;
+            if (control.typeArguments().size() != argumentCount
+                    || control.typeArguments().stream().anyMatch(TypeName::wildcard)) {
+                throw failure(method, "A streaming control must declare its stream type and any calculation result type "
+                        + "without wildcards.");
             }
-            result = new Return(ReturnShape.STREAM, singleTypeArgument(method, stream));
+            if (calculation == method.typeName().equals(TypeNames.PRIMITIVE_VOID)) {
+                throw failure(method, "A Function streaming query must return a compatible value, and a Consumer streaming query "
+                        + "must return void.");
+            }
+            TypeName stream = control.typeArguments().getFirst();
+            if (!stream.equals(JdbcCodegenTypes.STREAM)) {
+                throw failure(method, "A streaming control must consume Stream<T>.");
+            }
+            result = new Return(calculation ? ReturnShape.STREAM_HANDLE : ReturnShape.STREAM,
+                                singleTypeArgument(method, stream));
         }
         boolean generatedKeys = method.hasAnnotation(JdbcCodegenTypes.JDBC_GENERATED_KEYS);
         Annotation rowMapperAnnotation = method.findAnnotation(JdbcCodegenTypes.JDBC_ROW_MAPPER).orElse(null);
@@ -192,14 +205,15 @@ final class JdbcMethodPlan {
      * Both method generation and inherited binding comparison exclude streaming controls.
      *
      * @param method The repository method supplies the original parameters.
-     * @param context The generation round resolves consumer supertypes.
+     * @param context The generation round resolves callback supertypes.
      * @return The SQL inputs retain their declaration order.
      */
     static List<TypedElementInfo> ordinaryParameters(TypedElementInfo method, RoundContext context) {
         List<TypedElementInfo> inputs = new ArrayList<>();
         for (TypedElementInfo parameter : method.parameterArguments()) {
-            if (context.typeHierarchyResolver().resolveSupertype(parameter.typeName(), TypeName.create(Consumer.class))
-                    .isPresent()) {
+            if (context.typeHierarchyResolver().resolveSupertype(parameter.typeName(), TypeNames.CONSUMER).isPresent()
+                    || context.typeHierarchyResolver().resolveSupertype(parameter.typeName(), JdbcCodegenTypes.FUNCTION)
+                            .isPresent()) {
                 if (parameter.hasAnnotation(JdbcCodegenTypes.DATA_PARAM)) {
                     throw new CodegenException("@Data.Param is not supported on a streaming control parameter.",
                                                parameter.originatingElementValue());
@@ -228,7 +242,8 @@ final class JdbcMethodPlan {
 
     String streamControl() {
         return method.parameterArguments().stream()
-                .filter(parameter -> parameter.typeName().equals(TypeName.create(Consumer.class)))
+                .filter(parameter -> parameter.typeName().equals(TypeNames.CONSUMER)
+                        || parameter.typeName().equals(JdbcCodegenTypes.FUNCTION))
                 .findFirst().orElseThrow().elementName();
     }
 
@@ -325,7 +340,7 @@ final class JdbcMethodPlan {
         if (generatedKeys) {
             return Operation.UPDATE;
         }
-        if (result.shape() == ReturnShape.STREAM) {
+        if (result.shape().streaming()) {
             return Operation.QUERY;
         }
         // AUTO inference uses only the Java method shape because the provider must not parse SQL to guess intent.
@@ -397,7 +412,7 @@ final class JdbcMethodPlan {
             }
             return;
         }
-        if (method.typeName().equals(TypeNames.PRIMITIVE_VOID) && result.shape() != ReturnShape.STREAM) {
+        if (method.typeName().equals(TypeNames.PRIMITIVE_VOID) && !result.shape().streaming()) {
             throw failure(method, "QUERY and generated keys operations must return a materialized result.");
         }
         TypeName mappedType = result.mappedType();
@@ -629,7 +644,12 @@ final class JdbcMethodPlan {
         ITEM,
         OPTIONAL,
         LIST,
-        STREAM
+        STREAM,
+        STREAM_HANDLE;
+
+        boolean streaming() {
+            return this == STREAM || this == STREAM_HANDLE;
+        }
     }
 
     /**

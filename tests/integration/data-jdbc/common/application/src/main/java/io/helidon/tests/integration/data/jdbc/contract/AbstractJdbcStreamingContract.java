@@ -27,6 +27,8 @@ import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.Consumer;
+import java.util.function.Function;
+import java.util.function.Supplier;
 import java.util.stream.Stream;
 import java.util.stream.StreamSupport;
 
@@ -134,6 +136,190 @@ public abstract class AbstractJdbcStreamingContract {
     }
 
     /**
+     * Calculations release operation ownership at exhaustion or explicit closure and run handlers at scope exit.
+     */
+    @Test
+    protected final void calculatesAcrossTraversalModesAndReleasesOwnership() {
+        for (int mode = 0; mode < 4; mode++) {
+            int selected = mode;
+            AtomicInteger closed = new AtomicInteger();
+            long value = calculate(stream -> {
+                assertThat(pool.getHikariPoolMXBean().getActiveConnections(), is(1));
+                stream.onClose(closed::incrementAndGet);
+                long result = switch (selected) {
+                case 0 -> stream.count();
+                case 1 -> stream.findFirst().orElseThrow().length();
+                case 2 -> 42L;
+                case 3 -> {
+                    stream.close();
+                    yield 43L;
+                }
+                default -> throw new AssertionError();
+                };
+                assertThat(pool.getHikariPoolMXBean().getActiveConnections(), is(selected == 0 || selected == 3 ? 0 : 1));
+                assertThat(closed.get(), is(selected == 3 ? 1 : 0));
+                return result;
+            });
+            long expected = switch (selected) {
+            case 0 -> ROWS;
+            case 1 -> "value0".length();
+            case 2 -> 42L;
+            case 3 -> 43L;
+            default -> throw new AssertionError();
+            };
+            assertThat(value, is(expected));
+            assertThat(closed.get(), is(1));
+            assertThat(pool.getHikariPoolMXBean().getActiveConnections(), is(0));
+        }
+        assertThat(calculateRecords(Stream::count, ROWS), is(0L));
+        assertThat(calculate(Stream::toList).size(), is(ROWS));
+        assertThat(calculate(Stream::findFirst).orElseThrow(), is("value0"));
+    }
+
+    /**
+     * Calculation results cannot keep JDBC access alive or move it to another thread.
+     */
+    @Test
+    protected final void confinesCalculationResultsToTheirScope() {
+        Stream<String> escaped = calculate(stream -> stream);
+        assertThrows(IllegalStateException.class, escaped::count);
+        Iterator<String> iterator = calculate(Stream::iterator);
+        assertThrows(IllegalStateException.class, iterator::hasNext);
+        Supplier<Long> supplier = calculate(stream -> stream::count);
+        assertThrows(IllegalStateException.class, supplier::get);
+        assertThat(calculate(stream -> {
+            var worker = CompletableFuture.runAsync(() -> {
+                assertThrows(IllegalStateException.class, stream::count);
+                assertThrows(IllegalStateException.class, stream::close);
+            });
+            try {
+                worker.get(5, TimeUnit.SECONDS);
+            } catch (Exception failure) {
+                throw new AssertionError(failure);
+            } finally {
+                worker.cancel(true);
+            }
+            return stream.count();
+        }), is((long) ROWS));
+        assertThat(pool.getHikariPoolMXBean().getActiveConnections(), is(0));
+    }
+
+    /**
+     * Calculations retain transaction reservations after exhaustion and explicit closure.
+     */
+    @Test
+    protected final void reservesCalculationTransactionThroughCallbackCompletion() {
+        transactions.transaction(Tx.Type.REQUIRED, () -> {
+            for (int mode = 0; mode < 3; mode++) {
+                int selected = mode;
+                assertThat(calculate(stream -> {
+                    if (selected == 1) {
+                        assertThat(stream.count(), is((long) ROWS));
+                    } else if (selected == 2) {
+                        stream.close();
+                    }
+                    assertThat(pool.getHikariPoolMXBean().getActiveConnections(), is(1));
+                    assertThrows(IllegalStateException.class, () -> client.create(QUERY).map(String.class).list());
+                    assertThrows(IllegalStateException.class, () -> client.create("UPDATE ST_VALUE SET ID = ID").execute());
+                    assertThrows(IllegalStateException.class, () -> client.create("INSERT INTO ST_VALUE (ID) VALUES (9000)")
+                            .generatedKeys().map(row -> row.get(1, Integer.class)).list());
+                    assertThrows(IllegalStateException.class, () -> transactions.transaction(Tx.Type.NEW, () -> null));
+                    assertThrows(IllegalStateException.class, () -> transactions.transaction(Tx.Type.UNSUPPORTED, () -> null));
+                    return 42;
+                }), is(42));
+            }
+            assertThat(client.create("SELECT COUNT(*) FROM ST_VALUE").map(Long.class).one(), is((long) ROWS));
+            return null;
+        });
+        assertThat(pool.getHikariPoolMXBean().getActiveConnections(), is(0));
+        if (declarative()) {
+            assertThat(manager.registry().get(StreamingRepository.class).calculateMapped(Stream::count), is((long) ROWS));
+        }
+    }
+
+    /**
+     * Caught processing and close failures and null results cannot commit pending writes.
+     */
+    @Test
+    protected final void rollsBackFailedCalculationsDespiteFallbacks() {
+        for (int mode = 0; mode < 3; mode++) {
+            int selected = mode;
+            IllegalArgumentException processing = new IllegalArgumentException("Processing failed.");
+            IllegalStateException closing = new IllegalStateException("Closing failed.");
+            assertThrows(TxException.class, () -> transactions.transaction(Tx.Type.REQUIRED, () -> {
+                client.create("INSERT INTO ST_VALUE (ID, DATA_VALUE) VALUES (9000, 'rollback')").execute();
+                if (selected == 0) {
+                    assertThat(assertThrows(IllegalArgumentException.class, () -> calculate(stream -> {
+                        assertThrows(IllegalArgumentException.class,
+                                () -> stream.map(_ -> { throw processing; }).count());
+                        assertThrows(IllegalStateException.class, stream::iterator);
+                        return 42;
+                    })), sameInstance(processing));
+                } else if (selected == 1) {
+                    assertThat(assertThrows(IllegalStateException.class, () -> calculate(stream -> {
+                        stream.onClose(() -> { throw closing; });
+                        assertThrows(IllegalStateException.class, stream::close);
+                        return 42;
+                    })), sameInstance(closing));
+                } else {
+                    assertThrows(DataException.class, () -> calculate(_ -> null));
+                }
+                return null;
+            }));
+            assertThat(client.create("SELECT COUNT(*) FROM ST_VALUE WHERE ID = 9000").map(Long.class).one(), is(0L));
+            assertThat(pool.getHikariPoolMXBean().getActiveConnections(), is(0));
+            assertThat(calculate(Stream::count), is((long) ROWS));
+        }
+    }
+
+    /**
+     * Substantial ordered results support reductions and exports without retaining every row.
+     */
+    @Test
+    protected final void reducesAndExportsSubstantialResultsAndRecoversFromLateFailures() {
+        int total = ROWS;
+        for (int round = 0; round < 9; round++) {
+            client.create("INSERT INTO ST_VALUE (ID, DATA_VALUE) SELECT ID + ?, DATA_VALUE FROM ST_VALUE")
+                    .bind(1, total).execute();
+            total *= 2;
+        }
+        client.create("UPDATE ST_VALUE SET DATA_VALUE = ?").bind(1, "x".repeat(256)).execute();
+        int expectedRows = total;
+        var statistics = calculateRecords(stream -> {
+            AtomicInteger next = new AtomicInteger();
+            return stream.peek(value -> {
+                assertThat(value.id(), is(next.getAndIncrement()));
+                assertThat(value.value().length(), is(256));
+            }).mapToInt(StreamingRepository.Value::id).summaryStatistics();
+        }, 0);
+        assertThat(statistics.getCount(), is((long) expectedRows));
+        assertThat(statistics.getSum(), is((long) expectedRows * (expectedRows - 1) / 2));
+        consume(stream -> {
+            var lengths = stream.mapToInt(String::length).summaryStatistics();
+            assertThat(lengths.getCount(), is((long) expectedRows));
+            assertThat(lengths.getSum(), is((long) expectedRows * 256));
+        });
+        IllegalArgumentException late = new IllegalArgumentException("The final rows cannot be processed.");
+        assertThrows(TxException.class, () -> transactions.transaction(Tx.Type.REQUIRED, () -> {
+            client.create("INSERT INTO ST_VALUE (ID, DATA_VALUE) VALUES (1000000, 'rollback')").execute();
+            assertThat(assertThrows(IllegalArgumentException.class, () -> calculateRecords(stream -> {
+                assertThat(assertThrows(IllegalArgumentException.class, () -> stream.peek(value -> {
+                    if (value.id() == expectedRows - 2) {
+                        throw late;
+                    }
+                }).count()), sameInstance(late));
+                return -1L;
+            }, 0)), sameInstance(late));
+            return null;
+        }));
+        assertThat(client.create("SELECT COUNT(*) FROM ST_VALUE WHERE ID = 1000000").map(Long.class).one(), is(0L));
+        assertThat(calculateRecords(Stream::count, 0), is((long) expectedRows));
+        assertThat(pool.getHikariPoolMXBean().getActiveConnections(), is(0));
+        System.out.println("Streaming reduction and export: " + expectedRows
+                + " distinct rows, 256 characters per value, fetch size 16, checksum " + statistics.getSum() + ".");
+    }
+
+    /**
      * Full, partial, absent and explicit closure return both pool slots for later work.
      */
     @Test
@@ -163,7 +349,7 @@ public abstract class AbstractJdbcStreamingContract {
         client.create(QUERY).map(row -> {
             mapped.incrementAndGet();
             return row.get(1, String.class);
-        }).useStream(stream -> assertThat(stream.findFirst().orElseThrow(), is("value0")));
+        }).process(stream -> assertThat(stream.findFirst().orElseThrow(), is("value0")));
         assertThat(mapped.get(), is(1));
         AtomicReference<Iterator<String>> iterator = new AtomicReference<>();
         consume(stream -> iterator.set(stream.iterator()));
@@ -199,7 +385,7 @@ public abstract class AbstractJdbcStreamingContract {
         IllegalArgumentException mapping = new IllegalArgumentException("Mapping failed.");
         assertThat(assertThrows(IllegalArgumentException.class, () -> client.create(QUERY).map(_ -> {
             throw mapping;
-        }).useStream(stream -> assertThrows(IllegalArgumentException.class, stream::count))), sameInstance(mapping));
+        }).process(stream -> assertThrows(IllegalArgumentException.class, stream::count))), sameInstance(mapping));
         IllegalStateException closing = new IllegalStateException("Closing failed.");
         assertThat(assertThrows(IllegalStateException.class, () -> consume(stream -> {
             stream.onClose(() -> { throw closing; });
@@ -237,7 +423,7 @@ public abstract class AbstractJdbcStreamingContract {
         assertThrows(TxException.class, () -> transactions.transaction(Tx.Type.REQUIRED, () -> {
             client.create("INSERT INTO ST_VALUE (ID, DATA_VALUE) VALUES (1000, 'rollback')").execute();
             assertThrows(DataException.class, () -> client.create(QUERY).map(_ -> null)
-                    .useStream(stream -> assertThrows(DataException.class, stream::count)));
+                    .process(stream -> assertThrows(DataException.class, stream::count)));
             return null;
         }));
         // This operation acquires independently after transaction completion and observes durable state.
@@ -298,7 +484,7 @@ public abstract class AbstractJdbcStreamingContract {
             started = System.nanoTime();
             AtomicInteger streamed = new AtomicInteger();
             transactions.transaction(Tx.Type.REQUIRED, () -> {
-                client.create(QUERY).map(String.class).useStream(stream -> streamed.set(Math.toIntExact(stream.count())));
+                client.create(QUERY).map(String.class).process(stream -> streamed.set(Math.toIntExact(stream.count())));
                 return null;
             });
             long streamingElapsed = System.nanoTime() - started;
@@ -388,7 +574,7 @@ public abstract class AbstractJdbcStreamingContract {
                 assertThrows(IllegalStateException.class, () -> row.get(1, String.class));
                 assertThrows(IllegalStateException.class, () -> row.optional("DATA_VALUE", String.class));
                 return "fallback";
-            }).useStream(stream -> {
+            }).process(stream -> {
                 Iterator<String> iterator = stream.iterator();
                 assertThrows(IllegalStateException.class, iterator::next);
                 assertThrows(IllegalStateException.class, iterator::hasNext);
@@ -466,19 +652,35 @@ public abstract class AbstractJdbcStreamingContract {
         } else {
             String sql = "SELECT DATA_VALUE FROM ST_VALUE WHERE ID >= ? AND DATA_VALUE = ? ORDER BY ID";
             client.create(sql).bind(1, 2).bind(2, "value3").map(String.class)
-                    .useStream(stream -> assertThat(stream.toList(), is(List.of("value3"))));
+                    .process(stream -> assertThat(stream.toList(), is(List.of("value3"))));
             client.create(sql).bind(1, 0).bind(2, "' OR 1=1").map(String.class)
-                    .useStream(stream -> assertThat(stream.count(), is(0L)));
+                    .process(stream -> assertThat(stream.count(), is(0L)));
         }
         assertThat(pool.getHikariPoolMXBean().getActiveConnections(), is(0));
         assertThat(client.create(QUERY).map(String.class).list().size(), is(ROWS));
+    }
+
+    private <R> R calculate(Function<Stream<String>, R> calculation) {
+        if (declarative()) {
+            return manager.registry().get(StreamingRepository.class).calculate(null, calculation);
+        }
+        return client.create(QUERY).map(String.class).handle(calculation);
+    }
+
+    private <R> R calculateRecords(Function<Stream<StreamingRepository.Value>, R> calculation, int minimum) {
+        if (declarative()) {
+            return manager.registry().get(StreamingRepository.class).calculateRecords(calculation, minimum);
+        }
+        return client.create("SELECT ID, DATA_VALUE FROM ST_VALUE WHERE ID >= ? ORDER BY ID").bind(1, minimum)
+                .map(row -> new StreamingRepository.Value(row.get(1, Integer.class), row.get(2, String.class)))
+                .handle(calculation);
     }
 
     private void consume(Consumer<Stream<String>> action) {
         if (declarative()) {
             manager.registry().get(StreamingRepository.class).values(null, action);
         } else {
-            client.create(QUERY).map(String.class).useStream(action);
+            client.create(QUERY).map(String.class).process(action);
         }
     }
 }

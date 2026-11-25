@@ -16,6 +16,7 @@
 package io.helidon.tests.integration.data.jdbc.declarative;
 
 import java.util.function.Consumer;
+import java.util.function.Function;
 import java.util.stream.Stream;
 
 import io.helidon.data.Data;
@@ -60,6 +61,29 @@ public interface StreamingRepository extends StreamingInputs<String>, StreamingA
     @Jdbc.Statement("SELECT ID AS id, DATA_VALUE AS value FROM ST_VALUE "
             + "WHERE ID >= :minimum AND (:value IS NULL OR DATA_VALUE = :value) ORDER BY ID")
     void filtered(Consumer<Stream<Value>> SQL_FILTERED, @Data.Param("value") String jdbcClient, @Data.Param("minimum") int rows);
+
+    /**
+     * Calculates a result from records with positional input binding.
+     *
+     * @param calculation The function consumes detached records within its scope.
+     * @param minimum The input selects the first identifier.
+     * @param <R> The calculation determines the result type.
+     * @return The nonnull calculated result is returned after successful cleanup.
+     */
+    @Jdbc.Statement("SELECT ID AS id, DATA_VALUE AS value FROM ST_VALUE WHERE ID >= ? ORDER BY ID")
+    <R> R calculateRecords(Function<Stream<Value>, R> calculation, int minimum);
+
+    /**
+     * Calculates a result with an injected mapper and an intercepted transaction.
+     *
+     * @param calculation The function consumes detached records within its scope.
+     * @param <R> The calculation determines the result type.
+     * @return The nonnull calculated result is returned after successful cleanup.
+     */
+    @Tx.Required
+    @Jdbc.RowMapper(StreamingValueMapper.class)
+    @Jdbc.Statement("SELECT ID AS id, DATA_VALUE AS value FROM ST_VALUE ORDER BY ID")
+    <R> R calculateMapped(Function<Stream<Value>, R> calculation);
 
     /**
      * Represents one detached query row.

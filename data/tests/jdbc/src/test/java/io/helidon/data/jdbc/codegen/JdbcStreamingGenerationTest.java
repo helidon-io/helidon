@@ -47,6 +47,123 @@ import static org.hamcrest.MatcherAssert.assertThat;
 
 class JdbcStreamingGenerationTest {
     /**
+     * Calculations map their stream elements independently of generic and boxed return values.
+     */
+    @Test
+    void compilesCalculationControlsAndExpressionLambdas() {
+        TestCompiler.Result result = compile("Repository.java", """
+                package example;
+                import java.util.List;
+                import java.util.function.Consumer;
+                import java.util.function.Function;
+                import java.util.stream.Stream;
+                import io.helidon.data.Data;
+                import io.helidon.data.jdbc.Jdbc;
+                import io.helidon.data.jdbc.JdbcClient;
+                final class ValueMapper implements JdbcClient.RowMapper<String> {
+                    public String map(JdbcClient.Row row) { return row.get(1, String.class); }
+                }
+                interface Left<T> {
+                    @Jdbc.Statement("SELECT :bound")
+                    <R> R calculate(@Data.Param("bound") String value, Function<Stream<T>, R> rows);
+                }
+                interface Right<T> extends Left<T> { }
+                @Data.Repository @Data.Provider("jdbc")
+                interface Repository extends Left<String>, Right<String> {
+                    @Jdbc.Statement("SELECT ? AS value")
+                    <R> R records(Function<Stream<Projection>, R> SQL_RECORDS, String statement);
+                    @Jdbc.Statement("SELECT ?") @Jdbc.RowMapper(ValueMapper.class)
+                    long mapped(String jdbcClient, Function<Stream<String>, Long> statement);
+                    @Jdbc.Statement("SELECT ?")
+                    Number number(String value, Function<Stream<String>, Integer> statement);
+                    @Jdbc.Statement("SELECT :value WHERE :value = :value")
+                    <R> R named(String value, Function<Stream<String>, R> result);
+                    @Jdbc.Statement("SELECT ?")
+                    void export(String value, Consumer<Stream<String>> action);
+                }
+                record Projection(String value) { }
+                final class Caller {
+                    static void invoke(Repository repository, JdbcClient.Rows<String> rows) {
+                        long count = repository.calculate(null, Stream::count);
+                        List<String> values = repository.calculate("value", Stream::toList);
+                        long boxed = repository.mapped("value", Stream::count);
+                        long expression = rows.handle(s -> s.count());
+                        long reference = rows.handle(Stream::count);
+                        rows.process(s -> s.forEach(System.out::println));
+                        repository.export("value", s -> s.forEach(System.out::println));
+                    }
+                }
+                """);
+        assertThat(String.join("\n", result.diagnostics()), result.success(), is(true));
+    }
+
+    /**
+     * Compiled generic parents retain calculation controls and binding aliases without parameter names.
+     */
+    @Test
+    void compilesCalculationControlsFromCompiledParents() {
+        for (boolean invalidAlias : new boolean[] {false, true}) {
+            TestCompiler.Result parent = TestCompiler.builder().currentRelease().printDiagnostics(false)
+                    .addClasspath(List.of(RuntimeType.class, JdbcClient.class, Data.class))
+                    .addSource("Parent.java", """
+                            package example;
+                            import java.util.function.Function;
+                            import java.util.stream.Stream;
+                            import io.helidon.data.Data;
+                            import io.helidon.data.jdbc.Jdbc;
+                            public interface Parent<T> {
+                                @Jdbc.Statement("SELECT :bound")
+                                <R> R calculate(@Data.Param("bound") String value,
+                                                %s Function<Stream<T>, R> rows);
+                            }
+                            """.formatted(invalidAlias ? "@Data.Param(\"callback\")" : ""))
+                    .build().compile();
+            assertThat(String.join("\n", parent.diagnostics()), parent.success(), is(true));
+            TestCompiler.Result child = compiler().addClasspathEntry(parent.classOutput())
+                    .addSource("Repository.java", """
+                            package example;
+                            import io.helidon.data.Data;
+                            @Data.Repository @Data.Provider("jdbc")
+                            public interface Repository extends Parent<String> { }
+                            """).build().compile();
+            assertThat(String.join("\n", child.diagnostics()), child.success(), is(!invalidAlias));
+            if (invalidAlias) {
+                assertThat(String.join("\n", child.diagnostics()), containsString("streaming control"));
+            }
+        }
+    }
+
+    /**
+     * Calculation aliases are rejected on direct and inherited controls before binding planning.
+     */
+    @Test
+    void rejectsCalculationAliasesThroughDiamonds() {
+        for (String inheritance : List.of("", "extends Parent", "extends Left, Right")) {
+            TestCompiler.Result result = compile("Repository.java", """
+                    package example;
+                    import java.util.function.Function;
+                    import java.util.stream.Stream;
+                    import io.helidon.data.Data;
+                    import io.helidon.data.jdbc.Jdbc;
+                    interface Parent {
+                        @Jdbc.Statement("SELECT :bound")
+                        <R> R find(@Data.Param("bound") String value,
+                                   @Data.Param("callback") Function<Stream<String>, R> action);
+                    }
+                    interface Left extends Parent { }
+                    interface Right extends Parent { }
+                    @Data.Repository @Data.Provider("jdbc")
+                    public interface Repository %s {
+                        @Jdbc.Statement("SELECT :bound")
+                        <R> R find(@Data.Param("bound") String value, %s Function<Stream<String>, R> action);
+                    }
+                    """.formatted(inheritance, inheritance.isEmpty() ? "@Data.Param(\"callback\")" : ""));
+            assertThat(String.join("\n", result.diagnostics()), result.success(), is(false));
+            assertThat(String.join("\n", result.diagnostics()), containsString("streaming control"));
+        }
+    }
+
+    /**
      * Compiles scalar, record, mapper and collision cases through the existing processor.
      */
     @Test
@@ -118,6 +235,7 @@ class JdbcStreamingGenerationTest {
                                 "Repository", """
                                         package example;
                                         import java.util.function.Consumer;
+                                        import java.util.function.Function;
                                         import java.util.stream.Stream;
                                         import io.helidon.data.Data;
                                         import io.helidon.data.jdbc.Jdbc;
@@ -130,6 +248,13 @@ class JdbcStreamingGenerationTest {
                                             @Jdbc.RowMapper(GeneratedMapper.class)
                                             void mapped(Consumer<Stream<GeneratedRow<String>>> action,
                                                         @Data.Param("bound") String value);
+                                            @Jdbc.Statement("SELECT :bound AS value")
+                                            <R> R recordsResult(@Data.Param("bound") String value,
+                                                                Function<Stream<GeneratedRow<String>>, R> calculation);
+                                            @Jdbc.Statement("SELECT :bound AS value")
+                                            @Jdbc.RowMapper(GeneratedMapper.class)
+                                            <R> R mappedResult(Function<Stream<GeneratedRow<String>>, R> calculation,
+                                                               @Data.Param("bound") String value);
                                         }
                                         """);
                         for (var source : sources.entrySet()) {
@@ -206,6 +331,17 @@ class JdbcStreamingGenerationTest {
     void rejectsUnsupportedStreamingShapes() {
         for (String declaration : List.of(
                 "void find(Consumer action)",
+                "String find(Function action)",
+                "String find(Function<Stream, String> action)",
+                "String find(Function<Stream<?>, String> action)",
+                "String find(Function<Stream<String>, ?> action)",
+                "String find(Function<String, String> action)",
+                "<T> String find(Function<Stream<T>, String> action)",
+                "void find(Function<Stream<String>, String> action)",
+                "String find(Function<Stream<String>, Integer> action)",
+                "String find(Function<Stream<String>, String> first, Consumer<Stream<String>> second)",
+                "@Jdbc.Execution(Jdbc.ExecutionType.UPDATE) long find(Function<Stream<String>, Long> action)",
+                "@Jdbc.GeneratedKeys long find(Function<Stream<String>, Long> action)",
                 "void find(Consumer<Stream> action)",
                 "void find(Consumer<Stream<?>> action)",
                 "<T> void find(Consumer<Stream<T>> action)",
@@ -506,11 +642,16 @@ class JdbcStreamingGenerationTest {
     void rejectsInvalidAliasedStreamingInputs() {
         for (String declaration : List.of(
                 "@Jdbc.Statement(\"SELECT ?\") void find(@Data.Param(\"bound\") String value, Consumer<Stream<String>> action)",
+                "@Jdbc.Statement(\"SELECT ?\") String find(@Data.Param(\"bound\") String value, "
+                        + "Function<Stream<String>, String> action)",
+                "@Jdbc.Statement(\"SELECT :bound\") String find(@Data.Param(\"bound\") String first, "
+                        + "Function<Stream<String>, String> action, @Data.Param(\"bound\") String second)",
                 "@Jdbc.Statement(\"SELECT :bound\") void find(@Data.Param(\"bound\") String first, "
                         + "Consumer<Stream<String>> action, @Data.Param(\"bound\") String second)")) {
             TestCompiler.Result result = compile("Repository.java", """
                     package example;
                     import java.util.function.Consumer;
+                    import java.util.function.Function;
                     import java.util.stream.Stream;
                     import io.helidon.data.Data;
                     import io.helidon.data.jdbc.Jdbc;

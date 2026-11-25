@@ -19,6 +19,7 @@ import java.util.List;
 import java.util.Objects;
 import java.util.Optional;
 import java.util.function.Consumer;
+import java.util.function.Function;
 import java.util.function.Supplier;
 import java.util.stream.Stream;
 
@@ -393,8 +394,10 @@ public interface JdbcClient extends RuntimeType.Api<JdbcClientConfig> {
          * Consumes a sequential query stream synchronously within this terminal.
          * The query executes before the callback begins. Rows are mapped lazily on
          * the invocation thread. Each {@link Row} view expires when its mapper returns,
-         * before the mapped value is passed downstream. Cleanup closes the stream and
-         * releases resources owned by this operation before this method returns or
+         * before the mapped value is passed downstream. Observed source exhaustion
+         * releases the result set, statement, and operation-owned connection lease.
+         * It does not invoke stream close handlers or end the callback reservation.
+         * Cleanup attempts stream closure and release of any remaining owned resources before this method returns or
          * propagates a failure, including when the callback performs no traversal.
          * A participating transaction retains ownership of its connection.
          * Retained streams and iterators cannot extend JDBC resource lifetime.
@@ -415,8 +418,35 @@ public interface JdbcClient extends RuntimeType.Api<JdbcClientConfig> {
          * @throws IllegalStateException A terminal has started or access violates the callback scope.
          * @throws UnsupportedOperationException Streaming is unsupported or this stage represents generated keys.
          */
-        default void useStream(Consumer<Stream<T>> action) {
+        default void process(Consumer<Stream<T>> action) {
             Objects.requireNonNull(action, "The stream consumer must not be null.");
+            throw new UnsupportedOperationException("Streaming is unsupported.");
+        }
+
+        /**
+         * Calculates a value from a sequential query stream within this terminal.
+         * The query executes before the calculation begins, and rows are mapped lazily
+         * on the invocation thread. This method applies the same ownership, failure,
+         * transaction, and thread restrictions as {@link #process(Consumer)}.
+         * <p>
+         * The calculation must return a nonnull result independent of the live JDBC
+         * scope. This method returns that result only after successful completion and
+         * cleanup. Returning a stream, iterator, or supplier that captures live rows
+         * cannot extend their lifetime. Generic types do not establish that a result
+         * is detached. Already detached values remain usable after scope completion.
+         * A retained processing failure or cleanup failure prevents a successful return,
+         * even when the calculation catches the processing failure and returns a fallback.
+         *
+         * @param calculation The function calculates a result within the callback.
+         * @param <R> The calculation result is independent of the JDBC scope.
+         * @return The nonnull calculation result is returned after successful cleanup.
+         * @throws NullPointerException The calculation is null.
+         * @throws io.helidon.data.DataException JDBC execution or cleanup fails, or a mapper or calculation returns null.
+         * @throws IllegalStateException A terminal has started or access violates the callback scope.
+         * @throws UnsupportedOperationException Streaming is unsupported or this stage represents generated keys.
+         */
+        default <R> R handle(Function<Stream<T>, R> calculation) {
+            Objects.requireNonNull(calculation, "The stream calculation must not be null.");
             throw new UnsupportedOperationException("Streaming is unsupported.");
         }
     }
