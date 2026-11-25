@@ -16,6 +16,7 @@
 package io.helidon.tests.integration.data.jdbc.parameters;
 
 import java.util.function.Consumer;
+import java.util.function.Function;
 import java.util.stream.Stream;
 
 import io.helidon.data.Data;
@@ -35,4 +36,15 @@ public interface StreamingAlternateInputs<T> {
      */
     @Jdbc.Statement("SELECT DATA_VALUE FROM ST_VALUE WHERE :value IS NULL OR DATA_VALUE = :value ORDER BY ID")
     void values(@Data.Param("value") T statement, Consumer<Stream<T>> rows);
+
+    /**
+     * Calculates a detached result from ordered values with repeated nullable input bindings.
+     *
+     * @param SQL_CALCULATE The alias supplies the SQL binding name.
+     * @param rows The calculation consumes detached values within its scope.
+     * @param <R> The calculation determines the result type.
+     * @return The nonnull calculated result is returned after successful cleanup.
+     */
+    @Jdbc.Statement("SELECT DATA_VALUE FROM ST_VALUE WHERE :value IS NULL OR DATA_VALUE = :value ORDER BY ID")
+    <R> R calculate(@Data.Param("value") T SQL_CALCULATE, Function<Stream<T>, R> rows);
 }

@@ -32,6 +32,7 @@ import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
+import java.util.function.Supplier;
 import java.util.stream.Stream;
 import java.util.stream.StreamSupport;
 
@@ -92,6 +93,288 @@ class JdbcStreamingTest {
     }
 
     /**
+     * Calculations return detached values after stream handlers and JDBC cleanup finish.
+     */
+    @Test
+    void returnsCalculationResultsAfterCleanup() throws Exception {
+        for (int kind = 0; kind < 4; kind++) {
+            prepareQuery();
+            int selected = kind;
+            AtomicInteger closed = new AtomicInteger();
+            Object value = client.create("SELECT VALUE").map(String.class).handle(stream -> {
+                stream.onClose(closed::incrementAndGet);
+                return switch (selected) {
+                case 0 -> stream.count();
+                case 1 -> stream.mapToInt(String::length).sum();
+                case 2 -> stream.toList();
+                case 3 -> stream.findFirst();
+                default -> throw new AssertionError();
+                };
+            });
+            Object expected = switch (selected) {
+            case 0 -> 3L;
+            case 1 -> 15;
+            case 2 -> List.of("value", "value", "value");
+            case 3 -> Optional.of("value");
+            default -> throw new AssertionError();
+            };
+            assertThat(value, is(expected));
+            assertThat(closed.get(), is(1));
+            verify(statement).close();
+            verify(connection).close();
+        }
+    }
+
+    /**
+     * Observed exhaustion releases JDBC ownership without invoking Java close handlers.
+     */
+    @Test
+    void releasesResourcesBeforeCalculationCompletionOnExhaustion() throws Exception {
+        AtomicInteger closed = new AtomicInteger();
+        long count = client.create("SELECT VALUE").map(String.class).handle(stream -> {
+            stream.onClose(closed::incrementAndGet);
+            long value = stream.count();
+            try {
+                verify(statement).close();
+                verify(connection).close();
+            } catch (SQLException failure) {
+                throw new AssertionError(failure);
+            }
+            assertThat(closed.get(), is(0));
+            return value;
+        });
+        assertThat(count, is(3L));
+        assertThat(closed.get(), is(1));
+        verify(statement, times(1)).close();
+        verify(connection, times(1)).close();
+    }
+
+    /**
+     * Explicit closure releases resources even while the calculation continues.
+     */
+    @Test
+    void closesExplicitlyWithoutRequiringTraversal() throws Exception {
+        String value = client.create("SELECT VALUE").map(String.class).handle(stream -> {
+            stream.close();
+            try {
+                verify(statement).close();
+                verify(connection).close();
+                verify(result, never()).next();
+            } catch (SQLException failure) {
+                throw new AssertionError(failure);
+            }
+            assertThrows(IllegalStateException.class, stream::count);
+            return "done";
+        });
+        assertThat(value, is("done"));
+        verify(statement, times(1)).close();
+    }
+
+    /**
+     * A fallback result cannot conceal a processing failure or allow the transaction to commit.
+     */
+    @Test
+    void retainsCalculationFailureAfterFallbackAndMarksRollback() throws Exception {
+        when(connection.getAutoCommit()).thenReturn(true, false);
+        IllegalArgumentException mapping = new IllegalArgumentException("The row cannot be mapped.");
+        assertThrows(TxException.class, () -> transactions.transaction(Tx.Type.REQUIRED, () -> {
+            assertThat(assertThrows(IllegalArgumentException.class,
+                    () -> client.create("SELECT VALUE").map(_ -> { throw mapping; }).handle(stream -> {
+                        assertThat(assertThrows(IllegalArgumentException.class, stream::count), sameInstance(mapping));
+                        assertThrows(IllegalStateException.class, stream::iterator);
+                        return 42;
+                    })), sameInstance(mapping));
+            return null;
+        }));
+        verify(connection).rollback();
+        verify(connection, never()).commit();
+        verify(statement).close();
+    }
+
+    /**
+     * Null calculation results fail even when the transaction callback catches the terminal failure.
+     */
+    @Test
+    void rejectsNullCalculationResultsAndMarksRollback() throws Exception {
+        when(connection.getAutoCommit()).thenReturn(true, false);
+        assertThrows(TxException.class, () -> transactions.transaction(Tx.Type.REQUIRED, () -> {
+            assertThrows(DataException.class,
+                    () -> client.create("SELECT VALUE").map(String.class).handle(_ -> null));
+            return null;
+        }));
+        verify(result).close();
+        verify(statement).close();
+        verify(connection).rollback();
+        verify(connection, never()).commit();
+    }
+
+    /**
+     * Cleanup failures prevent a calculated value from being returned successfully.
+     */
+    @Test
+    void rejectsCalculatedValueWhenCleanupFails() throws Exception {
+        doThrow(new SQLException("Secret statement close failure.", "42000")).when(statement).close();
+        DataException failure = assertThrows(DataException.class,
+                () -> client.create("SELECT VALUE").map(String.class).handle(_ -> "value"));
+        assertThat(failure.getMessage(), not(containsString("Secret")));
+        verify(connection).close();
+    }
+
+    /**
+     * Returning a live reference cannot extend its JDBC lifetime.
+     */
+    @Test
+    void rejectsJdbcAccessThroughCalculationResults() {
+        Stream<String> escaped = client.create("SELECT VALUE").map(String.class).handle(stream -> stream);
+        assertThrows(IllegalStateException.class, escaped::count);
+        Iterator<String> iterator = client.create("SELECT VALUE").map(String.class).handle(Stream::iterator);
+        assertThrows(IllegalStateException.class, iterator::hasNext);
+        Supplier<Long> supplier = client.create("SELECT VALUE").map(String.class).handle(stream -> stream::count);
+        assertThrows(IllegalStateException.class, supplier::get);
+    }
+
+    /**
+     * Calculation controls are validated before consumed state and unsupported stages.
+     */
+    @Test
+    void validatesCalculationBeforeStateAndGeneratedKeys() throws Exception {
+        JdbcClient.Rows<String> rows = client.create("SELECT VALUE").map(String.class);
+        assertThrows(NullPointerException.class, () -> rows.handle(null));
+        assertThat(rows.handle(Stream::count), is(3L));
+        assertThrows(NullPointerException.class, () -> rows.handle(null));
+        assertThrows(IllegalStateException.class, () -> rows.handle(Stream::count));
+        JdbcClient.Rows<String> keys = client.create("INSERT VALUE").generatedKeys().map(row -> row.get(1, String.class));
+        assertThrows(NullPointerException.class, () -> keys.handle(null));
+        assertThrows(UnsupportedOperationException.class, () -> keys.handle(Stream::count));
+        verify(statement, times(1)).execute();
+    }
+
+    /**
+     * Java resource closure must not make fatal close failures form a suppression cycle with the body failure.
+     */
+    @Test
+    void preservesFatalCloseFailureWithoutResourceSuppressionCycles() {
+        IllegalArgumentException processing = new IllegalArgumentException("Processing failed.");
+        AssertionError closing = new AssertionError("Closing failed fatally.");
+        assertThat(assertThrows(AssertionError.class, () -> client.create("SELECT VALUE").map(String.class).handle(stream -> {
+            try (stream) {
+                stream.onClose(() -> { throw closing; });
+                return stream.map(_ -> { throw processing; }).count();
+            }
+        })), sameInstance(closing));
+        assertThat(List.of(processing.getSuppressed()), is(List.of(closing)));
+        assertThat(closing.getSuppressed().length, is(0));
+    }
+
+    /**
+     * Wrapping a retained failure must not create a cycle through the later application exception.
+     */
+    @Test
+    void avoidsCyclesWhenCallbackWrapsRetainedFailure() {
+        IllegalArgumentException processing = new IllegalArgumentException("Processing failed.");
+        assertThat(assertThrows(IllegalArgumentException.class, () -> client.create("SELECT VALUE").map(String.class)
+                .handle(stream -> {
+                    assertThrows(IllegalArgumentException.class, () -> stream.map(_ -> { throw processing; }).count());
+                    throw new IllegalStateException("The callback failed.", processing);
+                })), sameInstance(processing));
+        assertThat(processing.getSuppressed().length, is(0));
+    }
+
+    /**
+     * Calculations retain caught label and name metadata failures and reject further access before JDBC.
+     */
+    @Test
+    void retainsCaughtCalculationMetadataFailuresAndRollsBack() throws Exception {
+        for (boolean physicalName : new boolean[] {false, true}) {
+            prepareQuery();
+            when(connection.getAutoCommit()).thenReturn(true, false);
+            ResultSetMetaData metadata = result.getMetaData();
+            IllegalArgumentException original = new IllegalArgumentException("Secret metadata failure.");
+            if (physicalName) {
+                when(metadata.getColumnLabel(1)).thenReturn("");
+                when(metadata.getColumnName(1)).thenThrow(original);
+            } else {
+                when(metadata.getColumnLabel(1)).thenThrow(original);
+            }
+            AtomicReference<IllegalStateException> observed = new AtomicReference<>();
+            assertThrows(TxException.class, () -> transactions.transaction(Tx.Type.REQUIRED, () -> {
+                IllegalStateException failure = assertThrows(IllegalStateException.class, () -> client.create("SELECT VALUE")
+                        .map(row -> {
+                            observed.set(assertThrows(IllegalStateException.class, () -> row.get("VALUE", String.class)));
+                            assertThrows(IllegalStateException.class, () -> row.get(1, String.class));
+                            return "fallback";
+                        }).handle(stream -> {
+                            Iterator<String> iterator = stream.iterator();
+                            assertThrows(IllegalStateException.class, iterator::next);
+                            assertThrows(IllegalStateException.class, iterator::hasNext);
+                            return 42;
+                        }));
+                assertThat(failure, sameInstance(observed.get()));
+                assertThat(failure.getMessage(), not(containsString("Secret")));
+                return null;
+            }));
+            verify(result, times(1)).next();
+            verify(result, never()).getString(1);
+            verify(statement).close();
+            verify(connection).rollback();
+            verify(connection, never()).commit();
+        }
+    }
+
+    /**
+     * Valid empty calculation results allow the surrounding transaction to commit.
+     */
+    @Test
+    void commitsEmptyCalculationResults() throws Exception {
+        when(connection.getAutoCommit()).thenReturn(true, false);
+        when(result.next()).thenReturn(false);
+        transactions.transaction(Tx.Type.REQUIRED, () -> {
+            assertThat(client.create("SELECT VALUE").map(String.class).handle(Stream::findFirst), is(Optional.empty()));
+            return null;
+        });
+        verify(connection).commit();
+        verify(connection, never()).rollback();
+    }
+
+    /**
+     * Setup and cleanup reporting the same fatal error preserve its identity without self suppression.
+     */
+    @Test
+    void preservesRepeatedFatalSetupAndCleanupFailures() throws Exception {
+        AssertionError fatal = new AssertionError("Setup and cleanup failed fatally.");
+        when(result.getMetaData()).thenThrow(fatal);
+        doThrow(fatal).when(statement).close();
+        assertThat(assertThrows(AssertionError.class, () -> client.create("SELECT VALUE").map(String.class)
+                .handle(_ -> "unreachable")), sameInstance(fatal));
+        assertThat(fatal.getSuppressed().length, is(1));
+        Throwable diagnostic = fatal.getSuppressed()[0];
+        assertThat(diagnostic, not(sameInstance(fatal)));
+        assertThat(diagnostic.getCause(), nullValue());
+        assertThat(diagnostic.getSuppressed().length, is(0));
+        verify(result).close();
+        verify(connection).close();
+    }
+
+    /**
+     * A cleanup error that refers to the setup error must not create a suppression cycle.
+     */
+    @Test
+    void preservesFatalSetupWhenCleanupAlreadyReferencesIt() throws Exception {
+        AssertionError setup = new AssertionError("Setup failed fatally.");
+        AssertionError closing = new AssertionError("Cleanup failed fatally.", setup);
+        when(result.getMetaData()).thenThrow(setup);
+        doThrow(closing).when(statement).close();
+        assertThat(assertThrows(AssertionError.class, () -> client.create("SELECT VALUE").map(String.class)
+                .handle(_ -> "unreachable")), sameInstance(setup));
+        assertThat(setup.getSuppressed().length, is(1));
+        Throwable diagnostic = setup.getSuppressed()[0];
+        assertThat(diagnostic, not(sameInstance(closing)));
+        assertThat(diagnostic.getCause(), nullValue());
+        assertThat(diagnostic.getSuppressed().length, is(0));
+        verify(connection).close();
+    }
+
+    /**
      * The callback sees an executed query while mapping remains demand driven.
      */
     @Test
@@ -101,7 +384,7 @@ class JdbcStreamingTest {
             mapped.incrementAndGet();
             return row.get(1, String.class);
         });
-        rows.useStream(stream -> {
+        rows.process(stream -> {
             try {
                 verify(statement).execute();
                 verify(result, never()).next();
@@ -125,7 +408,7 @@ class JdbcStreamingTest {
         for (int mode = 0; mode < 3; mode++) {
             prepareQuery();
             int selected = mode;
-            client.create("SELECT VALUE").map(String.class).useStream(stream -> {
+            client.create("SELECT VALUE").map(String.class).process(stream -> {
                 switch (selected) {
                 case 0 -> assertThat(stream.toList().size(), is(3));
                 case 1 -> { }
@@ -145,10 +428,10 @@ class JdbcStreamingTest {
     @Test
     void confinesStreamsIteratorsAndSpliterators() throws Exception {
         AtomicReference<Iterator<String>> retained = new AtomicReference<>();
-        client.create("SELECT VALUE").map(String.class).useStream(stream -> retained.set(stream.iterator()));
+        client.create("SELECT VALUE").map(String.class).process(stream -> retained.set(stream.iterator()));
         assertThrows(IllegalStateException.class, () -> retained.get().hasNext());
         prepareQuery();
-        client.create("SELECT VALUE").map(String.class).useStream(stream -> {
+        client.create("SELECT VALUE").map(String.class).process(stream -> {
             Spliterator<String> source = stream.spliterator();
             assertThat(source.trySplit(), nullValue());
             CompletableFuture<Void> offThread = CompletableFuture.runAsync(() -> {
@@ -172,11 +455,11 @@ class JdbcStreamingTest {
     @Test
     void expiresRetainedStreamsAndSpliterators() throws Exception {
         AtomicReference<Stream<String>> stream = new AtomicReference<>();
-        client.create("SELECT VALUE").map(String.class).useStream(stream::set);
+        client.create("SELECT VALUE").map(String.class).process(stream::set);
         assertThrows(IllegalStateException.class, () -> stream.get().findFirst());
         prepareQuery();
         AtomicReference<Spliterator<String>> source = new AtomicReference<>();
-        client.create("SELECT VALUE").map(String.class).useStream(current -> source.set(current.spliterator()));
+        client.create("SELECT VALUE").map(String.class).process(current -> source.set(current.spliterator()));
         assertThrows(IllegalStateException.class, () -> source.get().tryAdvance(_ -> { }));
     }
 
@@ -186,7 +469,7 @@ class JdbcStreamingTest {
     @Test
     void permitsNullableWrappersAndCaughtApplicationExceptions() throws Exception {
         when(result.getString(1)).thenReturn(null);
-        client.create("SELECT VALUE").map(row -> row.optional(1, String.class)).useStream(stream -> {
+        client.create("SELECT VALUE").map(row -> row.optional(1, String.class)).process(stream -> {
             try {
                 throw new IllegalArgumentException("The application handled this failure.");
             } catch (IllegalArgumentException _) {
@@ -203,7 +486,7 @@ class JdbcStreamingTest {
         IllegalArgumentException first = new IllegalArgumentException("Mapping failed.");
         IllegalStateException later = new IllegalStateException("The callback failed later.");
         JdbcClient.Rows<String> rows = client.create("SELECT VALUE").map(_ -> { throw first; });
-        assertThat(assertThrows(IllegalArgumentException.class, () -> rows.useStream(stream -> {
+        assertThat(assertThrows(IllegalArgumentException.class, () -> rows.process(stream -> {
             assertThat(assertThrows(IllegalArgumentException.class, stream::count), sameInstance(first));
             assertThrows(IllegalStateException.class, stream::findFirst);
             throw later;
@@ -221,7 +504,7 @@ class JdbcStreamingTest {
             assertThrows(DataException.class, () -> row.get(1, String.class));
             assertThrows(IllegalStateException.class, () -> row.get(1, String.class));
             return "fallback";
-        }).useStream(Stream::count));
+        }).process(Stream::count));
     }
 
     /**
@@ -254,7 +537,7 @@ class JdbcStreamingTest {
                                 }
                             }));
                             return "fallback";
-                        }).useStream(Stream::findFirst);
+                        }).process(Stream::findFirst);
                         if (transactional) {
                             when(connection.getAutoCommit()).thenReturn(true, false);
                             assertThrows(TxException.class, () -> transactions.transaction(Tx.Type.REQUIRED, () -> {
@@ -311,7 +594,7 @@ class JdbcStreamingTest {
                         assertThrows(IllegalStateException.class, () -> row.get(1, String.class));
                         assertThrows(IllegalStateException.class, () -> row.optional("VALUE", String.class));
                         return "fallback";
-                    }).useStream(stream -> {
+                    }).process(stream -> {
                         Iterator<String> iterator = stream.iterator();
                         assertThrows(IllegalStateException.class, iterator::next);
                         assertThrows(IllegalStateException.class, iterator::hasNext);
@@ -337,7 +620,7 @@ class JdbcStreamingTest {
         IllegalStateException first = new IllegalStateException("The first close failed.");
         IllegalArgumentException second = new IllegalArgumentException("The second close failed.");
         assertThat(assertThrows(IllegalStateException.class,
-                () -> client.create("SELECT VALUE").map(String.class).useStream(stream -> {
+                () -> client.create("SELECT VALUE").map(String.class).process(stream -> {
                     var pipeline = stream.mapToInt(String::length).onClose(() -> {
                         order.add(1);
                         throw first;
@@ -357,10 +640,10 @@ class JdbcStreamingTest {
     @Test
     void validatesNullAndRejectsGeneratedKeysBeforeExecution() throws Exception {
         JdbcClient.Rows<String> rows = client.create("SELECT VALUE").map(String.class);
-        assertThrows(NullPointerException.class, () -> rows.useStream(null));
-        rows.useStream(_ -> { });
+        assertThrows(NullPointerException.class, () -> rows.process(null));
+        rows.process(_ -> { });
         assertThrows(UnsupportedOperationException.class, () -> client.create("INSERT VALUE")
-                .generatedKeys().map(row -> row.get(1, String.class)).useStream(_ -> { }));
+                .generatedKeys().map(row -> row.get(1, String.class)).process(_ -> { }));
         verify(statement, times(1)).execute();
     }
 
@@ -371,7 +654,7 @@ class JdbcStreamingTest {
     void reservesTransactionUntilTerminalCleanup() throws Exception {
         when(connection.getAutoCommit()).thenReturn(true, false);
         transactions.transaction(Tx.Type.REQUIRED, () -> {
-            client.create("SELECT VALUE").map(String.class).useStream(stream -> {
+            client.create("SELECT VALUE").map(String.class).process(stream -> {
                 assertThat(stream.count(), is(3L));
                 stream.close();
                 assertThrows(IllegalStateException.class, () -> client.create("SELECT VALUE").map(String.class).list());
@@ -393,7 +676,7 @@ class JdbcStreamingTest {
         when(connection.getAutoCommit()).thenReturn(true, false);
         assertThrows(TxException.class, () -> transactions.transaction(Tx.Type.REQUIRED, () -> {
             assertThrows(DataException.class, () -> client.create("SELECT VALUE").map(_ -> null)
-                    .useStream(stream -> assertThrows(DataException.class, stream::count)));
+                    .process(stream -> assertThrows(DataException.class, stream::count)));
             client.create("SELECT VALUE").map(String.class).list();
             return null;
         }));
@@ -410,7 +693,7 @@ class JdbcStreamingTest {
         doThrow(fatal).when(statement).close();
         IllegalStateException application = new IllegalStateException("Processing failed.");
         assertThat(assertThrows(AssertionError.class, () -> client.create("SELECT VALUE").map(String.class)
-                .useStream(_ -> { throw application; })), sameInstance(fatal));
+                .process(_ -> { throw application; })), sameInstance(fatal));
         verify(connection).close();
     }
     /**
@@ -420,13 +703,13 @@ class JdbcStreamingTest {
     void closesAfterSetupFailureAndRejectsWrongChannels() throws Exception {
         when(statement.execute()).thenThrow(new SQLException("Secret execution failure.", "42000"));
         assertThrows(DataException.class, () -> client.create("SELECT VALUE").map(String.class)
-                .useStream(_ -> { throw new AssertionError("The callback must not run."); }));
+                .process(_ -> { throw new AssertionError("The callback must not run."); }));
         verify(statement).close();
         verify(connection).close();
         prepareQuery();
         when(statement.execute()).thenReturn(false);
         assertThrows(DataException.class, () -> client.create("SELECT VALUE").map(String.class)
-                .useStream(_ -> { throw new AssertionError("The callback must not run."); }));
+                .process(_ -> { throw new AssertionError("The callback must not run."); }));
         verify(statement).close();
     }
 
@@ -438,7 +721,7 @@ class JdbcStreamingTest {
         when(statement.getMoreResults()).thenReturn(true, false);
         assertThrows(DataException.class, () -> client.create("SELECT VALUE").map(_ -> {
             throw new AssertionError("Discarded rows must not be mapped.");
-        }).useStream(_ -> { }));
+        }).process(_ -> { }));
         verify(result, never()).next();
         verify(statement).close();
         verify(connection).close();
@@ -453,7 +736,7 @@ class JdbcStreamingTest {
         doThrow(new SQLException("Secret result close.", "42000")).when(result).close();
         doThrow(new SQLException("Secret statement close.", "42000")).when(statement).close();
         assertThat(assertThrows(IllegalStateException.class, () -> client.create("SELECT VALUE").map(String.class)
-                .useStream(_ -> { throw application; })), sameInstance(application));
+                .process(_ -> { throw application; })), sameInstance(application));
         verify(connection).close();
         assertThat(application.getSuppressed().length, is(1));
     }
@@ -467,13 +750,13 @@ class JdbcStreamingTest {
             assertThrows(IllegalArgumentException.class, () -> row.get(0, String.class));
             assertThrows(NullPointerException.class, () -> row.get(1, null));
             return row.get(1, String.class);
-        }).useStream(stream -> assertThat(stream.count(), is(3L)));
+        }).process(stream -> assertThat(stream.count(), is(3L)));
         prepareQuery();
         when(result.getString(1)).thenReturn(null);
         assertThrows(DataException.class, () -> client.create("SELECT VALUE").map(row -> {
             assertThrows(DataException.class, () -> row.get(1, String.class));
             return "fallback";
-        }).useStream(Stream::count));
+        }).process(Stream::count));
     }
 
     /**
@@ -483,7 +766,7 @@ class JdbcStreamingTest {
     void retainsBufferedPipelineFailures() {
         IllegalArgumentException comparison = new IllegalArgumentException("Comparison failed.");
         assertThat(assertThrows(IllegalArgumentException.class, () -> client.create("SELECT VALUE").map(String.class)
-                .useStream(stream -> assertThrows(IllegalArgumentException.class,
+                .process(stream -> assertThrows(IllegalArgumentException.class,
                         () -> stream.sorted((_, _) -> { throw comparison; }).toList()))), sameInstance(comparison));
     }
 
@@ -495,7 +778,7 @@ class JdbcStreamingTest {
         IllegalStateException ordinary = new IllegalStateException("Closing failed.");
         AssertionError fatal = new AssertionError("Closing failed fatally.");
         assertThat(assertThrows(AssertionError.class, () -> client.create("SELECT VALUE").map(String.class)
-                .useStream(stream -> stream.onClose(() -> { throw ordinary; })
+                .process(stream -> stream.onClose(() -> { throw ordinary; })
                         .onClose(() -> { throw fatal; }))), sameInstance(fatal));
         assertThat(List.of(fatal.getSuppressed()), is(List.of(ordinary)));
         assertThat(ordinary.getSuppressed().length, is(0));
@@ -516,8 +799,10 @@ class JdbcStreamingTest {
             @Override
             public List<String> list() { return List.of("value"); }
         };
-        assertThrows(NullPointerException.class, () -> rows.useStream(null));
-        assertThrows(UnsupportedOperationException.class, () -> rows.useStream(_ -> { }));
+        assertThrows(NullPointerException.class, () -> rows.process(null));
+        assertThrows(UnsupportedOperationException.class, () -> rows.process(_ -> { }));
+        assertThrows(NullPointerException.class, () -> rows.handle(null));
+        assertThrows(UnsupportedOperationException.class, () -> rows.handle(Stream::count));
     }
 
     /**
@@ -527,7 +812,7 @@ class JdbcStreamingTest {
     void retainsBufferedIteratorFailures() {
         IllegalArgumentException comparison = new IllegalArgumentException("Comparison failed.");
         assertThat(assertThrows(IllegalArgumentException.class, () -> client.create("SELECT VALUE").map(String.class)
-                .useStream(stream -> {
+                .process(stream -> {
                     var iterator = stream.sorted((_, _) -> { throw comparison; }).iterator();
                     assertThrows(IllegalArgumentException.class, iterator::hasNext);
                 })), sameInstance(comparison));
@@ -538,7 +823,7 @@ class JdbcStreamingTest {
      */
     @Test
     void keepsCaughtStreamStateValidationRecoverable() {
-        client.create("SELECT VALUE").map(String.class).useStream(stream -> {
+        client.create("SELECT VALUE").map(String.class).process(stream -> {
             var filtered = stream.filter(_ -> true);
             assertThrows(IllegalStateException.class, stream::count);
             assertThat(filtered.sequential().count(), is(3L));
@@ -553,7 +838,7 @@ class JdbcStreamingTest {
     void doesNotRetryFailedResultAdvancementDuringCleanup() throws Exception {
         when(statement.getMoreResults()).thenThrow(new SQLException("Secret advancement failure.", "42000"));
         assertThrows(DataException.class, () -> client.create("SELECT VALUE").map(String.class)
-                .useStream(stream -> assertThrows(DataException.class, stream::count)));
+                .process(stream -> assertThrows(DataException.class, stream::count)));
         verify(statement, times(1)).getMoreResults();
         verify(result).close();
         verify(statement).close();
@@ -565,10 +850,10 @@ class JdbcStreamingTest {
      */
     @Test
     void preservesJdkReductionIdentitySemantics() throws Exception {
-        client.create("SELECT VALUE").map(String.class).useStream(stream ->
+        client.create("SELECT VALUE").map(String.class).process(stream ->
                 assertThat(stream.reduce(null, (_, value) -> value), is("value")));
         prepareQuery();
-        client.create("SELECT VALUE").map(String.class).useStream(stream ->
+        client.create("SELECT VALUE").map(String.class).process(stream ->
                 assertThat(stream.limit(0).reduce(null, (_, value) -> value, (_, value) -> value), nullValue()));
     }
 
@@ -582,7 +867,7 @@ class JdbcStreamingTest {
                 prepareQuery();
                 int selected = kind;
                 NoSuchElementException failure = new NoSuchElementException("Buffered processing failed.");
-                Runnable operation = () -> client.create("SELECT VALUE").map(String.class).useStream(stream -> {
+                Runnable operation = () -> client.create("SELECT VALUE").map(String.class).process(stream -> {
                     Iterator<?> iterator = switch (selected) {
                     case 0 -> stream.sorted((_, _) -> { throw failure; }).iterator();
                     case 1 -> stream.mapToInt(String::length).sorted().map(_ -> { throw failure; }).iterator();
@@ -619,7 +904,7 @@ class JdbcStreamingTest {
             int selected = kind;
             when(connection.getAutoCommit()).thenReturn(true, false);
             transactions.transaction(Tx.Type.REQUIRED, () -> {
-                client.create("SELECT VALUE").map(String.class).useStream(stream -> {
+                client.create("SELECT VALUE").map(String.class).process(stream -> {
                     Iterator<?> iterator = switch (selected) {
                     case 0 -> stream.iterator();
                     case 1 -> stream.mapToInt(String::length).iterator();
@@ -648,7 +933,7 @@ class JdbcStreamingTest {
         for (int kind = 0; kind < 4; kind++) {
             prepareQuery();
             int selected = kind;
-            client.create("SELECT VALUE").map(String.class).useStream(stream -> {
+            client.create("SELECT VALUE").map(String.class).process(stream -> {
                 switch (selected) {
                 case 0 -> {
                     var source = stream.sorted().spliterator();

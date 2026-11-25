@@ -24,6 +24,7 @@ import java.util.Objects;
 import java.util.Optional;
 import java.util.Spliterator;
 import java.util.function.Consumer;
+import java.util.function.Function;
 import java.util.stream.Stream;
 import java.util.stream.StreamSupport;
 
@@ -183,8 +184,8 @@ final class JdbcQueryHandler {
         return List.copyOf(values);
     }
 
-    <T> void useStream(JdbcRunner.ExecutionScope scope, JdbcClient.RowMapper<T> mapper,
-                       Consumer<Stream<T>> action) throws SQLException {
+    <T, R> R handle(JdbcRunner.ExecutionScope scope, JdbcClient.RowMapper<T> mapper,
+                    Function<Stream<T>, R> calculation) throws SQLException {
         ResultSet resultSet = executeQuery(scope);
         if (resultSet == null) {
             throw new DataException("The query did not provide the expected result set.");
@@ -193,6 +194,7 @@ final class JdbcQueryHandler {
         JdbcColumnLayout columns = JdbcColumnLayout.create(
                 JdbcExceptionTranslator.invoke("reading JDBC result metadata", resultSet::getMetaData), scope.operation());
         JdbcStreamScope lifetime = new JdbcStreamScope();
+        lifetime.onClose(() -> scope.finishQuery(!lifetime.failed()));
         Spliterator<T> source = new Spliterator<>() {
             private boolean exhausted;
 
@@ -203,10 +205,11 @@ final class JdbcQueryHandler {
                 if (exhausted) {
                     return false;
                 }
+                Throwable processingFailure;
                 try {
                     if (!JdbcExceptionTranslator.invoke("advancing a JDBC result set", resultSet::next)) {
                         exhausted = true;
-                        scope.rejectFollowingResults();
+                        scope.finishQuery(true);
                         return false;
                     }
                     JdbcRow row = new JdbcRow(resultSet, columns, scope.operation(), lifetime);
@@ -223,10 +226,17 @@ final class JdbcQueryHandler {
                     consumer.accept(value);
                     return true;
                 } catch (SQLException failure) {
-                    throw lifetime.fail(JdbcExceptionTranslator.translate(scope.operation(), failure));
+                    processingFailure = JdbcExceptionTranslator.translate(scope.operation(), failure);
                 } catch (RuntimeException | Error failure) {
-                    throw lifetime.fail(failure);
+                    processingFailure = failure;
                 }
+                lifetime.record(processingFailure);
+                try {
+                    scope.finishQuery(false);
+                } catch (RuntimeException | Error failure) {
+                    lifetime.record(failure);
+                }
+                throw lifetime.fail(processingFailure);
             }
 
             @Override
@@ -247,8 +257,12 @@ final class JdbcQueryHandler {
         };
         Stream<T> stream = StreamSupport.stream(source, false)
                 .onClose(lifetime::close).onClose(lifetime::runCloseHandlers);
+        R value = null;
         try {
-            action.accept(new JdbcStream<>(stream, lifetime));
+            value = calculation.apply(new JdbcStream<>(stream, lifetime));
+            if (value == null) {
+                throw new DataException("The stream calculation returned null.");
+            }
         } catch (RuntimeException | Error failure) {
             lifetime.record(failure);
         } finally {
@@ -259,17 +273,8 @@ final class JdbcQueryHandler {
             }
             lifetime.close();
         }
-        // Closing early must still detect following result channels without mapping discarded rows.
-        if (scope.resultSet() != null && !lifetime.failed()) {
-            try {
-                scope.rejectFollowingResults();
-            } catch (SQLException failure) {
-                lifetime.record(JdbcExceptionTranslator.translate(scope.operation(), failure));
-            } catch (RuntimeException | Error failure) {
-                lifetime.record(failure);
-            }
-        }
         lifetime.rethrow();
+        return value;
     }
 
     /**

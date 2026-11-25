@@ -15,7 +15,10 @@
  */
 package io.helidon.data.jdbc;
 
+import java.util.ArrayDeque;
 import java.util.ArrayList;
+import java.util.Collections;
+import java.util.IdentityHashMap;
 import java.util.List;
 
 /**
@@ -26,6 +29,7 @@ final class JdbcStreamScope {
     private final List<Runnable> closeHandlers = new ArrayList<>();
     private volatile boolean closed;
     private Throwable failure;
+    private List<Throwable> laterFailures;
 
     void check() {
         checkThread();
@@ -61,7 +65,23 @@ final class JdbcStreamScope {
     }
 
     void record(Throwable caught) {
-        failure = merge(failure, caught);
+        if (failure == null) {
+            failure = caught;
+            return;
+        }
+        if (failure == caught) {
+            return;
+        }
+        if (laterFailures == null) {
+            laterFailures = new ArrayList<>();
+        }
+        for (Throwable recorded : laterFailures) {
+            if (recorded == caught) {
+                return;
+            }
+        }
+        // The application may still attach close failures through try-with-resources.
+        laterFailures.add(caught);
     }
 
     void onClose(Runnable handler) {
@@ -89,6 +109,11 @@ final class JdbcStreamScope {
     }
 
     void rethrow() {
+        if (laterFailures != null) {
+            for (Throwable caught : laterFailures) {
+                failure = merge(failure, caught);
+            }
+        }
         if (failure instanceof Error error) {
             throw error;
         }
@@ -103,17 +128,38 @@ final class JdbcStreamScope {
         if (first == caught) {
             return first;
         }
-        for (Throwable suppressed : first.getSuppressed()) {
-            if (suppressed == caught) {
-                return first;
-            }
-        }
+        boolean linked = contains(first, caught) || contains(caught, first);
         if (caught instanceof Error && !(first instanceof Error)) {
-            caught.addSuppressed(first);
+            if (!linked) {
+                caught.addSuppressed(first);
+            }
             return caught;
         }
-        first.addSuppressed(caught);
+        if (!linked) {
+            first.addSuppressed(caught);
+        }
         return first;
+    }
+
+    private static boolean contains(Throwable graph, Throwable candidate) {
+        var pending = new ArrayDeque<Throwable>();
+        var visited = Collections.newSetFromMap(new IdentityHashMap<Throwable, Boolean>());
+        pending.add(graph);
+        while (!pending.isEmpty()) {
+            Throwable current = pending.removeFirst();
+            if (current == candidate) {
+                return true;
+            }
+            if (!visited.add(current)) {
+                continue;
+            }
+            Throwable cause = current.getCause();
+            if (cause != null) {
+                pending.add(cause);
+            }
+            Collections.addAll(pending, current.getSuppressed());
+        }
+        return false;
     }
 
 }

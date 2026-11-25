@@ -23,7 +23,7 @@ import java.sql.SQLFeatureNotSupportedException;
 import java.sql.Statement;
 import java.util.List;
 import java.util.Optional;
-import java.util.function.Consumer;
+import java.util.function.Function;
 import java.util.stream.Stream;
 
 import javax.sql.DataSource;
@@ -143,11 +143,8 @@ final class JdbcRunner {
         };
     }
 
-    <T> void useStream(JdbcOperation operation, JdbcClient.RowMapper<T> mapper, Consumer<Stream<T>> action) {
-        run(operation, UNBOUNDED, scope -> {
-            queryHandler.useStream(scope, mapper, action);
-            return null;
-        }, true);
+    <T, R> R handle(JdbcOperation operation, JdbcClient.RowMapper<T> mapper, Function<Stream<T>, R> calculation) {
+        return run(operation, UNBOUNDED, scope -> queryHandler.handle(scope, mapper, calculation), true);
     }
 
     /**
@@ -455,14 +452,16 @@ final class JdbcRunner {
             statement = prepare(connection, operation);
             applyOptions(statement, options);
             bind(statement, operation.binds());
-            scope = new ExecutionScope(operation, statement);
+            scope = new ExecutionScope(operation, statement, lease);
             result = action.execute(scope);
         } catch (Throwable caught) {
             failure = caught;
         }
 
         ResultSet resultSet = scope == null ? null : scope.resultSet();
-        failure = closeAll(operation, resultSet, statement, lease, failure);
+        failure = streaming && scope != null
+                ? scope.closeResources(failure)
+                : closeAll(operation, resultSet, statement, lease, failure);
         if (streaming && lease != null) {
             if (failure != null) {
                 lease.processingFailed();
@@ -501,6 +500,9 @@ final class JdbcRunner {
 
         private final JdbcOperation operation;
         private final PreparedStatement statement;
+        private final JdbcConnectionLease lease;
+
+        private boolean resourcesClosed;
 
         // Registered here so the runner closes it on every exit path.
         private ResultSet resultSet;
@@ -512,12 +514,15 @@ final class JdbcRunner {
          * Creates an execution scope.
          *
          * @param operation immutable operation
-         * @param statement prepared statement
+         * @param statement The prepared statement belongs to this scope.
+         * @param lease The lease releases operation ownership independently of the reservation.
          */
         private ExecutionScope(JdbcOperation operation,
-                               PreparedStatement statement) {
+                               PreparedStatement statement,
+                               JdbcConnectionLease lease) {
             this.operation = operation;
             this.statement = statement;
+            this.lease = lease;
         }
 
         /**
@@ -620,6 +625,35 @@ final class JdbcRunner {
          */
         DataException unexpectedResult(boolean resultPresent) {
             return JdbcRunner.unexpectedResult(operation, resultPresent);
+        }
+
+        void finishQuery(boolean validateResults) {
+            if (resourcesClosed) {
+                return;
+            }
+            Throwable failure = null;
+            if (validateResults && resultSet != null) {
+                try {
+                    rejectFollowingResults();
+                } catch (Throwable caught) {
+                    failure = caught;
+                }
+            }
+            failure = closeResources(failure);
+            if (failure != null) {
+                rethrow(operation, failure);
+            }
+        }
+
+        private Throwable closeResources(Throwable previousFailure) {
+            if (resourcesClosed) {
+                return previousFailure;
+            }
+            // Resource release must not release the enclosing callback reservation.
+            resourcesClosed = true;
+            Throwable failure = closeAll(operation, resultSet, statement, lease, previousFailure);
+            resultSet = null;
+            return failure;
         }
 
         /**

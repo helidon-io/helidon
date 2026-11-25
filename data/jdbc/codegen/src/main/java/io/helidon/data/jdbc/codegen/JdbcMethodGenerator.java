@@ -257,11 +257,11 @@ final class JdbcMethodGenerator {
         while (generatedParameterNames.contains(statementName)) {
             statementName = JdbcCodegenConstants.JDBC_STATEMENT_NAME + statementNameSuffix++;
         }
-        if (plan.returnShape() == JdbcMethodPlan.ReturnShape.STREAM) {
+        if (plan.returnShape().streaming()) {
             method.addContent(Objects.class)
                     .addContent(".requireNonNull(")
                     .addContent(parameterNames.get(plan.streamControl()))
-                    .addContentLine(", \"The stream consumer must not be null.\");");
+                    .addContentLine(", \"The stream callback must not be null.\");");
         }
         method.addContent(JdbcCodegenTypes.JDBC_CLIENT_STATEMENT)
                 .addContent(" ")
@@ -434,7 +434,9 @@ final class JdbcMethodGenerator {
             method.addContentLine(";");
         }
         case LIST -> method.addContentLine(".list();");
-        case STREAM -> method.addContent(".useStream(")
+        case STREAM_HANDLE -> method.addContent(".handle(")
+                .addContent(parameterNames.get(plan.streamControl())).addContentLine(");");
+        case STREAM -> method.addContent(".process(")
                 .addContent(parameterNames.get(plan.streamControl())).addContentLine(");");
         default -> throw new AssertionError("The JDBC return shape '" + plan.returnShape() + "' is not recognized.");
         }

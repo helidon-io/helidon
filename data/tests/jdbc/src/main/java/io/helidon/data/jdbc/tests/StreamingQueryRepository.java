@@ -16,6 +16,7 @@
 package io.helidon.data.jdbc.tests;
 
 import java.util.function.Consumer;
+import java.util.function.Function;
 import java.util.stream.Stream;
 
 import io.helidon.data.Data;
@@ -29,4 +30,10 @@ import io.helidon.data.jdbc.Jdbc;
 interface StreamingQueryRepository {
     @Jdbc.Statement("SELECT :statement WHERE :statement = :statement")
     void values(@Data.Param("statement") String SQL_VALUES, Consumer<Stream<String>> jdbcClient);
+
+    @Jdbc.Statement("SELECT :statement WHERE :statement = :statement")
+    <R> R calculate(@Data.Param("statement") String SQL_CALCULATE, Function<Stream<String>, R> jdbcClient);
+
+    @Jdbc.Statement("SELECT :statement WHERE :statement = :statement")
+    <R> R calculateNamed(String statement, Function<Stream<String>, R> result);
 }
