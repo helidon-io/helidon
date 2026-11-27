@@ -1790,15 +1790,12 @@ public final class SmileParser extends JsonParserBase {
         if (raw && !rawBinaryEnabled) {
             throw createException("Raw binary not enabled in header");
         }
-        long length = readUnsignedVInt();
-        if (length < 0 || length > Integer.MAX_VALUE) {
-            throw createException("Invalid binary value length");
-        }
-        if (!raw) {
-            length = (length * 8 + 6) / 7;
-        }
+        long length = SmileBinary.encodedLength(this, readUnsignedVInt(), raw);
         if (length > bufferLength - currentIndex - 1) {
             throw createException("Unexpected end of binary value");
+        }
+        if (!raw) {
+            SmileBinary.validate7BitPayload(this, buffer, currentIndex + 1, (int) length);
         }
         currentIndex += (int) length;
         checkNextAfterValue();

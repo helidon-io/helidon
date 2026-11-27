@@ -1624,6 +1624,21 @@ abstract class SmileParserTestBase {
     }
 
     @Test
+    void skippedSevenBitBinaryRejectsHighBitAtEveryPayloadPosition() {
+        // The length prefix declares eight decoded bytes, which occupy ten 7-bit bytes on the wire.
+        byte[] document = {SmileConstants.TOKEN_START_ARRAY, SmileConstants.TOKEN_BINARY_7BIT, (byte) 0x88,
+                           0, 0, 0, 0, 0, 0, 0, 0, 0, 0, SmileConstants.TOKEN_END_ARRAY};
+        for (int i = 3; i < document.length - 1; i++) {
+            byte[] malformed = document.clone();
+            malformed[i] = SmileConstants.TOKEN_END_ARRAY;
+            JsonParser parser = createParser(malformed);
+            parser.nextToken();
+            JsonException exception = assertThrows(JsonException.class, parser::skip);
+            assertThat(exception.getMessage(), containsString("Invalid 7-bit binary payload"));
+        }
+    }
+
+    @Test
     void skipBinaryRejectsTruncationAndDisabledRawEncoding() throws Exception {
         for (boolean raw : List.of(false, true)) {
             SmileConfig config = SmileConfig.builder().rawBinaryEnabled(raw).build();

@@ -1300,18 +1300,15 @@ final class SmileInputStreamParser extends JsonParserBase {
         if (raw && !rawBinaryEnabled) {
             throw createException("Raw binary not enabled in Smile header");
         }
-        long length = readUnsignedVInt();
-        if (length < 0 || length > Integer.MAX_VALUE) {
-            throw createException("Invalid binary value length");
-        }
-        if (!raw) {
-            length = (length * 8 + 6) / 7;
-        }
+        long length = SmileBinary.encodedLength(this, readUnsignedVInt(), raw);
         while (length > 0) {
             if (!hasNextByte()) {
                 throw createException("Unexpected end of binary value");
             }
             int count = (int) Math.min(length, bufferLength - currentIndex - 1);
+            if (!raw) {
+                SmileBinary.validate7BitPayload(this, buffer, currentIndex + 1, count);
+            }
             currentIndex += count;
             length -= count;
         }
