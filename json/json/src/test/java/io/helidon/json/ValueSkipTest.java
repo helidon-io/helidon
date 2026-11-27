@@ -23,6 +23,7 @@ import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.EnumSource;
 
+import static org.hamcrest.CoreMatchers.containsString;
 import static org.hamcrest.CoreMatchers.is;
 import static org.hamcrest.MatcherAssert.assertThat;
 import static org.junit.jupiter.api.Assertions.assertThrows;
@@ -156,6 +157,112 @@ class ValueSkipTest {
 
         assertThat(parser.currentByte(), is((byte) '"'));
         assertThat(parser.hasNext(), is(true));
+    }
+
+    @ParameterizedTest
+    @EnumSource(ParserMethod.class)
+    void skippedNumbersFollowJsonGrammar(ParserMethod method) {
+        for (String number : List.of("0", "-0", "17", "-52", "0.25", "70.0001", "-12.345e-67", "0E+40",
+                                     "1e9999999999999999", "1234567890".repeat(14))) {
+            for (int padding = 0; padding < 8; padding++) {
+                JsonParser parser = method.createParser("[" + " ".repeat(padding) + number + ",7]", 8);
+                parser.nextToken();
+                parser.mark();
+                parser.skip();
+                assertThat(parser.currentByte(), is((byte) number.charAt(number.length() - 1)));
+                assertThat(parser.nextToken(), is((byte) ','));
+                parser.resetToMark();
+                parser.skip();
+                assertThat(parser.nextToken(), is((byte) ','));
+                assertThat(parser.nextToken(), is((byte) '7'));
+                assertThat(parser.readInt(), is(7));
+            }
+            JsonParser atEnd = method.createParser(number, 8);
+            atEnd.skip();
+            assertThat(atEnd.hasNext(), is(false));
+        }
+    }
+
+    @ParameterizedTest
+    @EnumSource(ParserMethod.class)
+    void rejectsMalformedSkippedNumbers(ParserMethod method) {
+        for (String number : List.of("-", "01", "-00", "1.", "0.e2", "1e", "1E+", "-2e-", "1e+2.3",
+                                     "1+2", "1.2.3", "1e2e3", "1x", "1234567890123456789é")) {
+            for (int padding = 0; padding < 8; padding++) {
+                JsonParser parser = method.createParser("[" + " ".repeat(padding) + number + ",7]", 8);
+                parser.nextToken();
+                assertThrows(JsonException.class, parser::skip);
+            }
+            assertThrows(JsonException.class, () -> method.createParser(number, 8).skip());
+        }
+    }
+
+    @ParameterizedTest
+    @EnumSource(ParserMethod.class)
+    void rejectsInvalidBytesInsideLongDigitRuns(ParserMethod method) {
+        String digits = "1234567890".repeat(4);
+        for (int i = 8; i < 24; i++) {
+            String number = digits.substring(0, i) + "x" + digits.substring(i + 1);
+            JsonParser parser = method.createParser(number, 32);
+            assertThrows(JsonException.class, parser::skip);
+        }
+    }
+
+    @ParameterizedTest
+    @EnumSource(ParserMethod.class)
+    void skippedNumericArrayPrefixPreservesTheNextValue(ParserMethod method) {
+        for (int offset = 0; offset < Long.BYTES; offset++) {
+            for (String tail : List.of("12,0,-145,22", "0.7,1e-2,[-9.9E2],null", "\"x\",{},false,0")) {
+                String json = "[[" + " ".repeat(offset) + "0,-2,54,3,7,0,10,-6,123," + tail + "],7]";
+                JsonParser parser = method.createParser(json, 16);
+                assertThat(parser.nextToken(), is((byte) '['));
+                parser.mark();
+                parser.skip();
+                assertThat(parser.currentByte(), is((byte) ']'));
+                assertThat(parser.nextToken(), is((byte) ','));
+                parser.resetToMark();
+                parser.skip();
+                assertThat(parser.nextToken(), is((byte) ','));
+                assertThat(parser.nextToken(), is((byte) '7'));
+                assertThat(parser.readInt(), is(7));
+            }
+        }
+    }
+
+    @ParameterizedTest
+    @EnumSource(ParserMethod.class)
+    void skippedNumericArrayPrefixValidatesEachMember(ParserMethod method) {
+        for (int offset = 0; offset < Long.BYTES; offset++) {
+            for (String invalid : List.of("00", "-02", "2.", "1e-", "--1", "2e3.4", "2e1e4")) {
+                String prefix = "[" + " ".repeat(offset) + "1,0,3,-4,5,606,77,8,9,";
+                JsonParser parser = method.createParser(prefix + invalid + ",12,0,3,4,5,6]", 16);
+                assertThrows(JsonException.class, parser::skip);
+            }
+        }
+    }
+
+    @ParameterizedTest
+    @EnumSource(ParserMethod.class)
+    void skippedNumericArrayReportsTheMalformedMember(ParserMethod method) {
+        String prefix = "[0,12,-3,0,123,2,1.1e4,235,-0.1,";
+        JsonParser parser = method.createParser(prefix + "-,4,5,6]", 128);
+        JsonException exception = assertThrows(JsonException.class, parser::skip);
+        assertThat(exception.getMessage(), containsString("Error at JSON index: " + prefix.length() + "\n"));
+    }
+
+    @Test
+    void skippedNumberRespectsSliceEnd() {
+        byte[] bytes = "xx-12.34e+56,7".getBytes(StandardCharsets.UTF_8);
+        for (int length = 1; length <= 10; length++) {
+            JsonParser parser = JsonParser.create(bytes, 2, length);
+            if (List.of(1, 4, 7, 8).contains(length)) {
+                assertThrows(JsonException.class, parser::skip);
+            } else {
+                parser.skip();
+                assertThat(parser.currentByte(), is(bytes[2 + length - 1]));
+                assertThat(parser.hasNext(), is(false));
+            }
+        }
     }
 
     // Number skipping tests

@@ -140,6 +140,18 @@ class PolymorphicEmptyObjectTest {
         }
     }
 
+    @ParameterizedTest
+    @EnumSource(value = Input.class, names = {"ARRAY", "STREAM", "SHORT_READ_STREAM"})
+    void skippedDiscriminatorRequiresValidNumber(Input input) {
+        for (String number : List.of("1e", "1.", "01", "-")) {
+            String json = "{\"kind\":" + number + ",\"name\":\"sample\"}";
+            assertThrows(JsonException.class, () -> binding.deserialize(input.parser(json), PolymorphicOrderTest.Sample.class));
+        }
+        String json = "{\"kind\":-0.12E+3,\"name\":\"sample\"}";
+        assertThat(binding.deserialize(input.parser(json), PolymorphicOrderTest.Sample.class).name(), is("sample"));
+    }
+
+
     @Json.Entity
     @Json.Subtype(value = Middle.class, alias = "middle")
     interface Root {

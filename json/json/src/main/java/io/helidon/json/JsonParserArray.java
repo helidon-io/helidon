@@ -1135,7 +1135,7 @@ class JsonParserArray extends JsonTextParser {
         case '7':
         case '8':
         case '9':
-            skipNumber();
+            skipNumberValue();
             break;
         case 't':
             skipLiteral(3, TRUE_WORD);
@@ -2305,43 +2305,47 @@ class JsonParserArray extends JsonTextParser {
         skipLiteralSlow();
     }
 
+    private void skipNumberValue() {
+        int end = numberEnd(buffer, currentIndex, bufferLength, NUMBER_START);
+        if (end < 0) {
+            requireCompleteNumber(end);
+            end = bufferLength;
+        }
+        currentIndex = end - 1;
+    }
+
     private void skipObject() {
         enterStructure();
         try {
-            byte b = nextToken();
-            if (b == '}') {
+            byte token = nextToken();
+            if (token == '}') {
                 return;
             }
-            if (b == '"') {
+            while (true) {
+                if (token != '"') {
+                    throw createException("Key name start expected", token);
+                }
                 skipStringValue();
-                b = nextToken();
-            } else {
-                throw createException("Key name start expected", b);
-            }
-            if (b != ':') {
-                throw createException("Colon expected after the key", b);
-            }
-            nextToken();
-            skip();
-            b = nextToken();
-            while (b == ',') {
-                b = nextToken();
-                if (b == '"') {
-                    skipStringValue();
-                    b = nextToken();
+                if (bufferLength - currentIndex > 2 && buffer[currentIndex + 1] == ':'
+                        && isNumberStart(buffer[currentIndex + 2])) {
+                    currentIndex += 2;
+                    skipNumberValue();
                 } else {
-                    throw createException("Key name start expected", b);
+                    token = nextToken();
+                    if (token != ':') {
+                        throw createException("Colon expected after the key", token);
+                    }
+                    nextToken();
+                    skip();
                 }
-                if (b != ':') {
-                    throw createException("Colon expected after the key", b);
+                token = nextToken();
+                if (token == '}') {
+                    return;
                 }
-                nextToken();
-                skip();
-                b = nextToken();
-            }
-
-            if (b != '}') {
-                throw createException("Comma or the end of the object expected", b);
+                if (token != ',') {
+                    throw createException("Comma or the end of the object expected", token);
+                }
+                token = nextToken();
             }
         } finally {
             exitStructure();
@@ -2355,7 +2359,17 @@ class JsonParserArray extends JsonTextParser {
             if (b == ']') {
                 return;
             }
-            skip(); // Skip the first array value
+            if ((b >= '0' && b <= '9') || b == '-') {
+                int end = numericArrayPrefix(buffer, currentIndex, bufferLength);
+                if (end >= 0) {
+                    currentIndex = end;
+                    if (buffer[end] == ']') {
+                        return;
+                    }
+                    nextToken();
+                }
+            }
+            skip();
             b = nextToken();
             while (b == ',') {
                 nextToken();

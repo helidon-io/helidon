@@ -549,11 +549,11 @@ public interface JsonParser {
     boolean checkNull();
 
     /**
-     * Skips the current JSON value without parsing it.
+     * Skips the current JSON value.
      * <p>
      * This method advances the parser past the current value (object, array,
      * string, number, boolean, or null) without constructing Java objects.
-     * Useful for skipping unwanted parts of large JSON documents.
+     * Built-in text parsers validate the syntax of skipped numbers without converting them to a Java numeric type.
      * </p>
      * @throws JsonException if parsing fails
      */

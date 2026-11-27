@@ -30,12 +30,27 @@ abstract class JsonTextParser extends JsonParserBase {
     static final int FALSE_SUFFIX = 'a' | ('l' << 8) | ('s' << 16) | ('e' << 24);
     static final int NULL_WORD = 'n' | ('u' << 8) | ('l' << 16) | ('l' << 24);
 
+    // Negative results from numberEnd describe the unfinished token at a stream refill.
+    static final int NUMBER_START = -1;
+    private static final int MINUS = -2;
+    private static final int ZERO = -3;
+    private static final int INTEGER = -4;
+    private static final int POINT = -5;
+    private static final int FRACTION = -6;
+    private static final int EXPONENT_MARK = -7;
+    private static final int EXPONENT_SIGN = -8;
+    private static final int EXPONENT = -9;
+
     private static final VarHandle WORD = MethodHandles.byteArrayViewVarHandle(long[].class, ByteOrder.LITTLE_ENDIAN);
     private static final VarHandle INT_WORD = MethodHandles.byteArrayViewVarHandle(int[].class, ByteOrder.LITTLE_ENDIAN);
     private static final long ONES = 0x0101010101010101L;
     private static final long HIGH_BITS = 0x8080808080808080L;
 
     private boolean expectLowSurrogate;
+
+    static boolean isNumberStart(byte b) {
+        return (b >= '0' && b <= '9') || b == '-';
+    }
 
     static long word(byte[] input, int position) {
         return (long) WORD.get(input, position);
@@ -85,6 +100,94 @@ abstract class JsonTextParser extends JsonParserBase {
             checkNull();
         } else {
             readBoolean();
+        }
+    }
+
+    // Stop at a verified comma or closing bracket. A negative result leaves the first value for the regular skip.
+    final int numericArrayPrefix(byte[] input, int index, int limit) {
+        int comma = compactIntegerPrefix(input, index, limit);
+        if (comma >= 0) {
+            if (input[comma] == ']') {
+                return comma;
+            }
+            index = comma + 1;
+        }
+        int sentinel = lastNumberSentinel(input, index, limit);
+        while (index < sentinel) {
+            byte first = input[index];
+            if ((first < '0' || first > '9') && first != '-') {
+                if (JsonParserArray.WHITESPACE_CHARS[first & 0xff]) {
+                    index++;
+                    continue;
+                }
+                break;
+            }
+            int end = delimitedNumberEnd(input, index, limit);
+            if (end < 0) {
+                break;
+            }
+            byte delimiter = input[end];
+            while (JsonParserArray.WHITESPACE_CHARS[delimiter & 0xff]) {
+                if (++end == limit) {
+                    return comma;
+                }
+                delimiter = input[end];
+            }
+            if (delimiter == ']') {
+                return end;
+            }
+            if (delimiter != ',') {
+                break;
+            }
+            comma = end;
+            index = end + 1;
+        }
+        return comma;
+    }
+
+    final int numberEnd(byte[] input, int index, int limit, int state) {
+        if (state == NUMBER_START) {
+            if (input[index] == '-' && ++index == limit) {
+                return MINUS;
+            }
+            state = MINUS;
+        }
+        if (state == MINUS) {
+            requireDigit(input[index]);
+            state = input[index++] == '0' ? ZERO : INTEGER;
+        }
+        if (state == INTEGER || state == ZERO) {
+            if (state == INTEGER) {
+                index = digitsEnd(input, index, limit);
+            }
+            if (index == limit) {
+                return state;
+            }
+            if (input[index] != '.') {
+                return exponentOrEnd(input, index, limit);
+            }
+            if (++index == limit) {
+                return POINT;
+            }
+            // Two short digit groups, their lookahead bytes, and an exponent marker and sign fit in this window.
+            if (limit - index >= 14) {
+                return shortFractionEnd(input, index, limit);
+            }
+            state = POINT;
+        }
+        if (state == POINT || state == FRACTION) {
+            if (state == POINT) {
+                requireDigit(input[index++]);
+            }
+            index = digitsEnd(input, index, limit);
+            return index == limit ? FRACTION : exponentOrEnd(input, index, limit);
+        }
+        return exponentEnd(input, index, limit, state);
+    }
+
+    final void requireCompleteNumber(int state) {
+        if (state != ZERO && state != INTEGER && state != FRACTION && state != EXPONENT) {
+            throw createException("Expected a digit in JSON number");
         }
     }
 
@@ -207,6 +310,171 @@ abstract class JsonTextParser extends JsonParserBase {
         }
     }
 
+    private static int fourDigitsEnd(byte[] input, int index) {
+        if (!isDigit(input[index])) {
+            return index;
+        }
+        if (!isDigit(input[index + 1])) {
+            return index + 1;
+        }
+        if (!isDigit(input[index + 2])) {
+            return index + 2;
+        }
+        return isDigit(input[index + 3]) ? index + 4 : index + 3;
+    }
+
+    private static int delimitedNumberEnd(byte[] input, int index, int limit) {
+        int first = input[index++];
+        if (first == '-') {
+            first = input[index++];
+        }
+        if (first != '0') {
+            if (first < '1' || first > '9') {
+                return -1;
+            }
+            index = delimitedDigitsEnd(input, index, limit);
+        }
+        if (input[index] == '.') {
+            if (!isDigit(input[++index])) {
+                return -1;
+            }
+            index = delimitedDigitsEnd(input, index + 1, limit);
+        }
+        if (input[index] == 'e' || input[index] == 'E') {
+            index++;
+            if (input[index] == '+' || input[index] == '-') {
+                index++;
+            }
+            if (!isDigit(input[index++])) {
+                return -1;
+            }
+            index = delimitedDigitsEnd(input, index, limit);
+        }
+        return index;
+    }
+
+    private static int delimitedDigitsEnd(byte[] input, int index, int limit) {
+        int switchAt = index + Long.BYTES;
+        while (isDigit(input[index])) {
+            if (++index == switchAt) {
+                return digitsEnd(input, index, limit);
+            }
+        }
+        return index;
+    }
+
+    // Find a buffered non-number byte. A number starting before this position can scan to a delimiter without refilling.
+    private static int lastNumberSentinel(byte[] input, int index, int limit) {
+        if (!JsonParserArray.VALID_NUMBER_PARTS[input[limit - 1] & 0xff]) {
+            return limit - 1;
+        }
+        int start = limit;
+        int minimum = Math.max(index, limit - 4 * Long.BYTES);
+        while (start - minimum >= Long.BYTES) {
+            start -= Long.BYTES;
+            long w = word(input, start);
+            long low = 0x7f7f7f7f7f7f7f7fL;
+            long x = w & low;
+            long digits = (x + (0x80 - '0') * ONES) & ~(x + (0x7f - '9') * ONES);
+            long minusOrPoint = (x + (0x80 - '-') * ONES) & ~(x + (0x7f - '.') * ONES);
+            long plus = ~((x ^ ('+' * ONES)) + low);
+            long exponent = ~(((x | (0x20L * ONES)) ^ ('e' * ONES)) + low);
+            long stop = (~(digits | minusOrPoint | plus | exponent) | w) & HIGH_BITS;
+            if (stop != 0) {
+                return start + Long.BYTES - 1 - Long.numberOfLeadingZeros(stop) / Byte.SIZE;
+            }
+        }
+        return -1;
+    }
+
+    private static int compactIntegerPrefix(byte[] input, int index, int limit) {
+        int lastComma = -1;
+        // Treat the first byte as the start of an element. Each carry below describes the last byte of the previous word.
+        long previousComma = 0x80;
+        long previousDigit = 0;
+        long previousLeadingMinus = 0;
+        long previousLeadingZero = 0;
+
+        while (limit - index >= Long.BYTES) {
+            long bytes = word(input, index);
+            long ascii = bytes & 0x7f7f7f7f7f7f7f7fL;
+            long comma = equalLanes(ascii, ',');
+            if (lastComma == -1 && comma == 0 && equalLanes(ascii, ']') == 0) {
+                break;
+            }
+            // Clearing the high bits prevents carries between bytes. The intersection marks ASCII digits with a high bit.
+            long digits = (ascii + (0x80 - '0') * ONES) & ~(ascii + (0x7f - '9') * ONES) & HIGH_BITS;
+            long minus = equalLanes(ascii, '-');
+            long afterComma = (comma << Byte.SIZE) | previousComma;
+            long afterDigit = (digits << Byte.SIZE) | previousDigit;
+            long leadingMinus = minus & afterComma;
+            long leadingZero = equalLanes(ascii, '0') & (afterComma | (leadingMinus << Byte.SIZE) | previousLeadingMinus);
+            // A leading zero must terminate the integer. Commas follow digits and minus signs start elements.
+            long invalid = digits & ((leadingZero << Byte.SIZE) | previousLeadingZero);
+            invalid |= (~(digits | comma | minus) | bytes) & HIGH_BITS;
+            invalid |= (comma & ~afterDigit) | (minus & ~afterComma);
+            if (invalid != 0) {
+                long first = Long.lowestOneBit(invalid);
+                int stop = index + Long.numberOfTrailingZeros(first) / Byte.SIZE;
+                if (input[stop] == ']' && (afterDigit & first) != 0) {
+                    return stop;
+                }
+                // Hand the first unfinished value back to the ordinary parser.
+                comma &= first - 1;
+                return comma == 0 ? lastComma : index + Long.BYTES - 1 - Long.numberOfLeadingZeros(comma) / Byte.SIZE;
+            }
+            if (comma != 0) {
+                lastComma = index + Long.BYTES - 1 - Long.numberOfLeadingZeros(comma) / Byte.SIZE;
+            }
+            previousDigit = digits >>> (Long.SIZE - Byte.SIZE);
+            previousComma = comma >>> (Long.SIZE - Byte.SIZE);
+            previousLeadingMinus = leadingMinus >>> (Long.SIZE - Byte.SIZE);
+            previousLeadingZero = leadingZero >>> (Long.SIZE - Byte.SIZE);
+            index += Long.BYTES;
+        }
+        return lastComma;
+    }
+
+    private static long equalLanes(long x, int c) {
+        return ~((x ^ (c * ONES)) + 0x7f7f7f7f7f7f7f7fL) & HIGH_BITS;
+    }
+
+    private static int digitsEnd(byte[] input, int index, int limit) {
+        // Most integer parts, fractions and exponents end in the first few bytes.
+        if (limit - index >= Integer.BYTES) {
+            if (!isDigit(input[index])) {
+                return index;
+            }
+            if (!isDigit(input[index + 1])) {
+                return index + 1;
+            }
+            if (!isDigit(input[index + 2])) {
+                return index + 2;
+            }
+            if (!isDigit(input[index + 3])) {
+                return index + 3;
+            }
+            index += Integer.BYTES;
+        }
+        while (limit - index >= Long.BYTES) {
+            long digits = word(input, index);
+            // Bytes before the first non-digit cannot carry or borrow across lanes.
+            long nonDigits = ((digits - 0x3030303030303030L) | (digits + 0x4646464646464646L)) & HIGH_BITS;
+            if (nonDigits != 0) {
+                return index + Long.numberOfTrailingZeros(nonDigits) / Byte.SIZE;
+            }
+            index += Long.BYTES;
+        }
+        while (index < limit && isDigit(input[index])) {
+            index++;
+        }
+        return index;
+    }
+
+    private static boolean isDigit(byte b) {
+        return b >= '0' && b <= '9';
+    }
+
     private static int validEscapeLength(byte[] input, int position, int remaining) {
         if (remaining < 2) {
             return 0;
@@ -298,6 +566,69 @@ abstract class JsonTextParser extends JsonParserBase {
         }
         // Keep the two decoded UTF-16 code units 24 bits apart, as in the input word.
         return ((word & 0x0f00000fL) << 12) | (((word >>> 8) & 0x3f00003fL) << 6) | ((word >>> 16) & 0x3f00003fL);
+    }
+
+    private void requireDigit(byte b) {
+        if (!isDigit(b)) {
+            throw createException("Expected a digit in JSON number");
+        }
+    }
+
+    private int shortFractionEnd(byte[] input, int index, int limit) {
+        requireDigit(input[index++]);
+        index = fourDigitsEnd(input, index);
+        if (isDigit(input[index])) {
+            index = digitsEnd(input, index + 1, limit);
+            if (index == limit) {
+                return FRACTION;
+            }
+            return exponentOrEnd(input, index, limit);
+        }
+        byte b = input[index++];
+        if (b == 'e' || b == 'E') {
+            if (input[index] == '+' || input[index] == '-') {
+                index++;
+            }
+            requireDigit(input[index++]);
+            index = fourDigitsEnd(input, index);
+            if (isDigit(input[index])) {
+                index = digitsEnd(input, index + 1, limit);
+                if (index == limit) {
+                    return EXPONENT;
+                }
+            }
+            b = input[index++];
+        }
+        return numberDelimiter(b, index - 1);
+    }
+
+    private int exponentOrEnd(byte[] input, int index, int limit) {
+        byte b = input[index];
+        if (b != 'e' && b != 'E') {
+            return numberDelimiter(b, index);
+        }
+        index++;
+        return index == limit ? EXPONENT_MARK : exponentEnd(input, index, limit, EXPONENT_MARK);
+    }
+
+    private int exponentEnd(byte[] input, int index, int limit, int state) {
+        if (state == EXPONENT_MARK && (input[index] == '+' || input[index] == '-')) {
+            if (++index == limit) {
+                return EXPONENT_SIGN;
+            }
+        }
+        if (state != EXPONENT) {
+            requireDigit(input[index++]);
+        }
+        index = digitsEnd(input, index, limit);
+        return index == limit ? EXPONENT : numberDelimiter(input[index], index);
+    }
+
+    private int numberDelimiter(byte b, int index) {
+        if (b == ',' || b == ']' || b == '}' || JsonParserArray.WHITESPACE_CHARS[b & 0xff]) {
+            return index;
+        }
+        throw createException("Invalid character after JSON number");
     }
 
     private int readBuffered(JsonStringMatcher matcher, byte[] input, int position, int limit, int state, long low, int shift) {
