@@ -869,6 +869,43 @@ class GeneratedSourceMetadataTest {
     }
 
     @Test
+    void defaultWithANamedSubtypeNeedsADistinctDiscriminator() {
+        String source = """
+                package io.helidon.json.tests.generated;
+
+                import io.helidon.json.binding.Json;
+
+                @SuppressWarnings("helidon:api:preview")
+                @Json.Entity
+                @Json.Subtype(value = Middle.class, alias = "middle")
+                public interface Root {
+                }
+
+                @SuppressWarnings("helidon:api:preview")
+                @Json.Entity
+                @Json.Polymorphic(value = Leaf.class%s)
+                @Json.Subtype(value = Other.class, alias = "other")
+                interface Middle extends Root {
+                }
+
+                @SuppressWarnings("helidon:api:preview")
+                @Json.Entity
+                record Leaf(String name) implements Middle {
+                }
+
+                @SuppressWarnings("helidon:api:preview")
+                @Json.Entity
+                record Other(String name) implements Middle {
+                }
+                """;
+        var conflict = compile("Root.java", source.formatted(""));
+        assertThat(conflict.success(), is(false));
+        assertThat(String.join(System.lineSeparator(), conflict.diagnostics()),
+                   containsString("Conflicting polymorphic discriminator key"));
+        assertCompilationSuccess(compile("Root.java", source.formatted(", key = \"kind\"")));
+    }
+
+    @Test
     void rejectsConflictingDiscriminatorKeysThroughAGenericParent() {
         var result = compile("GenericConflictingTypes.java", """
                 package io.helidon.json.tests.generated;

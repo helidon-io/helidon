@@ -104,10 +104,10 @@ class PolymorphicOrderTest {
     @EnumSource(Input.class)
     void supportsDefaultOnlyPolymorphism(Input input) {
         assertThat(binding.deserialize(input.parser("{\"name\":\"default\"}"), DefaultOnly.class),
-                   is(new DefaultOnlyValue("default")));
-        assertThat(binding.deserialize(input.parser("{}"), DefaultOnly.class), is(new DefaultOnlyValue(null)));
-        for (String json : List.of("{\"@type\":\"unknown\"}", "{\"name\":\"x\",\"@type\":\"unknown\"}")) {
-            assertThrows(JsonException.class, () -> binding.deserialize(input.parser(json), DefaultOnly.class));
+                   is(new DefaultOnlyValue("default", null)));
+        assertThat(binding.deserialize(input.parser("{}"), DefaultOnly.class), is(new DefaultOnlyValue(null, null)));
+        for (String json : List.of("{\"@type\":\"data\",\"name\":\"x\"}", "{\"name\":\"x\",\"@type\":\"data\"}")) {
+            assertThat(binding.deserialize(input.parser(json), DefaultOnly.class), is(new DefaultOnlyValue("x", "data")));
         }
     }
 
@@ -360,6 +360,6 @@ class PolymorphicOrderTest {
     }
 
     @Json.Entity
-    record DefaultOnlyValue(String name) implements DefaultOnly {
+    record DefaultOnlyValue(String name, @Json.Property("@type") String type) implements DefaultOnly {
     }
 }

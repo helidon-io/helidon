@@ -118,6 +118,30 @@ class PolymorphicEmptyObjectTest {
         assertThat(zoo.tail(), is("done"));
     }
 
+    @ParameterizedTest
+    @EnumSource(Input.class)
+    void defaultOnlyIntermediateUsesTheOuterDiscriminator(Input input) {
+        String json = "{\"@type\":\"middle\",\"name\":\"leaf\"}";
+        Leaf result = (Leaf) binding.deserialize(input.parser(json), Root.class);
+        assertThat(result.name, is("leaf"));
+        assertThat(binding.serialize(result), is(json));
+    }
+
+    @Json.Entity
+    @Json.Subtype(value = Middle.class, alias = "middle")
+    interface Root {
+    }
+
+    @Json.Entity
+    @Json.Polymorphic(Leaf.class)
+    interface Middle extends Root {
+    }
+
+    @Json.Entity
+    static class Leaf implements Middle {
+        public String name;
+    }
+
     @Json.Entity
     @Json.Polymorphic(key = "animalType")
     @Json.Subtype(value = Cat.class, alias = "cat")

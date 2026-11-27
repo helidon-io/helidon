@@ -230,7 +230,8 @@ class JsonConverterGenerator {
                                                       Map<String, TypeToConfigure> toConfigure,
                                                       GeneratedNames fieldNames) {
         Set<String> createdDeserializers = new HashSet<>();
-        boolean hasDefault = polymorphicInfo.defaultSubtype().isPresent();
+        var defaultDeserializer = polymorphicInfo.defaultSubtype()
+                .map(type -> polyDeserializerField(classBuilder, toConfigure, type, createdDeserializers, fieldNames));
 
         method.name("deserialize")
                 .returnType(converterInfo.wildcardsGenerics())
@@ -241,21 +242,20 @@ class JsonConverterGenerator {
                 .addContent(BYTES)
                 .addContentLine(".BRACE_OPEN_BYTE) {")
                 .addContentLine("throw parser.createException(\"Expected '{' to start an object\", lastByte);")
-                .addContentLine("}")
-                .addContentLine("parser.mark();")
+                .addContentLine("}");
+        if (polymorphicInfo.defaultOnly()) {
+            method.addContentLine("return " + defaultDeserializer.orElseThrow() + ".deserialize(parser);");
+            return;
+        }
+        method.addContentLine("parser.mark();")
                 .addContentLine("lastByte = parser.nextToken();")
                 .addContent("if (lastByte == ")
                 .addContent(BYTES)
                 .addContentLine(".BRACE_CLOSE_BYTE) {");
 
-        if (hasDefault) {
-            addPolyDeserializerInvocation(classBuilder,
-                                          method,
-                                          toConfigure,
-                                          polymorphicInfo.defaultSubtype().get(),
-                                          createdDeserializers,
-                                          true,
-                                          fieldNames);
+        if (defaultDeserializer.isPresent()) {
+            method.addContentLine("parser.resetToMark();")
+                    .addContentLine("return " + defaultDeserializer.get() + ".deserialize(parser);");
         } else if (polymorphicInfo.classConverterMethods()) {
             method.addContentLine("parser.resetToMark();")
                     .addContentLine("return deserializeSelf(parser);");
@@ -411,13 +411,14 @@ class JsonConverterGenerator {
                                              alias,
                                              !GeneratedNames.normalize(alias).equals(alias),
                                              i));
-            addPolyDeserializerInvocation(classBuilder,
-                                          method,
-                                          toConfigure,
-                                          aliases.get(i).getValue(),
-                                          createdDeserializers,
-                                          false,
-                                          fieldNames);
+            String field = polyDeserializerField(classBuilder,
+                                                 toConfigure,
+                                                 aliases.get(i).getValue(),
+                                                 createdDeserializers,
+                                                 fieldNames);
+            method.addContent("return " + field + ".deserialize(")
+                    .addContent(JsonTypes.OBJECT_START_PARSER)
+                    .addContentLine(".create(parser));");
             method.addContentLine("}");
         }
         method.addContentLine("default -> throw parser.createException(\"Unknown alias value\");");
@@ -425,13 +426,11 @@ class JsonConverterGenerator {
         return aliasConstants;
     }
 
-    private static void addPolyDeserializerInvocation(ClassBase.Builder<?, ?> classBuilder,
-                                                      Method.Builder method,
-                                                      Map<String, TypeToConfigure> toConfigure,
-                                                      TypeName type,
-                                                      Set<String> createdDeserializers,
-                                                      boolean resetToMark,
-                                                      GeneratedNames fieldNames) {
+    private static String polyDeserializerField(ClassBase.Builder<?, ?> classBuilder,
+                                                Map<String, TypeToConfigure> toConfigure,
+                                                TypeName type,
+                                                Set<String> createdDeserializers,
+                                                GeneratedNames fieldNames) {
         String fieldName = fieldNames.deserializer(type, "deserializer" + ensureUpperStart(type));
         if (!createdDeserializers.contains(fieldName)) {
             createdDeserializers.add(fieldName);
@@ -449,14 +448,7 @@ class JsonConverterGenerator {
                                                         type,
                                                         converterType));
         }
-        if (resetToMark) {
-            method.addContentLine("parser.resetToMark();");
-            method.addContentLine("return " + fieldName + ".deserialize(parser);");
-        } else {
-            method.addContent("return " + fieldName + ".deserialize(")
-                    .addContent(JsonTypes.OBJECT_START_PARSER)
-                    .addContentLine(".create(parser));");
-        }
+        return fieldName;
     }
 
     private static void addConfigurationMethod(Method.Builder method,

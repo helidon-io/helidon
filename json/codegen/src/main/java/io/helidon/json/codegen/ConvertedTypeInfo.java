@@ -127,7 +127,7 @@ record ConvertedTypeInfo(TypeName converterType,
         LinkedHashMap<String, String> extraProperties = new LinkedHashMap<>();
         discoverExtraProperties(extraProperties, new HashSet<>(), typeInfo, typeName);
         polymorphismInfo.ifPresent(info -> {
-            if (extraProperties.containsKey(info.property())) {
+            if (!info.defaultOnly() && extraProperties.containsKey(info.property())) {
                 throw new CodegenException("Conflicting polymorphic discriminator key \"" + info.property()
                                                    + "\": use a distinct key at each polymorphic level", typeInfo);
             }
@@ -190,6 +190,11 @@ record ConvertedTypeInfo(TypeName converterType,
             }
         }
 
+        if (typeInfoAnnotation.flatMap(Annotation::typeValue)
+                .filter(type -> type.genericTypeName().equals(targetType.genericTypeName()))
+                .isPresent()) {
+            newTargetType = typeInfo.typeName();
+        }
         for (TypeInfo interfaceInfo : typeInfo.interfaceTypeInfo()) {
             discoverExtraProperties(extraProperties, discriminatorKeys, interfaceInfo, newTargetType);
         }

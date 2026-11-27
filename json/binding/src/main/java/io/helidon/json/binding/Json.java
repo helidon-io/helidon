@@ -249,8 +249,10 @@ public final class Json {
          * Generated concrete subtype deserializers skip this optional metadata without validating its alias,
          * because the target type has already been selected. An ordinary deserializable property mapped to the same name
          * retains its normal binding behavior.
-         * Successive polymorphic levels in a type hierarchy must use distinct keys. A hierarchy must not assign
-         * different aliases to the same emitted discriminator property.
+         * A level with only a default subtype has no discriminator. Its deserializer passes the complete object
+         * directly to that subtype. A level that declares any named subtype needs a distinct key,
+         * even when it also declares a default. A hierarchy must not assign different aliases to the same
+         * emitted discriminator property.
          * Default value is {@code @type}.
          *
          * @return JSON property name

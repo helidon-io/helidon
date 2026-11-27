@@ -27,4 +27,7 @@ record PolymorphicInfo(String property,
                        Map<String, TypeName> aliases,
                        List<TypeName> serializationTypes,
                        boolean classConverterMethods) {
+    boolean defaultOnly() {
+        return defaultSubtype.isPresent() && aliases.isEmpty();
+    }
 }
