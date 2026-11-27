@@ -551,8 +551,9 @@ public interface JsonParser {
     /**
      * Skips the current JSON value.
      * <p>
-     * This method advances the parser past the current value (object, array,
-     * string, number, boolean, or null) without constructing Java objects.
+     * For an array element or object member value, the next call to {@link #nextToken()}
+     * returns a comma if another element or member follows, or the closing token of the enclosing array or object.
+     * The value is skipped without constructing Java objects.
      * Built-in text parsers validate the syntax of skipped numbers without converting them to a Java numeric type.
      * </p>
      * @throws JsonException if parsing fails

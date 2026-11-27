@@ -178,7 +178,7 @@ class JsonParserReplayTest {
     @ParameterizedTest
     @EnumSource(Input.class)
     void scalarSkipLeavesSeparatorForNextToken(Input input) {
-        JsonParser parser = input.parser("[1,\"value\",true,null,2]");
+        JsonParser parser = input.parser("[1,\"value\",true,null,2,false]");
         for (int i = 0; i < 4; i++) {
             parser.nextToken();
             parser.skip();
@@ -186,6 +186,10 @@ class JsonParserReplayTest {
         }
         parser.nextToken();
         assertThat(parser.readInt(), is(2));
+        assertThat(parser.nextToken(), is((byte) ','));
+        assertThat(parser.nextToken(), is((byte) 'f'));
+        parser.skip();
+        assertThat(parser.nextToken(), is((byte) ']'));
     }
 
     @ParameterizedTest

@@ -957,6 +957,7 @@ abstract class SmileParserTestBase {
             gen.write(true);
             gen.writeNull();
             gen.write("ok");
+            gen.write(false);
             gen.writeArrayEnd();
         });
 
@@ -970,6 +971,9 @@ abstract class SmileParserTestBase {
         assertThat(parser.nextToken(), is((byte) ','));
         assertThat(parser.nextToken(), is((byte) '"'));
         assertThat(parser.readString(), is("ok"));
+        assertThat(parser.nextToken(), is((byte) ','));
+        assertThat(parser.nextToken(), is((byte) 'f'));
+        parser.skip();
         assertThat(parser.nextToken(), is((byte) ']'));
     }
 
