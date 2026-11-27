@@ -127,6 +127,19 @@ class PolymorphicEmptyObjectTest {
         assertThat(binding.serialize(result), is(json));
     }
 
+    @ParameterizedTest
+    @EnumSource(value = Input.class, names = {"ARRAY", "STREAM", "SHORT_READ_STREAM"})
+    void skippedDiscriminatorRequiresValidLiteral(Input input) {
+        for (String literal : List.of("trux", "falsx", "nulx")) {
+            String json = "{\"kind\":" + literal + ",\"name\":\"sample\"}";
+            assertThrows(JsonException.class, () -> binding.deserialize(input.parser(json), PolymorphicOrderTest.Sample.class));
+        }
+        for (String literal : List.of("true", "false", "null")) {
+            String json = "{\"kind\":" + literal + ",\"name\":\"sample\"}";
+            assertThat(binding.deserialize(input.parser(json), PolymorphicOrderTest.Sample.class).name(), is("sample"));
+        }
+    }
+
     @Json.Entity
     @Json.Subtype(value = Middle.class, alias = "middle")
     interface Root {

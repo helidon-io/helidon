@@ -25,8 +25,13 @@ import java.util.Objects;
  * Native text parsers share the string matcher while retaining ownership of their input cursors.
  */
 abstract class JsonTextParser extends JsonParserBase {
+    // The four bytes ending each JSON literal, in little-endian order.
+    static final int TRUE_WORD = 't' | ('r' << 8) | ('u' << 16) | ('e' << 24);
+    static final int FALSE_SUFFIX = 'a' | ('l' << 8) | ('s' << 16) | ('e' << 24);
+    static final int NULL_WORD = 'n' | ('u' << 8) | ('l' << 16) | ('l' << 24);
+
     private static final VarHandle WORD = MethodHandles.byteArrayViewVarHandle(long[].class, ByteOrder.LITTLE_ENDIAN);
-    private static final VarHandle UTF8_WORD = MethodHandles.byteArrayViewVarHandle(int[].class, ByteOrder.LITTLE_ENDIAN);
+    private static final VarHandle INT_WORD = MethodHandles.byteArrayViewVarHandle(int[].class, ByteOrder.LITTLE_ENDIAN);
     private static final long ONES = 0x0101010101010101L;
     private static final long HIGH_BITS = 0x8080808080808080L;
 
@@ -34,6 +39,10 @@ abstract class JsonTextParser extends JsonParserBase {
 
     static long word(byte[] input, int position) {
         return (long) WORD.get(input, position);
+    }
+
+    static int intWord(byte[] input, int position) {
+        return (int) INT_WORD.get(input, position);
     }
 
     static long events(long word) {
@@ -55,7 +64,7 @@ abstract class JsonTextParser extends JsonParserBase {
                 }
                 position += width;
             } else if (b < 0) {
-                int bytes = remaining >= Integer.BYTES ? (int) UTF8_WORD.get(input, position)
+                int bytes = remaining >= Integer.BYTES ? intWord(input, position)
                         : partialUtf8Word(input, position, remaining);
                 int width = validUtf8Length(bytes);
                 if (width == 0) {
@@ -69,6 +78,14 @@ abstract class JsonTextParser extends JsonParserBase {
             }
         }
         return position;
+    }
+
+    final void skipLiteralSlow() {
+        if (currentByte() == 'n') {
+            checkNull();
+        } else {
+            readBoolean();
+        }
     }
 
     final boolean expectsLowSurrogate() {

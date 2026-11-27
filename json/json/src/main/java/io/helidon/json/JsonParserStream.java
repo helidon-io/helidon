@@ -442,13 +442,13 @@ final class JsonParserStream extends JsonTextParser {
             skipNumber();
             break;
         case 't':
-        case 'n':
-            ensure(3);
-            currentIndex += 3;
+            skipLiteral(3, TRUE_WORD);
             break;
         case 'f':
-            ensure(4);
-            currentIndex += 4;
+            skipLiteral(4, FALSE_SUFFIX);
+            break;
+        case 'n':
+            skipLiteral(3, NULL_WORD);
             break;
         case ',':
         case ':':
@@ -2446,6 +2446,17 @@ final class JsonParserStream extends JsonTextParser {
         } else {
             currentIndex--;
         }
+    }
+
+    private void skipLiteral(int lastOffset, int expectedWord) {
+        if (bufferLength - currentIndex > lastOffset) {
+            int end = currentIndex + lastOffset;
+            if (intWord(buffer, end - (Integer.BYTES - 1)) == expectedWord) {
+                currentIndex = end;
+                return;
+            }
+        }
+        skipLiteralSlow();
     }
 
     private void skipObject() {

@@ -16,8 +16,10 @@
 
 package io.helidon.json;
 
+import java.nio.charset.StandardCharsets;
 import java.util.List;
 
+import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.EnumSource;
 
@@ -30,6 +32,48 @@ import static org.junit.jupiter.api.Assertions.assertThrows;
  * Covers skipping all JSON value types: objects, arrays, strings, numbers, booleans, and null.
  */
 class ValueSkipTest {
+
+    @ParameterizedTest
+    @EnumSource(ParserMethod.class)
+    void skipValidatesLiteralSpellings(ParserMethod method) {
+        for (String literal : List.of("trux", "falze", "nulk", "tru", "fals", "nul")) {
+            assertThrows(JsonException.class, () -> method.createParser(literal).skip());
+        }
+    }
+
+    @ParameterizedTest
+    @EnumSource(ParserMethod.class)
+    void skipValidatesLiteralsAtEachBufferOffset(ParserMethod method) {
+        for (String literal : List.of("true", "false", "null")) {
+            for (int padding = 0; padding < 6; padding++) {
+                String prefix = "[" + " ".repeat(padding);
+                JsonParser parser = method.createParser(prefix + literal + ",7]");
+                parser.nextToken();
+                parser.skip();
+                assertThat(parser.currentByte(), is((byte) literal.charAt(literal.length() - 1)));
+                assertThat(parser.nextToken(), is((byte) ','));
+                assertThat(parser.nextToken(), is((byte) '7'));
+                assertThat(parser.readInt(), is(7));
+                for (int i = 1; i < literal.length(); i++) {
+                    String invalid = literal.substring(0, i) + "x" + literal.substring(i + 1);
+                    JsonParser mismatch = method.createParser(prefix + invalid + ",7]");
+                    mismatch.nextToken();
+                    assertThrows(JsonException.class, mismatch::skip);
+                }
+            }
+        }
+    }
+
+    @Test
+    void skipLiteralRespectsLogicalInputEnd() {
+        for (String literal : List.of("true", "false", "null")) {
+            byte[] bytes = ("xx" + literal + ",7").getBytes(StandardCharsets.UTF_8);
+            for (int length = 1; length < literal.length(); length++) {
+                JsonParser parser = JsonParser.create(bytes, 2, length);
+                assertThrows(JsonException.class, parser::skip);
+            }
+        }
+    }
 
     @ParameterizedTest
     @EnumSource(ParserMethod.class)
