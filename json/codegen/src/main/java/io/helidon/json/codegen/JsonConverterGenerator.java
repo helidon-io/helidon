@@ -1138,13 +1138,15 @@ class JsonConverterGenerator {
         method.addContent("if (lastByte == ")
                 .addContent(BYTES)
                 .addContentLine(".BRACE_CLOSE_BYTE) {");
-        String required = jsonProperties.stream()
+        List<String> requiredNames = jsonProperties.stream()
                 .filter(JsonProperty::required)
                 .map(it -> it.deserializationName().orElseThrow())
-                .collect(Collectors.joining(", "));
-        if (!required.isEmpty()) {
-            method.addContentLine("throw parser.createException(\"The following properties were required to be present, "
-                                          + "but none were found: " + required + "\");");
+                .toList();
+        if (!requiredNames.isEmpty()) {
+            method.addContent("throw parser.createException(")
+                    .addContentLiteral("The following properties were required to be present, but none were found: \""
+                                               + String.join("\", \"", requiredNames) + "\"")
+                    .addContentLine(");");
         } else if (hasCreator) {
             TypeName originalType = converterInfo.objectsGenerics();
 

@@ -128,6 +128,16 @@ class PolymorphicEmptyObjectTest {
     }
 
     @ParameterizedTest
+    @EnumSource(Input.class)
+    void emptyWireNameIsStillRequired(Input input) {
+        JsonException exception = assertThrows(JsonException.class,
+                                               () -> binding.deserialize(input.parser("{}"), EmptyName.class));
+        assertThat(exception.getMessage(), containsString("\"\""));
+        assertThat(binding.deserialize(input.parser("{\"\":\"ok\"}"), EmptyName.class).name, is("ok"));
+        assertThat(binding.deserialize(input.parser("{\"\":null}"), EmptyName.class).name, nullValue());
+    }
+
+    @ParameterizedTest
     @EnumSource(value = Input.class, names = {"ARRAY", "STREAM", "SHORT_READ_STREAM"})
     void skippedDiscriminatorRequiresValidLiteral(Input input) {
         for (String literal : List.of("trux", "falsx", "nulx")) {
@@ -151,6 +161,17 @@ class PolymorphicEmptyObjectTest {
         assertThat(binding.deserialize(input.parser(json), PolymorphicOrderTest.Sample.class).name(), is("sample"));
     }
 
+    @Json.Entity
+    @Json.Subtype(value = EmptyNameChild.class, alias = "child")
+    static class EmptyName {
+        @Json.Property("")
+        @Json.Required
+        public String name;
+    }
+
+    @Json.Entity
+    static class EmptyNameChild extends EmptyName {
+    }
 
     @Json.Entity
     @Json.Subtype(value = Middle.class, alias = "middle")
