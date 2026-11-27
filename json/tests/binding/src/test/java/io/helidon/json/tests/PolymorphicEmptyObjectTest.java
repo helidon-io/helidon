@@ -139,6 +139,29 @@ class PolymorphicEmptyObjectTest {
 
     @ParameterizedTest
     @EnumSource(value = Input.class, names = {"ARRAY", "STREAM", "SHORT_READ_STREAM"})
+    void leadingDiscriminatorRequiresAPropertyAfterAComma(Input input) {
+        for (String whitespace : List.of("", " ", "\r\n\t")) {
+            String json = "{\"animalType\":\"cat\"," + whitespace + "}";
+            assertThrows(JsonException.class, () -> binding.deserialize(input.parser(json), Animal.class));
+        }
+    }
+
+    @ParameterizedTest
+    @EnumSource(Input.class)
+    void leadingDiscriminatorAllowsWhitespaceBeforeTheNextProperty(Input input) {
+        String json = """
+                {
+                  "animalType": "cat",
+                  "lives": 9
+                }
+                """;
+        Animal animal = binding.deserialize(input.parser(json), Animal.class);
+        assertThat(animal.getClass(), is(Cat.class));
+        assertThat(((Cat) animal).lives, is(9));
+    }
+
+    @ParameterizedTest
+    @EnumSource(value = Input.class, names = {"ARRAY", "STREAM", "SHORT_READ_STREAM"})
     void skippedDiscriminatorRequiresValidLiteral(Input input) {
         for (String literal : List.of("trux", "falsx", "nulx")) {
             String json = "{\"kind\":" + literal + ",\"name\":\"sample\"}";
