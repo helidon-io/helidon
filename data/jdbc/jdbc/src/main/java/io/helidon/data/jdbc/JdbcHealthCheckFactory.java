@@ -55,11 +55,10 @@ final class JdbcHealthCheckFactory implements Service.ServicesFactory<HealthChec
 
     @Override
     public List<Service.QualifiedInstance<HealthCheck>> services() {
-        Set<ServiceInfo> unavailable = new HashSet<>();
         List<Service.QualifiedInstance<JdbcClient>> candidates = new ArrayList<>();
         boolean selectUnqualified = true;
         for (ServiceInfo provider : providers(CLIENTS)) {
-            var instances = clients(provider, CLIENTS, unavailable);
+            var instances = clients(provider, CLIENTS);
             if (instances.isEmpty()) {
                 // This provider might have supplied the first unqualified client.
                 selectUnqualified = false;
@@ -88,7 +87,8 @@ final class JdbcHealthCheckFactory implements Service.ServicesFactory<HealthChec
                 Lookup lookup = Lookup.builder(CLIENTS).qualifiers(qualifiers).build();
                 selected = null;
                 for (ServiceInfo provider : providers(lookup)) {
-                    var instances = clients(provider, lookup, unavailable);
+                    // A provider can recover after enumeration. Use the outcome of this lookup for selection.
+                    var instances = clients(provider, lookup);
                     if (instances.isEmpty()) {
                         // This failure can hide the preferred registration. A fallback could publish a shadowed client.
                         break;
@@ -127,7 +127,7 @@ final class JdbcHealthCheckFactory implements Service.ServicesFactory<HealthChec
             String registrationName = selected.qualifiers().stream()
                     .filter(qualifier -> qualifier.typeName().equals(Service.Named.TYPE))
                     .flatMap(qualifier -> qualifier.value().stream())
-                    .filter(name -> !Service.Named.WILDCARD_NAME.equals(name))
+                    .filter(name -> !name.isBlank() && !Service.Named.WILDCARD_NAME.equals(name))
                     .min(Comparator.naturalOrder())
                     .orElse(configuration.name());
             JdbcClientHealthCheck check = JdbcClientHealthCheck.builder().client(client)
@@ -150,24 +150,16 @@ final class JdbcHealthCheckFactory implements Service.ServicesFactory<HealthChec
     }
 
     private Optional<List<? extends Service.QualifiedInstance<JdbcClient>>> clients(ServiceInfo provider,
-                                                                                   Lookup lookup,
-                                                                                   Set<ServiceInfo> unavailable) {
+                                                                                   Lookup lookup) {
         FactoryType factoryType = provider.factoryType();
         if (factoryType == FactoryType.SERVICE) {
             // Resolve direct registrations only after selection. Several can share a service type.
             return Optional.of(List.of(new RegisteredClient(registry, provider)));
         }
-        if (unavailable.contains(provider)) {
-            return Optional.empty();
-        }
         try {
             return Optional.of(registry.<JdbcClient>lookupInstances(
                     Lookup.builder(lookup).serviceType(provider.serviceType()).build()));
         } catch (RuntimeException _) {
-            // These providers supply the same registrations for every lookup.
-            if (factoryType == FactoryType.SERVICES || factoryType == FactoryType.SUPPLIER) {
-                unavailable.add(provider);
-            }
             LOGGER.log(Level.WARNING, "JDBC health discovery could not inspect the provider {0}.",
                        provider.serviceType().fqName());
             return Optional.empty();

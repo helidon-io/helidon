@@ -293,7 +293,8 @@ class JdbcHealthRoutesTest {
                 ObserveFeature feature = configured
                         ? new ObserveFeatureProvider().create(Config.empty(), "observe", manager.registry())
                         : ObserveFeature.just(HealthObserver.builder().useSystemServices(true).build());
-                assertThat(observerPath, failedProviderAttempts.get(), is(1));
+                // Enumeration and the named lookup both encounter the same failing provider.
+                assertThat(observerPath, failedProviderAttempts.get(), is(2));
                 assertThat(observerPath, acquisitionCount.get(), is(before));
                 Lookup eligibleClients = Lookup.builder().addContract(JdbcClient.class)
                         .addScope(Service.Singleton.TYPE).addScope(Service.PerLookup.TYPE).build();
@@ -332,12 +333,45 @@ class JdbcHealthRoutesTest {
     }
 
     @Test
+    void namedLookupRecoversFromEnumerationFailure() {
+        JdbcClient preferred = JdbcClient.builder().dataSource(source)
+                .health(health -> health.enabled(true)).build();
+        JdbcClient shadowed = JdbcClient.builder().dataSource(source)
+                .health(health -> health.enabled(true)).build();
+        var recovery = new Recovery(preferred, new AtomicInteger());
+        var manager = ServiceRegistryManager.create(ServiceRegistryConfig.builder()
+                .discoverServices(false).discoverServicesFromServiceLoader(false)
+                .addServiceDescriptor(JdbcHealthCheckFactory__ServiceDescriptor.INSTANCE)
+                .addServiceDescriptor(JdbcHealthRoutesTest_RecoveringClients__ServiceDescriptor.INSTANCE)
+                .build());
+        GlobalServiceRegistry.registry(manager.registry());
+        try {
+            Services.set(Recovery.class, recovery);
+            // The lower priority registration makes the name available even when enumeration fails.
+            Services.addNamed(JdbcClient.class, 100, shadowed, "orders");
+            List<HealthCheck> checks = manager.registry().all(HealthCheck.class);
+            assertThat(checks.stream().map(HealthCheck::name).toList(), contains("orders"));
+            assertThat(((JdbcClientHealthCheck) checks.getFirst()).prototype().client(), sameInstance(preferred));
+            assertThat(recovery.attempts().get(), is(2));
+            assertThat(acquisitionCount.get(), is(0));
+        } finally {
+            manager.shutdown();
+        }
+    }
+
+    @Test
     void multipleNamedQualifiersProduceOneDeterministicRoute() {
         JdbcClient supported = JdbcClient.builder().name("logical-name").dataSource(source)
                 .health(health -> health.enabled(true)).build();
         var primary = Qualifier.createNamed("alpha");
         var alternate = Qualifier.createNamed("zulu");
-        for (List<Qualifier> qualifiers : List.of(List.of(primary, alternate), List.of(alternate, primary))) {
+        var blank = Qualifier.createNamed("  ");
+        var cases = Map.of(List.of(primary, alternate, blank), "alpha",
+                           List.of(blank, alternate, primary), "alpha",
+                           List.of(blank), "logical-name");
+        for (var entry : cases.entrySet()) {
+            List<Qualifier> qualifiers = entry.getKey();
+            String name = entry.getValue();
             var manager = ServiceRegistryManager.create(ServiceRegistryConfig.builder()
                     .discoverServices(false).discoverServicesFromServiceLoader(false)
                     .addServiceDescriptor(JdbcHealthCheckFactory__ServiceDescriptor.INSTANCE)
@@ -348,15 +382,17 @@ class JdbcHealthRoutesTest {
             try {
                 List<HealthCheck> checks = manager.registry().all(HealthCheck.class);
                 assertThat("Health names for " + qualifiers, checks.stream().map(HealthCheck::name).toList(),
-                           contains("alpha"));
+                           contains(name));
                 WebServer server = WebServer.builder().host("127.0.0.1").port(0).featuresDiscoverServices(false)
-                        .addFeature(ObserveFeature.just(HealthObserver.create(checks.getFirst()))).build().start();
+                        .addFeature(ObserveFeature.just(HealthObserver.create(checks.getFirst(), new LivenessCheck())))
+                        .build().start();
                 try {
                     Http1Client http = Http1Client.builder().baseUri("http://127.0.0.1:" + server.port()).build();
-                    assertStatus(http, "/observe/health/ready/alpha", 204);
-                    assertStatus(http, "/observe/health/check/alpha", 204);
+                    assertStatus(http, "/observe/health/ready/" + name, 204);
+                    assertStatus(http, "/observe/health/check/" + name, 204);
+                    assertStatus(http, "/observe/health/live/process", 204);
                     assertStatus(http, "/observe/health/check/zulu", 404);
-                    assertStatus(http, "/observe/health/check/logical-name", 404);
+                    assertStatus(http, "/observe/health/check/" + (name.equals("alpha") ? "logical-name" : "alpha"), 404);
                 } finally {
                     server.stop();
                 }
@@ -482,6 +518,28 @@ class JdbcHealthRoutesTest {
             }
         } finally {
             server.stop();
+        }
+    }
+
+    record Recovery(JdbcClient client, AtomicInteger attempts) {
+    }
+
+    @Service.PerLookup
+    @Weight(200)
+    static class RecoveringClients implements Service.ServicesFactory<JdbcClient> {
+        private final Recovery recovery;
+
+        @Service.Inject
+        RecoveringClients(Recovery recovery) {
+            this.recovery = recovery;
+        }
+
+        @Override
+        public List<Service.QualifiedInstance<JdbcClient>> services() {
+            if (recovery.attempts().incrementAndGet() == 1) {
+                throw new IllegalStateException("The test provider failed during enumeration.");
+            }
+            return List.of(Service.QualifiedInstance.create(recovery.client(), Qualifier.createNamed("orders")));
         }
     }
 

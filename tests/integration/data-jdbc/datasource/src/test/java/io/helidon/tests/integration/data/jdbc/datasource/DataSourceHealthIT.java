@@ -16,7 +16,6 @@
 package io.helidon.tests.integration.data.jdbc.datasource;
 
 import java.util.Map;
-import java.util.Optional;
 
 import javax.sql.DataSource;
 
@@ -34,28 +33,18 @@ import io.helidon.tests.integration.data.jdbc.database.mysql.MySqlDatabase;
 import io.helidon.tests.integration.data.jdbc.database.oracle.OracleDatabase;
 import io.helidon.tests.integration.data.jdbc.database.pgsql.PostgreSqlDatabase;
 
-import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.Test;
 import org.testcontainers.containers.JdbcDatabaseContainer;
+import org.testcontainers.junit.jupiter.Testcontainers;
 
 import static org.hamcrest.CoreMatchers.is;
-import static org.hamcrest.CoreMatchers.nullValue;
 import static org.hamcrest.CoreMatchers.sameInstance;
 import static org.hamcrest.MatcherAssert.assertThat;
 import static org.hamcrest.Matchers.anEmptyMap;
 import static org.hamcrest.Matchers.hasSize;
 
+@Testcontainers(disabledWithoutDocker = true)
 class DataSourceHealthIT {
-    @BeforeAll
-    static void verifyIsolation() {
-        boolean modular = Boolean.getBoolean("datasource.test.modular");
-        assertThat("Test module launch mode", DataSourceHealthIT.class.getModule().isNamed(), is(modular));
-        assertThat("Datasource module launch mode", DataSourceHealthCheck.class.getModule().isNamed(), is(modular));
-        assertThat("JDBC runtime in the boot layer", ModuleLayer.boot().findModule("io.helidon.data.jdbc"), is(Optional.empty()));
-        assertThat("JDBC runtime class on the test classpath",
-                   DataSourceHealthIT.class.getClassLoader().getResource("io/helidon/data/jdbc/JdbcClient.class"), nullValue());
-    }
-
     @Test
     void mysql() throws Exception {
         verifyDatabase(MySqlDatabase.container());

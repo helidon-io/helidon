@@ -32,7 +32,6 @@ import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
 import java.util.concurrent.TimeUnit;
-import java.util.function.BooleanSupplier;
 import java.util.function.Consumer;
 import java.util.function.Supplier;
 
@@ -63,6 +62,7 @@ import static org.hamcrest.CoreMatchers.not;
 import static org.hamcrest.CoreMatchers.notNullValue;
 import static org.hamcrest.CoreMatchers.sameInstance;
 import static org.hamcrest.MatcherAssert.assertThat;
+import static org.hamcrest.Matchers.anEmptyMap;
 import static org.hamcrest.Matchers.contains;
 import static org.hamcrest.Matchers.empty;
 import static org.hamcrest.Matchers.hasSize;
@@ -218,11 +218,10 @@ class DataSourceHealthCheckTest {
     void retainsActualResolvedSourceAndExecutesFreshEmptyAndNonemptyProbes() throws Exception {
         Fixture fixture = fixture();
         when(fixture.rows().next()).thenReturn(true, true, false);
-        BooleanSupplier probe = probe(fixture.source(),
-                                                             "SELECT 1;", Duration.ofSeconds(3));
+        DataSourceHealthCheck probe = probe(fixture.source(), "SELECT 1;", Duration.ofSeconds(3));
         verifyZeroInteractions(fixture.source());
-        assertThat(probe.getAsBoolean(), is(true));
-        assertThat(probe.getAsBoolean(), is(true));
+        assertThat(probe.call().status(), is(HealthCheckResponse.Status.UP));
+        assertThat(probe.call().status(), is(HealthCheckResponse.Status.UP));
         verify(fixture.source(), times(2)).getConnection();
         verify(fixture.connection(), times(2)).prepareStatement("SELECT 1");
         InOrder execution = inOrder(fixture.statement());
@@ -263,7 +262,9 @@ class DataSourceHealthCheckTest {
                 case "runtime" -> when(fixture.rows().next()).thenThrow(new IllegalStateException("Secret driver state."));
                 default -> throw new AssertionError(fault);
             }
-            assertThat(fault, probe(fixture).getAsBoolean(), is(false));
+            HealthCheckResponse response = probe(fixture).call();
+            assertThat(fault, response.status(), is(HealthCheckResponse.Status.DOWN));
+            assertThat(fault, response.details(), anEmptyMap());
             if (fault.equals("timeout")) {
                 verify(fixture.statement(), never()).execute();
             }
@@ -297,7 +298,9 @@ class DataSourceHealthCheckTest {
                 case "extraCount" -> when(fixture.statement().getUpdateCount()).thenReturn(0, -1);
                 default -> throw new AssertionError(fault);
             }
-            assertThat(fault, probe(fixture).getAsBoolean(), is(false));
+            HealthCheckResponse response = probe(fixture).call();
+            assertThat(fault, response.status(), is(HealthCheckResponse.Status.DOWN));
+            assertThat(fault, response.details(), anEmptyMap());
             if (fault.equals("initialMode") || fault.equals("finalMode") || fault.equals("unreadableFinalMode")) {
                 verify(fixture.connection()).abort(any());
             }
@@ -314,7 +317,7 @@ class DataSourceHealthCheckTest {
         when(fixture.rows().next()).thenThrow(new SQLException("Secret"));
         Error fatal = new OutOfMemoryError("fatal");
         doThrow(fatal).when(fixture.statement()).close();
-        assertThat(assertThrows(OutOfMemoryError.class, () -> probe(fixture).getAsBoolean()), sameInstance(fatal));
+        assertThat(assertThrows(OutOfMemoryError.class, () -> probe(fixture).call()), sameInstance(fatal));
         assertThat(Arrays.stream(fatal.getSuppressed()).map(Throwable::getMessage).toList(),
                    contains("The database health probe failed while executing an independent probe.",
                             "An earlier cleanup failure made the connection unsafe to reuse."));
@@ -338,7 +341,8 @@ class DataSourceHealthCheckTest {
             Error fatal = new OutOfMemoryError("fatal");
             doThrow(fatal).when(fixture.statement()).close();
 
-            assertThat(condition, assertThrows(OutOfMemoryError.class, () -> probe(fixture).getAsBoolean()), sameInstance(fatal));
+            assertThat(condition, assertThrows(OutOfMemoryError.class, () -> probe(fixture).call(), condition),
+                       sameInstance(fatal));
             assertThat(condition, Arrays.stream(fatal.getSuppressed()).map(Throwable::getMessage).toList(),
                        contains(condition, "An earlier cleanup failure made the connection unsafe to reuse."));
             verify(fixture.connection()).abort(any());
@@ -360,7 +364,8 @@ class DataSourceHealthCheckTest {
             Error fatal = new OutOfMemoryError("fatal");
             doThrow(fatal).when(fixture.connection()).abort(any());
             doThrow(new SQLException("Secret close diagnostic.")).when(fixture.connection()).close();
-            assertThat(condition, assertThrows(OutOfMemoryError.class, () -> probe(fixture).getAsBoolean()), sameInstance(fatal));
+            assertThat(condition, assertThrows(OutOfMemoryError.class, () -> probe(fixture).call(), condition),
+                       sameInstance(fatal));
             assertThat(condition, Arrays.stream(fatal.getSuppressed()).map(Throwable::getMessage).toList(),
                        contains(condition, "The database health probe failed while closing an invalidated connection."));
             verify(fixture.connection()).close();
@@ -389,15 +394,16 @@ class DataSourceHealthCheckTest {
         }
         var executor = Executors.newFixedThreadPool(2);
         var probe = probe(first);
-        List<Future<Boolean>> workers = new ArrayList<>();
+        List<Future<HealthCheckResponse>> workers = new ArrayList<>();
         Throwable primary = null;
         try {
-            workers.add(executor.submit(probe::getAsBoolean));
-            workers.add(executor.submit(probe::getAsBoolean));
+            workers.add(executor.submit(probe::call));
+            workers.add(executor.submit(probe::call));
             assertThat(entered.await(5, TimeUnit.SECONDS), is(true));
             release.countDown();
-            for (Future<Boolean> worker : workers) {
-                assertThat(worker.get(5, TimeUnit.SECONDS), is(true));
+            for (int index = 0; index < workers.size(); index++) {
+                assertThat("Probe " + index, workers.get(index).get(5, TimeUnit.SECONDS).status(),
+                           is(HealthCheckResponse.Status.UP));
             }
             for (Fixture fixture : List.of(first, second)) {
                 verify(fixture.connection()).close();
@@ -429,21 +435,23 @@ class DataSourceHealthCheckTest {
             return true;
         });
         var executor = Executors.newFixedThreadPool(2);
-        var completed = new ExecutorCompletionService<Boolean>(executor);
-        BooleanSupplier probe = probe(fixture);
-        List<Future<Boolean>> workers = new ArrayList<>();
+        var completed = new ExecutorCompletionService<HealthCheckResponse>(executor);
+        DataSourceHealthCheck probe = probe(fixture);
+        List<Future<HealthCheckResponse>> workers = new ArrayList<>();
         Throwable primary = null;
         try {
-            workers.add(completed.submit(probe::getAsBoolean));
-            workers.add(completed.submit(probe::getAsBoolean));
-            Future<Boolean> failure = completed.poll(5, TimeUnit.SECONDS);
+            workers.add(completed.submit(probe::call));
+            workers.add(completed.submit(probe::call));
+            Future<HealthCheckResponse> failure = completed.poll(5, TimeUnit.SECONDS);
             assertThat(failure, notNullValue());
-            assertThat(failure.get(5, TimeUnit.SECONDS), is(false));
+            HealthCheckResponse response = failure.get(5, TimeUnit.SECONDS);
+            assertThat(response.status(), is(HealthCheckResponse.Status.DOWN));
+            assertThat(response.details(), anEmptyMap());
             assertThat(entered.await(5, TimeUnit.SECONDS), is(true));
             release.countDown();
-            Future<Boolean> success = completed.poll(5, TimeUnit.SECONDS);
+            Future<HealthCheckResponse> success = completed.poll(5, TimeUnit.SECONDS);
             assertThat(success, notNullValue());
-            assertThat(success.get(5, TimeUnit.SECONDS), is(true));
+            assertThat(success.get(5, TimeUnit.SECONDS).status(), is(HealthCheckResponse.Status.UP));
         } catch (Exception | Error failure) {
             primary = failure;
             throw failure;
@@ -454,7 +462,7 @@ class DataSourceHealthCheckTest {
         verify(fixture.statement()).close();
         verify(fixture.connection()).close();
         noTransactionControl(fixture.connection());
-        assertThat(probe.getAsBoolean(), is(true));
+        assertThat(probe.call().status(), is(HealthCheckResponse.Status.UP));
     }
 
     /**
@@ -505,7 +513,7 @@ class DataSourceHealthCheckTest {
         when(fixture.connection().getAutoCommit()).thenThrow(new SQLException("SQL_CREDENTIAL_CANARY", "SECRET", 123));
         Error fatal = new OutOfMemoryError("fatal");
         doThrow(fatal).when(fixture.connection()).abort(any());
-        assertThat(assertThrows(OutOfMemoryError.class, () -> probe(fixture).getAsBoolean()), sameInstance(fatal));
+        assertThat(assertThrows(OutOfMemoryError.class, () -> probe(fixture).call()), sameInstance(fatal));
         assertThat(fatal.getSuppressed().length, is(1));
         assertThat(fatal.getSuppressed()[0].toString(), not(containsString("SQL_CREDENTIAL_CANARY")));
         assertThat(fatal.getSuppressed()[0].getCause(), is((Throwable) null));
@@ -711,7 +719,7 @@ class DataSourceHealthCheckTest {
     }
 
     private static void finishWorkers(CountDownLatch release,
-                                      List<Future<Boolean>> workers,
+                                      List<Future<HealthCheckResponse>> workers,
                                       ExecutorService executor,
                                       Throwable primary) throws InterruptedException {
         try {
@@ -761,13 +769,12 @@ class DataSourceHealthCheckTest {
         return manager;
     }
 
-    private static BooleanSupplier probe(DataSource source, String query, Duration timeout) {
-        DataSourceHealthCheck check = DataSourceHealthCheck.builder()
+    private static DataSourceHealthCheck probe(DataSource source, String query, Duration timeout) {
+        return DataSourceHealthCheck.builder()
                 .dataSource(source).query(query).queryTimeout(timeout).build();
-        return () -> check.call().status() == HealthCheckResponse.Status.UP;
     }
 
-    private static BooleanSupplier probe(Fixture fixture) {
+    private static DataSourceHealthCheck probe(Fixture fixture) {
         return probe(fixture.source(), "SELECT 1", Duration.ofSeconds(2));
     }
 

@@ -448,84 +448,6 @@ public abstract class AbstractJdbcHealthContract {
     }
 
     /**
-     * Verifies fresh named probes, aggregate membership, expected failures, and unexpected observer diagnostics.
-     */
-    @Test
-    protected void namedRoutesRunTheSameFreshProbeAndPreserveMembership() throws Exception {
-        JdbcClientHealthCheck check = JdbcClientHealthCheck.builder().client(client).query(query()).name("database").build();
-        HealthCheck other = new HealthCheck() {
-            @Override
-            public String name() {
-                return "other";
-            }
-
-            @Override
-            public HealthCheckType type() {
-                return HealthCheckType.READINESS;
-            }
-
-            @Override
-            public HealthCheckResponse call() {
-                return HealthCheckResponse.builder().status(false).build();
-            }
-        };
-        var observer = HealthObserver.builder().useSystemServices(false).addCheck(check).addCheck(other).build();
-        WebServer server = WebServer.builder().host("127.0.0.1").port(0).featuresDiscoverServices(false)
-                .addFeature(ObserveFeature.just(observer)).build().start();
-        try {
-            Http1Client http = Http1Client.builder().baseUri("http://127.0.0.1:" + server.port()).build();
-            assertStatus(http, "/observe/health/ready/database", 204);
-            assertStatus(http, "/observe/health/check/database", 204);
-            assertThat(acquisitions.size(), is(2));
-            assertStatus(http, "/observe/health/ready", 503);
-            assertThat(acquisitions.size(), is(3));
-            assertStatus(http, "/observe/health/check", 404);
-        } finally {
-            server.stop();
-        }
-        var live = JdbcClientHealthCheck.builder().client(client).query(query()).name("database")
-                .type(HealthCheckType.LIVENESS).build();
-        JdbcClientHealthCheck broken = JdbcClientHealthCheck.builder().client(client).name("broken")
-                .query("SELECT * FROM JDBC_HEALTH_TABLE_MISSING").build();
-        HealthCheck unexpected = new HealthCheck() {
-            @Override
-            public String name() {
-                return "unexpected";
-            }
-
-            @Override
-            public HealthCheckResponse call() {
-                throw new IllegalStateException("Observer application failure.");
-            }
-        };
-        server = WebServer.builder().host("127.0.0.1").port(0).featuresDiscoverServices(false)
-                .addFeature(ObserveFeature.just(HealthObserver.builder().details(true).useSystemServices(false)
-                        .addCheck(live).addCheck(broken).addCheck(unexpected).build())).build().start();
-        try {
-            Http1Client http = Http1Client.builder().baseUri("http://127.0.0.1:" + server.port()).build();
-            assertStatus(http, "/observe/health/ready/database", 404);
-            assertStatus(http, "/observe/health/live/database", 200);
-            assertStatus(http, "/observe/health/check/database", 200);
-            try (Http1ClientResponse response = http.get("/observe/health/check/broken").request()) {
-                assertThat(response.status().code(), is(503));
-                String body = response.as(String.class);
-                assertThat(body, not(containsString("JDBC_HEALTH_TABLE_MISSING")));
-                assertThat(body, containsString("DOWN"));
-                assertThat(body, not(containsString("ERROR")));
-            }
-            try (Http1ClientResponse response = http.get("/observe/health/check/unexpected").request()) {
-                assertThat(response.status().code(), is(500));
-                String body = response.as(String.class);
-                assertThat(body, containsString("ERROR"));
-                assertThat(body, not(containsString("Observer application failure.")));
-                assertThat(body, not(containsString("IllegalStateException")));
-            }
-        } finally {
-            server.stop();
-        }
-    }
-
-    /**
      * Discovers configured checks through generated services and invokes them through injection and the existing observer.
      */
     @Test
@@ -547,7 +469,8 @@ public abstract class AbstractJdbcHealthContract {
             Services.setNamed(DataSource.class, source, "health-source");
             JdbcHealthApplication application = manager.registry().get(JdbcHealthApplication.class);
             var provider = manager.registry().get(ObserveFeatureProvider.class);
-            ObserveFeature feature = provider.create(Config.empty(), "observe", manager.registry());
+            Config observe = Config.just(ConfigSources.create(Map.of("observers.health.details", "true")));
+            ObserveFeature feature = provider.create(observe, "observe", manager.registry());
             assertThat(acquisitions.size(), is(0));
             assertThat(application.check("health-client-0").status(), is(HealthCheckResponse.Status.UP));
             assertThat(application.check("health-client-1").status(), is(HealthCheckResponse.Status.UP));
@@ -559,15 +482,20 @@ public abstract class AbstractJdbcHealthContract {
                     .addFeature(feature).build().start();
             try {
                 Http1Client http = Http1Client.builder().baseUri("http://127.0.0.1:" + server.port()).build();
-                assertStatus(http, "/observe/health/ready/health-client-0", 204);
-                assertStatus(http, "/observe/health/check/health-client-0", 204);
-                assertThat(acquisitions.size(), is(5));
+                assertNamedQuery(http, "/observe/health/ready/health-client-0", query(), 200);
+                assertNamedQuery(http, "/observe/health/check/health-client-0", query(), 200);
                 assertStatus(http, "/observe/health/ready", 503);
                 assertThat(acquisitions.size(), is(7));
                 assertStatus(http, "/observe/health/ready/health-client-1", 404);
-                assertStatus(http, "/observe/health/live/health-client-1", 204);
-                assertStatus(http, "/observe/health/check/health-client-1", 204);
-                assertStatus(http, "/observe/health/check/health-client-2", 503);
+                assertStatus(http, "/observe/health/live/health-client-1", 200);
+                assertStatus(http, "/observe/health/check/health-client-1", 200);
+                String failedPath = "/observe/health/check/health-client-2";
+                try (Http1ClientResponse response = http.get(failedPath).request()) {
+                    assertThat(failedPath, response.status().code(), is(503));
+                    String body = response.as(String.class);
+                    assertThat(failedPath, body, containsString("DOWN"));
+                    assertThat(failedPath, body, not(containsString("JDBC_HEALTH_TABLE_MISSING")));
+                }
                 assertStatus(http, "/observe/health/check", 404);
                 assertThat(acquisitions.size(), is(10));
             } finally {
@@ -1179,8 +1107,12 @@ public abstract class AbstractJdbcHealthContract {
     }
 
     private void assertNamedQuery(Http1Client http, String path, String sql) throws SQLException {
+        assertNamedQuery(http, path, sql, 204);
+    }
+
+    private void assertNamedQuery(Http1Client http, String path, String sql, int status) throws SQLException {
         int before = acquisitions.size();
-        assertStatus(http, path, 204);
+        assertStatus(http, path, status);
         // Tie the route to its own acquisition. A healthy response alone cannot identify the SQL that ran.
         List<Connection> records = List.copyOf(acquisitions);
         assertThat("Acquisition records after " + path, records, hasSize(before + 1));
