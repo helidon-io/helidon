@@ -227,6 +227,57 @@ class JdbcCallableInferenceTest {
     }
 
     @Test
+    void rejectsPrecompiledAggregateAccessorMapper() {
+        TestCompiler.Result library = TestCompiler.builder().currentRelease()
+                .addClasspath(List.of(RuntimeType.class, JdbcClient.class))
+                .addSource("example/Outputs.java", """
+                        package example;
+
+                        import java.util.List;
+
+                        import io.helidon.data.jdbc.Jdbc;
+                        import io.helidon.data.jdbc.JdbcClient;
+
+                        public record Outputs(int count, List<Integer> rows) {
+                            @Jdbc.RowMapper(Mapper.class)
+                            @Override
+                            public List<Integer> rows() {
+                                return rows;
+                            }
+
+                            public static class Mapper implements JdbcClient.RowMapper<Integer> {
+                                @Override
+                                public Integer map(JdbcClient.Row row) {
+                                    return row.get(1, Integer.class);
+                                }
+                            }
+                        }
+                        """).build().compile();
+        assertThat(library.diagnostics().toString(), library.success(), is(true));
+
+        TestCompiler.Result result = compiler().addClasspathEntry(library.classOutput())
+                .addSource("example/Repository.java", """
+                        package example;
+
+                        import java.sql.JDBCType;
+
+                        import io.helidon.data.Data;
+                        import io.helidon.data.jdbc.Jdbc;
+
+                        @Data.Repository @Data.Provider("jdbc")
+                        public interface Repository {
+                            @Jdbc.Statement("{call routine(:count, :rows)}")
+                            @Jdbc.OutParameter("count")
+                            @Jdbc.OutParameter(value = "rows", type = JDBCType.REF_CURSOR)
+                            Outputs output();
+                        }
+                        """).build().compile();
+        assertThat(result.diagnostics().toString(), result.success(), is(false));
+        assertThat(result.diagnostics().toString(), containsString(
+                "An aggregate cannot select component row mappers. Use CallMapper with explicit cursor mappers."));
+    }
+
+    @Test
     void resolvesEquivalentSourceAndSeparatelyCompiledGenericParents() throws IOException {
         for (boolean separate : List.of(false, true)) {
             TestCompiler.Builder child = compiler();

@@ -324,7 +324,9 @@ record JdbcCallablePlan(List<Output> outputs, List<Output> components, TypedElem
             JdbcSqlParameterPlan.validateParameterNames(inputs, method, context.typeHierarchyResolver());
         }
         if (parsed.leadingReturn() != returns) {
-            throw JdbcMethodPlan.failure(method, "A leading callable return requires exactly one unnamed method output.");
+            throw JdbcMethodPlan.failure(method, returns
+                    ? "An unnamed @Jdbc.OutParameter requires a leading ? = call return slot."
+                    : "A leading callable return requires exactly one unnamed method output.");
         }
         if (parsed.style() == JdbcSqlMarkerLexer.MarkerStyle.POSITIONAL && namedOnly) {
             throw JdbcMethodPlan.failure(method, aliases
@@ -402,12 +404,17 @@ record JdbcCallablePlan(List<Output> outputs, List<Output> components, TypedElem
                 .map(element -> {
                     TypedElementInfo.Builder builder = TypedElementInfo.builder(element)
                             .typeName(context.typeHierarchyResolver().resolveMemberType(info, type, element.typeName()));
-                    // A METHOD annotation on a source record component is propagated to its accessor.
+                    // Method annotations on a legacy record component can be present only on its accessor.
                     info.elementInfo().stream()
                             .filter(accessor -> accessor.kind() == ElementKind.METHOD
                                     && accessor.elementName().equals(element.elementName())
                                     && accessor.parameterArguments().isEmpty())
-                            .flatMap(accessor -> declarations(accessor).stream()).forEach(builder::addAnnotation);
+                            .forEach(accessor -> {
+                                declarations(accessor).forEach(builder::addAnnotation);
+                                if (!element.hasAnnotation(JdbcCodegenTypes.JDBC_ROW_MAPPER)) {
+                                    accessor.findAnnotation(JdbcCodegenTypes.JDBC_ROW_MAPPER).ifPresent(builder::addAnnotation);
+                                }
+                            });
                     return builder.build();
                 })
                 .toList();
