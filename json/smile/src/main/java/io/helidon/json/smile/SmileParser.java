@@ -32,6 +32,7 @@ import io.helidon.json.JsonArray;
 import io.helidon.json.JsonBoolean;
 import io.helidon.json.JsonDecodingException;
 import io.helidon.json.JsonException;
+import io.helidon.json.JsonKey;
 import io.helidon.json.JsonNull;
 import io.helidon.json.JsonNumber;
 import io.helidon.json.JsonObject;
@@ -228,32 +229,6 @@ public final class SmileParser extends JsonParserBase {
      */
     public static JsonParser create(InputStream inputStream, int bufferSize) {
         return new SmileInputStreamParser(Objects.requireNonNull(inputStream), bufferSize);
-    }
-
-    static int matchAsciiKey(JsonParser parser, JsonStringMatcher matcher, byte[] input, int start, int length) {
-        int end = start + length;
-        int state = 0;
-        while (end - start >= Long.BYTES) {
-            long word = Bytes.toWord(input, start);
-            long highBits = word & 0x8080808080808080L;
-            if (highBits != 0) {
-                int offset = Long.numberOfTrailingZeros(highBits) / Byte.SIZE;
-                throw parser.createException("Invalid non-ASCII byte in Smile ASCII string", input[start + offset]);
-            }
-            if (state >= 0) {
-                state = matcher.advance(state, word, 0, Long.BYTES);
-            }
-            start += Long.BYTES;
-        }
-        long tail = 0;
-        for (int i = start; i < end; i++) {
-            byte b = input[i];
-            if (b < 0) {
-                throw parser.createException("Invalid non-ASCII byte in Smile ASCII string", b);
-            }
-            tail |= (long) b << ((i - start) * Byte.SIZE);
-        }
-        return state < 0 ? -1 : matcher.advance(state, tail, 0, end - start);
     }
 
     @Override
@@ -479,13 +454,27 @@ public final class SmileParser extends JsonParserBase {
             if (length >= bufferLength - currentIndex) {
                 throw createException("Unexpected end of the binary JSON found");
             }
-            int ordinal = matchAsciiKey(this, matcher, buffer, currentIndex + 1, length);
+            int ordinal = SmileKeyMatcher.matchAsciiKey(this, matcher, buffer, currentIndex + 1, length);
             currentIndex += length;
             keyExpected = false;
             forcedEvent = Bytes.COLON_BYTE;
             return ordinal;
         }
         return super.readString(matcher);
+    }
+
+    @Override
+    public boolean tryReadProperty(JsonKey key) {
+        Objects.requireNonNull(key);
+        return sharedKeysEnabled && keyExpected && currentToken == '"' && forcedEvent == -1
+                && trySharedProperty(key, currentIndex, currentByte);
+    }
+
+    @Override
+    public boolean tryNextProperty(JsonKey key) {
+        Objects.requireNonNull(key);
+        return sharedKeysEnabled && forcedEvent == Bytes.COMMA_BYTE && keyExpected && currentIndex < bufferLength - 1
+                && trySharedProperty(key, currentIndex + 1, buffer[currentIndex + 1] & 0xff);
     }
 
     @Override
@@ -1313,6 +1302,20 @@ public final class SmileParser extends JsonParserBase {
                 | (b4 << 35) | (b5 << 28) | (b6 << 21) | (b7 << 14)
                 | (b8 << 7) | b9;
         return Double.longBitsToDouble(bits);
+    }
+
+    private boolean trySharedProperty(JsonKey key, int index, int token) {
+        if (index >= bufferLength - 1
+                || !SmileKeyMatcher.matchesShortReference(token, sharedKeyStrings, nextSharedKeyIndex, key)) {
+            return false;
+        }
+        currentIndex = index;
+        keyExpected = false;
+        forcedEvent = -1;
+        currentToken = Bytes.COLON_BYTE;
+        currentByte = Bytes.COLON_BYTE;
+        nextToken();
+        return true;
     }
 
     private void checkNextAfterValue() {

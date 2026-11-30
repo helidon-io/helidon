@@ -27,7 +27,9 @@ import io.helidon.config.Config;
 import io.helidon.config.ConfigSources;
 import io.helidon.json.JsonException;
 import io.helidon.json.JsonGenerator;
+import io.helidon.json.JsonKey;
 import io.helidon.json.JsonParser;
+import io.helidon.json.JsonStringMatcher;
 
 import org.junit.jupiter.api.Test;
 
@@ -43,6 +45,32 @@ class SmileParserStreamTest extends SmileParserTestBase {
     @Override
     JsonParser createParser(byte[] smileData) {
         return SmileParser.create(new OneByteAtATimeInputStream(smileData), 5);
+    }
+
+    @Test
+    void sharedKeyProbeLeavesSplitHeaderForFallback() throws Exception {
+        byte[] bytes = generateSmileBytes(generator -> {
+            generator.writeArrayStart();
+            for (int i = 0; i < 2; i++) {
+                generator.writeObjectStart().write("first", 1).write("second", 2).writeObjectEnd();
+            }
+            generator.writeArrayEnd();
+        });
+        JsonParser parser = createParser(bytes);
+        JsonStringMatcher names = JsonStringMatcher.create("first", "second");
+        parser.nextToken();
+        parser.skip();
+        assertThat(parser.nextToken(), is((byte) ','));
+        assertThat(parser.nextToken(), is((byte) '{'));
+        assertThat(parser.nextToken(), is((byte) '"'));
+        assertThat(parser.tryReadProperty(JsonKey.create("first")), is(false));
+        assertThat(parser.readProperty(names), is(0));
+        assertThat(parser.readInt(), is(1));
+        assertThat(parser.tryNextProperty(JsonKey.create("second")), is(false));
+        assertThat(parser.nextProperty(names), is(1));
+        assertThat(parser.readInt(), is(2));
+        assertThat(parser.nextProperty(names), is(JsonParser.END_OBJECT));
+        assertThat(parser.nextToken(), is((byte) ']'));
     }
 
     @Test

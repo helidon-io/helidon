@@ -33,6 +33,7 @@ import io.helidon.json.JsonArray;
 import io.helidon.json.JsonBoolean;
 import io.helidon.json.JsonDecodingException;
 import io.helidon.json.JsonException;
+import io.helidon.json.JsonKey;
 import io.helidon.json.JsonNull;
 import io.helidon.json.JsonNumber;
 import io.helidon.json.JsonObject;
@@ -620,13 +621,27 @@ final class SmileInputStreamParser extends JsonParserBase {
                 && currentByte >= SmileConstants.KEY_SHORT_ASCII_MIN && currentByte <= SmileConstants.KEY_SHORT_ASCII_MAX) {
             int length = (currentByte & SmileConstants.KEY_STRING_LENGTH_MASK) + SmileConstants.KEY_SHORT_ASCII_LENGTH_ADD;
             ensureBytes(length);
-            int ordinal = SmileParser.matchAsciiKey(this, matcher, buffer, currentIndex + 1, length);
+            int ordinal = SmileKeyMatcher.matchAsciiKey(this, matcher, buffer, currentIndex + 1, length);
             currentIndex += length;
             keyExpected = false;
             forcedEvent = Bytes.COLON_BYTE;
             return ordinal;
         }
         return super.readString(matcher);
+    }
+
+    @Override
+    public boolean tryReadProperty(JsonKey key) {
+        Objects.requireNonNull(key);
+        return sharedKeysEnabled && keyExpected && currentToken == '"' && forcedEvent == -1
+                && trySharedProperty(key, currentIndex, currentByte);
+    }
+
+    @Override
+    public boolean tryNextProperty(JsonKey key) {
+        Objects.requireNonNull(key);
+        return sharedKeysEnabled && forcedEvent == Bytes.COMMA_BYTE && keyExpected && currentIndex < bufferLength - 1
+                && trySharedProperty(key, currentIndex + 1, buffer[currentIndex + 1] & 0xff);
     }
 
     @Override
@@ -1445,6 +1460,20 @@ final class SmileInputStreamParser extends JsonParserBase {
     // -----------------------------------------------------------------------
     // Internal helpers — post-value bookkeeping
     // -----------------------------------------------------------------------
+
+    private boolean trySharedProperty(JsonKey key, int index, int token) {
+        if (index >= bufferLength - 1
+                || !SmileKeyMatcher.matchesShortReference(token, sharedKeyStrings, nextSharedKeyIndex, key)) {
+            return false;
+        }
+        currentIndex = index;
+        keyExpected = false;
+        forcedEvent = -1;
+        currentToken = Bytes.COLON_BYTE;
+        currentByte = Bytes.COLON_BYTE;
+        nextToken();
+        return true;
+    }
 
     /**
      * After a value has been fully consumed, inspects the next byte to decide whether

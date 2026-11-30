@@ -22,6 +22,7 @@ import java.util.Arrays;
 
 import io.helidon.json.JsonException;
 import io.helidon.json.JsonGenerator;
+import io.helidon.json.JsonKey;
 import io.helidon.json.JsonParser;
 import io.helidon.json.JsonStringMatcher;
 
@@ -33,6 +34,45 @@ import static org.hamcrest.MatcherAssert.assertThat;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 
 class SmileStringMatcherTest {
+    @Test
+    void orderedSharedKeyProbesPreserveFallbackAndReplay() {
+        JsonKey first = JsonKey.create("Aa");
+        JsonKey second = JsonKey.create("BB");
+        JsonStringMatcher names = JsonStringMatcher.create("Aa", "BB");
+        ByteArrayOutputStream bytes = new ByteArrayOutputStream();
+        try (JsonGenerator generator = SmileGenerator.create(bytes)) {
+            generator.writeArrayStart();
+            for (int i = 0; i < 2; i++) {
+                generator.writeObjectStart().write("Aa", 1).write("BB", 2).writeObjectEnd();
+            }
+            generator.writeArrayEnd();
+        }
+
+        for (Input input : new Input[] {Input.ARRAY, Input.DEFAULT_STREAM}) {
+            JsonParser parser = input.parser(bytes.toByteArray());
+            parser.nextToken();
+            parser.skip();
+            assertThat(parser.nextToken(), is((byte) ','));
+            assertThat(parser.nextToken(), is((byte) '{'));
+            assertThat(parser.nextToken(), is((byte) '"'));
+            parser.mark();
+            assertThat(parser.tryReadProperty(second), is(false));
+            assertThat(parser.readProperty(names), is(0));
+            assertThat(parser.readInt(), is(1));
+            assertThat(parser.tryNextProperty(first), is(false));
+            assertThat(parser.nextProperty(names), is(1));
+            assertThat(parser.readInt(), is(2));
+            parser.resetToMark();
+            assertThat(parser.tryReadProperty(first), is(true));
+            assertThat(parser.readInt(), is(1));
+            assertThat(parser.tryNextProperty(second), is(true));
+            assertThat(parser.readInt(), is(2));
+            assertThat(parser.tryNextProperty(first), is(false));
+            assertThat(parser.nextToken(), is((byte) '}'));
+            assertThat(parser.nextToken(), is((byte) ']'));
+        }
+    }
+
     @Test
     void matchesDecodedNamesAcrossStringEncodings() {
         for (Input input : Input.values()) {
