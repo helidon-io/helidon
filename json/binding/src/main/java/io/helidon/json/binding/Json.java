@@ -244,8 +244,17 @@ public final class Json {
 
         /**
          * Key used for keeping the alias information. This key is used as a JSON property name.
-         * The property can occur anywhere in the object. It is consumed as type metadata and is not passed
-         * to the selected subtype deserializer. Serialization writes this property before the object's data properties.
+         * The discriminator may appear anywhere in the object. Use a single occurrence
+         * for consistent subtype selection across input forms.
+         * <p>
+         * When binding directly from JSON text or Smile input, the first occurrence
+         * selects the subtype. That occurrence is consumed as type metadata. Any later
+         * occurrences remain visible to the selected subtype deserializer.
+         * When binding from a {@link io.helidon.json.JsonObject}, subtype selection uses
+         * the value stored in the object. Parsing JSON text into a {@code JsonObject} retains
+         * the last value for a repeated property name.
+         * <p>
+         * Serialization writes this property before the object's data properties.
          * Generated concrete subtype deserializers skip this optional metadata without validating its alias,
          * because the target type has already been selected. An ordinary deserializable property mapped to the same name
          * retains its normal binding behavior.
