@@ -217,6 +217,11 @@ class PolymorphicBufferingTest {
         byte[] first = codec.encode("{\"kind\":\"sample\",\"name\":\"" + name + "\",\"count\":1}");
         assertThat(codec.readWithLimit(binding, new ByteArrayInputStream(first), 0),
                    is(new PolymorphicOrderTest.Sample(name, 1, null)));
+
+        byte[] largePrefix = codec.encode("{\"name\":\"" + name + "\",\"kind\":\"sample\",\"count\":1}");
+        JsonException exception = assertThrows(JsonException.class,
+                                              () -> codec.readWithLimit(binding, new ByteArrayInputStream(largePrefix), 0));
+        assertThat(exception.getMessage(), containsString("max-replay-size of 0 bytes"));
     }
 
     @ParameterizedTest
@@ -312,6 +317,9 @@ class PolymorphicBufferingTest {
         assertThat(JsonBinding.builder().build().prototype().maxReplaySize(), is(Optional.empty()));
         assertThat(SmileConfig.create().maxReplaySize(), is(Optional.empty()));
 
+        Size maximum = Size.create(Integer.MAX_VALUE);
+        assertThat(JsonBinding.builder().maxReplaySize(maximum).build().prototype().maxReplaySize(), is(Optional.of(maximum)));
+        assertThat(SmileConfig.builder().maxReplaySize(maximum).build().maxReplaySize(), is(Optional.of(maximum)));
         for (Size invalid : List.of(Size.create(-1), Size.create(2, Size.Unit.GIB))) {
             assertThrows(IllegalArgumentException.class, () -> JsonBinding.builder().maxReplaySize(invalid).buildPrototype());
             assertThrows(IllegalArgumentException.class, () -> SmileConfig.builder().maxReplaySize(invalid).build());

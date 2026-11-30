@@ -17,16 +17,28 @@
 package io.helidon.json.smile;
 
 import io.helidon.builder.api.Prototype;
-import io.helidon.json.JsonParserSupport;
+import io.helidon.common.Size;
 
 final class SmileConfigSupport implements Prototype.BuilderDecorator<SmileConfig.BuilderBase<?, ?>> {
     static int maxReplayBytes(SmileConfig config) {
         var size = config.maxReplaySize();
-        return size.isPresent() ? JsonParserSupport.replayBufferBytes(size.orElseThrow()) : Integer.MAX_VALUE;
+        return size.isPresent() ? replayBufferBytes(size.orElseThrow()) : Integer.MAX_VALUE;
+    }
+
+    static int replayBufferBytes(Size size) {
+        try {
+            int bytes = Math.toIntExact(size.toBytes());
+            if (bytes >= 0) {
+                return bytes;
+            }
+        } catch (ArithmeticException e) {
+            throw new IllegalArgumentException("max-replay-size must be between 0 and " + Integer.MAX_VALUE + " bytes", e);
+        }
+        throw new IllegalArgumentException("max-replay-size must be non-negative");
     }
 
     @Override
     public void decorate(SmileConfig.BuilderBase<?, ?> builder) {
-        builder.maxReplaySize().ifPresent(JsonParserSupport::replayBufferBytes);
+        builder.maxReplaySize().ifPresent(SmileConfigSupport::replayBufferBytes);
     }
 }

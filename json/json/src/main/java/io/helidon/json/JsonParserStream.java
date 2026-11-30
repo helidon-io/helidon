@@ -39,7 +39,6 @@ import static io.helidon.json.JsonParserArray.SHORT_SIZE_BORDER;
 import static io.helidon.json.JsonParserArray.VALID_NUMBER_PARTS;
 import static io.helidon.json.JsonParserArray.WHITESPACE_CHARS;
 import static io.helidon.json.JsonParserArray.WHOLE_NUMBER_PARTS;
-import static io.helidon.json.JsonParserSupport.growStreamBuffer;
 
 /*
 This class is having mostly the same method implementations as ArrayJsonParser does.
@@ -2574,7 +2573,17 @@ final class JsonParserStream extends JsonTextParser {
     }
 
     private void growBuffer(int kept, long required) {
-        buffer = growStreamBuffer(this, buffer, kept, required, replayMarked ? maxReplayBytes : Integer.MAX_VALUE);
+        int maximum = replayMarked ? maxReplayBytes : Integer.MAX_VALUE;
+        if (required > maximum) {
+            if (maximum < Integer.MAX_VALUE) {
+                throw createException("Marked stream buffer exceeds max-replay-size of " + maximum + " bytes");
+            }
+            throw createException("Stream input buffer exceeds the maximum array length");
+        }
+        int capacity = (int) Math.min(maximum, Math.max(required, (long) buffer.length * 2));
+        byte[] grown = new byte[capacity];
+        System.arraycopy(buffer, 0, grown, 0, kept);
+        buffer = grown;
     }
 
     private boolean expectedNext(char c) {

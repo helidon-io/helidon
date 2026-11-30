@@ -36,7 +36,6 @@ import java.util.concurrent.locks.ReentrantReadWriteLock;
 import io.helidon.common.GenericType;
 import io.helidon.json.JsonGenerator;
 import io.helidon.json.JsonParser;
-import io.helidon.json.JsonParserSupport;
 import io.helidon.json.JsonValue;
 
 final class JsonBindingImpl implements JsonBinding, JsonBindingConfigurator {
@@ -63,7 +62,9 @@ final class JsonBindingImpl implements JsonBinding, JsonBindingConfigurator {
 
     JsonBindingImpl(JsonBindingConfig config) {
         this.config = config;
-        this.maxReplayBytes = config.maxReplaySize().map(JsonParserSupport::replayBufferBytes).orElse(Integer.MAX_VALUE);
+        this.maxReplayBytes = config.maxReplaySize()
+                .map(JsonBindingConfigCustomMethods::replayBufferBytes)
+                .orElse(Integer.MAX_VALUE);
         // Initialize serializers from config
         // Store by GenericType and by raw Type for lookup flexibility
         for (JsonSerializer<?> serializer : config.serializers()) {

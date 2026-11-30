@@ -17,7 +17,7 @@
 package io.helidon.json.binding;
 
 import io.helidon.builder.api.Prototype;
-import io.helidon.json.JsonParserSupport;
+import io.helidon.common.Size;
 
 class JsonBindingConfigCustomMethods {
 
@@ -36,10 +36,22 @@ class JsonBindingConfigCustomMethods {
                 .addDeserializer(converter);
     }
 
+    static int replayBufferBytes(Size size) {
+        try {
+            int bytes = Math.toIntExact(size.toBytes());
+            if (bytes >= 0) {
+                return bytes;
+            }
+        } catch (ArithmeticException e) {
+            throw new IllegalArgumentException("max-replay-size must be between 0 and " + Integer.MAX_VALUE + " bytes", e);
+        }
+        throw new IllegalArgumentException("max-replay-size must be non-negative");
+    }
+
     static final class ReplaySizeValidator implements Prototype.BuilderDecorator<JsonBindingConfig.BuilderBase<?, ?>> {
         @Override
         public void decorate(JsonBindingConfig.BuilderBase<?, ?> builder) {
-            builder.maxReplaySize().ifPresent(JsonParserSupport::replayBufferBytes);
+            builder.maxReplaySize().ifPresent(JsonBindingConfigCustomMethods::replayBufferBytes);
         }
     }
 

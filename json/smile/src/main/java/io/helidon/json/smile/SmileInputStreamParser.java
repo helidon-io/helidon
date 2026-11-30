@@ -44,7 +44,6 @@ import io.helidon.json.JsonValue;
 import io.helidon.json.Parsers;
 
 import static io.helidon.json.JsonParserSupport.createJsonNumber;
-import static io.helidon.json.JsonParserSupport.growStreamBuffer;
 import static io.helidon.json.JsonParserSupport.toBigInteger;
 import static io.helidon.json.Parsers.translateHex;
 
@@ -1470,7 +1469,17 @@ final class SmileInputStreamParser extends JsonParserBase {
     }
 
     private void growBuffer(int kept, long required) {
-        buffer = growStreamBuffer(this, buffer, kept, required, replayMarked ? maxReplayBytes : Integer.MAX_VALUE);
+        int maximum = replayMarked ? maxReplayBytes : Integer.MAX_VALUE;
+        if (required > maximum) {
+            if (maximum < Integer.MAX_VALUE) {
+                throw createException("Marked stream buffer exceeds max-replay-size of " + maximum + " bytes");
+            }
+            throw createException("Stream input buffer exceeds the maximum array length");
+        }
+        int capacity = (int) Math.min(maximum, Math.max(required, (long) buffer.length * 2));
+        byte[] grown = new byte[capacity];
+        System.arraycopy(buffer, 0, grown, 0, kept);
+        buffer = grown;
     }
 
     private boolean hasNextByte() {
