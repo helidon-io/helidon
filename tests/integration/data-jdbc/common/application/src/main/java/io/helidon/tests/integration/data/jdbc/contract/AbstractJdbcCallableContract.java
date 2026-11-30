@@ -342,15 +342,18 @@ public abstract class AbstractJdbcCallableContract {
                                     invokeEscapeForm(sql, source, configured, true, true, true);
                                 }
                             } else {
-                                int before = committedCount("probe");
+                                int before = countRows("probe");
                                 action.call();
-                                int count = committedCount("probe");
+                                int count = countRows("probe");
                                 assertThat(description, count, is(before + 1));
-                                assertThrows(TxException.class, () -> Tx.transaction(() -> {
+                                IllegalStateException rollback = new IllegalStateException("The callable write must roll back.");
+                                TxException failure = assertThrows(TxException.class, () -> Tx.transaction(() -> {
                                     action.call();
-                                    throw new IllegalStateException("The callable write must roll back.");
+                                    assertThat(description, countRows("probe"), is(count + 1));
+                                    throw rollback;
                                 }), description);
-                                assertThat(description, committedCount("probe"), is(count));
+                                assertThat(description, failure.getCause(), sameInstance(rollback));
+                                assertThat(description, countRows("probe"), is(count));
                             }
                         } else {
                             DataException failure = assertThrows(DataException.class, action::call, description);
@@ -365,7 +368,7 @@ public abstract class AbstractJdbcCallableContract {
                                         .bind(1, "call-form-rollback").execute();
                                 return action.call();
                             }), description);
-                            assertThat(description, committedCount("call-form-rollback"), is(0));
+                            assertThat(description, countRows("call-form-rollback"), is(0));
                         }
                         assertThat(description, client.create("{? = call sp_add(?)}").bind(2, 41).call()
                                 .out("return", 1, JDBCType.INTEGER).outputs().get("return", Integer.class), is(42));
@@ -439,13 +442,13 @@ public abstract class AbstractJdbcCallableContract {
                 }
                 return Boolean.TRUE;
             });
-            assertThat(committedCount(committed), is(1));
+            assertThat(countRows(committed), is(1));
             String rolledBack = "rollback-" + variant;
             assertThrows(TxException.class, () -> Tx.transaction(() -> {
                 definition.get().bind("input", rolledBack).call().execute();
                 throw new IllegalStateException("The configured call transaction must roll back.");
             }));
-            assertThat(committedCount(rolledBack), is(0));
+            assertThat(countRows(rolledBack), is(0));
         }
     }
 
@@ -1015,6 +1018,23 @@ public abstract class AbstractJdbcCallableContract {
             DataException failure = assertThrows(DataException.class, () -> client.create("{? = call sp_time()}").call()
                     .out("return", 1, JDBCType.TIME).outputs());
             assertThat(failure.getMessage(), containsString("22023"));
+
+            client.create("CREATE OR REPLACE FUNCTION sp_stamp_gap() RETURNS TIMESTAMP WITHOUT TIME ZONE LANGUAGE SQL "
+                                  + "AS $$ SELECT TIMESTAMP '2025-03-09 02:30:00.123456' $$").execute();
+            LocalDateTime timestamp = LocalDateTime.of(2025, 3, 9, 2, 30, 0, 123456000);
+            ZoneId zone = ZoneId.systemDefault();
+            // pgJDBC normalizes a callable timestamp in the JVM default zone during execution.
+            LocalDateTime callableTimestamp = timestamp.atZone(zone).toLocalDateTime();
+            String description = "PostgreSQL timestamp in " + zone;
+            if (generated()) {
+                CallableRoutineRepository repository = manager.registry().get(CallableRoutineRepository.class);
+                assertThat(description, repository.callTimestampGap(), is(callableTimestamp));
+                assertThat(description, repository.selectTimestampGap(), is(timestamp));
+            } else {
+                assertThat(description, client.create("{? = call sp_stamp_gap()}").call().returns(JDBCType.TIMESTAMP)
+                        .outputs().get("return", LocalDateTime.class), is(callableTimestamp));
+                assertThat(description, client.create("SELECT sp_stamp_gap()").map(LocalDateTime.class).one(), is(timestamp));
+            }
         } else if (vendor().equals("mysql")) {
             assertThat(client.create("{? = call sp_time()}").call().out("return", 1, JDBCType.TIME)
                                .outputs().get("return", LocalTime.class), is(expected.toLocalTime()));
@@ -1871,7 +1891,7 @@ public abstract class AbstractJdbcCallableContract {
         return configured.get("application.calls");
     }
 
-    private int committedCount(String value) {
+    private int countRows(String value) {
         return client.create("SELECT COUNT(*) FROM TX_MATRIX WHERE DATA_VALUE = ?").bind(1, value).map(Integer.class).one();
     }
 

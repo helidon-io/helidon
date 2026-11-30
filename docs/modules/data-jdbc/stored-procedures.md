@@ -704,6 +704,15 @@ fields using the calendar supplied for retrieval and keeps the fractional second
 This preserves the local fields when the driver honors the calendar and the date
 and time can be represented as a `LocalDateTime`.
 
+PostgreSQL JDBC 42.7.14 converts callable `TIMESTAMP WITHOUT TIME ZONE` outputs
+using the JVM default time zone during execution. For example, a timestamp of
+`2025-03-09 02:30` becomes `03:30` when the JVM uses `America/New_York`, where
+that local time falls in a daylight saving gap. The original local fields are
+already lost when Helidon reads the output. This affects both scalar snapshots
+and generated `LocalDateTime` outputs. For a PostgreSQL function that can be
+invoked in a SELECT, use the query API with `LocalDateTime` result mapping to
+preserve the original fields.
+
 PostgreSQL JDBC 42.7.14 rejects callable TIME output retrieval as `LocalTime`
 with SQLSTATE `22023`, including when the output is SQL NULL. Oracle JDBC
 23.26.1.0.0 returns whole seconds when it reads a TIMESTAMP output registered as

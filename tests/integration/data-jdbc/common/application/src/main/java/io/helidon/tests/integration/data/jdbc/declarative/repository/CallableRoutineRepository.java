@@ -17,6 +17,7 @@ package io.helidon.tests.integration.data.jdbc.declarative.repository;
 
 import java.math.BigDecimal;
 import java.sql.JDBCType;
+import java.time.LocalDateTime;
 import java.util.List;
 import java.util.Objects;
 import java.util.Optional;
@@ -281,6 +282,13 @@ public interface CallableRoutineRepository extends InferredCallableParent<Intege
     @Jdbc.Statement("${application.calls.stamp:{? = call sp_stamp()}}")
     @Jdbc.OutParameter(type = JDBCType.TIMESTAMP)
     JdbcClient.OutParameters configuredStamp();
+
+    @Jdbc.Statement("{? = call sp_stamp_gap()}")
+    @Jdbc.OutParameter
+    LocalDateTime callTimestampGap();
+
+    @Jdbc.Statement("SELECT sp_stamp_gap()")
+    LocalDateTime selectTimestampGap();
 
     @Jdbc.Statement("${application.calls.repeated:{? = call sp_sum(:input, :input)}}")
     @Jdbc.OutParameter
