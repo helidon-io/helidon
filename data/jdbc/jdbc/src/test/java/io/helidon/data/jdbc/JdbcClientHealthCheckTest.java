@@ -70,6 +70,7 @@ import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.mockito.Matchers.anyString;
 import static org.mockito.Mockito.doThrow;
 import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.verifyZeroInteractions;
 import static org.mockito.Mockito.when;
@@ -429,12 +430,17 @@ class JdbcClientHealthCheckTest {
         logger.addHandler(handler);
         try {
             assertThat(manager.registry().all(HealthCheck.class), empty());
-            assertThat(activations.get(), is(1));
+            assertThat(activations.get(), is(2));
             ArgumentCaptor<LogRecord> record = ArgumentCaptor.forClass(LogRecord.class);
-            verify(handler).publish(record.capture());
-            assertThat(record.getValue().getMessage(), is("JDBC health discovery could not inspect the provider {0}."));
-            assertThat(record.getValue().getParameters(), is(new Object[] {PreferredClients.class.getCanonicalName()}));
-            assertThat(record.getValue().getThrown(), is((Throwable) null));
+            verify(handler, times(2)).publish(record.capture());
+            List<LogRecord> warnings = record.getAllValues();
+            for (int index = 0; index < warnings.size(); index++) {
+                String attempt = "Provider attempt " + (index + 1);
+                LogRecord warning = warnings.get(index);
+                assertThat(attempt, warning.getMessage(), is("JDBC health discovery could not inspect the provider {0}."));
+                assertThat(attempt, warning.getParameters(), is(new Object[] {PreferredClients.class.getCanonicalName()}));
+                assertThat(attempt, warning.getThrown(), is((Throwable) null));
+            }
             verifyZeroInteractions(source);
         } finally {
             logger.removeHandler(handler);

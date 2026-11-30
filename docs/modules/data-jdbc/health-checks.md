@@ -128,9 +128,9 @@ the source's health routes are registered. No client check or alias is created, 
 requests do not trigger an additional client probe.
 
 Discovered checks use resource registration names: `contacts` and `contacts-source`
-in these examples. If a JDBC client registration has several concrete
-`@Service.Named` qualifiers, the check uses the first name in lexicographic order.
-A registration without a concrete name uses the logical client name.
+in these examples. For a JDBC client registration, discovery ignores blank names and
+the wildcard. The check uses the first remaining `@Service.Named` value in
+lexicographic order. If none remains, it uses the logical client name.
 A `health.name` entry is ignored. To use a custom health name, construct and register
 the check explicitly as shown below.
 
@@ -147,7 +147,7 @@ These settings belong under either definition's `health` node:
 | `enabled` | `false` | Enables registry discovery for this definition. |
 | `query` | `SELECT 1` | Trusted validation SELECT, without bind parameters. |
 | `query-timeout` | `PT2S` | Positive whole seconds, up to `2,147,483,647` seconds. |
-| `type` | `readiness` | Health membership. Select `liveness` explicitly when required. |
+| `type` | `readiness` | Health membership. Also accepts `liveness` and `startup`. |
 
 `DataSourceConfig.health()` and `JdbcClientConfig.health()` return non-null policies,
 using the defaults above when `health` is omitted. Their builders accept a typed policy
@@ -375,13 +375,14 @@ policies nested in source or client configurations. The `query()` accessor still
 the SQL. Configuration for a data source check also hides the captured source, whose
 own `toString()` could contain connection information.
 
-## Readiness, Liveness, and HTTP Responses
+## Health Membership and HTTP Responses
 
 The default `readiness` membership checks whether the database dependency is usable
-for serving requests. Selecting `liveness` explicitly assigns the result to the
-application's liveness policy. Both memberships execute the same probe. The choice
-determines which aggregate and named routes include it. See [Kubernetes
-Probes](../health.md#kubernetes-probes) for the general distinction.
+for serving requests. Select `liveness` to include the database dependency in the
+application's liveness policy, or `startup` to include it in the startup policy.
+All three memberships execute the same probe. The choice determines which aggregate
+and named routes include it. See [Kubernetes Probes](../health.md#kubernetes-probes)
+for the general distinction.
 
 For a uniquely named readiness check `contacts`, the default observer exposes:
 
@@ -396,6 +397,10 @@ Aggregate readiness can be DOWN while the named database check is UP because ano
 readiness check failed. For a uniquely named check with `type: liveness`, the named
 readiness route returns 404, while `/observe/health/live/contacts` and the generic
 named route are available.
+
+For `type: startup`, `/observe/health/started` evaluates all startup checks and
+`/observe/health/started/contacts` evaluates the named startup check. The generic
+named route and `/observe/health` also include startup checks.
 
 An explicit or discovered check name must fit in a single decoded path segment to
 have a named HTTP route. A name containing a slash, such as `orders/primary`, still
