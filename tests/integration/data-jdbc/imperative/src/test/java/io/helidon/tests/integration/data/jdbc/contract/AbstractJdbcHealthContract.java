@@ -106,7 +106,8 @@ import static org.mockito.Mockito.when;
 @SuppressWarnings("helidon:api:internal")
 public abstract class AbstractJdbcHealthContract {
     private static final String CONCURRENT_PROBES = "jdbc-health-concurrency";
-    private static final long CONCURRENT_POOL_TIMEOUT_MILLIS = 10_000;
+    private static final String POOL_EXHAUSTION = "jdbc-health-pool-exhaustion";
+    private static final long POOL_ACQUISITION_TIMEOUT_MILLIS = 10_000;
 
     private final List<Connection> acquisitions = new CopyOnWriteArrayList<>();
 
@@ -173,8 +174,8 @@ public abstract class AbstractJdbcHealthContract {
         config.setPassword(connection.get("password").asString().orElseThrow());
         config.setMaximumPoolSize(3);
         config.setMinimumIdle(0);
-        // Hikari captures the acquisition timeout at startup. Warm-up needs a longer budget than exhaustion checks.
-        config.setConnectionTimeout(testInfo.getTags().contains(CONCURRENT_PROBES) ? CONCURRENT_POOL_TIMEOUT_MILLIS : 500);
+        // A cold pool can need time to open its first physical connection. Only exhaustion cases need a short budget.
+        config.setConnectionTimeout(testInfo.getTags().contains(POOL_EXHAUSTION) ? 500 : POOL_ACQUISITION_TIMEOUT_MILLIS);
         poolProperties().forEach(config::addDataSourceProperty);
         pool = new HikariDataSource(config);
         source = mock(DataSource.class);
@@ -218,7 +219,9 @@ public abstract class AbstractJdbcHealthContract {
      * Exhausts the pool with caller connections and verifies independent failure followed by ordinary reuse.
      */
     @Test
+    @Tag(POOL_EXHAUSTION)
     protected void poolExhaustionDoesNotBorrowCallerConnectionsAndRecovers() throws Exception {
+        assertThat("Exhausted pool acquisition timeout in milliseconds", pool.getConnectionTimeout(), is(500L));
         var probe = probe(client, query(), Duration.ofSeconds(2));
         var sourceProbe = probe(source, query(), Duration.ofSeconds(2));
         try (Connection a = pool.getConnection(); Connection _ = pool.getConnection(); Connection _ = pool.getConnection()) {
@@ -340,6 +343,7 @@ public abstract class AbstractJdbcHealthContract {
      * Observes pending writes from separate connections and verifies that the caller retains commit and rollback control.
      */
     @Test
+    @Tag(POOL_EXHAUSTION)
     protected void callerTransactionRetainsPendingWorkAndCompletionOwnership() throws Exception {
         // The registry client factory supplies a client that participates in transactions over the same pool.
         var manager = ServiceRegistryManager.create(ServiceRegistryConfig.builder().build());
@@ -849,6 +853,8 @@ public abstract class AbstractJdbcHealthContract {
      */
     @Test
     protected void overlappingClientQualifiersPreserveSelectionAndAggregateCounts() throws Exception {
+        assertThat("Registration test acquisition timeout in milliseconds", pool.getConnectionTimeout(),
+                   is(POOL_ACQUISITION_TIMEOUT_MILLIS));
         String namedSql = query().replace("1", "2");
         String qualifiedSql = query().replace("1", "3");
         JdbcClient named = JdbcClient.builder().name("named").dataSource(source)
@@ -1137,7 +1143,7 @@ public abstract class AbstractJdbcHealthContract {
 
     private void verifyConcurrentProbes(boolean clientCheck, boolean failOne) throws Exception {
         assertThat("Concurrency pool acquisition timeout in milliseconds", pool.getConnectionTimeout(),
-                   is(CONCURRENT_POOL_TIMEOUT_MILLIS));
+                   is(POOL_ACQUISITION_TIMEOUT_MILLIS));
         // Establish all three physical connections before starting the workers.
         try (Connection _ = pool.getConnection(); Connection _ = pool.getConnection(); Connection _ = pool.getConnection()) {
             assertThat("Connections available to the workers", pool.getHikariPoolMXBean().getTotalConnections(), is(3));
