@@ -767,6 +767,31 @@ import javax.lang.model.element.TypeElement;
     }
 
     @Test
+    void diagnosesCallableReturnMismatch() {
+        for (String statement : List.of("%s", "${application.call:%s}")) {
+            String withoutReturn = statement.formatted("{call routine()}");
+            TestCompiler.Result missingSlot = compile("""
+                    @Jdbc.Statement("%s")
+                    @Jdbc.OutParameter
+                    Integer value();
+                    """.formatted(withoutReturn));
+            assertThat(withoutReturn + missingSlot.diagnostics(), missingSlot.success(), is(false));
+            assertThat(withoutReturn, missingSlot.diagnostics().toString(), containsString(
+                    "An unnamed @Jdbc.OutParameter requires a leading ? = call return slot."));
+
+            String withReturn = statement.formatted("{? = call routine()}");
+            TestCompiler.Result missingOutput = compile("""
+                    @Jdbc.Statement("%s")
+                    @Jdbc.Execution(Jdbc.ExecutionType.CALL)
+                    Integer value();
+                    """.formatted(withReturn));
+            assertThat(withReturn + missingOutput.diagnostics(), missingOutput.success(), is(false));
+            assertThat(withReturn, missingOutput.diagnostics().toString(), containsString(
+                    "A leading callable return requires exactly one unnamed method output."));
+        }
+    }
+
+    @Test
     void rejectsAdditionalOutputsOnLeadingReturns() {
         for (String sql : List.of("{? = call routine(:value)}", "${sql}", "${sql:{? = call routine(?)}}")) {
             for (String shape : List.of("void execute(Consumer<JdbcClient.CallResult> action)",
