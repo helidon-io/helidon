@@ -289,9 +289,9 @@ class GeneratedSourceMetadataTest {
         assertThat(ordinary, containsString("JsonStringMatcher PROPERTY_NAMES = JsonStringMatcher.create("));
         String byByte = Files.readString(generatedSource(result, "ByteCodes__GeneratedConverter.java"));
         assertThat(byByte, containsString("JsonStringMatcher PROPERTY_NAMES = createPropertyNameMatcher("));
-        assertThat(byByte, containsString("JsonStringMatcher.withAscii(JsonStringMatcher.create(names),"));
+        assertThat(byByte, containsString("JsonStringMatcher.asciiMatcher(JsonStringMatcher.create(names),"));
         String shared = Files.readString(generatedSource(result, "Shared__GeneratedConverter.java"));
-        assertThat(shared, containsString("JsonStringMatcher PROPERTY_NAMES = JsonStringMatcher.withAscii("));
+        assertThat(shared, containsString("JsonStringMatcher PROPERTY_NAMES = JsonStringMatcher.asciiMatcher("));
     }
 
     @Test
@@ -447,6 +447,7 @@ class GeneratedSourceMetadataTest {
 
         assertCompilationSuccess(result);
         String content = Files.readString(generatedSource(result, "LongFields__GeneratedConverter.java"));
+        assertThat(content, containsString("JsonStringMatcher.utf8Matcher("));
         assertThat(content, containsString("::matchPropertyNameUtf8, 29,"));
     }
 

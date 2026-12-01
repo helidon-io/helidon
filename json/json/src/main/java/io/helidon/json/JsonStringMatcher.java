@@ -44,21 +44,21 @@ public interface JsonStringMatcher {
     }
 
     /**
-     * Add a generated ASCII decision tree to a matcher. A selected name is verified against its complete
-     * literal and its closing quote before the parser advances. Other input is recognized by the supplied
-     * decoded transitions. The order of the names must agree with their decoded ordinals.
+     * Create a matcher that selects a candidate using the first two little-endian words after the opening quote.
+     * A selected name is verified against its complete literal and closing quote before the parser advances.
+     * Other input is recognized by the supplied decoded transitions. The names must be in decoded ordinal order.
      *
      * @param decoded matcher for decoded input
      * @param selector generated selector for short unescaped ASCII names
      * @param names registered names in ordinal order
      * @return matcher with an ASCII fast path
      */
-    static JsonStringMatcher withAscii(JsonStringMatcher decoded, AsciiSelector selector, String... names) {
+    static JsonStringMatcher asciiMatcher(JsonStringMatcher decoded, AsciiSelector selector, String... names) {
         return AsciiStringMatcher.create(decoded, selector, names);
     }
 
     /**
-     * Build a matcher that selects a candidate using the first eight bytes after the opening quote.
+     * Create a matcher that selects a candidate using the first eight bytes after the opening quote.
      * The selector receives a little-endian word that can include the closing quote and subsequent tokens.
      * The matcher verifies the entire ASCII spelling and closing quote before accepting the candidate.
      * Other input is matched by the supplied decoded matcher.
@@ -69,12 +69,13 @@ public interface JsonStringMatcher {
      * @return matcher with an ASCII prefix fast path
      */
     static JsonStringMatcher asciiMatcher(JsonStringMatcher decoded, LongToIntFunction selector, String... names) {
-        return AsciiStringMatcher.withAsciiPrefix(decoded, selector, names);
+        return AsciiStringMatcher.create(decoded, selector, names);
     }
 
     /**
-     * Add a decision tree for unescaped UTF-8 spellings. The parser verifies the entire encoded
-     * name and its closing quote before accepting the selection. Other spellings use the decoded transitions.
+     * Create a matcher that selects a candidate from a two-word window in unescaped UTF-8 input.
+     * The parser verifies the entire encoded name and its closing quote before accepting the selection.
+     * Other spellings use the decoded transitions.
      *
      * @param decoded matcher for decoded input
      * @param selector possible ordinal for a bounded two-word window
@@ -83,8 +84,8 @@ public interface JsonStringMatcher {
      * @return matcher with a raw UTF-8 fast path
      * @throws IllegalArgumentException if the offset is negative
      */
-    static JsonStringMatcher withUtf8(JsonStringMatcher decoded, Utf8Selector selector, int offset, String... names) {
-        return AsciiStringMatcher.withUtf8(decoded, selector, offset, names);
+    static JsonStringMatcher utf8Matcher(JsonStringMatcher decoded, Utf8Selector selector, int offset, String... names) {
+        return AsciiStringMatcher.utf8Matcher(decoded, selector, offset, names);
     }
 
     /**

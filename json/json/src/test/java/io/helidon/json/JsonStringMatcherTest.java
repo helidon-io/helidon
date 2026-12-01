@@ -109,7 +109,7 @@ class JsonStringMatcherTest {
         byte[] slice = "xx\"requestBytex\":0}".getBytes(StandardCharsets.UTF_8);
         JsonParser bounded = JsonParser.create(slice, 2, 1 + "requestBytex".length());
         assertThrows(JsonException.class, () -> bounded.readProperty(matcher));
-        JsonStringMatcher subset = JsonStringMatcher.withAscii(matcher, (_, _) -> -1, "ts", "kind");
+        JsonStringMatcher subset = JsonStringMatcher.asciiMatcher(matcher, (_, _) -> -1, "ts", "kind");
         assertThat(method.createParser("\"host\":0}", 32).readProperty(subset), is(4));
         names[4] = "overwritten";
         assertThat(matcher.match("host"), is(4));
@@ -186,7 +186,7 @@ class JsonStringMatcherTest {
         String[] names = {"user", "userId", "abcdefgh1234567", "ascii\"quote", ""};
         JsonStringMatcher decoded = JsonStringMatcher.create(names);
         // Deliberately predict the same field for every input.
-        JsonStringMatcher matcher = JsonStringMatcher.withAscii(decoded, (_, _) -> 0, names);
+        JsonStringMatcher matcher = JsonStringMatcher.asciiMatcher(decoded, (_, _) -> 0, names);
         for (String spelling : List.of("userId", "us\\u0065rId", "userIdx", "user", "user\\\"x", "ascii\\\"quote")) {
             String json = "\"" + spelling + "\",12345678901234567890";
             JsonParser parser = method.createParser(json, 32);
@@ -196,7 +196,7 @@ class JsonStringMatcherTest {
             assertThat(parser.nextToken(), is((byte) ','));
         }
         assertThrows(JsonException.class, () -> method.createParser("\"user\\x followed by padding\"", 32).readString(matcher));
-        JsonStringMatcher outside = JsonStringMatcher.withAscii(decoded, (_, _) -> Integer.MAX_VALUE, names);
+        JsonStringMatcher outside = JsonStringMatcher.asciiMatcher(decoded, (_, _) -> Integer.MAX_VALUE, names);
         assertThat(method.createParser("\"user\",12345678", 32).readString(outside), is(0));
     }
 
@@ -206,9 +206,9 @@ class JsonStringMatcherTest {
             String name = "abcdefghijklmnopqrstuvw".substring(0, length);
             byte[] data = ("prefix\"" + name + "\",padding after the logical input").getBytes(StandardCharsets.UTF_8);
             JsonStringMatcher decoded = JsonStringMatcher.create(name, "other");
-            JsonStringMatcher single = JsonStringMatcher.withAscii(JsonStringMatcher.create(name), (_, _) -> 0, name);
+            JsonStringMatcher single = JsonStringMatcher.asciiMatcher(JsonStringMatcher.create(name), (_, _) -> 0, name);
             for (JsonStringMatcher matcher : List.of(single,
-                                                     JsonStringMatcher.withAscii(decoded, (_, _) -> 0, name, "other"),
+                                                     JsonStringMatcher.asciiMatcher(decoded, (_, _) -> 0, name, "other"),
                                                      JsonStringMatcher.asciiMatcher(decoded, _ -> 0, name, "other"))) {
                 for (int limit = 1; limit < length + 2; limit++) {
                     JsonParser parser = JsonParser.create(data, 6, limit);
@@ -263,7 +263,7 @@ class JsonStringMatcherTest {
         JsonStringMatcher decoded = JsonStringMatcher.create(names);
         for (int ordinal = 0; ordinal < 3; ordinal++) {
             int selected = ordinal;
-            JsonStringMatcher matcher = JsonStringMatcher.withUtf8(decoded, (_, _) -> selected, 8, names);
+            JsonStringMatcher matcher = JsonStringMatcher.utf8Matcher(decoded, (_, _) -> selected, 8, names);
             String spelling = List.of("設定前置\\u7532", "設定前置\\u4e59", "abcdefg\\uD83D\\uDE00").get(ordinal);
             for (String wire : List.of(names[ordinal], spelling)) {
                 for (int buffer : List.of(7, 64)) {
@@ -276,7 +276,7 @@ class JsonStringMatcherTest {
                 }
             }
         }
-        JsonStringMatcher surrogate = JsonStringMatcher.withUtf8(decoded, (_, _) -> 3, 0, names);
+        JsonStringMatcher surrogate = JsonStringMatcher.utf8Matcher(decoded, (_, _) -> 3, 0, names);
         assertThat(method.createParser("\"?\",1234567890", 32).readString(surrogate), is(-1));
         assertThat(surrogate.match("\uD800"), is(3));
     }
@@ -284,8 +284,8 @@ class JsonStringMatcherTest {
     @Test
     void checksUtf8ThroughTheQuoteAndWithinTheLogicalSlice() {
         String name = "設".repeat(6) + "😀";
-        JsonStringMatcher matcher = JsonStringMatcher.withUtf8(JsonStringMatcher.create("other", name), (_, _) -> 1, 8,
-                                                          "other", name);
+        JsonStringMatcher matcher = JsonStringMatcher.utf8Matcher(JsonStringMatcher.create("other", name), (_, _) -> 1, 8,
+                                                                  "other", name);
         byte[] text = ("padding\"" + name + "\",bytes beyond the logical input").getBytes(StandardCharsets.UTF_8);
         int complete = name.getBytes(StandardCharsets.UTF_8).length + 2;
         for (int size = 1; size < complete; size++) {
@@ -304,7 +304,7 @@ class JsonStringMatcherTest {
         String[] names = {"other", name};
         JsonStringMatcher decoded = JsonStringMatcher.create(names);
         long[] words = new long[2];
-        JsonStringMatcher matcher = JsonStringMatcher.withUtf8(decoded, (first, second) -> {
+        JsonStringMatcher matcher = JsonStringMatcher.utf8Matcher(decoded, (first, second) -> {
             words[0] = first;
             words[1] = second;
             return 1;
@@ -315,8 +315,8 @@ class JsonStringMatcherTest {
         assertThat(parser.readString(matcher), is(1));
         assertThat(words[0], is(0x37363534333231a9L));
         assertThat(words[1], is(0x223938L));
-        assertThrows(IllegalArgumentException.class, () -> JsonStringMatcher.withUtf8(decoded, (_, _) -> 0, -1, names));
-        JsonStringMatcher distant = JsonStringMatcher.withUtf8(decoded, (_, _) -> {
+        assertThrows(IllegalArgumentException.class, () -> JsonStringMatcher.utf8Matcher(decoded, (_, _) -> 0, -1, names));
+        JsonStringMatcher distant = JsonStringMatcher.utf8Matcher(decoded, (_, _) -> {
             throw new AssertionError("Window is outside the logical slice");
         }, Integer.MAX_VALUE, names);
         assertThat(JsonParser.create(data, 7, length).readString(distant), is(1));
@@ -330,7 +330,7 @@ class JsonStringMatcherTest {
         String first = prefix + "postalCode";
         String second = prefix + "postalMode";
         String[] names = {first, second, "short", prefix + "\"", prefix + "\uD800"};
-        JsonStringMatcher matcher = JsonStringMatcher.withUtf8(JsonStringMatcher.create(names), (_, _) -> 0, offset, names);
+        JsonStringMatcher matcher = JsonStringMatcher.utf8Matcher(JsonStringMatcher.create(names), (_, _) -> 0, offset, names);
         names[0] = "replaced";
         List<String> keys = List.of(first, second, prefix + "postalNode", first + "s", "short",
                                     prefix + "postal\\u0043ode", prefix + "\\\"", prefix + "?");
@@ -351,8 +351,8 @@ class JsonStringMatcherTest {
     @Test
     void longLiteralsRespectTheLogicalEndAndValidateRawUtf8() {
         String name = "情報".repeat(10) + "abcdefgh";
-        JsonStringMatcher matcher = JsonStringMatcher.withUtf8(JsonStringMatcher.create(name, "short"),
-                                                               (_, _) -> 0, 29, name, "short");
+        JsonStringMatcher matcher = JsonStringMatcher.utf8Matcher(JsonStringMatcher.create(name, "short"),
+                                                                  (_, _) -> 0, 29, name, "short");
         byte[] bytes = ("xx\"" + name + "\",bytes outside the boundary").getBytes(StandardCharsets.UTF_8);
         int length = name.getBytes(StandardCharsets.UTF_8).length + 2;
         for (int size = 1; size < length; size++) {
@@ -368,8 +368,8 @@ class JsonStringMatcherTest {
     void verifiesNamesAroundThePackedUtf8Limit() {
         for (int bytes : List.of(23, 24, 25, 1024)) {
             String name = "x".repeat(bytes - 4) + "😀";
-            JsonStringMatcher matcher = JsonStringMatcher.withUtf8(JsonStringMatcher.create(name, "other"),
-                                                                   (_, _) -> 0, 0, name, "other");
+            JsonStringMatcher matcher = JsonStringMatcher.utf8Matcher(JsonStringMatcher.create(name, "other"),
+                                                                      (_, _) -> 0, 0, name, "other");
             JsonParser parser = JsonParser.create("\"" + name + "\":7");
             assertThat(parser.readProperty(matcher), is(0));
             assertThat(parser.readInt(), is(7));
@@ -388,7 +388,7 @@ class JsonStringMatcherTest {
                     String changed = name.substring(0, position) + 'b' + name.substring(position + 1);
                     String[] names = {name, changed};
                     byte[] input = ("\"" + name + "\":7,\"next\":0").getBytes(StandardCharsets.UTF_8);
-                    JsonStringMatcher matcher = JsonStringMatcher.withUtf8(JsonStringMatcher.create(names), (_, _) -> {
+                    JsonStringMatcher matcher = JsonStringMatcher.utf8Matcher(JsonStringMatcher.create(names), (_, _) -> {
                         input[1 + position] = 'b';
                         return 0;
                     }, 0, names);
@@ -404,8 +404,8 @@ class JsonStringMatcherTest {
     void unshiftedUtf8NamesAndTheirQuotesStayInsideTheSlice() {
         for (int length : List.of(7, 8, 15, 16, 23)) {
             String name = "x".repeat(length - 2) + "é";
-            JsonStringMatcher matcher = JsonStringMatcher.withUtf8(JsonStringMatcher.create(name, "other"), (_, _) -> 0, 0,
-                                                              name, "other");
+            JsonStringMatcher matcher = JsonStringMatcher.utf8Matcher(JsonStringMatcher.create(name, "other"), (_, _) -> 0, 0,
+                                                                      name, "other");
             byte[] input = ("xx\"" + name + "\",0123456789").getBytes(StandardCharsets.UTF_8);
             for (int cut = 1; cut <= length + 1; cut++) {
                 JsonParser truncated = JsonParser.create(input, 2, cut);
@@ -422,7 +422,7 @@ class JsonStringMatcherTest {
         String prefix = "abcdefghijklmnopqrst";
         String name = prefix + "postalCode" + "t".repeat(12);
         long[] words = new long[2];
-        JsonStringMatcher matcher = JsonStringMatcher.withUtf8(JsonStringMatcher.create(name, "other"), (first, second) -> {
+        JsonStringMatcher matcher = JsonStringMatcher.utf8Matcher(JsonStringMatcher.create(name, "other"), (first, second) -> {
             words[0] = first;
             words[1] = second;
             return 0;
@@ -433,7 +433,7 @@ class JsonStringMatcherTest {
         String miss = prefix + "postalMode" + "t".repeat(12);
         assertThat(JsonParser.create("\"" + miss + "\"").readString(matcher), is(-1));
         String invalid = name + "\uD800";
-        JsonStringMatcher surrogate = JsonStringMatcher.withUtf8(JsonStringMatcher.create(invalid), (_, _) -> 0, 0, invalid);
+        JsonStringMatcher surrogate = JsonStringMatcher.utf8Matcher(JsonStringMatcher.create(invalid), (_, _) -> 0, 0, invalid);
         assertThat(JsonParser.create("\"" + name + "?\"").readString(surrogate), is(-1));
         assertThat(surrogate.match(invalid), is(0));
     }
@@ -443,7 +443,7 @@ class JsonStringMatcherTest {
     void compactEscapesCrossEachWordBoundary(ParserMethod method) {
         String name = "abcdefghijklmnopqrstuvw";
         String[] names = {name, "other"};
-        JsonStringMatcher matcher = JsonStringMatcher.withUtf8(JsonStringMatcher.create(names), (_, _) -> 0, 0, names);
+        JsonStringMatcher matcher = JsonStringMatcher.utf8Matcher(JsonStringMatcher.create(names), (_, _) -> 0, 0, names);
         for (int a : List.of(0, 6, 7, 8, 14, 15, 16, 21)) {
             for (int b : List.of(a + 1, 22)) {
                 String wire = escapedAt(name, a, b);
@@ -499,7 +499,7 @@ class JsonStringMatcherTest {
     @EnumSource(ParserMethod.class)
     void consumesUnknownsOnlyAfterValidatingTheName(ParserMethod method) {
         String[] names = {"abcde", "axcye", "abcdefgh", "abcdefgh12345678", "", "é"};
-        JsonStringMatcher matcher = JsonStringMatcher.withUtf8(JsonStringMatcher.create(names), (_, _) -> 0, 0, names);
+        JsonStringMatcher matcher = JsonStringMatcher.utf8Matcher(JsonStringMatcher.create(names), (_, _) -> 0, 0, names);
         for (int i = 0; i < names.length; i++) {
             JsonParser p = method.createParser("\"" + names[i] + "\",12345678901234567890", 64);
             assertThat(p.readString(matcher), is(i));
@@ -520,7 +520,7 @@ class JsonStringMatcherTest {
     @EnumSource(ParserMethod.class)
     void readsPropertyNamesAndTheirDelimitersAcrossRefills(ParserMethod method) {
         String[] names = {"id", "label", "東京"};
-        JsonStringMatcher matcher = JsonStringMatcher.withUtf8(JsonStringMatcher.create(names), (_, _) -> 0, 0, names);
+        JsonStringMatcher matcher = JsonStringMatcher.utf8Matcher(JsonStringMatcher.create(names), (_, _) -> 0, 0, names);
         for (int size : List.of(6, 9, 23, 64)) {
             String document = "{\"id\":1, \n \"unknown\\u0078\" \t: [1,2],\"東京\":{\"label\":3},\"id\":4 \n}";
             JsonParser parser = method.createParser(document, size);
@@ -579,7 +579,8 @@ class JsonStringMatcherTest {
     @Test
     void propertyHeaderHonorsTheLogicalArraySlice() {
         byte[] bytes = "xx{\"abcdefgh\":7}xx".getBytes(StandardCharsets.UTF_8);
-        JsonStringMatcher matcher = JsonStringMatcher.withAscii(JsonStringMatcher.create("abcdefgh"), (_, _) -> 0, "abcdefgh");
+        JsonStringMatcher matcher = JsonStringMatcher.asciiMatcher(JsonStringMatcher.create("abcdefgh"),
+                                                                   (_, _) -> 0, "abcdefgh");
         for (int length = 2; length < 13; length++) {
             JsonParser parser = JsonParser.create(bytes, 2, length);
             parser.nextToken();
@@ -708,8 +709,8 @@ class JsonStringMatcherTest {
                 supplied[1] = following;
                 return 0;
             };
-            JsonStringMatcher matcher = ascii ? JsonStringMatcher.withAscii(decoded, selector, names)
-                    : JsonStringMatcher.withUtf8(decoded, selector, 0, names);
+            JsonStringMatcher matcher = ascii ? JsonStringMatcher.asciiMatcher(decoded, selector, names)
+                    : JsonStringMatcher.utf8Matcher(decoded, selector, 0, names);
             JsonParser parser = JsonParser.create(data, 3, available + 1);
             assertThat(parser.readString(matcher), is(0));
             assertThat(supplied[0], is(ascii ? 0x35343332313a2261L : 0x343332313a22a9c3L));
@@ -725,7 +726,7 @@ class JsonStringMatcherTest {
         JsonStringMatcher decoded = JsonStringMatcher.create(names);
         for (int i = 0; i < names.length; i++) {
             int guess = i;
-            JsonStringMatcher matcher = JsonStringMatcher.withAscii(decoded, (_, _) -> guess, names);
+            JsonStringMatcher matcher = JsonStringMatcher.asciiMatcher(decoded, (_, _) -> guess, names);
             for (int size : List.of(6, 32)) {
                 String wire = "\"" + names[i] + "\":123456789";
                 JsonParser parser = method.createParser(wire, size);
@@ -738,14 +739,14 @@ class JsonStringMatcherTest {
             }
         }
         String longest = names[names.length - 1];
-        JsonStringMatcher predicted = JsonStringMatcher.withAscii(decoded, (_, _) -> names.length - 1, names);
+        JsonStringMatcher predicted = JsonStringMatcher.asciiMatcher(decoded, (_, _) -> names.length - 1, names);
         for (int i = 0; i < longest.length(); i++) {
             char[] changed = longest.toCharArray();
             changed[i] = '~';
             JsonParser parser = method.createParser("\"" + new String(changed) + "\":123456789", 32);
             assertThat(parser.readProperty(predicted), is(-1));
         }
-        JsonStringMatcher invalid = JsonStringMatcher.withAscii(decoded, (_, _) -> Integer.MAX_VALUE, names);
+        JsonStringMatcher invalid = JsonStringMatcher.asciiMatcher(decoded, (_, _) -> Integer.MAX_VALUE, names);
         assertThat(method.createParser("\"a\\u0062\":0", 32).readProperty(invalid), is(2));
     }
 
@@ -760,7 +761,7 @@ class JsonStringMatcherTest {
             String expected = names[last];
             JsonStringMatcher decoded = JsonStringMatcher.create(names);
             int[] calls = {0};
-            JsonStringMatcher matcher = JsonStringMatcher.withAscii((state, low, high, length) -> {
+            JsonStringMatcher matcher = JsonStringMatcher.asciiMatcher((state, low, high, length) -> {
                 calls[0]++;
                 return decoded.advance(state, low, high, length);
             }, (_, _) -> last, names);

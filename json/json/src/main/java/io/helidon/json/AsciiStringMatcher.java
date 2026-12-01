@@ -48,7 +48,7 @@ abstract class AsciiStringMatcher implements JsonStringMatcher {
         return singleWord ? new SingleWord(decoded, selector, literals) : new Multiple(decoded, selector, literals);
     }
 
-    static JsonStringMatcher withAsciiPrefix(JsonStringMatcher decoded, LongToIntFunction selector, String[] names) {
+    static JsonStringMatcher create(JsonStringMatcher decoded, LongToIntFunction selector, String[] names) {
         Objects.requireNonNull(decoded);
         Objects.requireNonNull(selector);
         Literal[] literals = new Literal[names.length];
@@ -61,7 +61,7 @@ abstract class AsciiStringMatcher implements JsonStringMatcher {
         return singleWord ? new ShortPrefix(decoded, selector, literals) : new Prefix(decoded, selector, literals);
     }
 
-    static JsonStringMatcher withUtf8(JsonStringMatcher decoded, Utf8Selector selector, int offset, String[] names) {
+    static JsonStringMatcher utf8Matcher(JsonStringMatcher decoded, Utf8Selector selector, int offset, String[] names) {
         Objects.requireNonNull(decoded);
         Objects.requireNonNull(selector);
         Objects.requireNonNull(names);
