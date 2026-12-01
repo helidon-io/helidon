@@ -45,12 +45,11 @@ final class TelemetryLogHandler extends Handler {
 
     @Override
     public void publish(LogRecord record) {
-        if (!isLoggable(record)
-                || (record.getLoggerName() != null && record.getLoggerName().startsWith("io.opentelemetry"))) {
+        if (!isLoggable(record)) {
             return;
         }
-        Severity severity = severity(record.getLevel());
         context.publish(record.getLoggerName() == null ? "" : record.getLoggerName(), () -> {
+            Severity severity = severity(record.getLevel());
             if (logger.isEnabled(severity)) {
                 emit(record, severity);
             }

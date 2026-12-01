@@ -46,12 +46,14 @@ public final class LogBridgeContextDataInjector implements ContextDataInjector {
 
     @Override
     public StringMap injectContextData(List<Property> properties, StringMap reusable) {
-        return capture(delegate.injectContextData(properties, reusable));
+        return capture(delegate.injectContextData(properties, reusable), LogBridgeContext.captureContext());
     }
 
     @Override
     public ReadOnlyStringMap rawContextData() {
-        return capture(ContextDataFactory.createContextData(delegate.rawContextData()));
+        var data = delegate.rawContextData();
+        var context = LogBridgeContext.captureContext();
+        return context == Context.root() ? data : capture(ContextDataFactory.createContextData(data), context);
     }
 
     static Context context(LogEvent event) {
@@ -59,8 +61,7 @@ public final class LogBridgeContextDataInjector implements ContextDataInjector {
         return value instanceof Context context ? context : LogBridgeContext.captureContext();
     }
 
-    private static StringMap capture(StringMap data) {
-        var context = LogBridgeContext.captureContext();
+    private static StringMap capture(StringMap data, Context context) {
         if (context == Context.root()) {
             return data;
         }

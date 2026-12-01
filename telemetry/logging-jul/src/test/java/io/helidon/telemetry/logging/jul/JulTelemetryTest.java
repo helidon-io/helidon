@@ -174,6 +174,29 @@ class JulTelemetryTest {
     }
 
     @Test
+    void diagnosticsAreSuppressedBeforeFormattingAndLaterApplicationLogsStillWork() {
+        try (var support = new BridgeTestSupport()) {
+            var formatted = new AtomicInteger();
+            var diagnostic = new LogRecord(Level.WARNING, "{0}");
+            diagnostic.setLoggerName("io.opentelemetry.exporter.test");
+            diagnostic.setParameters(new Object[] {new Object() {
+                @Override
+                public String toString() {
+                    formatted.incrementAndGet();
+                    return "diagnostic";
+                }
+            }});
+            var handler = new TelemetryLogHandler(support);
+            handler.publish(diagnostic);
+            assertThat(formatted.get(), is(0));
+            assertThat(support.records.isEmpty(), is(true));
+            handler.publish(new LogRecord(Level.INFO, "application"));
+            assertThat(support.records.size(), is(1));
+            assertThat(support.records.getFirst().getBodyValue().asString(), is("application"));
+        }
+    }
+
+    @Test
     void disabledPipelineDoesNotFormatParameters() {
         try (var support = new BridgeTestSupport(false)) {
             var formatted = new AtomicInteger();
