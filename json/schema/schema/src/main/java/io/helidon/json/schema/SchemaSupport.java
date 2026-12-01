@@ -55,6 +55,7 @@ final class SchemaSupport {
         static void rootFromSchema(Schema.BuilderBase<?, ?> target, Schema schema) {
             SchemaItem root = schema.root();
             switch (root.schemaType()) {
+            case UNSPECIFIED -> target.root(root);
             case OBJECT -> target.rootObject((SchemaObject) root);
             case ARRAY -> target.rootArray((SchemaArray) root);
             case NUMBER -> target.rootNumber((SchemaNumber) root);
@@ -147,6 +148,11 @@ final class SchemaSupport {
             struct.stringValue("$id").map(URI::create).ifPresent(builder::id);
             SchemaType type = type(struct);
             switch (type) {
+            case UNSPECIFIED -> {
+                // Schema owns the root dialect and identifier.
+                JsonObject keywords = JsonObject.builder().from(struct).unset("$schema").unset("$id").build();
+                builder.root(new UntypedSchema(keywords, false));
+            }
             case STRING -> builder.rootString(stringBuilder -> parseString(stringBuilder, struct));
             case INTEGER -> builder.rootInteger(integerBuilder -> parseInteger(integerBuilder, struct));
             case NUMBER -> builder.rootNumber(numberBuilder -> parseNumber(numberBuilder, struct));
@@ -201,6 +207,7 @@ final class SchemaSupport {
                     .ifPresent(items -> {
                         SchemaType type = type(items);
                         switch (type) {
+                        case UNSPECIFIED -> arrayBuilder.items(new UntypedSchema(items, false));
                         case STRING -> arrayBuilder.itemsString(stringBuilder -> parseString(stringBuilder, items));
                         case INTEGER -> arrayBuilder.itemsInteger(integerBuilder -> parseInteger(integerBuilder, items));
                         case NUMBER -> arrayBuilder.itemsNumber(numberBuilder -> parseNumber(numberBuilder, items));
@@ -230,6 +237,10 @@ final class SchemaSupport {
                                                     "Missing required property '" + key + "'"));
                                     SchemaType type = type(object);
                                     switch (type) {
+                                    case UNSPECIFIED -> {
+                                        var property = new UntypedSchema(object, requiredProperties.contains(key));
+                                        objectBuilder.putProperty(key, property);
+                                    }
                                     case OBJECT -> objectBuilder.addObjectProperty(key, objectBuilder2 -> {
                                         parseObject(objectBuilder2, object);
                                         objectBuilder2.required(requiredProperties.contains(key));
@@ -282,8 +293,7 @@ final class SchemaSupport {
         private static SchemaType type(JsonObject struct) {
             return struct.stringValue("type")
                     .map(SchemaType::fromType)
-                    .orElseThrow(() -> new JsonSchemaException(
-                            "Required property 'type' missing in an object property."));
+                    .orElse(SchemaType.UNSPECIFIED);
         }
     }
 
@@ -517,6 +527,7 @@ final class SchemaSupport {
         static void addSchema(SchemaObject.BuilderBase<?, ?> target, String name, Schema schema) {
             SchemaItem root = schema.root();
             switch (root.schemaType()) {
+            case UNSPECIFIED -> target.putProperty(name, root);
             case OBJECT -> target.addObjectProperty(name, (SchemaObject) root);
             case ARRAY -> target.addArrayProperty(name, (SchemaArray) root);
             case NUMBER -> target.addNumberProperty(name, (SchemaNumber) root);
@@ -543,5 +554,27 @@ final class SchemaSupport {
             target.nullProperties().forEach(target.properties()::putIfAbsent);
         }
 
+    }
+
+    private record UntypedSchema(JsonObject keywords, boolean required) implements SchemaItem {
+        @Override
+        public SchemaType schemaType() {
+            return SchemaType.UNSPECIFIED;
+        }
+
+        @Override
+        public Optional<String> title() {
+            return keywords.stringValue("title");
+        }
+
+        @Override
+        public Optional<String> description() {
+            return keywords.stringValue("description");
+        }
+
+        @Override
+        public void generate(JsonObject.Builder builder) {
+            builder.from(keywords);
+        }
     }
 }

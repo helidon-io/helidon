@@ -61,14 +61,23 @@ public enum SchemaType {
     /**
      * Json schema null type.
      */
-    NULL("null");
+    NULL("null"),
+
+    /**
+     * The schema has no explicit {@code type} keyword.
+     *
+     * @since 28.0.0
+     */
+    UNSPECIFIED("");
 
     private static final Map<String, SchemaType> TYPE_TO_ENUM;
 
     static {
         Map<String, SchemaType> map = new HashMap<>();
         for (SchemaType type : SchemaType.values()) {
-            map.put(type.type(), type);
+            if (type != UNSPECIFIED) {
+                map.put(type.type(), type);
+            }
         }
         TYPE_TO_ENUM = Map.copyOf(map);
     }
@@ -82,7 +91,7 @@ public enum SchemaType {
     /**
      * Type as used in JSON Schema.
      *
-     * @return type string
+     * @return type string, or an empty string when unspecified
      */
     String type() {
         return type;
