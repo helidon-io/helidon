@@ -52,7 +52,7 @@
         <version.lib.guava>33.8.0-jre</version.lib.guava>
         <version.lib.hamcrest>3.0</version.lib.hamcrest>
         <version.lib.hikaricp>7.1.0</version.lib.hikaricp>
-        <version.lib.jackson>2.21.8</version.lib.jackson>
+        <version.lib.jackson>2.21.9</version.lib.jackson>
         <version.lib.jakarta.activation-api>2.1.3</version.lib.jakarta.activation-api>
         <version.lib.jakarta.annotation-api>3.0.0</version.lib.jakarta.annotation-api>
         <!-- Needed for transaction/jta -->
