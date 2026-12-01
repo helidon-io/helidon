@@ -79,17 +79,26 @@ final class LookupTrace {
     }
 
     private static String instanceInfo(ServiceInstance<?> instance) {
-        // Reading registration metadata keeps tracing from starting a lazy service.
+        // Tracing runs before the caller resolves the service. Calling get() here could start an unselected service.
         double weight = instance.weight();
         TypeName scope = instance.scope();
         Set<Qualifier> qualifiers = instance.qualifiers();
 
+        String names = qualifiers.stream()
+                .filter(qualifier -> qualifier.typeName().equals(Service.Named.TYPE))
+                .flatMap(qualifier -> qualifier.value().stream())
+                .filter(name -> !name.isBlank() && !Service.Named.WILDCARD_NAME.equals(name))
+                .sorted()
+                // Escape backslashes first so a literal escape sequence stays distinguishable from a line break.
+                .map(name -> name.replace("\\", "\\\\").replace("\r", "\\r").replace("\n", "\\n"))
+                .collect(Collectors.joining(", "));
         return "weight(" + weight + "), "
                 + "scope(" + scope(scope) + "), "
                 + "qualifiers(" + qualifiers.stream()
                 .map(Qualifier::typeName)
                 .map(TypeName::fqName)
-                .collect(Collectors.joining(", ")) + ")";
+                .collect(Collectors.joining(", ")) + ")"
+                + (names.isEmpty() ? "" : ", names(" + names + ")");
     }
 
     private static String scope(TypeName typeName) {
