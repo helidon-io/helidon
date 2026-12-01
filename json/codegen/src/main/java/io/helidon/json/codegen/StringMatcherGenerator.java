@@ -111,7 +111,7 @@ final class StringMatcherGenerator {
             if (completeFallback) {
                 field.addContent("createPropertyNameMatcher(new ").addContent(String.class).addContent("[] {");
             } else if (prefixOnly) {
-                field.addContent(TypeName.create("io.helidon.json.Parsers")).addContent(".asciiPrefixMatcher(")
+                field.addContent(JsonTypes.JSON_STRING_MATCHER).addContent(".asciiMatcher(")
                         .addContent(type).addContent("::" + entry + ", ").addContent(type).addContent("::" + rawMethod + ", ");
             } else {
                 field.addContent(JsonTypes.JSON_STRING_MATCHER);

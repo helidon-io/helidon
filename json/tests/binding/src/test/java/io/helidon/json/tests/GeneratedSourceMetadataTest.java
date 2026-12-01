@@ -607,7 +607,7 @@ class GeneratedSourceMetadataTest {
 
                 @SuppressWarnings("helidon:api:preview")
                 @Json.Entity
-                record Parsers(int id, int displayName, int active) {
+                record JsonStringMatcher(int id, int displayName, int active) {
                 }
                 """);
 
@@ -618,9 +618,9 @@ class GeneratedSourceMetadataTest {
         String fourBytes = Files.readString(generatedSource(result, "Prefixes_FourBytes__GeneratedConverter.java"));
         String empty = Files.readString(generatedSource(result, "Prefixes_EmptyFirst__GeneratedConverter.java"));
         String one = Files.readString(generatedSource(result, "Prefixes_OneCharacter__GeneratedConverter.java"));
-        String parsers = Files.readString(generatedSource(result, "Parsers__GeneratedConverter.java"));
-        assertThat(parsers, containsString("asciiPrefixMatcher("));
-        assertThat(different, containsString("Parsers.asciiPrefixMatcher("));
+        String matcher = Files.readString(generatedSource(result, "JsonStringMatcher__GeneratedConverter.java"));
+        assertThat(matcher, containsString("JsonStringMatcher.asciiMatcher("));
+        assertThat(different, containsString("JsonStringMatcher.asciiMatcher("));
         assertThat(different, containsString("matchPropertyNameAscii(long first)"));
         assertThat(different, containsString("switch ((int) first & 16777215)"));
         assertThat(different, containsString("case 0x226469 -> 0;"));
@@ -632,7 +632,7 @@ class GeneratedSourceMetadataTest {
         assertThat(fourBytes, containsString("switch ((int) first)"));
         assertThat(fourBytes, containsString("case 0x22636261 -> 0;"));
         assertThat(empty, containsString("switch ((int) first & 255)"));
-        assertThat(empty, containsString("Parsers.asciiPrefixMatcher("));
+        assertThat(empty, containsString("JsonStringMatcher.asciiMatcher("));
         assertThat(empty, containsString("case 0x22 -> 0;"));
         assertThat(one, containsString("switch ((int) first & 65535)"));
         assertThat(one, containsString("matchPropertyNameAscii(long first)"));

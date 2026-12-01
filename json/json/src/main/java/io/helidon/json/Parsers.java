@@ -21,7 +21,6 @@ import java.nio.charset.CharacterCodingException;
 import java.nio.charset.CodingErrorAction;
 import java.nio.charset.StandardCharsets;
 import java.util.Arrays;
-import java.util.function.LongToIntFunction;
 
 import io.helidon.common.Api;
 
@@ -48,19 +47,6 @@ public final class Parsers {
     }
 
     private Parsers() {
-    }
-
-    /**
-     * Build a generated ASCII matcher whose selector reads the first eight input bytes.
-     * The matcher checks the entire selected spelling and closing quote before accepting a match.
-     *
-     * @param decoded matcher for decoded input
-     * @param selector possible ordinal from the first little-endian word
-     * @param names registered names in ordinal order
-     * @return matcher with a raw ASCII fast path
-     */
-    public static JsonStringMatcher asciiPrefixMatcher(JsonStringMatcher decoded, LongToIntFunction selector, String... names) {
-        return AsciiStringMatcher.withAsciiPrefix(decoded, selector, names);
     }
 
     /**

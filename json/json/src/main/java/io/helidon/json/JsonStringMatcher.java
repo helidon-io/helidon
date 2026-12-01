@@ -17,6 +17,7 @@
 package io.helidon.json;
 
 import java.util.Objects;
+import java.util.function.LongToIntFunction;
 
 import io.helidon.common.Api;
 
@@ -54,6 +55,21 @@ public interface JsonStringMatcher {
      */
     static JsonStringMatcher withAscii(JsonStringMatcher decoded, AsciiSelector selector, String... names) {
         return AsciiStringMatcher.create(decoded, selector, names);
+    }
+
+    /**
+     * Build a matcher that selects a candidate using the first eight bytes after the opening quote.
+     * The selector receives a little-endian word that can include the closing quote and subsequent tokens.
+     * The matcher verifies the entire ASCII spelling and closing quote before accepting the candidate.
+     * Other input is matched by the supplied decoded matcher.
+     *
+     * @param decoded matcher for decoded input
+     * @param selector returns a candidate ordinal from the first word, or {@code -1} on a miss
+     * @param names registered names in the same ordinal order as the decoded matcher
+     * @return matcher with an ASCII prefix fast path
+     */
+    static JsonStringMatcher asciiMatcher(JsonStringMatcher decoded, LongToIntFunction selector, String... names) {
+        return AsciiStringMatcher.withAsciiPrefix(decoded, selector, names);
     }
 
     /**

@@ -209,7 +209,7 @@ class JsonStringMatcherTest {
             JsonStringMatcher single = JsonStringMatcher.withAscii(JsonStringMatcher.create(name), (_, _) -> 0, name);
             for (JsonStringMatcher matcher : List.of(single,
                                                      JsonStringMatcher.withAscii(decoded, (_, _) -> 0, name, "other"),
-                                                     Parsers.asciiPrefixMatcher(decoded, _ -> 0, name, "other"))) {
+                                                     JsonStringMatcher.asciiMatcher(decoded, _ -> 0, name, "other"))) {
                 for (int limit = 1; limit < length + 2; limit++) {
                     JsonParser parser = JsonParser.create(data, 6, limit);
                     assertThrows(JsonException.class, () -> parser.readString(matcher));
@@ -229,7 +229,7 @@ class JsonStringMatcherTest {
         for (int length : List.of(1, 7, 8, 15, 16, 23)) {
             String name = alphabet.substring(0, length);
             JsonStringMatcher decoded = JsonStringMatcher.create(name, "other");
-            JsonStringMatcher matcher = Parsers.asciiPrefixMatcher(decoded, _ -> 0, name, "other");
+            JsonStringMatcher matcher = JsonStringMatcher.asciiMatcher(decoded, _ -> 0, name, "other");
             for (int i = 0; i <= length; i++) {
                 String near = name.substring(0, i) + "~" + name.substring(Math.min(i + 1, length));
                 JsonParser parser = method.createParser("\"" + near + "\":12345678", 32);
