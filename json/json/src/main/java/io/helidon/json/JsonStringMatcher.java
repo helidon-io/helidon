@@ -40,7 +40,16 @@ public interface JsonStringMatcher {
      * @throws IllegalArgumentException if a name is repeated
      */
     static JsonStringMatcher create(String... names) {
-        return PackedAsciiStringMatcher.create(names);
+        Objects.requireNonNull(names);
+        if (PackedAsciiStringMatcher.Dictionary.supportsSize(names.length)) {
+            String[] registered = names.clone();
+            var dictionary = PackedAsciiStringMatcher.Dictionary.tryCreate(registered);
+            if (dictionary != null) {
+                return new PackedAsciiStringMatcher(dictionary);
+            }
+            return new RuntimeStringMatcher(registered);
+        }
+        return new RuntimeStringMatcher(names);
     }
 
     /**

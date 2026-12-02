@@ -17,7 +17,6 @@
 package io.helidon.json;
 
 import java.util.Arrays;
-import java.util.Objects;
 
 import static io.helidon.json.JsonParserArray.FNV_OFFSET_BASIS;
 import static io.helidon.json.JsonParserArray.FNV_PRIME;
@@ -39,40 +38,10 @@ final class PackedAsciiStringMatcher extends AsciiStringMatcher {
     private final Dictionary dictionary;
     private final PrefixIndex prefixIndex;
 
-    private PackedAsciiStringMatcher(Dictionary dictionary, PrefixIndex prefixIndex) {
+    PackedAsciiStringMatcher(Dictionary dictionary) {
         super(dictionary);
         this.dictionary = dictionary;
-        this.prefixIndex = prefixIndex;
-    }
-
-    static JsonStringMatcher create(String[] names) {
-        Objects.requireNonNull(names);
-        if (names.length < MIN_NAMES || names.length > MAX_NAMES) {
-            return new RuntimeStringMatcher(names);
-        }
-        String[] registered = names.clone();
-        Literal[] literals = new Literal[registered.length];
-        boolean secondWord = false;
-        int prefixWidth = Integer.BYTES;
-        for (int i = 0; i < literals.length; i++) {
-            String name = registered[i];
-            if (name == null || name.length() >= 2 * Long.BYTES) {
-                return new RuntimeStringMatcher(registered);
-            }
-            Literal literal = Literal.create(name);
-            if (literal == null) {
-                return new RuntimeStringMatcher(registered);
-            }
-            literals[i] = literal;
-            prefixWidth = Math.min(prefixWidth, literal.length() + 1);
-            secondWord |= literal.length() >= Long.BYTES;
-        }
-        if (!secondWord) {
-            return new RuntimeStringMatcher(registered);
-        }
-        Dictionary dictionary = Dictionary.create(registered, literals);
-        return dictionary == null ? new RuntimeStringMatcher(registered)
-                : new PackedAsciiStringMatcher(dictionary, PrefixIndex.create(dictionary, prefixWidth, literals.length));
+        this.prefixIndex = PrefixIndex.create(dictionary);
     }
 
     @Override
@@ -222,9 +191,10 @@ final class PackedAsciiStringMatcher extends AsciiStringMatcher {
     private record PrefixIndex(int mask, int shift, Entry[] entries, Entry[] next) {
         private static final int MIX = 0x9e3779b9;
 
-        private static PrefixIndex create(Dictionary dictionary, int width, int nameCount) {
+        private static PrefixIndex create(Dictionary dictionary) {
+            int nameCount = dictionary.nameCount;
             int slots = dictionary.hashBuckets.length * 2;
-            int mask = -1 >>> ((Integer.BYTES - width) * Byte.SIZE);
+            int mask = -1 >>> ((Integer.BYTES - dictionary.prefixWidth) * Byte.SIZE);
             var index = new PrefixIndex(mask, Integer.SIZE - Integer.numberOfTrailingZeros(slots),
                                         new Entry[slots], new Entry[nameCount]);
             byte[] depths = new byte[slots];
@@ -254,18 +224,51 @@ final class PackedAsciiStringMatcher extends AsciiStringMatcher {
     private record Entry(Literal literal, int hash, int ordinal, int prefixState, Entry nextPrefix, Entry nextHash) {
     }
 
-    private static final class Dictionary implements JsonStringMatcher {
+    static final class Dictionary implements JsonStringMatcher {
         private static final long MIX = 0x9e3779b97f4a7c15L;
         private final int shift;
+        private final int prefixWidth;
+        private final int nameCount;
         private final Entry[] entries;
         private final long[] prefixes;
         private final Entry[] hashBuckets;
 
-        private Dictionary(int shift, Entry[] entries, long[] prefixes, Entry[] hashBuckets) {
+        private Dictionary(int shift,
+                           int prefixWidth,
+                           int nameCount,
+                           Entry[] entries,
+                           long[] prefixes,
+                           Entry[] hashBuckets) {
             this.shift = shift;
+            this.prefixWidth = prefixWidth;
+            this.nameCount = nameCount;
             this.entries = entries;
             this.prefixes = prefixes;
             this.hashBuckets = hashBuckets;
+        }
+
+        static boolean supportsSize(int size) {
+            return size >= MIN_NAMES && size <= MAX_NAMES;
+        }
+
+        static Dictionary tryCreate(String[] names) {
+            Literal[] literals = new Literal[names.length];
+            boolean secondWord = false;
+            int prefixWidth = Integer.BYTES;
+            for (int i = 0; i < names.length; i++) {
+                String name = names[i];
+                if (name == null || name.length() >= 2 * Long.BYTES) {
+                    return null;
+                }
+                Literal literal = Literal.create(name);
+                if (literal == null) {
+                    return null;
+                }
+                literals[i] = literal;
+                prefixWidth = Math.min(prefixWidth, literal.length() + 1);
+                secondWord |= literal.length() >= Long.BYTES;
+            }
+            return secondWord ? create(names, literals, prefixWidth) : null;
         }
 
         @Override
@@ -299,7 +302,7 @@ final class PackedAsciiStringMatcher extends AsciiStringMatcher {
             return -1;
         }
 
-        private static Dictionary create(String[] names, Literal[] literals) {
+        private static Dictionary create(String[] names, Literal[] literals, int prefixWidth) {
             int slots = Integer.highestOneBit(2 * literals.length - 1) << 1;
             int shift = Long.SIZE - Integer.numberOfTrailingZeros(slots);
             Entry[] entries = new Entry[slots];
@@ -333,7 +336,8 @@ final class PackedAsciiStringMatcher extends AsciiStringMatcher {
                 entries[slot] = entry;
                 hashBuckets[hashSlot] = entry;
             }
-            return new Dictionary(shift, entries, Arrays.copyOf(prefixes, prefixCount + 1), hashBuckets);
+            return new Dictionary(shift, prefixWidth, names.length, entries,
+                                  Arrays.copyOf(prefixes, prefixCount + 1), hashBuckets);
         }
 
         private static int index(long word, int shift) {

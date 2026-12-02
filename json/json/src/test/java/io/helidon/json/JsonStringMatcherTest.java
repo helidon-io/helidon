@@ -58,6 +58,21 @@ class JsonStringMatcherTest {
     }
 
     @Test
+    void matchesAndValidatesNamesAfterASharedPrefixFallback() {
+        String[] names = {"abcdefgh0", "abcdefgh1", "abcdefgh2", "abcdefgh3", "abcdefgh4", "id", "status", "code",
+                          "kind", "total", "offset", "limit", "host", "zone", "region", "traceId"};
+        JsonStringMatcher matcher = JsonStringMatcher.create(names);
+        for (int ordinal = 0; ordinal < names.length; ordinal++) {
+            assertThat(matcher.match(names[ordinal]), is(ordinal));
+        }
+        assertThat(matcher.match("abcdefgh5"), is(-1));
+
+        names[15] = "region";
+        assertThrows(IllegalArgumentException.class, () -> JsonStringMatcher.create(names));
+        assertThat(matcher.match("traceId"), is(15));
+    }
+
+    @Test
     void verifiesOverlappingPropertyNamesThroughTheClosingQuote() {
         var matcher = JsonStringMatcher.create("traceId", "traceIdentifier", "account", "owner", "age", "name", "status",
                                                "packet", "id", "region", "durationNanos", "route", "bytes", "retries", "zone",
