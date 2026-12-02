@@ -388,6 +388,7 @@ class JsonConverterGenerator {
             String fieldName = fieldNames.deserializer(type, "deserializer" + ensureUpperStart(type));
             addOrdinalCase(method, alias, !GeneratedNames.normalize(alias).equals(alias), aliasConstants.get(i));
             method.addContentLine("parser.resetToMark();")
+                    .addContentLine("parser.nextToken();")
                     .addContent("yield " + fieldName + ".deserialize(")
                     .addContent(JsonTypes.OBJECT_START_PARSER)
                     .addContentLine(".create(parser, propertyIndex));")

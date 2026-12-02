@@ -293,6 +293,7 @@ class PolymorphicBufferingTest {
         String json = "{\"name\":\"" + "x".repeat(800) + "\",\"kind\":\"sample\"}";
         SmileConfig config = SmileConfig.builder().maxReplaySize(Size.create(600)).build();
         JsonParser source = SmileParser.create(new ByteArrayInputStream(Codec.SMILE.encode(json)), config);
+        source.nextToken();
         JsonParser wrapped = ObjectStartParser.create(source, 1);
         JsonException exception = assertThrows(JsonException.class,
                                               () -> binding.deserialize(wrapped, PolymorphicOrderTest.Base.class));

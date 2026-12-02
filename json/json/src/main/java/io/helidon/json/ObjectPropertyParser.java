@@ -18,6 +18,7 @@ package io.helidon.json;
 
 import java.math.BigDecimal;
 import java.math.BigInteger;
+import java.util.Objects;
 
 final class ObjectPropertyParser extends JsonParserBase {
 
@@ -61,7 +62,11 @@ final class ObjectPropertyParser extends JsonParserBase {
         }
         switch (token) {
         case '{', '[' -> depth++;
-        case '}', ']' -> depth--;
+        case '}', ']' -> {
+            if (--depth == 0) {
+                remaining = -1;
+            }
+        }
         default -> { }
         }
         return token;
@@ -116,6 +121,32 @@ final class ObjectPropertyParser extends JsonParserBase {
     @Override
     public int readStringAsHash() {
         return parser.readStringAsHash();
+    }
+
+    @Override
+    public boolean tryReadProperty(JsonKey key) {
+        if (!parser.tryReadProperty(key)) {
+            return false;
+        }
+        trackProbedValue();
+        return true;
+    }
+
+    @Override
+    public boolean tryNextProperty(JsonKey key) {
+        Objects.requireNonNull(key);
+        if (depth == 1 && remaining == 1) {
+            // The next member is hidden. Let nextToken() omit it without moving on a failed probe.
+            return false;
+        }
+        if (!parser.tryNextProperty(key)) {
+            return false;
+        }
+        if (depth == 1 && remaining > 0) {
+            remaining--;
+        }
+        trackProbedValue();
+        return true;
     }
 
     @Override
@@ -222,6 +253,15 @@ final class ObjectPropertyParser extends JsonParserBase {
         parser.resetToMark();
         remaining = markedRemaining;
         depth = markedDepth;
+    }
+
+    private void trackProbedValue() {
+        if (remaining >= 0) {
+            byte token = parser.currentByte();
+            if (token == '{' || token == '[') {
+                depth++;
+            }
+        }
     }
 
     private byte omitProperty() {

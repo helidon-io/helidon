@@ -103,11 +103,33 @@ class JsonParserReplayTest {
             parser.mark();
             parser.skip();
             parser.resetToMark();
+            parser.nextToken();
             JsonParser replay = ObjectStartParser.create(parser, index);
-            JsonObject result = replay.readJsonObject();
-            JsonObject expected = JsonParser.create("{" + properties.get(0) + "," + properties.get(1) + "}")
-                    .readJsonObject();
-            assertThat(result, is(expected));
+            JsonParser filtered = input.parser("{" + properties.get(0) + "," + properties.get(1) + "}");
+            filtered.nextToken();
+            JsonParser reference = ObjectStartParser.create(filtered);
+            replay.mark();
+            reference.mark();
+            assertThat(reference.checkNull(), is(false));
+            assertThat(replay.checkNull(), is(false));
+            assertThat(replay.currentByte(), is(reference.currentByte()));
+            int depth = 1;
+            while (depth > 0) {
+                byte token = reference.nextToken();
+                assertThat(replay.nextToken(), is(token));
+                assertThat(replay.currentByte(), is(reference.currentByte()));
+                switch (token) {
+                case '{', '[' -> depth++;
+                case '}', ']' -> depth--;
+                case '"' -> assertThat(replay.readString(), is(reference.readString()));
+                case '1', '2' -> assertThat(replay.readInt(), is(reference.readInt()));
+                default -> { }
+                }
+            }
+            replay.resetToMark();
+            reference.resetToMark();
+            assertThat(replay.currentByte(), is(reference.currentByte()));
+            assertThat(replay.readJsonValue(), is(reference.readJsonValue()));
             assertThat(parser.nextToken(), is((byte) ','));
             parser.nextToken();
             assertThat(parser.readInt(), is(42));
@@ -119,6 +141,7 @@ class JsonParserReplayTest {
     @EnumSource(Input.class)
     void replayMarkRestoresOmittedPropertyState(Input input) {
         JsonParser parser = input.parser("{\"name\":\"sample\",\"kind\":\"sample\",\"tail\":7}");
+        parser.nextToken();
         JsonParser replay = ObjectStartParser.create(parser, 1);
         replay.mark();
         JsonObject first = replay.readJsonObject();
@@ -131,6 +154,7 @@ class JsonParserReplayTest {
     @EnumSource(Input.class)
     void skipNestedPrefixPreservesFollowingProperties(Input input) {
         JsonParser parser = input.parser("{\"ignored\":[{\"kind\":\"nested\"}],\"kind\":\"sample\",\"value\":7}");
+        parser.nextToken();
         JsonParser replay = ObjectStartParser.create(parser, 1);
         replay.nextToken();
         replay.readString();
@@ -153,9 +177,11 @@ class JsonParserReplayTest {
         parser.mark();
         assertThat(parser.nextToken(), is((byte) '{'));
 
+        parser.nextToken();
         JsonParser replay = ObjectStartParser.create(parser, 1);
 
-        assertThat(parser.currentByte(), is((byte) '{'));
+        assertThat(parser.currentByte(), is((byte) '"'));
+        assertThat(replay.currentByte(), is((byte) '{'));
         assertThat(replay.readJsonObject(), is(JsonParser.create("{\"name\":\"sample\"}").readJsonObject()));
         parser.resetToMark();
         assertThat(parser.currentByte(), is((byte) '['));
@@ -163,16 +189,67 @@ class JsonParserReplayTest {
 
     @ParameterizedTest
     @EnumSource(Input.class)
-    void propertyOmissionRequiresAPreparedParser(Input input) {
+    void propertyOmissionAtObjectEndProducesAnEmptyObject(Input input) {
+        JsonParser source = input.parser("[{},{\"keep\":7}]");
+        source.nextToken();
+        source.nextToken();
+        JsonParser replay = ObjectStartParser.create(source, 0);
+
+        assertThat(source.currentByte(), is((byte) '}'));
+        assertThat(replay.currentByte(), is((byte) '{'));
+        assertThat(replay.readJsonObject(), is(JsonObject.empty()));
+        assertThat(replay.nextToken(), is((byte) ','));
+        assertThat(replay.nextToken(), is((byte) '{'));
+        assertThat(replay.readJsonObject().intValue("keep", -1), is(7));
+    }
+
+    @ParameterizedTest
+    @EnumSource(Input.class)
+    void onlyPropertyCanBeOmitted(Input input) {
         JsonParser parser = input.parser("{\"kind\":\"sample\"}");
-        parser.mark();
-        parser.skip();
+        parser.nextToken();
+        JsonParser replay = ObjectStartParser.create(parser, 0);
+        replay.mark();
+        assertThat(replay.nextToken(), is((byte) '}'));
+        replay.resetToMark();
+        assertThat(replay.readJsonObject(), is(JsonObject.empty()));
+    }
 
-        assertThrows(JsonException.class, () -> ObjectStartParser.create(parser, 0));
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void orderedProbesRespectTheHiddenMemberAndNesting(boolean stream) {
+        byte[] bytes = "{\"a\":{\"x\":1,\"y\":2},\"b\":[],\"kind\":0,\"tail\":4,\"end\":5}".getBytes(StandardCharsets.UTF_8);
+        JsonParser source = stream ? JsonParser.create(new ByteArrayInputStream(bytes)) : JsonParser.create(bytes);
+        source.nextToken();
+        JsonParser replay = ObjectStartParser.create(source, 2);
+        JsonKey a = JsonKey.create("a");
+        JsonKey kind = JsonKey.create("kind");
 
-        assertThat(parser.currentByte(), is((byte) '}'));
-        JsonParser prepared = input.parser("{\"kind\":\"sample\"}");
-        assertThat(ObjectStartParser.create(prepared, 0).readJsonObject(), is(JsonObject.empty()));
+        replay.mark();
+        assertThat(replay.tryReadProperty(a), is(false));
+        assertThat(replay.nextToken(), is((byte) '"'));
+        assertThat(replay.tryReadProperty(a), is(true));
+        assertThat(replay.nextToken(), is((byte) '"'));
+        assertThat(replay.tryReadProperty(JsonKey.create("x")), is(true));
+        assertThat(replay.readInt(), is(1));
+        assertThat(replay.tryNextProperty(JsonKey.create("y")), is(true));
+        assertThat(replay.readInt(), is(2));
+        assertThat(replay.nextToken(), is((byte) '}'));
+        assertThat(replay.tryNextProperty(kind), is(false));
+        assertThat(replay.tryNextProperty(JsonKey.create("b")), is(true));
+        replay.skip();
+        assertThat(replay.tryNextProperty(kind), is(false));
+        assertThat(replay.currentByte(), is((byte) ']'));
+        assertThat(replay.nextToken(), is((byte) ','));
+        assertThat(replay.nextToken(), is((byte) '"'));
+        assertThat(replay.tryReadProperty(JsonKey.create("tail")), is(true));
+        assertThat(replay.readInt(), is(4));
+        assertThat(replay.tryNextProperty(JsonKey.create("end")), is(true));
+        assertThat(replay.readInt(), is(5));
+        assertThat(replay.nextToken(), is((byte) '}'));
+
+        replay.resetToMark();
+        assertThat(replay.readJsonObject().toString(), is("{\"a\":{\"x\":1,\"y\":2},\"b\":[],\"tail\":4,\"end\":5}"));
     }
 
     @ParameterizedTest
