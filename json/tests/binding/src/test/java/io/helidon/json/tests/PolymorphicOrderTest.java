@@ -38,6 +38,7 @@ import org.junit.jupiter.params.provider.EnumSource;
 
 import static org.hamcrest.CoreMatchers.instanceOf;
 import static org.hamcrest.CoreMatchers.is;
+import static org.hamcrest.CoreMatchers.sameInstance;
 import static org.hamcrest.MatcherAssert.assertThat;
 import static org.hamcrest.Matchers.containsString;
 import static org.junit.jupiter.api.Assertions.assertThrows;
@@ -88,6 +89,44 @@ class PolymorphicOrderTest {
                          () -> binding.deserialize(input.parser("{\"name\":\"example\",\"kind\":" + alias + "}"),
                                                    Base.class));
         }
+    }
+
+    @ParameterizedTest
+    @EnumSource(Input.class)
+    void unknownLateAliasReleasesMarkForTheNextRecord(Input input) {
+        JsonParser parser = input.parser("[{\"name\":\"first\",\"kind\":\"unknown\"},{\"kind\":\"sample\",\"name\":\"second\"}]");
+        assertThat(parser.nextToken(), is((byte) '{'));
+        JsonException failure = assertThrows(JsonException.class, () -> binding.deserialize(parser, Base.class));
+        assertThat(failure.getMessage(), containsString("Unknown alias value"));
+        assertThat(parser.currentByte(), is((byte) '}'));
+        assertThat(parser.nextToken(), is((byte) ','));
+        assertThat(parser.nextToken(), is((byte) '{'));
+        assertThat(binding.deserialize(parser, Base.class), is(new Sample("second", 0, null)));
+        assertThat(parser.nextToken(), is((byte) ']'));
+    }
+
+    @ParameterizedTest
+    @EnumSource(Input.class)
+    void missingRequiredDiscriminatorReleasesMark(Input input) {
+        for (String json : List.of("{}", "{\"value\":1}")) {
+            JsonParser parser = input.parser(json);
+            JsonException failure = assertThrows(JsonException.class, () -> binding.deserialize(parser, BinaryBase.class));
+            assertThat(failure.getMessage(), containsString("Missing property containing alias"));
+            parser.mark();
+            parser.resetToMark();
+            assertThat(parser.currentByte(), is((byte) '}'));
+        }
+    }
+
+    @ParameterizedTest
+    @EnumSource(Input.class)
+    void failedMarkAcquisitionPreservesCallerMark(Input input) {
+        JsonParser parser = input.parser("[{\"kind\":\"sample\"}]");
+        parser.mark();
+        assertThat(parser.nextToken(), is((byte) '{'));
+        assertThrows(IllegalStateException.class, () -> binding.deserialize(parser, Base.class));
+        parser.resetToMark();
+        assertThat(parser.currentByte(), is((byte) '['));
     }
 
     @ParameterizedTest
@@ -252,6 +291,33 @@ class PolymorphicOrderTest {
                                    "{\"name\":\"x\",\"kind\":\"sample\",\"count\":2}",
                                    "{\"name\":\"x\",\"count\":2,\"kind\":\"sample\"}")) {
             assertThat(custom.deserialize(input.parser(json), Base.class), is(new Sample("x", 2, null)));
+        }
+    }
+
+    @ParameterizedTest
+    @EnumSource(Input.class)
+    void failingSubtypeRetainsItsOwnMark(Input input) {
+        IllegalStateException failure = new IllegalStateException("subtype failure");
+        JsonBinding custom = JsonBinding.builder()
+                .addDeserializer(new JsonDeserializer<Sample>() {
+                    @Override
+                    public Sample deserialize(JsonParser parser) {
+                        parser.mark();
+                        throw failure;
+                    }
+
+                    @Override
+                    public GenericType<Sample> type() {
+                        return GenericType.create(Sample.class);
+                    }
+                })
+                .build();
+        for (String json : List.of("{\"kind\":\"sample\",\"name\":\"x\"}", "{\"name\":\"x\",\"kind\":\"sample\"}")) {
+            JsonParser parser = input.parser(json);
+            assertThat(assertThrows(IllegalStateException.class, () -> custom.deserialize(parser, Base.class)),
+                       sameInstance(failure));
+            parser.resetToMark();
+            assertThat(parser.readString(), is("name"));
         }
     }
 

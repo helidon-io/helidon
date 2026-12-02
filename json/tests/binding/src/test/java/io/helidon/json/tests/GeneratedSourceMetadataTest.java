@@ -714,7 +714,7 @@ class GeneratedSourceMetadataTest {
 
         assertCompilationSuccess(result);
         String content = Files.readString(generatedSource(result, "NamedAliases_Parent__GeneratedPolyConverter.java"));
-        assertOrdinalCases(content, 2,
+        assertOrdinalCases(content, 1,
                           List.of("SAMPLE"),
                           List.of("case SAMPLE -> {"));
     }
@@ -756,7 +756,7 @@ class GeneratedSourceMetadataTest {
 
         assertCompilationSuccess(result);
         String content = Files.readString(generatedSource(result, "NormalizedAliases_Parent__GeneratedPolyConverter.java"));
-        assertOrdinalCases(content, 2,
+        assertOrdinalCases(content, 1,
                           List.of("MY_KEY", "MY_KEY_1", "POLYMORPHIC_ALIASES_1", "COMMENT__TAIL__SUFFIX"),
                           List.of("case MY_KEY -> { // \"my-key\"",
                                   "case MY_KEY_1 -> { // \"my_key\"",

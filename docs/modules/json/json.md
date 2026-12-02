@@ -138,6 +138,7 @@ String json = binding.serialize(person);
 
 When a stream parser takes a mark, it retains input so it can return to that position.
 For example, a polymorphic converter marks the start of an object while looking for its discriminator.
+If that lookup fails, the converter clears its mark and leaves the cursor at the point of failure.
 The optional `max-replay-size` binding setting caps the capacity of **new** input buffers allocated
 while a mark is active. The parser can reuse its existing buffer even if it is larger than the limit.
 If normal buffer growth would overshoot the limit, the parser grows to the limit when the required bytes still fit.

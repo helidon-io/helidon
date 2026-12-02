@@ -265,11 +265,15 @@ class PolymorphicBufferingTest {
         JsonException exception = assertThrows(JsonException.class,
                                               () -> binding.deserialize(restricted, PolymorphicOrderTest.Base.class));
         assertThat(exception.getMessage(), containsString("max-replay-size of 600"));
-        restricted.resetToMark();
+        assertThrows(IllegalStateException.class, restricted::resetToMark);
         restricted.mark();
-        assertThrows(JsonException.class, restricted::skip);
-        restricted.resetToMark();
-        assertThat(restricted.readJsonObject().stringValue("name").orElseThrow(), is(name));
+        restricted.clearMark();
+
+        JsonParser callerMarked = SmileParser.create(new ByteArrayInputStream(bytes), lower);
+        callerMarked.mark();
+        assertThrows(JsonException.class, callerMarked::skip);
+        callerMarked.resetToMark();
+        assertThat(callerMarked.readJsonObject().stringValue("name").orElseThrow(), is(name));
     }
 
     @Test
@@ -298,6 +302,8 @@ class PolymorphicBufferingTest {
         JsonException exception = assertThrows(JsonException.class,
                                               () -> binding.deserialize(wrapped, PolymorphicOrderTest.Base.class));
         assertThat(exception.getMessage(), containsString("max-replay-size of 600"));
+        wrapped.mark();
+        wrapped.clearMark();
 
         byte[] envelope = Codec.SMILE.encode("{\"child\":" + json + "}");
         source = SmileParser.create(new ByteArrayInputStream(envelope), config);

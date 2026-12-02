@@ -247,187 +247,118 @@ class JsonConverterGenerator {
             method.addContentLine("return " + defaultDeserializer.orElseThrow() + ".deserialize(parser);");
             return;
         }
-        method.addContentLine("parser.mark();")
-                .addContentLine("lastByte = parser.nextToken();")
-                .addContent("if (lastByte == ")
-                .addContent(BYTES)
-                .addContentLine(".BRACE_CLOSE_BYTE) {");
-
-        if (defaultDeserializer.isPresent()) {
-            method.addContentLine("parser.resetToMark();")
-                    .addContentLine("return " + defaultDeserializer.get() + ".deserialize(parser);");
-        } else if (polymorphicInfo.classConverterMethods()) {
-            method.addContentLine("parser.resetToMark();")
-                    .addContentLine("return deserializeSelf(parser);");
-        } else {
-            method.addContentLine("throw parser.createException(\"Missing property containing alias\", lastByte);");
-        }
-        method.addContent("}")
-                .addContent(" else if (lastByte != ")
-                .addContent(BYTES)
-                .addContentLine(".DOUBLE_QUOTE_BYTE) {")
-                .addContentLine("throw parser.createException(\"Expected '\\\"' as a key start\", lastByte);")
-                .addContentLine("}");
-
+        List<Map.Entry<String, TypeName>> aliases = new ArrayList<>(polymorphicInfo.aliases().entrySet());
         StringMatcherGenerator.generate(classBuilder,
                                         converterInfo.converterType(),
                                         "POLYMORPHIC_PROPERTY",
                                         List.of(polymorphicInfo.property()));
-        method.addContentLine("if (parser.readString(POLYMORPHIC_PROPERTY) != 0) {")
-                .addContentLine("return deserializeUnordered(parser);")
-                .addContentLine("}");
-        method.addContentLine("lastByte = parser.nextToken();")
-                .addContent("if (lastByte != ")
-                .addContent(BYTES)
-                .addContentLine(".COLON_BYTE) {")
-                .addContentLine("throw parser.createException(\"Expected ':' to separate key and value\", lastByte);")
-                .addContentLine("}")
-                .addContentLine("lastByte = parser.nextToken();")
-                .addContent("if (lastByte != ")
-                .addContent(BYTES)
-                .addContentLine(".DOUBLE_QUOTE_BYTE) {")
-                .addContentLine("throw parser.createException(\"Expected '\\\"' as an alias value\", lastByte);")
-                .addContentLine("}")
-                .addContentLine("parser.clearMark();");
-        List<Map.Entry<String, TypeName>> aliases = new ArrayList<>(polymorphicInfo.aliases().entrySet());
         StringMatcherGenerator.generate(classBuilder,
                                         converterInfo.converterType(),
                                         "POLYMORPHIC_ALIASES",
                                         aliases.stream().map(Map.Entry::getKey).toList());
-        method.addContentLine("int alias = parser.readString(POLYMORPHIC_ALIASES);")
-                .addContentLine("lastByte = parser.nextToken();")
-                .addContent("if (lastByte == ")
-                .addContent(BYTES)
-                .addContentLine(".COMMA_BYTE) {")
-                .addContentLine("lastByte = parser.nextToken();")
-                .addContent("if (lastByte != ").addContent(BYTES).addContentLine(".DOUBLE_QUOTE_BYTE) {")
-                .addContentLine("throw parser.createException(\"Expected a property name after the comma\", lastByte);")
-                .addContentLine("}")
-                .addContent("}")
-                .addContent(" else if (lastByte != ")
-                .addContent(BYTES)
-                .addContentLine(".BRACE_CLOSE_BYTE) {")
-                .addContentLine("throw parser.createException(\"Expected ',' or '}' as the next bytes\", lastByte);")
-                .addContentLine("}");
+        classBuilder.addMethod(JsonConverterGenerator::generateDiscriminatorScan);
+        classBuilder.addMethod(JsonConverterGenerator::generateAliasReader);
 
-        List<String> aliasConstants = processAliasValues(classBuilder,
-                                                         method,
-                                                         toConfigure,
-                                                         aliases,
-                                                         createdDeserializers,
-                                                         fieldNames);
-        classBuilder.addMethod(unordered -> generateUnorderedPolyDeserializeMethod(unordered,
-                                                                                   converterInfo,
-                                                                                   polymorphicInfo,
-                                                                                   aliases,
-                                                                                   aliasConstants,
-                                                                                   fieldNames));
-    }
-
-    private static void generateUnorderedPolyDeserializeMethod(Method.Builder method,
-                                                               ConvertedTypeInfo converterInfo,
-                                                               PolymorphicInfo polymorphicInfo,
-                                                               List<Map.Entry<String, TypeName>> aliases,
-                                                               List<String> aliasConstants,
-                                                               GeneratedNames fieldNames) {
-        method.name("deserializeUnordered")
-                .accessModifier(AccessModifier.PRIVATE)
-                .returnType(converterInfo.wildcardsGenerics())
-                .addParameter(JsonTypes.JSON_PARSER, "parser")
-                .addContentLine("int propertyIndex = 0;")
-                .addContentLine("while (true) {")
-                .addContentLine("if (parser.nextToken() != ':') {")
-                .addContentLine("throw parser.createException(\"Expected ':' to separate key and value\");")
-                .addContentLine("}")
-                .addContentLine("parser.nextToken();")
-                .addContentLine("parser.skip();")
-                .addContentLine("byte token = parser.nextToken();")
-                .addContentLine("if (token == '}') {");
-        if (polymorphicInfo.defaultSubtype().isPresent()) {
-            TypeName type = polymorphicInfo.defaultSubtype().get();
-            String fieldName = fieldNames.deserializer(type, "deserializer" + ensureUpperStart(type));
-            method.addContentLine("parser.resetToMark();")
-                    .addContentLine("return " + fieldName + ".deserialize(parser);");
-        } else if (polymorphicInfo.classConverterMethods()) {
-            method.addContentLine("parser.resetToMark();")
-                    .addContentLine("return deserializeSelf(parser);");
-        } else {
-            method.addContentLine("throw parser.createException(\"Missing property containing alias\");");
-        }
-        method.addContentLine("}")
-                .addContentLine("if (token != ',') {")
-                .addContentLine("throw parser.createException(\"Expected ',' or '}' after property value\", token);")
-                .addContentLine("}")
-                .addContentLine("if (parser.nextToken() != '\"') {")
-                .addContentLine("throw parser.createException(\"Expected a property name\");")
-                .addContentLine("}")
-                .addContentLine("propertyIndex++;")
-                .addContentLine("if (parser.readString(POLYMORPHIC_PROPERTY) == 0) {")
-                .addContentLine("break;")
-                .addContentLine("}")
-                .addContentLine("}")
-                .addContentLine("if (parser.nextToken() != ':') {")
-                .addContentLine("throw parser.createException(\"Expected ':' to separate key and value\");")
-                .addContentLine("}")
-                .addContentLine("if (parser.nextToken() != '\"') {")
-                .addContentLine("throw parser.createException(\"Expected a string alias value\");")
-                .addContentLine("}")
-                .addContentLine("int alias = parser.readString(POLYMORPHIC_ALIASES);")
-                .addContentLine("byte token = parser.nextToken();")
-                .addContentLine("if (token != ',' && token != '}') {")
-                .addContentLine("throw parser.createException(\"Expected ',' or '}' after alias value\", token);")
+        boolean hasFallback = defaultDeserializer.isPresent() || polymorphicInfo.classConverterMethods();
+        method.addContentLine("int propertyIndex;")
+                .addContentLine("int alias = -1;")
+                .addContentLine("parser.mark();")
+                .addContentLine("try {")
+                .addContentLine("propertyIndex = findDiscriminator(parser);")
+                .addContentLine("if (propertyIndex > 0) {")
+                .addContentLine("alias = readAlias(parser);")
                 .addContentLine("}");
-        if (aliases.isEmpty()) {
-            method.addContentLine("throw parser.createException(\"Unknown alias value\");");
-            return;
-        }
-        method.addContentLine("return switch (alias) {");
-        for (int i = 0; i < aliases.size(); i++) {
-            String alias = aliases.get(i).getKey();
-            TypeName type = aliases.get(i).getValue();
-            String fieldName = fieldNames.deserializer(type, "deserializer" + ensureUpperStart(type));
-            addOrdinalCase(method, alias, !GeneratedNames.normalize(alias).equals(alias), aliasConstants.get(i));
-            method.addContentLine("parser.resetToMark();")
-                    .addContentLine("parser.nextToken();")
-                    .addContent("yield " + fieldName + ".deserialize(")
-                    .addContent(JsonTypes.OBJECT_START_PARSER)
-                    .addContentLine(".create(parser, propertyIndex));")
+        if (!hasFallback) {
+            method.addContentLine("if (propertyIndex < 0) {")
+                    .addContentLine("throw parser.createException(\"Missing property containing alias\");")
                     .addContentLine("}");
         }
-        method.addContentLine("default -> throw parser.createException(\"Unknown alias value\");")
-                .addContent("}")
-                .addContentLine(";");
-    }
-
-    private static List<String> processAliasValues(ClassBase.Builder<?, ?> classBuilder,
-                                                   Method.Builder method,
-                                                   Map<String, TypeToConfigure> toConfigure,
-                                                   List<Map.Entry<String, TypeName>> aliases,
-                                                   Set<String> createdDeserializers,
-                                                   GeneratedNames fieldNames) {
-        List<String> aliasConstants = new ArrayList<>();
+        method.addContent("}").addContentLine(" catch (RuntimeException e) {")
+                .addContentLine("parser.clearMark();")
+                .addContentLine("throw e;")
+                .addContentLine("}")
+                .addContentLine("if (propertyIndex == 0) {")
+                .addContentLine("parser.clearMark();")
+                .addContentLine("alias = readAlias(parser);")
+                .addContentLine("if (parser.currentByte() == ',' && parser.nextToken() != '\"') {")
+                .addContentLine("throw parser.createException(\"Expected a property name after the comma\");")
+                .addContentLine("}")
+                .addContent("parser = ").addContent(JsonTypes.OBJECT_START_PARSER).addContentLine(".create(parser);")
+                .addContent("}").addContentLine(" else {")
+                .addContentLine("parser.resetToMark();");
+        if (hasFallback) {
+            method.addContentLine("if (propertyIndex < 0) {")
+                    .addContentLine("return " + defaultDeserializer.map(field -> field + ".deserialize").orElse("deserializeSelf")
+                                            + "(parser);")
+                    .addContentLine("}");
+        }
+        method.addContentLine("parser.nextToken();")
+                .addContent("parser = ").addContent(JsonTypes.OBJECT_START_PARSER)
+                .addContentLine(".create(parser, propertyIndex);")
+                .addContentLine("}");
         method.addContentLine("switch (alias) {");
         for (int i = 0; i < aliases.size(); i++) {
             String alias = aliases.get(i).getKey();
-            aliasConstants.add(addOrdinalCase(classBuilder,
-                                             method,
-                                             fieldNames,
-                                             alias,
-                                             !GeneratedNames.normalize(alias).equals(alias),
-                                             i));
+            String constant = addOrdinalConstant(classBuilder, fieldNames, alias, i);
+            addOrdinalCase(method, alias, !GeneratedNames.normalize(alias).equals(alias), constant);
             String field = polyDeserializerField(classBuilder,
                                                  toConfigure,
                                                  aliases.get(i).getValue(),
                                                  createdDeserializers,
                                                  fieldNames);
-            method.addContent("return " + field + ".deserialize(")
-                    .addContent(JsonTypes.OBJECT_START_PARSER)
-                    .addContentLine(".create(parser));");
+            method.addContentLine("return " + field + ".deserialize(parser);");
             method.addContentLine("}");
         }
         method.addContentLine("default -> throw parser.createException(\"Unknown alias value\");");
         method.addContentLine("}");
-        return aliasConstants;
+    }
+
+    private static void generateDiscriminatorScan(Method.Builder method) {
+        method.name("findDiscriminator").accessModifier(AccessModifier.PRIVATE).isStatic(true)
+                .returnType(TypeNames.PRIMITIVE_INT).addParameter(JsonTypes.JSON_PARSER, "parser")
+                .addContentLine("byte token = parser.nextToken();")
+                .addContentLine("if (token == '}') {")
+                .addContentLine("return -1;")
+                .addContentLine("}")
+                .addContentLine("for (int index = 0; ; index++) {")
+                .addContentLine("if (token != '\"') {")
+                .addContentLine("throw parser.createException(\"Expected a property name\", token);")
+                .addContentLine("}")
+                .addContentLine("boolean discriminator = parser.readString(POLYMORPHIC_PROPERTY) == 0;")
+                .addContentLine("if (parser.nextToken() != ':') {")
+                .addContentLine("throw parser.createException(\"Expected ':' to separate key and value\");")
+                .addContentLine("}")
+                .addContentLine("token = parser.nextToken();")
+                .addContentLine("if (discriminator) {")
+                .addContentLine("if (token != '\"') {")
+                .addContentLine("throw parser.createException(\"Expected a string alias value\", token);")
+                .addContentLine("}")
+                .addContentLine("return index;")
+                .addContentLine("}")
+                .addContentLine("parser.skip();")
+                .addContentLine("token = parser.nextToken();")
+                .addContentLine("if (token == '}') {")
+                .addContentLine("return -1;")
+                .addContentLine("}")
+                .addContentLine("if (token != ',') {")
+                .addContentLine("throw parser.createException(\"Expected ',' or '}' after property value\", token);")
+                .addContentLine("}")
+                .addContentLine("token = parser.nextToken();")
+                .addContentLine("}");
+    }
+
+    private static void generateAliasReader(Method.Builder method) {
+        method.name("readAlias").accessModifier(AccessModifier.PRIVATE).isStatic(true)
+                .returnType(TypeNames.PRIMITIVE_INT).addParameter(JsonTypes.JSON_PARSER, "parser")
+                .addContentLine("int alias = parser.readString(POLYMORPHIC_ALIASES);")
+                .addContentLine("byte token = parser.nextToken();")
+                .addContentLine("if (token != ',' && token != '}') {")
+                .addContentLine("throw parser.createException(\"Expected ',' or '}' after alias value\", token);")
+                .addContentLine("}")
+                .addContentLine("if (alias < 0) {")
+                .addContentLine("throw parser.createException(\"Unknown alias value\");")
+                .addContentLine("}")
+                .addContentLine("return alias;");
     }
 
     private static String polyDeserializerField(ClassBase.Builder<?, ?> classBuilder,
@@ -1096,17 +1027,6 @@ class JsonConverterGenerator {
             valueWritingMethod(next, method, hasCreator, hasBuilder, reader.deserializer());
         }
         method.addContentLine("}");
-    }
-
-    private static String addOrdinalCase(ClassBase.Builder<?, ?> classBuilder,
-                                        Method.Builder method,
-                                        GeneratedNames fieldNames,
-                                        String value,
-                                        boolean normalized,
-                                        int index) {
-        String constantName = addOrdinalConstant(classBuilder, fieldNames, value, index);
-        addOrdinalCase(method, value, normalized, constantName);
-        return constantName;
     }
 
     private static String addOrdinalConstant(ClassBase.Builder<?, ?> classBuilder,
