@@ -46,10 +46,8 @@
             <artifactId>helidon-microprofile-cdi</artifactId>
         </dependency>
         <dependency>
-            <groupId>org.eclipse</groupId>
+            <groupId>org.eclipse.yasson</groupId>
             <artifactId>yasson</artifactId>
-            <!-- FIXME update it in dependencies/pom.xml. Currently this version makes opentracing tcks to fail  -->
-            <version>3.0.3</version>
         </dependency>
     </dependencies>
 
