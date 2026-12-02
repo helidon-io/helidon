@@ -47,6 +47,45 @@ import static org.hamcrest.MatcherAssert.assertThat;
 
 class JdbcStreamingGenerationTest {
     /**
+     * Callback and input names can collide with the null check utility and repeated generated prefixes.
+     */
+    @Test
+    void compilesObjectsParameterCollisions() throws IOException {
+        for (var entry : List.of(
+                Map.entry("SELECT VALUE", "void find(Consumer<Stream<String>> Objects)"),
+                Map.entry("SELECT VALUE", "long find(Function<Stream<String>, Long> Objects)"),
+                Map.entry("SELECT :Objects", "void find(String Objects, Consumer<Stream<String>> action)"),
+                Map.entry("SELECT :Objects", "long find(String Objects, Function<Stream<String>, Long> action)"),
+                Map.entry("SELECT :data__Objects WHERE :data__Objects = :data__data__Objects",
+                          "void find(Consumer<Stream<String>> Objects, String data__Objects, String data__data__Objects)"),
+                Map.entry("SELECT :data__Objects WHERE :data__Objects = :data__data__Objects",
+                          "long find(Function<Stream<String>, Long> Objects, "
+                                  + "String data__Objects, String data__data__Objects)"),
+                Map.entry("SELECT ?", "void find(String data__Objects, Consumer<Stream<String>> Objects)"),
+                Map.entry("SELECT ?", "long find(String data__Objects, Function<Stream<String>, Long> Objects)"))) {
+            String declaration = entry.getValue();
+            TestCompiler.Result result = compile("Repository.java", """
+                    package example;
+                    import java.util.function.Consumer;
+                    import java.util.function.Function;
+                    import java.util.stream.Stream;
+                    import io.helidon.data.Data;
+                    import io.helidon.data.jdbc.Jdbc;
+                    @Data.Repository @Data.Provider("jdbc")
+                    interface Repository {
+                        @Jdbc.Statement("%s")
+                        %s;
+                    }
+                    """.formatted(entry.getKey(), declaration));
+            assertThat(declaration + "\n" + String.join("\n", result.diagnostics()), result.success(), is(true));
+            String generated = Files.readString(result.sourceOutput().resolve("example/Repository__Jdbc.java"));
+            String expected = declaration.contains("String Objects") ? "String data__Objects"
+                    : "Objects.requireNonNull(data__";
+            assertThat(declaration, generated, containsString(expected));
+        }
+    }
+
+    /**
      * Calculations map their stream elements independently of generic and boxed return values.
      */
     @Test
@@ -329,31 +368,54 @@ class JdbcStreamingGenerationTest {
      */
     @Test
     void rejectsUnsupportedStreamingShapes() {
-        for (String declaration : List.of(
-                "void find(Consumer action)",
-                "String find(Function action)",
-                "String find(Function<Stream, String> action)",
-                "String find(Function<Stream<?>, String> action)",
-                "String find(Function<Stream<String>, ?> action)",
-                "String find(Function<String, String> action)",
-                "<T> String find(Function<Stream<T>, String> action)",
-                "void find(Function<Stream<String>, String> action)",
-                "String find(Function<Stream<String>, Integer> action)",
-                "String find(Function<Stream<String>, String> first, Consumer<Stream<String>> second)",
-                "@Jdbc.Execution(Jdbc.ExecutionType.UPDATE) long find(Function<Stream<String>, Long> action)",
-                "@Jdbc.GeneratedKeys long find(Function<Stream<String>, Long> action)",
-                "void find(Consumer<Stream> action)",
-                "void find(Consumer<Stream<?>> action)",
-                "<T> void find(Consumer<Stream<T>> action)",
-                "void find(Consumer<String> action)",
-                "void find(Consumer<Stream<String>> first, Consumer<Stream<String>> second)",
-                "String find(Consumer<Stream<String>> action)",
-                "Stream<String> find()",
-                "@Jdbc.Execution(Jdbc.ExecutionType.UPDATE) void find(Consumer<Stream<String>> action)",
-                "@Jdbc.GeneratedKeys void find(Consumer<Stream<String>> action)")) {
+        for (var invalid : List.of(
+                Map.entry("void find(Consumer action)",
+                          "must declare its stream type"),
+                Map.entry("String find(Function action)",
+                          "must declare its stream type"),
+                Map.entry("String find(Function<Stream, String> action)",
+                          "must have one concrete generic argument"),
+                Map.entry("String find(Function<Stream<?>, String> action)",
+                          "must have one concrete generic argument"),
+                Map.entry("String find(Function<Stream<String>, ?> action)",
+                          "without wildcards"),
+                Map.entry("String find(Function<String, String> action)",
+                          "must consume Stream<T>"),
+                Map.entry("<T> String find(Function<Stream<T>, String> action)",
+                          "cannot use the method type parameter"),
+                Map.entry("void find(Function<Stream<String>, String> action)",
+                          "must return a compatible value"),
+                Map.entry("String find(Function<Stream<String>, Integer> action)",
+                          "The Function callback result type"),
+                Map.entry("String find(Function<Stream<String>, String> first, Consumer<Stream<String>> second)",
+                          "exactly one Function"),
+                Map.entry("@Jdbc.Execution(Jdbc.ExecutionType.UPDATE) long find(Function<Stream<String>, Long> action)",
+                          "exactly one Function"),
+                Map.entry("@Jdbc.GeneratedKeys long find(Function<Stream<String>, Long> action)",
+                          "exactly one Function"),
+                Map.entry("void find(Consumer<Stream> action)",
+                          "must have one concrete generic argument"),
+                Map.entry("void find(Consumer<Stream<?>> action)",
+                          "must have one concrete generic argument"),
+                Map.entry("<T> void find(Consumer<Stream<T>> action)",
+                          "cannot use the method type parameter"),
+                Map.entry("void find(Consumer<String> action)",
+                          "must consume Stream<T>"),
+                Map.entry("void find(Consumer<Stream<String>> first, Consumer<Stream<String>> second)",
+                          "exactly one Function"),
+                Map.entry("String find(Consumer<Stream<String>> action)",
+                          "must return void"),
+                Map.entry("Stream<String> find()",
+                          "Collection, Map, and Stream types are not supported as row types"),
+                Map.entry("@Jdbc.Execution(Jdbc.ExecutionType.UPDATE) void find(Consumer<Stream<String>> action)",
+                          "exactly one Function"),
+                Map.entry("@Jdbc.GeneratedKeys void find(Consumer<Stream<String>> action)",
+                          "exactly one Function"))) {
+            String declaration = invalid.getKey();
             TestCompiler.Result result = compile("InvalidRepository.java", """
                     package example;
                     import java.util.function.Consumer;
+                    import java.util.function.Function;
                     import java.util.stream.Stream;
                     import io.helidon.data.Data;
                     import io.helidon.data.jdbc.Jdbc;
@@ -363,7 +425,71 @@ class JdbcStreamingGenerationTest {
                         %s;
                     }
                     """.formatted(declaration));
-            assertThat(declaration + String.join("\n", result.diagnostics()), result.success(), is(false));
+            String diagnostics = String.join("\n", result.diagnostics());
+            assertThat(declaration + "\n" + diagnostics, result.success(), is(false));
+            assertThat(declaration, diagnostics, containsString(invalid.getValue()));
+            assertThat(declaration, diagnostics, containsString("/InvalidRepository.java:"));
+        }
+    }
+
+    /**
+     * Calculation results follow Java assignment rules independently of row mapping.
+     */
+    @Test
+    void validatesCalculationResultAssignments() {
+        for (boolean compatible : new boolean[] {false, true}) {
+            List<String> declarations = compatible ? List.of(
+                    "long find(Function<Stream<String>, Integer> action)",
+                    "Number find(Function<Stream<String>, Integer> action)",
+                    "<R extends Number> Number find(Function<Stream<String>, R> action)",
+                    "<R extends Integer> long find(Function<Stream<String>, R> action)",
+                    "<R, S extends R> R find(Function<Stream<String>, S> action)",
+                    "List<? extends Number> find(Function<Stream<String>, List<Integer>> action)",
+                    "List<? super Integer> find(Function<Stream<String>, List<Number>> action)",
+                    "List<?> find(Function<Stream<String>, List<String>> action)",
+                    "Object[] find(Function<Stream<String>, String[]> action)",
+                    "Object find(Function<Stream<String>, int[]> action)",
+                    "<R> Object find(Function<Stream<String>, R[]> action)",
+                    "<R> Object[] find(Function<Stream<String>, R[]> action)",
+                    "Cloneable find(Function<Stream<String>, String[]> action)",
+                    "<R> Cloneable find(Function<Stream<String>, R[]> action)",
+                    "<R> Serializable find(Function<Stream<String>, R[]> action)",
+                    "<R extends Comparable<R>> Object find(Function<Stream<String>, R> action)",
+                    "Iterable<Integer> find(Function<Stream<String>, ArrayList<Integer>> action)",
+                    "<R> List<R> find(Function<Stream<String>, ArrayList<R>> action)") : List.of(
+                    "List<String> find(Function<Stream<String>, List<Integer>> action)",
+                    "List<? extends Number> find(Function<Stream<String>, List<String>> action)",
+                    "List<? super Number> find(Function<Stream<String>, List<Integer>> action)",
+                    "Integer find(Function<Stream<String>, Long> action)",
+                    "int find(Function<Stream<String>, Long> action)",
+                    "Long find(Function<Stream<String>, Integer> action)",
+                    "<R extends Number> R find(Function<Stream<String>, Integer> action)",
+                    "<R> R find(Function<Stream<String>, Object> action)",
+                    "int[] find(Function<Stream<String>, Integer[]> action)");
+            for (String declaration : declarations) {
+                TestCompiler.Result result = compile("AssignmentRepository.java", """
+                        package example;
+                        import java.io.Serializable;
+                        import java.util.ArrayList;
+                        import java.util.List;
+                        import java.util.function.Function;
+                        import java.util.stream.Stream;
+                        import io.helidon.data.Data;
+                        import io.helidon.data.jdbc.Jdbc;
+                        @Data.Repository @Data.Provider("jdbc")
+                        interface AssignmentRepository {
+                            @Jdbc.Statement("SELECT VALUE")
+                            %s;
+                        }
+                        """.formatted(declaration));
+                String diagnostics = String.join("\n", result.diagnostics());
+                assertThat(declaration + "\n" + diagnostics, result.success(), is(compatible));
+                if (!compatible) {
+                    assertThat(declaration, diagnostics, containsString("The Function callback result type"));
+                    assertThat(declaration, diagnostics, containsString("/AssignmentRepository.java:"));
+                    assertThat(declaration, diagnostics, containsString(declaration + ";"));
+                }
+            }
         }
     }
 

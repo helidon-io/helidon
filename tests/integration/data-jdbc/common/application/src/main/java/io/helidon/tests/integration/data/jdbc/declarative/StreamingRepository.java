@@ -57,6 +57,8 @@ public interface StreamingRepository extends StreamingInputs<String>, StreamingA
      * @param jdbcClient The nullable input selects a value through its alias.
      * @param rows The input selects the first identifier through its alias.
      */
+    // The parameter name deliberately matches the generated SQL field.
+    @SuppressWarnings("checkstyle:ParameterName")
     @Tx.Required
     @Jdbc.Statement("SELECT ID AS id, DATA_VALUE AS value FROM ST_VALUE "
             + "WHERE ID >= :minimum AND (:value IS NULL OR DATA_VALUE = :value) ORDER BY ID")
@@ -84,6 +86,27 @@ public interface StreamingRepository extends StreamingInputs<String>, StreamingA
     @Jdbc.RowMapper(StreamingValueMapper.class)
     @Jdbc.Statement("SELECT ID AS id, DATA_VALUE AS value FROM ST_VALUE ORDER BY ID")
     <R> R calculateMapped(Function<Stream<Value>, R> calculation);
+
+    // These names exercise collisions with the utility class and successive generated replacements.
+    @SuppressWarnings("checkstyle:ParameterName")
+    @Jdbc.Statement("SELECT DATA_VALUE FROM ST_VALUE WHERE DATA_VALUE = :data__Objects "
+            + "AND :data__data__Objects = 'selected' ORDER BY ID")
+    void objectsConsumer(Consumer<Stream<String>> Objects, String data__Objects, String data__data__Objects);
+
+    // The callback name deliberately matches the null check utility class.
+    @SuppressWarnings("checkstyle:ParameterName")
+    @Jdbc.Statement("SELECT DATA_VALUE FROM ST_VALUE WHERE :value IS NULL OR DATA_VALUE = :value ORDER BY ID")
+    <R> R objectsFunction(String value, Function<Stream<String>, R> Objects);
+
+    // These names exercise collisions with the utility class and the first generated replacement.
+    @SuppressWarnings("checkstyle:ParameterName")
+    @Jdbc.Statement("SELECT DATA_VALUE FROM ST_VALUE WHERE :value IS NULL OR DATA_VALUE = :value ORDER BY ID")
+    void objectsInputConsumer(@Data.Param("value") String Objects, Consumer<Stream<String>> data__Objects);
+
+    // These names exercise collisions with the utility class and the first generated replacement.
+    @SuppressWarnings("checkstyle:ParameterName")
+    @Jdbc.Statement("SELECT DATA_VALUE FROM ST_VALUE WHERE :value IS NULL OR DATA_VALUE = :value ORDER BY ID")
+    <R> R objectsInputFunction(@Data.Param("value") String Objects, Function<Stream<String>, R> data__Objects);
 
     /**
      * Represents one detached query row.

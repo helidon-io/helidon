@@ -45,6 +45,8 @@ public interface StreamingAlternateInputs<T> {
      * @param <R> The calculation determines the result type.
      * @return The nonnull calculated result is returned after successful cleanup.
      */
+    // The parameter name deliberately matches the generated SQL field.
+    @SuppressWarnings("checkstyle:ParameterName")
     @Jdbc.Statement("SELECT DATA_VALUE FROM ST_VALUE WHERE :value IS NULL OR DATA_VALUE = :value ORDER BY ID")
     <R> R calculate(@Data.Param("value") T SQL_CALCULATE, Function<Stream<T>, R> rows);
 }

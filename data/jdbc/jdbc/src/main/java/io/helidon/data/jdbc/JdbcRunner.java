@@ -298,29 +298,30 @@ final class JdbcRunner {
      * @param statement statement to close second
      * @param lease connection lease to close last
      * @param previousFailure earlier operation or cleanup failure
+     * @param streaming Whether cleanup follows the managed streaming failure policy.
      * @return first failure, or {@code null}
      */
     private static Throwable closeAll(JdbcOperation operation,
                                       ResultSet resultSet,
                                       PreparedStatement statement,
                                       JdbcConnectionLease lease,
-                                      Throwable previousFailure) {
+                                      Throwable previousFailure,
+                                      boolean streaming) {
         // SQL failures must enter the bounded sanitizer before cleanup is attached. Application and mapper failures
         // keep their original identity.
         if (previousFailure instanceof SQLException) {
-            Throwable failure = close(resultSet, "closing a result set", previousFailure);
-            failure = close(statement, "closing a statement", failure);
-            return close(lease, "closing a connection lease", failure);
+            Throwable failure = close(resultSet, "closing a result set", previousFailure, streaming);
+            failure = close(statement, "closing a statement", failure, streaming);
+            return close(lease, "closing a connection lease", failure, streaming);
         }
-        Throwable failure = close(resultSet, "closing a result set", null);
-        failure = close(statement, "closing a statement", failure);
-        failure = close(lease, "closing a connection lease", failure);
+        Throwable failure = close(resultSet, "closing a result set", null, streaming);
+        failure = close(statement, "closing a statement", failure, streaming);
+        failure = close(lease, "closing a connection lease", failure, streaming);
         if (previousFailure == null) {
             return failure;
         }
-        if (failure instanceof Error && !(previousFailure instanceof Error)) {
-            failure.addSuppressed(previousFailure);
-            return failure;
+        if (streaming && failure instanceof Error && !(previousFailure instanceof Error)) {
+            return JdbcStreamScope.merge(previousFailure, failure);
         }
         if (failure != null) {
             previousFailure.addSuppressed(cleanupException(operation, failure));
@@ -334,27 +335,32 @@ final class JdbcRunner {
      * @param resource resource to close
      * @param operation stable cleanup operation label
      * @param previousFailure earlier cleanup failure
+     * @param streaming Whether cleanup follows the managed streaming failure policy.
      * @return first cleanup failure, or {@code null}
      */
-    private static Throwable close(AutoCloseable resource, String operation, Throwable previousFailure) {
+    private static Throwable close(AutoCloseable resource, String operation, Throwable previousFailure, boolean streaming) {
         if (resource == null) {
             return previousFailure;
         }
         try {
             resource.close();
         } catch (Throwable closeFailure) {
-            if (closeFailure instanceof Error) {
+            if (streaming && closeFailure instanceof Error) {
                 if (previousFailure == null) {
                     return closeFailure;
                 }
                 if (previousFailure instanceof Error) {
-                    if (previousFailure != closeFailure) {
-                        previousFailure.addSuppressed(closeFailure);
-                    }
-                    return previousFailure;
+                    // Keep a diagnostic when the later error already refers to the first error.
+                    Throwable retained = closeFailure != previousFailure
+                            && JdbcStreamScope.contains(closeFailure, previousFailure)
+                            ? JdbcExceptionTranslator.sanitize(operation, closeFailure)
+                            : closeFailure;
+                    return JdbcStreamScope.merge(previousFailure, retained);
                 }
-                closeFailure.addSuppressed(JdbcExceptionTranslator.sanitize("retaining an earlier cleanup failure",
-                                                                            previousFailure));
+                return JdbcStreamScope.merge(closeFailure,
+                        JdbcExceptionTranslator.sanitize("retaining an earlier cleanup failure", previousFailure));
+            }
+            if (previousFailure == null && closeFailure instanceof Error) {
                 return closeFailure;
             }
             if (previousFailure == null) {
@@ -461,7 +467,7 @@ final class JdbcRunner {
         ResultSet resultSet = scope == null ? null : scope.resultSet();
         failure = streaming && scope != null
                 ? scope.closeResources(failure)
-                : closeAll(operation, resultSet, statement, lease, failure);
+                : closeAll(operation, resultSet, statement, lease, failure, streaming);
         if (streaming && lease != null) {
             if (failure != null) {
                 lease.processingFailed();
@@ -651,7 +657,7 @@ final class JdbcRunner {
             }
             // Resource release must not release the enclosing callback reservation.
             resourcesClosed = true;
-            Throwable failure = closeAll(operation, resultSet, statement, lease, previousFailure);
+            Throwable failure = closeAll(operation, resultSet, statement, lease, previousFailure, true);
             resultSet = null;
             return failure;
         }

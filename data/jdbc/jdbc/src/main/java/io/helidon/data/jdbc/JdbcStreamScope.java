@@ -31,6 +31,47 @@ final class JdbcStreamScope {
     private Throwable failure;
     private List<Throwable> laterFailures;
 
+    static Throwable merge(Throwable first, Throwable caught) {
+        if (first == null) {
+            return caught;
+        }
+        if (first == caught) {
+            return first;
+        }
+        boolean linked = contains(first, caught) || contains(caught, first);
+        if (caught instanceof Error && !(first instanceof Error)) {
+            if (!linked) {
+                caught.addSuppressed(first);
+            }
+            return caught;
+        }
+        if (!linked) {
+            first.addSuppressed(caught);
+        }
+        return first;
+    }
+
+    static boolean contains(Throwable graph, Throwable candidate) {
+        var pending = new ArrayDeque<Throwable>();
+        var visited = Collections.newSetFromMap(new IdentityHashMap<Throwable, Boolean>());
+        pending.add(graph);
+        while (!pending.isEmpty()) {
+            Throwable current = pending.removeFirst();
+            if (current == candidate) {
+                return true;
+            }
+            if (!visited.add(current)) {
+                continue;
+            }
+            Throwable cause = current.getCause();
+            if (cause != null) {
+                pending.add(cause);
+            }
+            Collections.addAll(pending, current.getSuppressed());
+        }
+        return false;
+    }
+
     void check() {
         checkThread();
         if (closed) {
@@ -120,46 +161,6 @@ final class JdbcStreamScope {
         if (failure != null) {
             throw (RuntimeException) failure;
         }
-    }
-    private static Throwable merge(Throwable first, Throwable caught) {
-        if (first == null) {
-            return caught;
-        }
-        if (first == caught) {
-            return first;
-        }
-        boolean linked = contains(first, caught) || contains(caught, first);
-        if (caught instanceof Error && !(first instanceof Error)) {
-            if (!linked) {
-                caught.addSuppressed(first);
-            }
-            return caught;
-        }
-        if (!linked) {
-            first.addSuppressed(caught);
-        }
-        return first;
-    }
-
-    private static boolean contains(Throwable graph, Throwable candidate) {
-        var pending = new ArrayDeque<Throwable>();
-        var visited = Collections.newSetFromMap(new IdentityHashMap<Throwable, Boolean>());
-        pending.add(graph);
-        while (!pending.isEmpty()) {
-            Throwable current = pending.removeFirst();
-            if (current == candidate) {
-                return true;
-            }
-            if (!visited.add(current)) {
-                continue;
-            }
-            Throwable cause = current.getCause();
-            if (cause != null) {
-                pending.add(cause);
-            }
-            Collections.addAll(pending, current.getSuppressed());
-        }
-        return false;
     }
 
 }
