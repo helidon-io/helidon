@@ -150,6 +150,13 @@ final class JdbcMethodPlan {
             if (!stream.equals(JdbcCodegenTypes.STREAM)) {
                 throw failure(method, "A streaming control must consume Stream<T>.");
             }
+            if (calculation && !calculationAssignable(control.typeArguments().get(1), method.typeName(),
+                                                      method, roundContext.typeHierarchyResolver(), false)) {
+                throw failure(method, "The Function callback result type '"
+                        + control.typeArguments().get(1).resolvedName()
+                        + "' is incompatible with the repository method return type '"
+                        + method.typeName().resolvedName() + "'.");
+            }
             result = new Return(calculation ? ReturnShape.STREAM_HANDLE : ReturnShape.STREAM,
                                 singleTypeArgument(method, stream));
         }
@@ -389,6 +396,93 @@ final class JdbcMethodPlan {
                     + "' must have one concrete generic argument.");
         }
         return type.typeArguments().getFirst();
+    }
+
+    private static boolean calculationAssignable(TypeName source, TypeName target, TypedElementInfo method,
+                                                   TypeHierarchyResolver resolver, boolean argument) {
+        if (ResolvedType.create(source).equals(ResolvedType.create(target))) {
+            return true;
+        }
+        if (argument) {
+            if (!target.wildcard()) {
+                return false;
+            }
+            if (target.upperBounds().isEmpty() && target.lowerBounds().isEmpty()) {
+                return true;
+            }
+            if (!target.upperBounds().isEmpty()) {
+                if (source.wildcard() && !source.lowerBounds().isEmpty()) {
+                    return false;
+                }
+                List<TypeName> bounds = source.wildcard() ? source.upperBounds() : List.of(source);
+                if (bounds.isEmpty()) {
+                    bounds = List.of(TypeNames.OBJECT);
+                }
+                List<TypeName> sourceBounds = bounds;
+                return target.upperBounds().stream().allMatch(bound -> sourceBounds.stream()
+                        .anyMatch(value -> calculationAssignable(value, bound, method, resolver, false)));
+            }
+            if (source.wildcard() && source.lowerBounds().isEmpty()) {
+                return false;
+            }
+            List<TypeName> bounds = source.wildcard() ? source.lowerBounds() : List.of(source);
+            return target.lowerBounds().stream().allMatch(bound -> bounds.stream()
+                    .anyMatch(value -> calculationAssignable(bound, value, method, resolver, false)));
+        }
+        if (target.equals(TypeNames.OBJECT)) {
+            return true;
+        }
+        if (source.array() && !target.array()) {
+            return target.equals(JdbcCodegenTypes.CLONEABLE) || target.equals(JdbcCodegenTypes.SERIALIZABLE);
+        }
+        if (source.array() && target.array()) {
+            TypeName component = source.componentType().orElseThrow();
+            TypeName targetComponent = target.componentType().orElseThrow();
+            if (component.primitive() || targetComponent.primitive()) {
+                return component.equals(targetComponent);
+            }
+            return calculationAssignable(component, targetComponent, method, resolver, false);
+        }
+        if (source.generic() && !source.array() && source.typeArguments().isEmpty()) {
+            TypeName variable = method.typeParameters().stream().filter(type -> type.name().equals(source.name()))
+                    .findFirst().orElse(source);
+            List<TypeName> bounds = variable.upperBounds().isEmpty() ? List.of(TypeNames.OBJECT) : variable.upperBounds();
+            return bounds.stream().anyMatch(bound -> calculationAssignable(bound, target, method, resolver, false));
+        }
+        if (target.generic() && !target.array() && target.typeArguments().isEmpty()) {
+            return false;
+        }
+        if (target.primitive()) {
+            TypeName primitive = source.unboxed();
+            if (primitive.equals(target)) {
+                return true;
+            }
+            return primitive.primitive() && switch (primitive.name()) {
+            case "byte" -> Set.of("short", "int", "long", "float", "double").contains(target.name());
+            case "short", "char" -> Set.of("int", "long", "float", "double").contains(target.name());
+            case "int" -> Set.of("long", "float", "double").contains(target.name());
+            case "long" -> Set.of("float", "double").contains(target.name());
+            case "float" -> target.name().equals("double");
+            default -> false;
+            };
+        }
+        if (target.array()) {
+            return false;
+        }
+        TypeName resolved = resolver.resolveSupertype(source.boxed(), target.genericTypeName()).orElse(null);
+        if (resolved == null) {
+            return false;
+        }
+        if (target.typeArguments().isEmpty() || resolved.typeArguments().isEmpty()) {
+            return true;
+        }
+        for (int index = 0; index < target.typeArguments().size(); index++) {
+            if (!calculationAssignable(resolved.typeArguments().get(index), target.typeArguments().get(index),
+                                       method, resolver, true)) {
+                return false;
+            }
+        }
+        return true;
     }
 
     /**

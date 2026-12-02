@@ -225,13 +225,16 @@ final class JdbcMethodGenerator {
                 .addAnnotation(Annotation.create(Override.class));
         plan.method().typeParameters()
                 .forEach(typeParameter -> method.addGenericArgument(TypeArgument.create(typeParameter)));
-        // Repository parameters can shadow unqualified generated fields. Override parameter names are not part of
+        // Repository parameters can shadow generated fields and type references. Override parameter names are not part of
         // the Java method signature, so rename only colliding implementation parameters and retain their bind mapping.
         Set<String> generatedFieldNames = new HashSet<>();
         generatedFieldNames.add(JdbcCodegenConstants.JDBC_CLIENT_NAME);
         generatedFieldNames.add(plan.sqlFieldName());
         generatedFieldNames.add(JdbcCodegenConstants.OPTIONAL_VALUE_PARAMETER_NAME);
         generatedFieldNames.add(JdbcCodegenConstants.ROW_PARAMETER_NAME);
+        if (plan.returnShape().streaming()) {
+            generatedFieldNames.add(Objects.class.getSimpleName());
+        }
         if (plan.mappingKind() != JdbcMethodPlan.MappingKind.SCALAR) {
             generatedFieldNames.add(plan.mapperFieldName());
         }

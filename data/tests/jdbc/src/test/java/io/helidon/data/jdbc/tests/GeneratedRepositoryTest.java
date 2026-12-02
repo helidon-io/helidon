@@ -78,6 +78,7 @@ class GeneratedRepositoryTest {
     @Test
     void streamsWithRepeatedAliasedTypedNullBindings() throws SQLException {
         for (int mode = 0; mode < 3; mode++) {
+            String description = "Streaming binding mode " + mode;
             DataSource source = mock(DataSource.class);
             Connection connection = mock(Connection.class);
             PreparedStatement statement = mock(PreparedStatement.class);
@@ -93,13 +94,14 @@ class GeneratedRepositoryTest {
             when(metadata.getColumnCount()).thenReturn(1);
             when(result.next()).thenReturn(true, false);
             when(result.getString(1)).thenReturn("value");
-            StreamingQueryRepository repository = new StreamingQueryRepository__Jdbc(JdbcClient.builder().dataSource(source).build());
+            StreamingQueryRepository repository =
+                    new StreamingQueryRepository__Jdbc(JdbcClient.builder().dataSource(source).build());
 
             verify(source, never()).getConnection();
             switch (mode) {
-            case 0 -> repository.values(null, stream -> assertThat(stream.count(), is(1L)));
-            case 1 -> assertThat(repository.calculate(null, Stream::count), is(1L));
-            case 2 -> assertThat(repository.calculateNamed(null, Stream::count), is(1L));
+            case 0 -> repository.values(null, stream -> assertThat(description, stream.count(), is(1L)));
+            case 1 -> assertThat(description, repository.calculate(null, Stream::count), is(1L));
+            case 2 -> assertThat(description, repository.calculateNamed(null, Stream::count), is(1L));
             default -> throw new AssertionError();
             }
 

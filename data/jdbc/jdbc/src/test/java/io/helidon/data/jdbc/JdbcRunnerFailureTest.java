@@ -47,7 +47,6 @@ import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyInt;
 import static org.mockito.Mockito.doAnswer;
-import static org.mockito.Mockito.doNothing;
 import static org.mockito.Mockito.doThrow;
 import static org.mockito.Mockito.inOrder;
 import static org.mockito.Mockito.mock;
@@ -615,6 +614,45 @@ class JdbcRunnerFailureTest {
         order.verify(resultSet).close();
         order.verify(statement).close();
         order.verify(connection).close();
+    }
+
+    /**
+     * Materialized terminals preserve mapper failures when cleanup reports an error.
+     */
+    @Test
+    void preservesMaterializedMapperFailureAfterCleanupError() throws Exception {
+        for (boolean keys : new boolean[] {false, true}) {
+            for (String terminal : List.of("one", "optional", "list")) {
+                setUp();
+                String description = "keys=" + keys + ", terminal=" + terminal;
+                ResultSet resultSet = keys ? prepareSuccessfulGeneratedKeys() : prepareSuccessfulQuery();
+                AssertionError closing = new AssertionError("PRIVATE_CLEANUP_DETAIL");
+                doThrow(closing).when(resultSet).close();
+                IllegalArgumentException processing = new IllegalArgumentException("Mapping failed.");
+                JdbcClient.RowMapper<String> mapper = _ -> {
+                    throw processing;
+                };
+                var rows = keys ? client.create("INSERT INTO TEST_VALUE DEFAULT VALUES").generatedKeys().map(mapper)
+                        : client.create("SELECT VALUE FROM TEST_VALUE").map(mapper);
+                Runnable operation = switch (terminal) {
+                case "one" -> rows::one;
+                case "optional" -> rows::optional;
+                case "list" -> rows::list;
+                default -> throw new AssertionError(terminal);
+                };
+                assertThat(description, assertThrows(IllegalArgumentException.class, operation::run, description),
+                           sameInstance(processing));
+                assertThat(description, processing.getSuppressed().length, is(1));
+                Throwable diagnostic = processing.getSuppressed()[0];
+                assertThat(description, diagnostic, not(sameInstance(closing)));
+                assertThat(description, diagnostic.toString(), not(containsString("PRIVATE_CLEANUP_DETAIL")));
+                assertThat(description, diagnostic.getCause(), nullValue());
+                InOrder cleanup = inOrder(resultSet, statement, connection);
+                cleanup.verify(resultSet).close();
+                cleanup.verify(statement).close();
+                cleanup.verify(connection).close();
+            }
+        }
     }
 
     @Test
