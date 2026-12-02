@@ -113,7 +113,7 @@ final class StringMatcherGenerator {
             } else {
                 field.addContent(JsonTypes.JSON_STRING_MATCHER);
                 if (raw && !hashFirst) {
-                    field.addContent(utf8 ? ".utf8Matcher(" : ".asciiMatcher(")
+                    field.addContent(utf8 ? ".utf8(" : ".ascii(")
                             .addContent(type).addContent("::" + entry + ", ")
                             .addContent(type).addContent("::" + rawMethod + ", ");
                     if (utf8) {
@@ -155,7 +155,7 @@ final class StringMatcherGenerator {
             owner.addMethod(method -> method.name("createPropertyNameMatcher").isStatic(true)
                     .accessModifier(AccessModifier.PRIVATE)
                     .returnType(JsonTypes.JSON_STRING_MATCHER).addParameter(TypeName.create(String[].class), "names")
-                    .addContent("return ").addContent(JsonTypes.JSON_STRING_MATCHER).addContent(".asciiMatcher(")
+                    .addContent("return ").addContent(JsonTypes.JSON_STRING_MATCHER).addContent(".ascii(")
                     .addContent(JsonTypes.JSON_STRING_MATCHER).addContent(".create(names), ").addContent(type)
                     .addContentLine("::" + rawMethod + ", names);"));
             return;

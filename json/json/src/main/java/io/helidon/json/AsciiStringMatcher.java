@@ -61,7 +61,7 @@ abstract class AsciiStringMatcher implements JsonStringMatcher {
         return singleWord ? new ShortPrefix(decoded, selector, literals) : new Prefix(decoded, selector, literals);
     }
 
-    static JsonStringMatcher utf8Matcher(JsonStringMatcher decoded, Utf8Selector selector, int offset, String[] names) {
+    static JsonStringMatcher utf8(JsonStringMatcher decoded, Utf8Selector selector, int offset, String[] names) {
         Objects.requireNonNull(decoded);
         Objects.requireNonNull(selector);
         Objects.requireNonNull(names);

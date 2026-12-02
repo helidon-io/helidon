@@ -289,9 +289,9 @@ class GeneratedSourceMetadataTest {
         assertThat(ordinary, containsString("JsonStringMatcher PROPERTY_NAMES = JsonStringMatcher.create("));
         String byByte = Files.readString(generatedSource(result, "ByteCodes__GeneratedConverter.java"));
         assertThat(byByte, containsString("JsonStringMatcher PROPERTY_NAMES = createPropertyNameMatcher("));
-        assertThat(byByte, containsString("JsonStringMatcher.asciiMatcher(JsonStringMatcher.create(names),"));
+        assertThat(byByte, containsString("JsonStringMatcher.ascii(JsonStringMatcher.create(names),"));
         String shared = Files.readString(generatedSource(result, "Shared__GeneratedConverter.java"));
-        assertThat(shared, containsString("JsonStringMatcher PROPERTY_NAMES = JsonStringMatcher.asciiMatcher("));
+        assertThat(shared, containsString("JsonStringMatcher PROPERTY_NAMES = JsonStringMatcher.ascii("));
     }
 
     @Test
@@ -447,7 +447,7 @@ class GeneratedSourceMetadataTest {
 
         assertCompilationSuccess(result);
         String content = Files.readString(generatedSource(result, "LongFields__GeneratedConverter.java"));
-        assertThat(content, containsString("JsonStringMatcher.utf8Matcher("));
+        assertThat(content, containsString("JsonStringMatcher.utf8("));
         assertThat(content, containsString("::matchPropertyNameUtf8, 29,"));
     }
 
@@ -620,8 +620,8 @@ class GeneratedSourceMetadataTest {
         String empty = Files.readString(generatedSource(result, "Prefixes_EmptyFirst__GeneratedConverter.java"));
         String one = Files.readString(generatedSource(result, "Prefixes_OneCharacter__GeneratedConverter.java"));
         String matcher = Files.readString(generatedSource(result, "JsonStringMatcher__GeneratedConverter.java"));
-        assertThat(matcher, containsString("JsonStringMatcher.asciiMatcher("));
-        assertThat(different, containsString("JsonStringMatcher.asciiMatcher("));
+        assertThat(matcher, containsString("JsonStringMatcher.ascii("));
+        assertThat(different, containsString("JsonStringMatcher.ascii("));
         assertThat(different, containsString("matchPropertyNameAscii(long first)"));
         assertThat(different, containsString("switch ((int) first & 16777215)"));
         assertThat(different, containsString("case 0x226469 -> 0;"));
@@ -633,7 +633,7 @@ class GeneratedSourceMetadataTest {
         assertThat(fourBytes, containsString("switch ((int) first)"));
         assertThat(fourBytes, containsString("case 0x22636261 -> 0;"));
         assertThat(empty, containsString("switch ((int) first & 255)"));
-        assertThat(empty, containsString("JsonStringMatcher.asciiMatcher("));
+        assertThat(empty, containsString("JsonStringMatcher.ascii("));
         assertThat(empty, containsString("case 0x22 -> 0;"));
         assertThat(one, containsString("switch ((int) first & 65535)"));
         assertThat(one, containsString("matchPropertyNameAscii(long first)"));

@@ -53,7 +53,7 @@ public interface JsonStringMatcher {
      * @param names registered names in ordinal order
      * @return matcher with an ASCII fast path
      */
-    static JsonStringMatcher asciiMatcher(JsonStringMatcher decoded, AsciiSelector selector, String... names) {
+    static JsonStringMatcher ascii(JsonStringMatcher decoded, AsciiSelector selector, String... names) {
         return AsciiStringMatcher.create(decoded, selector, names);
     }
 
@@ -68,7 +68,7 @@ public interface JsonStringMatcher {
      * @param names registered names in the same ordinal order as the decoded matcher
      * @return matcher with an ASCII prefix fast path
      */
-    static JsonStringMatcher asciiMatcher(JsonStringMatcher decoded, LongToIntFunction selector, String... names) {
+    static JsonStringMatcher ascii(JsonStringMatcher decoded, LongToIntFunction selector, String... names) {
         return AsciiStringMatcher.create(decoded, selector, names);
     }
 
@@ -84,8 +84,8 @@ public interface JsonStringMatcher {
      * @return matcher with a raw UTF-8 fast path
      * @throws IllegalArgumentException if the offset is negative
      */
-    static JsonStringMatcher utf8Matcher(JsonStringMatcher decoded, Utf8Selector selector, int offset, String... names) {
-        return AsciiStringMatcher.utf8Matcher(decoded, selector, offset, names);
+    static JsonStringMatcher utf8(JsonStringMatcher decoded, Utf8Selector selector, int offset, String... names) {
+        return AsciiStringMatcher.utf8(decoded, selector, offset, names);
     }
 
     /**
