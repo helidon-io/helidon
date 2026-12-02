@@ -554,7 +554,8 @@ public interface JsonParser {
      * For an array element or object member value, the next call to {@link #nextToken()}
      * returns a comma if another element or member follows, or the closing token of the enclosing array or object.
      * The value is skipped without constructing Java objects.
-     * Built-in text parsers validate the syntax of skipped numbers without converting them to a Java numeric type.
+     * Built-in text parsers reject a comma or colon at the current position and validate the syntax
+     * of skipped numbers without converting them to a Java numeric type.
      * </p>
      * @throws JsonException if parsing fails
      */

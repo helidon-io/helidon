@@ -1146,10 +1146,6 @@ class JsonParserArray extends JsonTextParser {
         case 'n':
             skipLiteral(3, NULL_WORD);
             break;
-        case ',':
-        case ':':
-            //NOOP
-            break;
         default:
             throw createException("Invalid JSON value to skip", currentByte());
         }

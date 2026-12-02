@@ -175,6 +175,17 @@ class PolymorphicEmptyObjectTest {
 
     @ParameterizedTest
     @EnumSource(value = Input.class, names = {"ARRAY", "STREAM", "SHORT_READ_STREAM"})
+    void skippedDiscriminatorRejectsSeparatorsAsValues(Input input) {
+        for (String value : List.of(":", ",", "{\"nested\"::}", "[1,,,2]")) {
+            String json = "{\"kind\":" + value + ",\"name\":\"sample\"}";
+            assertThrows(JsonException.class,
+                         () -> binding.deserialize(input.parser(json), PolymorphicOrderTest.Sample.class),
+                         json);
+        }
+    }
+
+    @ParameterizedTest
+    @EnumSource(value = Input.class, names = {"ARRAY", "STREAM", "SHORT_READ_STREAM"})
     void skippedDiscriminatorRequiresValidNumber(Input input) {
         for (String number : List.of("1e", "1.", "01", "-")) {
             String json = "{\"kind\":" + number + ",\"name\":\"sample\"}";
