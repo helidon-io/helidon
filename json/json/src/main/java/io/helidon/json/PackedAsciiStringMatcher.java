@@ -17,6 +17,7 @@
 package io.helidon.json;
 
 import java.util.Arrays;
+import java.util.Optional;
 
 import static io.helidon.json.JsonParserArray.FNV_OFFSET_BASIS;
 import static io.helidon.json.JsonParserArray.FNV_PRIME;
@@ -251,24 +252,24 @@ final class PackedAsciiStringMatcher extends AsciiStringMatcher {
             return size >= MIN_NAMES && size <= MAX_NAMES;
         }
 
-        static Dictionary tryCreate(String[] names) {
+        static Optional<Dictionary> create(String[] names) {
             Literal[] literals = new Literal[names.length];
             boolean secondWord = false;
             int prefixWidth = Integer.BYTES;
             for (int i = 0; i < names.length; i++) {
                 String name = names[i];
                 if (name == null || name.length() >= 2 * Long.BYTES) {
-                    return null;
+                    return Optional.empty();
                 }
                 Literal literal = Literal.create(name);
                 if (literal == null) {
-                    return null;
+                    return Optional.empty();
                 }
                 literals[i] = literal;
                 prefixWidth = Math.min(prefixWidth, literal.length() + 1);
                 secondWord |= literal.length() >= Long.BYTES;
             }
-            return secondWord ? create(names, literals, prefixWidth) : null;
+            return secondWord ? create(names, literals, prefixWidth) : Optional.empty();
         }
 
         @Override
@@ -302,7 +303,7 @@ final class PackedAsciiStringMatcher extends AsciiStringMatcher {
             return -1;
         }
 
-        private static Dictionary create(String[] names, Literal[] literals, int prefixWidth) {
+        private static Optional<Dictionary> create(String[] names, Literal[] literals, int prefixWidth) {
             int slots = Integer.highestOneBit(2 * literals.length - 1) << 1;
             int shift = Long.SIZE - Integer.numberOfTrailingZeros(slots);
             Entry[] entries = new Entry[slots];
@@ -321,7 +322,7 @@ final class PackedAsciiStringMatcher extends AsciiStringMatcher {
                             throw new IllegalArgumentException("Duplicate string in matcher: " + names[ordinal]);
                         }
                         if (++shared > MAX_PREFIX_FAN_OUT) {
-                            return null;
+                            return Optional.empty();
                         }
                         state = entry.prefixState;
                     }
@@ -336,8 +337,8 @@ final class PackedAsciiStringMatcher extends AsciiStringMatcher {
                 entries[slot] = entry;
                 hashBuckets[hashSlot] = entry;
             }
-            return new Dictionary(shift, prefixWidth, names.length, entries,
-                                  Arrays.copyOf(prefixes, prefixCount + 1), hashBuckets);
+            return Optional.of(new Dictionary(shift, prefixWidth, names.length, entries,
+                                              Arrays.copyOf(prefixes, prefixCount + 1), hashBuckets));
         }
 
         private static int index(long word, int shift) {

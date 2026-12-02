@@ -41,15 +41,13 @@ public interface JsonStringMatcher {
      */
     static JsonStringMatcher create(String... names) {
         Objects.requireNonNull(names);
-        if (PackedAsciiStringMatcher.Dictionary.supportsSize(names.length)) {
-            String[] registered = names.clone();
-            var dictionary = PackedAsciiStringMatcher.Dictionary.tryCreate(registered);
-            if (dictionary != null) {
-                return new PackedAsciiStringMatcher(dictionary);
-            }
-            return new RuntimeStringMatcher(registered);
+        if (!PackedAsciiStringMatcher.Dictionary.supportsSize(names.length)) {
+            return new RuntimeStringMatcher(names);
         }
-        return new RuntimeStringMatcher(names);
+        String[] registered = names.clone();
+        return PackedAsciiStringMatcher.Dictionary.create(registered)
+                .<JsonStringMatcher>map(PackedAsciiStringMatcher::new)
+                .orElseGet(() -> new RuntimeStringMatcher(registered));
     }
 
     /**
