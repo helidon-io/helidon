@@ -256,7 +256,7 @@ retained, so a later call can retry.
 A batch is a delivery and performance boundary, not necessarily a transport transaction. When batch delivery fails,
 `BatchDeliveryException` describes each item as `SUCCEEDED`, `FAILED`, `NOT_ATTEMPTED`, or `INDETERMINATE`.
 
-## Emit messages
+## Send messages
 
 Inject a generated `Emitter<T>` with exactly one named channel qualifier and a concrete payload type. Raw, wildcard,
 and unresolved generic emitter payload types are rejected during code generation:
