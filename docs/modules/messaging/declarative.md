@@ -326,31 +326,16 @@ channel with an actual output. The target is represented by the optional `DeadLe
 policy.
 
 Configuration can use the FT retry keys `calls`, `delay`, `delay-factor`, `jitter`, `jitter-factor`, `max-delay`,
-`overall-timeout`, and `enable-metrics`. Programmatic `FailurePolicy` declarations can additionally use `applyOn` and
-`skipOn` on their FT retry configuration to select retryable throwables. Messaging retries `RuntimeException` by default
+`overall-timeout`, and `enable-metrics`. Messaging retries `RuntimeException` by default
 and never retries `Error` or `MessagingRejectedException`. The overall timeout continues across failed and deferred
 subsets of the same retained delivery; partial success never resets its retry budget. For a structured batch failure,
 throwable selection uses the aligned delivery exception's application cause and applies that decision to the current
 failed subset.
 
-`MessagingIncomingConfig.failure()` exposes `MessagingFailureConfig`, with optional `retry`, `onExhausted`, and
-`deadLetter` values. When `retry` is present, it supplies a complete FT `Retry` instance: omitted retry options use FT
-defaults of three calls, a 200-millisecond initial delay, and a one-second overall timeout. Retry options do not inherit
+When an incoming channel's `failure` configuration includes `retry`, omitted retry options use the FT defaults
+of three calls, a 200-millisecond initial delay, and a one-second overall timeout. Retry options do not inherit
 individual values from the declared policy or messaging defaults. When `retry` is absent, the runtime uses the handler's
 declared `Retry`, or the shared messaging default described above if no handler policy is supplied.
-
-The incoming configuration builder's `.failure(failure)` method accepts the same settings programmatically. The runtime
-uses the supplied `Retry` instance directly:
-
-```java
-Retry retry = Retry.builder().calls(1).build();
-MessagingFailureConfig failure = MessagingFailureConfig.builder()
-        .retry(retry)
-        .onExhausted(FailureDisposition.DROP)
-        .build();
-```
-
-When constructing a complete `FailurePolicy` directly, pass the `Retry` instance to `FailurePolicy.Builder.retry`.
 
 A dead-letter target must use the source payload type. Its local receivers must accept `DeadLetterMessage<T>` or a
 compatible `Message<T>` envelope, and dead-letter routes cannot form cycles. These constraints are validated before
@@ -397,6 +382,8 @@ Exhaustion has these results:
 
 `@Messaging.OnFailure` does not retry calls made through a local `Emitter`; an emitter returns its delivery exception
 directly.
+
+To configure the same policy in Java, see [Configure an incoming failure policy](imperative.md#configure-an-incoming-failure-policy).
 
 ## Configure execution limits
 

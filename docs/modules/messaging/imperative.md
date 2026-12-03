@@ -117,6 +117,23 @@ try (MessagingGraph graph = builder.build()) {
 The configured `KafkaConnector` supplies the shared bootstrap servers. The graph reads execution overrides from the
 typed configurations, then asks the connector to create fresh channel connections whose resources belong to the graph.
 
+## Configure an incoming failure policy
+
+Pass a `MessagingFailureConfig` to the incoming channel configuration builder's `failure(failure)` method.
+For example, to drop a delivery after one failed attempt:
+
+```java
+Retry retry = Retry.builder().calls(1).build();
+MessagingFailureConfig failure = MessagingFailureConfig.builder()
+        .retry(retry)
+        .onExhausted(FailureDisposition.DROP)
+        .build();
+```
+
+`MessagingIncomingConfig.failure()` exposes the configured `retry`, `onExhausted`, and `deadLetter` options.
+The runtime uses the supplied `Retry` instance directly. When building a `FailurePolicy`, pass it to
+`FailurePolicy.Builder.retry`. Use `applyOn` and `skipOn` on the retry builder to select which exceptions to retry.
+
 ## Emit batches
 
 The same `Message<T>`, `MessageBatch<T>`, and `Emitter<T>` contracts are used by both APIs:
