@@ -1,5 +1,5 @@
 /*
- * Copyright (c) 2020, 2024 Oracle and/or its affiliates.
+ * Copyright (c) 2020, 2026 Oracle and/or its affiliates.
  *
  * Licensed under the Apache License, Version 2.0 (the "License");
  * you may not use this file except in compliance with the License.
@@ -26,8 +26,12 @@ import java.time.OffsetTime;
 import java.time.ZonedDateTime;
 import java.util.Arrays;
 import java.util.Date;
+import java.util.Locale;
 
+import graphql.GraphQLContext;
+import graphql.execution.CoercedVariables;
 import graphql.language.StringValue;
+import graphql.language.Value;
 import graphql.scalars.ExtendedScalars;
 import graphql.schema.Coercing;
 import graphql.schema.CoercingParseLiteralException;
@@ -376,20 +380,23 @@ class CustomScalars {
         }
 
         @Override
-        public Object serialize(Object dataFetcherResult) throws CoercingSerializeException {
+        public Object serialize(Object dataFetcherResult, GraphQLContext graphQLContext, Locale locale)
+                throws CoercingSerializeException {
             return dataFetcherResult instanceof String
                     ? (String) dataFetcherResult
-                    : originalCoercing.serialize(dataFetcherResult);
+                    : originalCoercing.serialize(dataFetcherResult, graphQLContext, locale);
         }
 
         @Override
-        public I parseValue(Object input) throws CoercingParseValueException {
-            return (I) originalCoercing.parseValue(input);
+        public I parseValue(Object input, GraphQLContext graphQLContext, Locale locale)
+                throws CoercingParseValueException {
+            return (I) originalCoercing.parseValue(input, graphQLContext, locale);
         }
 
         @Override
-        public I parseLiteral(Object input) throws CoercingParseLiteralException {
-            return (I) originalCoercing.parseLiteral(input);
+        public I parseLiteral(Value<?> input, CoercedVariables variables, GraphQLContext graphQLContext, Locale locale)
+                throws CoercingParseLiteralException {
+            return (I) originalCoercing.parseLiteral(input, variables, graphQLContext, locale);
         }
     }
 }
