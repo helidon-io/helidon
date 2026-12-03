@@ -102,14 +102,15 @@ public class HelidonJunitExtension extends TestJunitExtension
     public Object createTestInstance(TestInstanceFactoryContext fc, ExtensionContext ctx) {
         initStaticContext(ctx);
         return supplyChecked(ctx, () -> {
-            // Instrument the test class
             // Use a proxy to start the container lazily
-            Class<?> testClass = instrument(ctx.getRequiredTestClass(), List.of(), List.of(),
-                    (type, method) -> {
-                        // class context store specific to the intercepted method
-                        Store store = store(ctx, method);
-                        return requiredContainer(store).resolveInstance(type);
-                    });
+
+            // The generated proxy class maintains a static reference to the invocation handler
+            // Use a closeable resource to clear the extension context reference
+            TestInstanceResolver resolver = new TestInstanceResolver(ctx);
+            store(classContext(ctx)).put(resolver, resolver);
+
+            // Instrument the test class
+            Class<?> testClass = instrument(ctx.getRequiredTestClass(), List.of(), List.of(), resolver::resolve);
             return Instrumented.allocateInstance(testClass);
         });
     }
@@ -261,5 +262,28 @@ public class HelidonJunitExtension extends TestJunitExtension
         return Arrays.stream(annotations)
                 .filter(it -> it.annotationType().getAnnotation(Qualifier.class) != null)
                 .toArray(Annotation[]::new);
+    }
+
+    private static final class TestInstanceResolver implements CloseableResource {
+
+        private ExtensionContext ctx;
+
+        TestInstanceResolver(ExtensionContext ctx) {
+            this.ctx = ctx;
+        }
+
+        <T> T resolve(Class<T> type, Method method) {
+            if (ctx == null) {
+                throw new IllegalStateException("ExtensionContext is closed");
+            }
+            // class context store specific to the intercepted method
+            Store store = store(ctx, method);
+            return requiredContainer(store).resolveInstance(type);
+        }
+
+        @Override
+        public void close() {
+            ctx = null;
+        }
     }
 }
