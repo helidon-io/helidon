@@ -216,6 +216,22 @@ class JsonParserReplayTest {
     }
 
     @ParameterizedTest
+    @EnumSource(ParserMethod.class)
+    void omittingFirstPropertyRequiresANameAfterTheComma(ParserMethod method) {
+        for (String whitespace : List.of("", " ", "\r\n\t")) {
+            JsonParser valid = method.createParser("{\"kind\":0," + whitespace + "\"name\":\"Milo\"}");
+            valid.nextToken();
+            JsonObject result = ObjectStartParser.create(valid, 0).readJsonObject();
+            assertThat(result, is(JsonObject.builder().set("name", "Milo").build()));
+
+            JsonParser invalid = method.createParser("{\"kind\":0," + whitespace + "}");
+            invalid.nextToken();
+            JsonParser replay = ObjectStartParser.create(invalid, 0);
+            assertThrows(JsonException.class, replay::readJsonObject);
+        }
+    }
+
+    @ParameterizedTest
     @ValueSource(booleans = {false, true})
     void orderedProbesRespectTheHiddenMemberAndNesting(boolean stream) {
         byte[] bytes = "{\"a\":{\"x\":1,\"y\":2},\"b\":[],\"kind\":0,\"tail\":4,\"end\":5}".getBytes(StandardCharsets.UTF_8);

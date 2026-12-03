@@ -57,7 +57,13 @@ final class ObjectPropertyParser extends JsonParserBase {
             }
             if (remaining == 0 && token == '"') {
                 token = omitProperty();
-                return token == ',' ? parser.nextToken() : token;
+                if (token == ',') {
+                    token = parser.nextToken();
+                    if (token != '"') {
+                        throw parser.createException("Expected a property name after the comma", token);
+                    }
+                }
+                return token;
             }
         }
         switch (token) {
