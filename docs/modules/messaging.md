@@ -514,7 +514,7 @@ and lifecycle. `MessagingGraph.builder()` returns a `MessagingConfig.Builder`, w
 
 During declarative setup, the configuration provider combines the root configuration, owning Service Registry, and
 consumer and emitter registrations into a typed `MessagingConfig`. `ChannelRegistry` receives that configuration and
-uses the owning registry for graph assembly. Delivery and failure handling use typed objects rather than configuration-tree
+builds the graph with `config.build()`. Delivery and failure handling use typed objects rather than configuration-tree
 lookups.
 
 ### Build and run a graph
