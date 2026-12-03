@@ -398,5 +398,21 @@ class CustomScalars {
                 throws CoercingParseLiteralException {
             return (I) originalCoercing.parseLiteral(input, variables, graphQLContext, locale);
         }
+
+        @Override
+        public Object serialize(Object dataFetcherResult) throws CoercingSerializeException {
+            return serialize(dataFetcherResult, GraphQLContext.getDefault(), Locale.getDefault());
+        }
+
+        @Override
+        public I parseValue(Object input) throws CoercingParseValueException {
+            return parseValue(input, GraphQLContext.getDefault(), Locale.getDefault());
+        }
+
+        @Override
+        public I parseLiteral(Object input) throws CoercingParseLiteralException {
+            return parseLiteral((Value<?>) input, CoercedVariables.emptyVariables(), GraphQLContext.getDefault(),
+                                Locale.getDefault());
+        }
     }
 }
