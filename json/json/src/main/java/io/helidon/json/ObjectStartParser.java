@@ -23,12 +23,14 @@ import java.util.Objects;
 import io.helidon.common.Api;
 
 /**
- * An implementation of the {@link io.helidon.json.JsonParser} which enforces object start as the current value.
- * Delegates all other calls to the provided JsonParser.
+ * A parser that supplies an opening brace before the remaining members of an object.
+ * At that opening brace, {@link #hasNext()} returns {@code true} and {@link #skip()} skips the
+ * remaining members, leaving the underlying parser on the closing brace.
  */
 @Api.Preview
 public final class ObjectStartParser extends JsonParserBase {
 
+    private static final JsonStringMatcher IGNORE_NAMES = (_, _, _, _) -> -1;
     private static final JsonParser OBJECT_START_PARSER = new ForcedObjectStartParser();
 
     private final JsonParser realParser;
@@ -217,7 +219,16 @@ public final class ObjectStartParser extends JsonParserBase {
 
     @Override
     public void skip() {
-        parser.skip();
+        if (switched) {
+            parser.skip();
+            return;
+        }
+        skipRemainingObject();
+    }
+
+    @Override
+    JsonParserBase nestingContext() {
+        return realParser instanceof JsonParserBase base ? base.nestingContext() : this;
     }
 
     @Override
@@ -263,6 +274,22 @@ public final class ObjectStartParser extends JsonParserBase {
         }
     }
 
+    private void skipRemainingObject() {
+        JsonParserBase context = nestingContext();
+        context.enterStructure();
+        try {
+            if (nextToken() == '}') {
+                return;
+            }
+            realParser.readProperty(IGNORE_NAMES);
+            do {
+                realParser.skip();
+            } while (realParser.nextProperty(IGNORE_NAMES) != END_OBJECT);
+        } finally {
+            context.exitStructure();
+        }
+    }
+
     private static final class ForcedObjectStartParser implements JsonParser {
 
         private ForcedObjectStartParser() {
@@ -270,7 +297,7 @@ public final class ObjectStartParser extends JsonParserBase {
 
         @Override
         public boolean hasNext() {
-            throw new UnsupportedOperationException("This parser allows only currentByte");
+            return true;
         }
 
         @Override

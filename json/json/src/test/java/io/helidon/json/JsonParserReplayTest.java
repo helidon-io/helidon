@@ -338,6 +338,43 @@ class JsonParserReplayTest {
                                                      .readJsonObject()));
     }
 
+    @ParameterizedTest
+    @EnumSource(Input.class)
+    void skippingAtSyntheticStartStopsOnClosingBrace(Input input) {
+        for (String object : List.of("{}", "{\"only\":0}", "{\"first\":[1,{\"nested\":true}],\"last\":null}")) {
+            for (boolean indexed : List.of(false, true)) {
+                JsonParser source = input.parser("[" + object + ",42]");
+                source.nextToken();
+                byte first = source.nextToken();
+                JsonParser wrapper = indexed ? ObjectStartParser.create(source, 0) : ObjectStartParser.create(source);
+
+                wrapper.mark();
+                assertThat(wrapper.hasNext(), is(true));
+                assertThat(wrapper.currentByte(), is((byte) '{'));
+                assertThat(source.currentByte(), is(first));
+                wrapper.skip();
+                assertThat(wrapper.currentByte(), is((byte) '}'));
+                wrapper.resetToMark();
+                assertThat(wrapper.currentByte(), is((byte) '{'));
+                wrapper.skip();
+                assertThat(source.currentByte(), is((byte) '}'));
+                assertThat(wrapper.nextToken(), is((byte) ','));
+                wrapper.nextToken();
+                assertThat(wrapper.readInt(), is(42));
+            }
+        }
+    }
+
+    @ParameterizedTest
+    @EnumSource(ParserMethod.class)
+    void syntheticSkipValidatesTheRemainingObject(ParserMethod method) {
+        for (String invalid : List.of("{\"a\":1,}", "{\"a\" 1}", "{\"a\":1 \"b\":2}", "{\"a\":[1,]}", "{\"a\":\"\\q\"}")) {
+            JsonParser source = method.createParser(invalid);
+            source.nextToken();
+            assertThrows(JsonException.class, ObjectStartParser.create(source)::skip, invalid);
+        }
+    }
+
     enum Input {
         ARRAY,
         STREAM,

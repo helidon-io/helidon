@@ -237,6 +237,11 @@ final class ObjectPropertyParser extends JsonParserBase {
     }
 
     @Override
+    JsonParserBase nestingContext() {
+        return parser instanceof JsonParserBase base ? base.nestingContext() : this;
+    }
+
+    @Override
     public void mark() {
         parser.mark();
         markedRemaining = remaining;

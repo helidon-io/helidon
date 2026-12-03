@@ -296,6 +296,41 @@ class PolymorphicOrderTest {
 
     @ParameterizedTest
     @EnumSource(Input.class)
+    void customDeserializerCanSkipWholeObjectAndReadNextRecord(Input input) {
+        Sample skipped = new Sample("skipped", 0, null);
+        JsonBinding custom = JsonBinding.builder()
+                .addDeserializer(new JsonDeserializer<Sample>() {
+                    @Override
+                    public Sample deserialize(JsonParser parser) {
+                        assertThat(parser.hasNext(), is(true));
+                        assertThat(parser.currentByte(), is((byte) '{'));
+                        parser.skip();
+                        assertThat(parser.currentByte(), is((byte) '}'));
+                        return skipped;
+                    }
+
+                    @Override
+                    public GenericType<Sample> type() {
+                        return GenericType.create(Sample.class);
+                    }
+                })
+                .build();
+        String data = "\"nested\":{\"items\":[1,true,null]},\"name\":\"one\",\"count\":1";
+        for (String members : List.of("\"kind\":\"sample\"",
+                                      "\"kind\":\"sample\"," + data,
+                                      data + ",\"kind\":\"sample\"")) {
+            JsonParser parser = input.parser("[{" + members + "},{\"kind\":\"sample\",\"name\":\"two\",\"count\":2}]");
+            assertThat(parser.nextToken(), is((byte) '{'));
+            assertThat(custom.deserialize(parser, Base.class), sameInstance(skipped));
+            assertThat(parser.nextToken(), is((byte) ','));
+            assertThat(parser.nextToken(), is((byte) '{'));
+            assertThat(binding.deserialize(parser, Base.class), is(new Sample("two", 2, null)));
+            assertThat(parser.nextToken(), is((byte) ']'));
+        }
+    }
+
+    @ParameterizedTest
+    @EnumSource(Input.class)
     void failingSubtypeRetainsItsOwnMark(Input input) {
         IllegalStateException failure = new IllegalStateException("subtype failure");
         JsonBinding custom = JsonBinding.builder()
