@@ -445,7 +445,7 @@ must not wait for such work to emit to a channel on the handler's active deliver
 the parent and child could otherwise wait indefinitely.
 
 For generated receiver and emitter examples, see `ChannelMessagingTypes.java` in the
-[declarative messaging acceptance tests](https://github.com/helidon-io/helidon/tree/main/declarative/tests/messaging).
+[declarative messaging acceptance tests](https://github.com/helidon-io/helidon/tree/helidon-27.x/declarative/tests/messaging).
 
 ## Configuration reference
 
