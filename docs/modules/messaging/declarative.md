@@ -1,0 +1,456 @@
+<!--@frontmatter
+description: "Typed channels, batching, and connectors for Helidon Messaging"
+-->
+# Helidon Messaging
+
+Helidon Messaging provides typed logical channels, immutable message envelopes, bounded execution, and a transport
+connector SPI. Applications can assemble the channel graph declaratively with Helidon Service Registry code generation
+or [imperatively with `MessagingGraph`](imperative.md).
+
+The default delivery and settlement contract is synchronous and at least once. For each delivery, required outputs are
+invoked sequentially, and outputs completed before a later failure are not rolled back. Handlers and other
+side-effecting code must therefore tolerate duplicate delivery. The `DROP` failure disposition explicitly opts into
+discarding an exhausted incoming delivery.
+
+The messaging API is a Preview feature.
+
+## Declarative API
+
+The declarative API builds a messaging graph from Service Registry services, annotated methods, named emitters, and
+[connector configuration](connectors.md).
+
+## Dependencies and code generation
+
+Add the messaging runtime. Its version is normally managed by the Helidon application parent or BOM. The processor
+and plugin examples below use `${helidon.version}`; define that property when it is not inherited from a Helidon
+application parent. Add the configuration parser used by the application as a regular dependency:
+
+```xml
+<dependencies>
+    <dependency>
+        <groupId>io.helidon.messaging</groupId>
+        <artifactId>helidon-messaging</artifactId>
+    </dependency>
+    <dependency>
+        <groupId>io.helidon.config</groupId>
+        <artifactId>helidon-config-yaml</artifactId>
+    </dependency>
+</dependencies>
+```
+
+Concrete Kafka, JMS, and Pulsar connector implementations are in the
+[Helidon Extensions repository](https://github.com/helidon-io/helidon-extensions) and are consumed separately once
+they are built against this core API. Their artifacts and connector-specific configuration documentation are versioned
+there. The core runtime discovers connector providers through the Service Registry.
+
+Configure the Helidon annotation-processor bundle on the compiler annotation processor path. The bundle includes the
+Service Registry and declarative code generators, including messaging:
+
+```xml
+<plugin>
+    <groupId>org.apache.maven.plugins</groupId>
+    <artifactId>maven-compiler-plugin</artifactId>
+    <configuration>
+        <annotationProcessorPaths>
+            <path>
+                <groupId>io.helidon.bundles</groupId>
+                <artifactId>helidon-bundles-apt</artifactId>
+                <version>${helidon.version}</version>
+            </path>
+        </annotationProcessorPaths>
+    </configuration>
+</plugin>
+```
+
+To generate the `ApplicationBinding` used below, also run the Service Registry application generator:
+
+```xml
+<plugin>
+    <groupId>io.helidon.service</groupId>
+    <artifactId>helidon-service-maven-plugin</artifactId>
+    <version>${helidon.version}</version>
+    <executions>
+        <execution>
+            <goals>
+                <goal>create-application</goal>
+            </goals>
+        </execution>
+    </executions>
+</plugin>
+```
+
+JPMS applications require the runtime module, each selected configuration parser module, and the selected connector
+modules. For example, an application using YAML requires:
+
+```java
+requires io.helidon.config.yaml;
+requires io.helidon.messaging;
+```
+
+Add the connector module required by the chosen extension. Keep the YAML dependency on the compile path because
+generated `ApplicationBinding` code references its parser. The code generator is a build-time dependency and does not
+need a `requires` directive.
+
+## Start the application
+
+Generate an application binding and start the Service Registry. The registry discovers the generated messaging
+registrations and connector providers, validates the complete topology, and starts the graph:
+
+```java
+@Service.GenerateBinding
+public final class Main {
+    private Main() {
+    }
+
+    public static void main(String[] args) {
+        ServiceRegistryManager.start(ApplicationBinding.create());
+    }
+}
+```
+
+## Receive and process messages
+
+A receiving method must belong to a concrete Service Registry service:
+
+```java
+@Service.Singleton
+final class OrderHandler {
+    @Messaging.ReceiveFrom("orders")
+    void receive(Order order) {
+        // Process one order.
+    }
+}
+```
+
+The primary method parameter can expose one of three views of a delivery:
+
+| Parameter | Invocation |
+| --- | --- |
+| `T` | Once for each message, with its payload. |
+| `Message<T>` | Once for each message, with its immutable envelope and portable headers. |
+| `MessageBatch<T>` | Once for the complete, ordered delivery batch. |
+
+Connector-specific immutable `Message` subtypes, such as the Kafka and JMS message types, can also be declared for
+messages originating from that connector. A default message emitted locally does not satisfy a handler that requires
+one of those subtypes. In a multi-parameter method, a payload is identified with `@Messaging.Entity`. This explicit
+marker selects the payload view even when the parameter type implements `Message`; only an unannotated `Message<T>` or
+connector-specific subtype selects the envelope view. Other parameters use `@Messaging.HeaderParam`. Header names are
+exact and case-sensitive:
+
+| Parameter type | Selected value | When absent |
+| --- | --- | --- |
+| `String` | Last value, which must be `MessageHeaderValue.TextValue` | Delivery fails |
+| `Optional<String>` | Last value, which must be text when present | `Optional.empty()` |
+| `MessageHeaderValue` | Last value of any kind | Delivery fails |
+| `Optional<MessageHeaderValue>` | Last value of any kind | `Optional.empty()` |
+| `List<MessageHeaderValue>` | Immutable list of all matching values in message-entry order | Empty list |
+
+An explicit `MessageHeaderValue.NullValue` is present data, including as
+`Optional.of(MessageHeaderValue.NullValue.create())`. Header values are never converted automatically. A handler can
+declare at most one header parameter for each exact name:
+
+```java
+@Messaging.ReceiveFrom("orders")
+void receive(@Messaging.Entity Order order,
+             @Messaging.HeaderParam("tenant") String tenant,
+             @Messaging.HeaderParam("trace-id") Optional<String> traceId,
+             @Messaging.HeaderParam("attempt") MessageHeaderValue attempt,
+             @Messaging.HeaderParam("routing") Optional<MessageHeaderValue> routing,
+             @Messaging.HeaderParam("tag") List<MessageHeaderValue> tags) {
+    // Process one order and its selected headers.
+}
+```
+
+Use `@Messaging.SendTo` for a synchronous one-to-one processor:
+
+```java
+@Messaging.ReceiveFrom("orders")
+@Messaging.SendTo("validated-orders")
+Message<Order> validate(Message<Order> incoming) {
+    return Message.builder(validate(incoming.entity()))
+            .header("trace-id", incoming.header("trace-id").orElse("unknown"))
+            .build();
+}
+```
+
+A processor can return a payload or a `Message<T>`. A payload is wrapped in a new message without the input headers;
+return a message envelope when headers must be retained or changed. A return type that implements `Message` is always
+treated as an envelope; wrap it in an outer `Message<P>` to produce a message-valued payload `P`. Terminal receivers
+and batch handlers return `void`, and a batch handler cannot use `@Messaging.SendTo`. Asynchronous return types and
+reactive publishers are not supported.
+
+Several services can receive from the same channel. Each receiver is a required output, so the delivery succeeds only
+after all of them succeed. One service cannot declare two receivers for the same channel.
+
+## Create messages and batches
+
+`Message<T>` contains a required, non-null payload and immutable, ordered portable headers:
+
+```java
+Message<Order> message = Message.builder(order)
+        .header("trace-id", traceId)
+        .header("tenant", tenant)
+        .addHeader("tag", "first")
+        .addHeader("tag", "second")
+        .header("attempt", MessageHeaderValue.IntegerValue.create(3))
+        .build();
+```
+
+`Message.builder()` and `Message.builder(payload)` return the generated `MessageConfig.Builder<T>`.
+Use `build()` to create an immutable message, or `buildPrototype()` to retain its construction options as a
+`MessageConfig<T>` snapshot. Its `headers()` and `localMetadata()` accessors expose an immutable list and map,
+respectively. The generated builder accumulates these collections without copying them on each entry update;
+snapshots are taken when building. The payload is retained by reference; header and local-metadata changes on the
+builder do not affect previously built messages or snapshots. Connector-specific implementations can continue to
+implement `Message<T>` directly.
+
+Whole-value `headers(...)` and `localMetadata(...)` setters replace the respective collection, including overloads
+accepting `MessageHeaders`, `MessageMetadata`, or their builder callbacks and suppliers. `from(...)` follows the
+standard generated collection semantics: existing explicit header entries are retained and incoming entries are
+appended; metadata maps are merged with incoming values replacing matching keys. When copying another builder,
+its untouched collection defaults do not overwrite explicitly modified destination collections. Use a fresh builder
+such as `MessageConfig.builder(snapshot)` for an independent copy of a prototype.
+
+Use `Message.create(order)` when no headers are needed. `header` replaces all values with the same exact,
+case-sensitive name, while `addHeader` appends a duplicate-preserving entry. `MessageHeaders.entries()` is the
+authoritative globally ordered representation. Explicit `first`, `last`, and `all` lookups avoid imposing one
+transport's duplicate semantics on another; `valuesByName()` is only a derived grouped view and loses cross-name
+ordering. Name lookups share a lazily built immutable index; forwarding or iterating the ordered entries does not
+build it. The closed `MessageHeaderValue` model supports null, text, immutable binary, boolean, integer, decimal,
+32/64-bit floating point, timestamp, UUID, and opaque connector-encoded values. `Message.header(name)` remains a
+last-valued text convenience and never stringifies a typed value. `MessageHeader.create(name, value)` accepts the
+corresponding Java types directly, including boxed integral and floating-point values; use the `MessageHeaderValue`
+overload for explicit null and opaque connector-encoded values.
+
+`localMetadata()` is a separate, immutable, exact-name map for values that follow the message envelope only inside the
+current process. It uses the same closed `MessageHeaderValue` value model, but it is single-valued and is never exposed through
+`@Messaging.HeaderParam` or generically mapped by an outgoing connector:
+
+```java
+Message<Order> local = Message.builder(order)
+        .localMetadata("application.processing.started", MessageHeaderValue.TimestampValue.create(Instant.now()))
+        .build();
+```
+
+A new message starts with empty local metadata unless its builder or implementation explicitly copies a snapshot. To
+publish a value, the application must explicitly redact and bound it and then add it as a portable header or payload
+field.
+
+`MessageHeaders` and `MessageMetadata` are sealed read-only interfaces. Sealing prevents lambda implementations, which
+cannot provide the required value equality, and keeps immutable snapshots and metadata-safe `toString()` behavior
+under Helidon control. Their factories and builders are the only construction path.
+
+Every delivery is a non-empty, ordered `MessageBatch<T>`. Payload and message receivers are called once per item,
+while a batch receiver is called once for the whole delivery:
+
+```java
+MessageBatch<Order> batch = MessageBatch.create(List.of(firstMessage, secondMessage));
+```
+
+`payloads()` initializes an immutable payload snapshot lazily. Calls that overlap before publication may each read every
+message entity; message accessors must therefore support repeated concurrent invocation and return stable values.
+The first successfully published snapshot is retained and returned to every successful caller. A failed candidate is not
+retained, so a later call can retry.
+
+A batch is a delivery and performance boundary, not necessarily a transport transaction. When batch delivery fails,
+`BatchDeliveryException` describes each item as `SUCCEEDED`, `FAILED`, `NOT_ATTEMPTED`, or `INDETERMINATE`.
+
+## Emit messages
+
+Inject a generated `Emitter<T>` with exactly one named channel qualifier and a concrete payload type. Raw, wildcard,
+and unresolved generic emitter payload types are rejected during code generation:
+
+```java
+@Service.Singleton
+final class OrderPublisher {
+    private final Emitter<Order> orders;
+
+    @Service.Inject
+    OrderPublisher(@Service.Named("orders") Emitter<Order> orders) {
+        this.orders = orders;
+    }
+
+    void publish(Order order) {
+        orders.emit(order);
+    }
+
+    void publish(Message<Order> order) {
+        orders.emit(order);
+    }
+
+    void publish(MessageBatch<Order> orders) {
+        this.orders.emit(orders);
+    }
+}
+```
+
+`emit` is overloaded for payloads, message envelopes, and batches. Java selects the overload from the declared emitter
+and argument types, not from the argument's runtime class. When the message overload is selected, connector-specific
+message subtypes retain their metadata; when the batch overload is selected, the supplied batch remains one delivery.
+If a `Message` or `MessageBatch` object is itself the intended payload and a structural overload would otherwise apply,
+make the nesting explicit with an outer message, for example `emitter.emit(Message.create(messagePayload))`. All three
+overloads reject null; an uncast null literal is ambiguous among the overloads, so use a typed variable or cast when
+validating null handling.
+
+Emitter calls are synchronous. A successful return means every required local receiver, processor route, and outgoing
+connector completed. The target channel must have at least one receiver or configured outgoing connector.
+
+## Retry, drop, and dead-letter handling
+
+`@Messaging.OnFailure` supplies a default policy for a configured incoming connector channel:
+
+```java
+@Messaging.ReceiveFrom("orders")
+@Messaging.OnFailure(
+        retryDelay = "PT0.25S",
+        maxAttempts = 3,
+        onExhausted = FailureDisposition.DEAD_LETTER,
+        deadLetterChannel = "orders-dlq")
+void receive(Order order) {
+    throw new IllegalArgumentException("Invalid order");
+}
+
+@Messaging.ReceiveFrom("orders-dlq")
+void deadLetter(DeadLetterMessage<Order> failed) {
+    System.err.printf("Order from %s failed after %d attempts%n",
+                      failed.sourceChannel(), failed.attempts());
+}
+```
+
+The policy uses `io.helidon.faulttolerance.Retry`; messaging defaults to `Integer.MAX_VALUE` calls, a one-second
+initial delay with factor-two exponential backoff, a one-minute maximum delay, and an overall
+timeout of about 292 years. The annotation's `retryDelay` changes the initial delay, and a positive `maxAttempts`
+changes the FT `calls`; zero retains the messaging call default. `DEAD_LETTER` requires a distinct logical target
+channel with an actual output. The target is represented by the optional `DeadLetterConfig` nested in the failure
+policy.
+
+Configuration can use the FT retry keys `calls`, `delay`, `delay-factor`, `jitter`, `jitter-factor`, `max-delay`,
+`overall-timeout`, and `enable-metrics`. Programmatic `FailurePolicy` declarations can additionally use `applyOn` and
+`skipOn` on their FT retry configuration to select retryable throwables. Messaging retries `RuntimeException` by default
+and never retries `Error` or `MessagingRejectedException`. The overall timeout continues across failed and deferred
+subsets of the same retained delivery; partial success never resets its retry budget. For a structured batch failure,
+throwable selection uses the aligned delivery exception's application cause and applies that decision to the current
+failed subset.
+
+`MessagingIncomingConfig.failure()` exposes `MessagingFailureConfig`, with optional `retry`, `onExhausted`, and
+`deadLetter` values. When `retry` is present, it supplies a complete FT `Retry` instance: omitted retry options use FT
+defaults of three calls, a 200-millisecond initial delay, and a one-second overall timeout. Retry options do not inherit
+individual values from the declared policy or messaging defaults. When `retry` is absent, the runtime uses the handler's
+declared `Retry`, or the shared messaging default described above if no handler policy is supplied.
+
+The incoming configuration builder's `.failure(failure)` method accepts the same settings programmatically. The runtime
+uses the supplied `Retry` instance directly:
+
+```java
+Retry retry = Retry.builder().calls(1).build();
+MessagingFailureConfig failure = MessagingFailureConfig.builder()
+        .retry(retry)
+        .onExhausted(FailureDisposition.DROP)
+        .build();
+```
+
+When constructing a complete `FailurePolicy` directly, pass the `Retry` instance to `FailurePolicy.Builder.retry`.
+
+A dead-letter target must use the source payload type. Its local receivers must accept `DeadLetterMessage<T>` or a
+compatible `Message<T>` envelope, and dead-letter routes cannot form cycles. These constraints are validated before
+the messaging graph starts.
+
+Portable dead-letter headers contain the source channel and attempt count. Failure type and message are stored in the
+dead-letter envelope's `localMetadata()` under `FAILURE_TYPE_METADATA` and `FAILURE_MESSAGE_METADATA`; the convenience
+accessors `failureType()` and `failureMessage()` read those values. The original message's other local metadata is
+retained, but a connector never maps local metadata to the wire. Failure diagnostics may expose sensitive implementation
+details or unbounded exception text. To publish them, a local dead-letter consumer must create a new message with
+explicitly redacted and bounded application headers.
+
+The policy belongs to the incoming channel and retained delivery, not only to the annotated method call. It covers
+sibling receivers and downstream outputs reached by that delivery. If several receivers on one channel declare a
+policy, their effective policies must agree.
+
+Configuration selects the retry instance, exhaustion disposition, and dead-letter target independently:
+
+```yaml
+messaging:
+  incoming:
+    orders:
+      connector: primary
+      destination: orders
+      destination-type: QUEUE
+      failure:
+        retry:
+          calls: 1
+        on-exhausted: DROP
+```
+
+This replaces the annotation's retry instance with a new FT `Retry` configured for one call; its other options use FT
+defaults. It also replaces `DEAD_LETTER` with `DROP` and clears the inherited dead-letter configuration. Without either
+an annotation or configuration, an incoming connector uses the shared messaging retry default described above and `FAIL`.
+A mapping failure reported through `ConnectorDeliveryReservation.startFailed` is terminal after its initial attempt
+because the runtime cannot repeat connector-owned transport mapping.
+
+Exhaustion has these results:
+
+- `FAIL` propagates the failure and leaves the transport delivery unsettled.
+- `DROP` logs the failure and settles the transport delivery without forwarding it.
+- `DEAD_LETTER` routes a `DeadLetterMessage<T>` with the original envelope, source channel, attempt count, and local
+  failure diagnostics. The source is settled only after dead-letter delivery succeeds.
+
+`@Messaging.OnFailure` does not retry calls made through a local `Emitter`; an emitter returns its delivery exception
+directly.
+
+## Configure execution limits
+
+Messaging uses bounded admission rather than a Reactive Streams protocol. Global limits are configured under
+`messaging`; connection-specific values under `messaging.incoming.<channel>.execution` or
+`messaging.outgoing.<channel>.execution` override them. Channel overrides have no defaults: omitted values inherit
+the global settings.
+
+```yaml
+messaging:
+  queue-capacity: 0
+  max-pending-admissions: 64
+  max-pending-messages: 1024
+  max-in-flight-messages: 1024
+  admission-timeout: PT5S
+  shutdown-timeout: PT10S
+
+  incoming:
+    orders:
+      connector: primary
+      destination: orders
+      execution:
+        queue-capacity: 32
+```
+
+If a logical channel appears in both maps, its incoming configuration supplies the execution overrides. Unconfigured
+fields inherit the root settings; they do not fall back to the outgoing entry. A channel without either connection
+configuration uses the root settings.
+
+Admitted deliveries execute sequentially in FIFO order within each channel, so messaging methods handling that channel
+are never invoked concurrently. Different channels have independent dispatchers, so deliveries on different channels
+may execute at the same time. `shutdown-timeout` is configured only under `messaging` and applies only to shutdown or
+failed-startup rollback; it does not bound connector startup or readiness. Configure transport connection
+and startup limits on the connector. Capacity, timeout, cancellation, and shutdown admission failures are reported as
+`MessagingRejectedException` with a typed reason.
+
+Every delivery runs with a Helidon context. A local emitter captures the caller's active context, or creates a fresh
+one when none is active. Connector and stream-source deliveries always receive a fresh context; connector deliveries
+never inherit a context accidentally bound to the connector source thread. Synchronous processors, routes, handlers,
+interceptors, retries, dead-letter routing, and outgoing sends retain the same delivery context.
+
+Synchronous work moved to a directly created child thread retains delivery ancestry when that thread inherits
+thread-local state. Its emissions use nested admission, so an emission back into any channel already on the active path
+fails instead of waiting on the parent delivery. Existing executor workers, common-pool tasks, and threads that disable
+inheritable state do not retain this ancestry and are indistinguishable from unrelated top-level callers. A handler
+must not wait for such work to emit to a channel on the handler's active delivery path; without an admission timeout,
+the parent and child could otherwise wait indefinitely.
+
+For generated receiver and emitter examples, see `ChannelMessagingTypes.java` in the
+[declarative messaging acceptance tests](https://github.com/helidon-io/helidon/tree/main/declarative/tests/messaging).
+
+## Configuration reference
+
+- [Messaging graph](../../config/io.helidon.messaging.MessagingGraph.md)
+- [Channel execution](../../config/io.helidon.messaging.MessagingExecutionConfig.md)
+- [Failure policy](../../config/io.helidon.messaging.MessagingFailureConfig.md)
+- [Incoming connector](../../config/io.helidon.messaging.spi.MessagingIncomingConfig.md)
+- [Outgoing connector](../../config/io.helidon.messaging.spi.MessagingOutgoingConfig.md)
