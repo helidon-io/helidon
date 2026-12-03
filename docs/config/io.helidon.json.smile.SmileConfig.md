@@ -37,7 +37,7 @@ Configuration of Smile encoding and decoding
 </td>
 <td>
 </td>
-<td>Whether to allow raw binary values in Smile content</td>
+<td>Whether to allow raw binary values in Smile content (disabled by default)</td>
 </tr>
 <tr>
 <td>
@@ -48,7 +48,7 @@ Configuration of Smile encoding and decoding
 </td>
 <td>
 </td>
-<td>Whether to emit the optional Smile end marker when closing a generator</td>
+<td>Whether to emit the optional Smile end marker when closing a generator (disabled by default)</td>
 </tr>
 <tr>
 <td>
@@ -71,7 +71,7 @@ Configuration of Smile encoding and decoding
 </td>
 <td>
 </td>
-<td>Whether to enable shared value string references</td>
+<td>Whether to enable shared value string references (disabled by default)</td>
 </tr>
 </tbody>
 </table>

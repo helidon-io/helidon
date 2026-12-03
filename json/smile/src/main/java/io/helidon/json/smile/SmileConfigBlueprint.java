@@ -55,7 +55,7 @@ interface SmileConfigBlueprint {
     boolean sharedKeyStrings();
 
     /**
-     * Whether to enable shared value string references.
+     * Whether to enable shared value string references (disabled by default).
      *
      * @return {@code true} to enable shared value string references
      */
@@ -63,7 +63,7 @@ interface SmileConfigBlueprint {
     boolean sharedValueStrings();
 
     /**
-     * Whether to allow raw binary values in Smile content.
+     * Whether to allow raw binary values in Smile content (disabled by default).
      *
      * @return {@code true} to allow raw binary values
      */
@@ -71,7 +71,7 @@ interface SmileConfigBlueprint {
     boolean rawBinaryEnabled();
 
     /**
-     * Whether to emit the optional Smile end marker when closing a generator.
+     * Whether to emit the optional Smile end marker when closing a generator (disabled by default).
      *
      * @return {@code true} to emit the end marker
      */
