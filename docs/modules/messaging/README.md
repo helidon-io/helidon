@@ -7,6 +7,6 @@ index:
 -->
 # Messaging
 
-- [Declarative API](declarative.md)
+- [Messaging](declarative.md)
 - [Connectors](connectors.md)
 - [Imperative API](imperative.md)
