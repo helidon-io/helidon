@@ -4,16 +4,19 @@ description: "Typed channels, batching, and connectors for Helidon Messaging"
 # Helidon Messaging
 
 Helidon Messaging provides typed logical channels, immutable message envelopes, bounded execution, and a transport
-connector SPI. This guide shows how to declare channels with annotations and named emitters. Helidon Service Registry
-code generation uses those declarations to assemble the messaging graph. To build the graph directly in Java, see the
-[Imperative API](imperative.md).
+connector SPI. This guide shows how to declare channels with annotations and named emitters. Helidon does most of the
+wiring at build time: it validates annotated methods and generates registrations for consumers and named emitters.
+At startup, the runtime combines those registrations with your configuration to build and validate the messaging graph.
+To build the graph directly in Java, see the [Imperative API](imperative.md).
 
 The default delivery and settlement contract is synchronous and at least once. For each delivery, required outputs are
 invoked sequentially, and outputs completed before a later failure are not rolled back. Handlers and other
 side-effecting code must therefore tolerate duplicate delivery. The `DROP` failure disposition explicitly opts into
 discarding an exhausted incoming delivery.
 
-The messaging API is a Preview feature.
+> [!NOTE]
+> Helidon Messaging is a preview feature. Its API is supported for external
+> use and may change incompatibly between minor releases.
 
 ## Declarative API
 
