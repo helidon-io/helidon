@@ -137,7 +137,10 @@ class OpenTelemetryMetricsConfigSupport {
                                                       builder::setRetryPolicy,
                                                       builder::setClientTls,
                                                       builder::setTrustedCertificates,
-                                                      builder::setSslContext);
+                                                      builder::setSslContext,
+                                                      builder::setMemoryMode,
+                                                      builder::setInternalTelemetryVersion,
+                                                      builder::setMeterProvider);
         metricExporterConfig.temporalityPreference().ifPresent(builder::setAggregationTemporalitySelector);
         metricExporterConfig.defaultHistogramAggregation().ifPresent(builder::setDefaultAggregationSelector);
 
@@ -156,7 +159,10 @@ class OpenTelemetryMetricsConfigSupport {
                                                       builder::setRetryPolicy,
                                                       builder::setClientTls,
                                                       builder::setTrustedCertificates,
-                                                      builder::setSslContext);
+                                                      builder::setSslContext,
+                                                      builder::setMemoryMode,
+                                                      builder::setInternalTelemetryVersion,
+                                                      builder::setMeterProvider);
         metricExporterConfig.temporalityPreference().ifPresent(builder::setAggregationTemporalitySelector);
         metricExporterConfig.defaultHistogramAggregation().ifPresent(builder::setDefaultAggregationSelector);
 
