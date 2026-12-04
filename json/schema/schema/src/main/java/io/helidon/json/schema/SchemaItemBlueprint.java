@@ -70,7 +70,9 @@ interface SchemaItemBlueprint {
     default void generate(JsonObject.Builder builder) {
         title().ifPresent(title -> builder.set("title", title));
         description().ifPresent(description -> builder.set("description", description));
-        builder.set("type", schemaType().name().toLowerCase());
+        if (schemaType() != SchemaType.UNSPECIFIED) {
+            builder.set("type", schemaType().type());
+        }
     }
 
 }

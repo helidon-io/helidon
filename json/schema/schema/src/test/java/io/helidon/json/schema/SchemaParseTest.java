@@ -1,5 +1,5 @@
 /*
- * Copyright (c) 2025 Oracle and/or its affiliates.
+ * Copyright (c) 2025, 2026 Oracle and/or its affiliates.
  *
  * Licensed under the Apache License, Version 2.0 (the "License");
  * you may not use this file except in compliance with the License.
@@ -16,12 +16,76 @@
 
 package io.helidon.json.schema;
 
+import io.helidon.json.JsonParser;
+
 import org.junit.jupiter.api.Test;
 
 import static org.hamcrest.CoreMatchers.is;
 import static org.hamcrest.MatcherAssert.assertThat;
+import static org.junit.jupiter.api.Assertions.assertThrows;
 
 class SchemaParseTest {
+
+    @Test
+    void rootWithoutType() {
+        var document = JsonParser.create("""
+                {"$schema":"https://json-schema.org/draft/2020-12/schema","$id":"urn:test:payload","minLength":1}
+                """).readJsonObject();
+        Schema schema = Schema.parse(document.toString());
+        var keywords = JsonParser.create("""
+                {"minLength":1}
+                """).readJsonObject();
+
+        assertThat(schema.root().schemaType(), is(SchemaType.UNSPECIFIED));
+        assertThat(schema.generateObject(), is(document));
+        assertThat(schema.generateObjectNoKeywords(), is(keywords));
+        assertThat(Schema.builder().rootFromSchema(schema).build().generateObjectNoKeywords(), is(keywords));
+    }
+
+    @Test
+    void propertyWithoutType() {
+        var keywords = JsonParser.create("""
+                {"$id":"urn:test:data","title":"Payload","description":"Arbitrary data","additionalProperties":true}
+                """).readJsonObject();
+        var document = JsonParser.create("""
+                {"type":"object","properties":{"data":%s},"required":["data"]}
+                """.formatted(keywords)).readJsonObject();
+        Schema schema = Schema.parse(document.toString());
+        var property = schema.rootObject().orElseThrow().properties().get("data");
+
+        assertThat(property.title().orElseThrow(), is("Payload"));
+        assertThat(property.description().orElseThrow(), is("Arbitrary data"));
+        assertThat(property.required(), is(true));
+        assertThat(schema.generateObjectNoKeywords(), is(document));
+    }
+
+    @Test
+    void embedUntypedSchemaAsProperty() {
+        Schema content = Schema.parse("""
+                {"minLength":1}
+                """);
+        Schema envelope = Schema.builder().rootObject(object -> object.addSchema("content", content)).build();
+
+        assertThat(envelope.generateObjectNoKeywords(), is(JsonParser.create("""
+                {"type":"object","properties":{"content":{"minLength":1}}}
+                """).readJsonObject()));
+    }
+
+    @Test
+    void emptyItemSchema() {
+        var document = JsonParser.create("""
+                {"type":"array","items":{}}
+                """).readJsonObject();
+
+        assertThat(Schema.parse(document.toString()).generateObjectNoKeywords(), is(document));
+    }
+
+    @Test
+    void unknownExplicitType() {
+        assertThrows(JsonSchemaException.class, () -> Schema.parse("""
+                {"type":"unspecified"}
+                """));
+    }
 
     @Test
     void testParseInteger() {
