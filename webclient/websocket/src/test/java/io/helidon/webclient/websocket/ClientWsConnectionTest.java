@@ -370,6 +370,56 @@ class ClientWsConnectionTest {
     }
 
     @Test
+    void acceptsEmptyPeerClose() {
+        AtomicReference<byte[]> inbound = new AtomicReference<>(new byte[] {(byte) 0x88, 0});
+        CapturingDataWriter dataWriter = new CapturingDataWriter();
+        AtomicReference<Integer> closeCode = new AtomicReference<>();
+        AtomicReference<Throwable> error = new AtomicReference<>();
+        WsListener listener = new WsListener() {
+            @Override
+            public void onClose(WsSession session, int status, String reason) {
+                closeCode.set(status);
+            }
+
+            @Override
+            public void onError(WsSession session, Throwable throwable) {
+                error.set(throwable);
+            }
+        };
+        ClientWsConnection.create(new TestClientConnection(DataReader.create(() -> inbound.getAndSet(null)), dataWriter),
+                                  listener).run();
+
+        byte[] closeFrame = dataWriter.data.get();
+        assertThat(closeFrame, notNullValue());
+        assertAll(
+                () -> assertThat(closeCode.get(), is(WsCloseCodes.NO_STATUS_CODE)),
+                () -> assertThat(error.get(), is(nullValue())),
+                () -> assertThat(closeFrame[0] & 0x0F, is(0x08)),
+                () -> assertThat(maskedCloseCode(closeFrame), is(WsCloseCodes.NORMAL_CLOSE))
+        );
+    }
+
+    @Test
+    void repliesWithEmptyCloseWhenListenerEchoesNoStatusCode() {
+        AtomicReference<byte[]> inbound = new AtomicReference<>(new byte[] {(byte) 0x88, 0});
+        CapturingDataWriter dataWriter = new CapturingDataWriter();
+        ClientWsConnection.create(new TestClientConnection(DataReader.create(() -> inbound.getAndSet(null)), dataWriter),
+                                  new WsListener() {
+                                      @Override
+                                      public void onClose(WsSession session, int status, String reason) {
+                                          session.close(status, reason);
+                                      }
+                                  }).run();
+
+        byte[] closeFrame = dataWriter.data.get();
+        assertThat(closeFrame, notNullValue());
+        assertAll(
+                () -> assertThat(closeFrame[0] & 0xFF, is(0x88)),
+                () -> assertThat(closeFrame[1] & 0xFF, is(0x80))
+        );
+    }
+
+    @Test
     void peerCloseCallbackFailureIsNotReportedAsSecondClose() {
         BufferData inboundFrameData = BufferData.growing(4);
         inboundFrameData.write(0x88);
