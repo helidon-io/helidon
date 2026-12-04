@@ -83,12 +83,15 @@ To generate the `ApplicationBinding` used below, also run the Service Registry a
 </plugin>
 ```
 
-JPMS applications require the runtime module, each selected configuration parser module, and the selected connector
-modules. For example, an application using YAML requires:
+For the YAML example, add these directives to your application's `module-info.java`. The generated
+`ApplicationBinding` references service descriptors in the HTTP and Metrics API modules, so the application
+must read those modules as well.
 
 ```java
 requires io.helidon.config.yaml;
+requires io.helidon.http;
 requires io.helidon.messaging;
+requires io.helidon.metrics.api;
 ```
 
 Add the connector module required by the chosen extension. Keep the YAML dependency on the compile path because
