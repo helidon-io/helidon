@@ -21,7 +21,9 @@ import java.io.IOException;
 import java.io.InputStream;
 import java.io.OutputStream;
 import java.io.UncheckedIOException;
+import java.nio.charset.StandardCharsets;
 import java.time.Duration;
+import java.util.HexFormat;
 import java.util.List;
 import java.util.Objects;
 import java.util.Set;
@@ -91,6 +93,7 @@ import static java.lang.System.Logger.Level.ERROR;
 class GrpcProtocolHandler<REQ, RES> implements Http2SubProtocolSelector.SubProtocolHandler {
     private static final System.Logger LOGGER = System.getLogger(GrpcProtocolHandler.class.getName());
     private static final String MAX_MESSAGE_SIZE_EXCEEDED = "gRPC message exceeds maximum configured size";
+    private static final HexFormat HEX = HexFormat.of().withUpperCase();
 
     private static final HeaderName GRPC_TIMEOUT = HeaderNames.create("grpc-timeout");
     private static final HeaderName GRPC_ENCODING = HeaderNames.create("grpc-encoding");
@@ -879,6 +882,23 @@ class GrpcProtocolHandler<REQ, RES> implements Http2SubProtocolSelector.SubProto
         });
     }
 
+    private static String encodeStatusDescription(String description) {
+        byte[] bytes = description.getBytes(StandardCharsets.UTF_8);
+        StringBuilder encoded = new StringBuilder(bytes.length);
+        for (int i = 0; i < bytes.length; i++) {
+            int b = Byte.toUnsignedInt(bytes[i]);
+            // gRPC permits spaces, but HTTP/2 field values cannot start or end with one.
+            boolean edgeSpace = b == ' ' && (i == 0 || i == bytes.length - 1);
+            if (b >= ' ' && b <= '~' && b != '%' && !edgeSpace) {
+                encoded.append((char) b);
+            } else {
+                encoded.append('%');
+                HEX.toHexDigits(encoded, bytes[i]);
+            }
+        }
+        return encoded.toString();
+    }
+
     private enum ListenerTerminal {
         CANCEL,
         COMPLETE
@@ -1195,7 +1215,7 @@ class GrpcProtocolHandler<REQ, RES> implements Http2SubProtocolSelector.SubProto
                 writable.set(HeaderValues.create(GrpcStatus.STATUS_NAME, status.getCode().value()));
                 String description = status.getDescription();
                 if (description != null) {
-                    writable.set(HeaderValues.create(GrpcStatus.MESSAGE_NAME, description));
+                    writable.set(HeaderValues.create(GrpcStatus.MESSAGE_NAME, encodeStatusDescription(description)));
                 }
 
                 // write headers frame with trailers and EOS

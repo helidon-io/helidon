@@ -572,7 +572,7 @@ class GrpcTeTrailersTest {
         Metadata trailers = new Metadata();
         trailers.put(ERROR_DETAIL_KEY, "policy-42");
         observer.onError(Status.PERMISSION_DENIED
-                                 .withDescription("permission%20denied%20by%20test")
+                                 .withDescription("permission denied by test")
                                  .asRuntimeException(trailers));
     }
 

@@ -1914,7 +1914,8 @@ class GrpcProtocolHandlerTest {
         ServerCall.Listener<String> listener = new ServerCall.Listener<>() {
             @Override
             public void onHalfClose() {
-                throw Status.INVALID_ARGUMENT.withDescription("bad request").asRuntimeException();
+                throw Status.INVALID_ARGUMENT.withDescription(" bad request: %20 + caf\u00E9\t\u007F ")
+                        .asRuntimeException();
             }
 
             @Override
@@ -1953,7 +1954,7 @@ class GrpcProtocolHandlerTest {
                 () -> assertThat(trailers.get().httpHeaders().first(GrpcStatus.STATUS_NAME),
                                  is(Optional.of(String.valueOf(Status.Code.INVALID_ARGUMENT.value())))),
                 () -> assertThat(trailers.get().httpHeaders().first(GrpcStatus.MESSAGE_NAME),
-                                 is(Optional.of("bad request")))
+                                 is(Optional.of("%20bad request: %2520 + caf%C3%A9%09%7F%20")))
         );
     }
 
