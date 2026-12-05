@@ -3,6 +3,9 @@ description: "Configure messaging connectors and implement a transport connector
 -->
 # Messaging Connectors
 
+The [Helidon Extensions connector catalog](https://github.com/helidon-io/helidon-extensions/blob/main/extensions/messaging/README.md)
+lists the available messaging connectors and links to each connector’s documentation and runnable examples.
+
 ## Configure connectors
 
 Declare named connector instances under `messaging.connector`, then reference those names from external sources under
@@ -295,215 +298,112 @@ factory call and never reuse a transport client or channel lifecycle object betw
 
 ### 5. Implement an incoming channel
 
-The runtime invokes `IncomingChannel.run` once on a runtime-owned virtual thread. Establish enough transport state
-to report readiness, call `context.awaitRunning()` exactly once, and acquire no delivery until it returns `true`.
+The runtime calls `IncomingChannel.run(context)` once on a virtual thread. Open the transport and call
+`context.awaitRunning()` before receiving anything. If it returns `true`, repeat the following delivery cycle
+until drain or forced close begins. The transport and lifecycle helpers in these excerpts belong to the connector.
 
-Before polling, reading, or otherwise accepting a transport delivery, reserve runtime capacity. Keep the returned
-delivery lease until both runtime processing and transport settlement finish. This outline uses transport-specific
-placeholder types:
+#### Receive and settle one batch
+
+Reserve capacity before calling `receive`. Once a delivery starts, keep its lease until the transport has
+committed or abandoned that batch.
 
 ```java
-final class AcmeIncomingChannel implements IncomingChannel {
-    private final AcmeIncomingConfig config;
-    private final AtomicBoolean runStarted = new AtomicBoolean();
-    private final AtomicBoolean draining = new AtomicBoolean();
-    private final AtomicBoolean closed = new AtomicBoolean();
-    private final AcmeIncomingLifecycle lifecycle = new AcmeIncomingLifecycle();
-    private volatile AcmeConsumer consumer;
-    private volatile Thread owner;
-
-    AcmeIncomingChannel(AcmeIncomingConfig config) {
-        this.config = config;
-    }
-
-    @Override
-    public void run(IncomingConnectorContext context) {
-        if (!runStarted.compareAndSet(false, true)) {
-            throw new IllegalStateException("Connector can only be run once");
-        }
-        if (closed.get() || draining.get()) {
+private void receiveOne(IncomingConnectorContext context, AcmeConsumer transport) {
+    try (var reservation = context.reserveDelivery()) {
+        if (draining.get()) {
             return;
         }
-        owner = Thread.currentThread();
-        try {
-            if (closed.get() || draining.get()) {
-                return;
-            }
-            AcmeConsumer transport = AcmeConsumer.open(config);
-            try (transport) {
-                consumer = transport;
-                if (closed.get()) {
-                    transport.forceClose();
-                    return;
-                }
-                if (!context.awaitRunning() || closed.get() || draining.get()) {
-                    return;
-                }
-                int maxMessages = context.maxDeliveryMessages();
-                if (maxMessages <= 0) {
-                    throw new MessagingException("Delivery limit must be greater than zero");
-                }
-
-                while (!closed.get() && !draining.get()) {
-                    try {
-                        try (ConnectorDeliveryReservation reservation = context.reserveDelivery()) {
-                            if (closed.get() || draining.get()) {
-                                break;
-                            }
-
-                            AcmeTransportBatch transportBatch =
-                                    transport.receive(maxMessages);
-                            if (transportBatch.isEmpty()) {
-                                continue;
-                            }
-                            if (closed.get() || draining.get()) {
-                                transport.abandon(transportBatch);
-                                break;
-                            }
-
-                            try {
-                                deliverAndSettle(transport,
-                                                 transportBatch,
-                                                 reservation,
-                                                 maxMessages,
-                                                 context.channel());
-                            } catch (MessagingException e) {
-                                if (e.getCause() instanceof InterruptedException
-                                        && (closed.get() || draining.get())) {
-                                    break;
-                                }
-                                throw e;
-                            }
-                        }
-                    } catch (MessagingRejectedException e) {
-                        boolean lifecycleShutdown = e.reason() == MessagingRejectedException.Reason.SHUTDOWN
-                                || ((closed.get() || draining.get())
-                                && e.reason() == MessagingRejectedException.Reason.CANCELLED);
-                        if (lifecycleShutdown) {
-                            break;
-                        }
-                        throw e;
-                    }
-                }
-
-                if (!closed.get()) {
-                    transport.flushCheckpoint();
-                }
-            }
-        } finally {
-            consumer = null;
-            owner = null;
+        int limit = context.maxDeliveryMessages();
+        var records = transport.receive(limit);
+        if (records.isEmpty()) {
+            return;
         }
-    }
 
-    private void deliverAndSettle(AcmeConsumer transport,
-                                  AcmeTransportBatch transportBatch,
-                                  ConnectorDeliveryReservation reservation,
-                                  int maxMessages,
-                                  String channel) {
-        ConnectorDelivery delivery;
+        ConnectorDelivery delivery = null;
         try {
-            if (transportBatch.size() > maxMessages) {
-                throw new MessagingRejectedException(
-                        channel,
-                        MessagingRejectedException.Reason.OVERSIZED,
-                        "Transport batch exceeds the runtime message limit");
+            if (records.size() > limit) {
+                throw new MessagingRejectedException(context.channel(), MessagingRejectedException.Reason.OVERSIZED,
+                                                     "Transport batch exceeds the reserved capacity");
             }
-            delivery = mapAndStart(transportBatch, reservation, channel);
+            delivery = mapAndStart(reservation, records);
+            delivery.await();
+            transport.commit(records);
         } catch (RuntimeException | Error failure) {
-            abandon(transport, transportBatch, failure);
-            throw failure;
-        }
-
-        try {
-            try (delivery) {
-                try {
-                    delivery.await();
-                    // Commit only after runtime processing, retries, drop, or dead-letter handling succeeds.
-                    transport.commit(transportBatch);
-                } catch (RuntimeException | Error failure) {
-                    if (failure instanceof MessagingException
-                            && failure.getCause() instanceof InterruptedException) {
-                        delivery.cancel();
-                    }
-                    abandon(transport, transportBatch, failure);
-                    throw failure;
-                }
+            if (delivery != null && failure instanceof MessagingException
+                    && failure.getCause() instanceof InterruptedException) {
+                delivery.cancel();
             }
+            abandon(transport, records, failure);
+            throw failure;
         } finally {
-            lifecycle.deliveryFinished(delivery);
+            if (delivery != null) {
+                delivery.close();
+                lifecycle.deliveryFinished(delivery);
+            }
         }
-    }
-
-    private ConnectorDelivery mapAndStart(AcmeTransportBatch transportBatch,
-                                          ConnectorDeliveryReservation reservation,
-                                          String channel) {
-        MessageBatch<?> batch;
-        try {
-            batch = toMessageBatch(transportBatch);
-        } catch (BatchDeliveryException failure) {
-            return lifecycle.startDelivery(() -> reservation.startFailed(failure.batch(), failure), channel);
-        }
-        return lifecycle.startDelivery(() -> reservation.start(batch), channel);
-    }
-
-    private void abandon(AcmeConsumer transport,
-                         AcmeTransportBatch transportBatch,
-                         Throwable failure) {
-        try {
-            transport.abandon(transportBatch);
-        } catch (RuntimeException | Error abandonFailure) {
-            failure.addSuppressed(abandonFailure);
-        }
-    }
-
-    @Override
-    public void drain() {
-        draining.set(true);
-        lifecycle.drain();
-        AcmeConsumer current = consumer;
-        if (current != null) {
-            // Wake acquisition only; do not interrupt active settlement or checkpointing.
-            current.stopAcquisition();
-        }
-    }
-
-    @Override
-    public void forceClose() {
-        closed.set(true);
-        draining.set(true);
-        lifecycle.forceClose();
-        Thread currentOwner = owner;
-        if (currentOwner != null) {
-            currentOwner.interrupt();
-        }
-        AcmeConsumer current = consumer;
-        if (current != null) {
-            current.forceClose();
-        }
-    }
-
-    @Override
-    public void close() {
-        forceClose();
     }
 }
 ```
 
-`toMessageBatch` maps one envelope per transport record, preserving order. If a record cannot be mapped, the
-mapper retains its metadata in an envelope and throws a `BatchDeliveryException` for the complete batch. Its outcomes
-identify the unmappable records and the mapped siblings still awaiting dispatch, as described below.
+Here `abandon` asks the transport to release the batch for redelivery. If cleanup fails, the helper adds that
+exception to the original failure as a suppressed exception.
 
-`AcmeIncomingLifecycle` in this outline is a connector-specific helper. Its locked state machine must
-atomically prevent new delivery starts during drain, track the supplied start operation, and publish the
-returned `ConnectorDelivery`. Forced close marks the gate closed, interrupts an in-progress start, and cancels a
-published delivery; a delivery that completes publication after close is cancelled before it is returned. The
-`drain()`, `forceClose()`, and `deliveryFinished(...)` helper calls are non-throwing bookkeeping and unblock actions.
+`mapAndStart` uses the same reservation for normal and failed mapping. The mapper preserves record order and
+reports a partial failure with a `BatchDeliveryException` aligned to the complete batch. It retains a metadata
+envelope for each unmappable record.
 
-The placeholder `AcmeConsumer` lifecycle methods are assumed to be thread-safe and idempotent. A real connector must
-serialize resource publication and cleanup so a resource published while close is in progress is closed exactly once.
-`stopAcquisition()` must make `receive()` return normally or empty without disturbing active delivery settlement or
-checkpointing. Forced cleanup must run every unblock action even when one fails, then aggregate and report failures.
+```java
+private ConnectorDelivery mapAndStart(ConnectorDeliveryReservation reservation, AcmeTransportBatch records) {
+    MessageBatch<?> batch;
+    try {
+        batch = toMessageBatch(records);
+    } catch (BatchDeliveryException failure) {
+        return lifecycle.startDelivery(() -> reservation.startFailed(failure.batch(), failure));
+    }
+    return lifecycle.startDelivery(() -> reservation.start(batch));
+}
+```
+
+#### Drain and forced close
+
+Graceful drain stops new acquisition. If `receive` has already acquired records, it returns them and the delivery
+cycle above finishes on its existing reservation, even if drain began during mapping. After the loop exits, `run`
+flushes the final transport checkpoint and closes the consumer.
+
+```java
+@Override
+public void drain() {
+    draining.set(true);
+    AcmeConsumer current = consumer;
+    if (current != null) {
+        current.stopAcquisition();
+    }
+}
+
+@Override
+public void forceClose() {
+    draining.set(true);
+    lifecycle.forceClose();
+}
+```
+
+`stopAcquisition()` must wake a blocked receive and prevent future acquisition. A receive with no acquired records
+returns empty. If the runtime rejects a new reservation with `SHUTDOWN`, exit the loop. Flush the final
+checkpoint only on graceful drain. Skip it if the connector has been force-closed.
+
+If forced close interrupts an active delivery wait, exit the receive loop after cancellation, abandonment,
+and lease cleanup. Propagate unexpected interruptions.
+
+The connector's `lifecycle.forceClose()` helper also unblocks startup, mapping or admission, and active settlement.
+It tracks the owner thread and consumer as they become available. On forced close it marks the connector closed,
+interrupts the owner, cancels any active delivery, and force-closes the transport. If startup publishes a consumer after forced
+close, close it immediately. Make cleanup idempotent and attempt every unblock action even if one fails.
+
+The connector's `lifecycle.startDelivery` helper coordinates both kinds of start with forced close. It records
+the start under a lock, releases the lock while starting, then reacquires it to publish the handle. If forced close
+wins the race, reject a new start or cancel a handle published late. Graceful drain permits a reserved start.
+
+#### Admission and failure handling
 
 `reserveDelivery()` blocks with bounded pending accounting. A transport that must keep polling for heartbeats should
 use `tryReserveDelivery()` and perform maintenance when it returns empty. After acquiring data, it may retry
@@ -524,11 +424,10 @@ wait that depends on the current delivery returning.
 
 If transport-to-message mapping fails before dispatch, create a metadata-only envelope and call
 `reservation.startFailed(batch, failure)`. A transport that must keep polling for heartbeats should instead retry
-`reservation.tryStartFailed(batch, failure)` and perform maintenance whenever it returns empty. The runtime does not own
-the native transport record or mapper, so it cannot repeat mapping. Bounded policies retain their configured
-failure-attempt accounting. An unlimited policy treats the mapping failure as exhausted after its initial attempt so
-`await()` always terminates; with `FAIL`, leave the transport delivery available for redelivery so the connector can map
-it again.
+`reservation.tryStartFailed(batch, failure)` and perform maintenance whenever it returns empty. Once the delivery
+starts, the runtime applies the incoming channel's exhaustion disposition to the failed items after one attempt,
+regardless of the retry call limit. Only the connector can repeat transport mapping. With `FAIL`, leave the
+transport delivery available for redelivery so the connector can map it again.
 
 When mapping fails before a safe payload can be retained, pass a connector-specific immutable metadata envelope only to
 `startFailed` or `tryStartFailed`; its `entity()` may throw `MessagingException`. `MessageBatch` retains the envelope and
@@ -565,106 +464,52 @@ channels can overlap, so shared native resources must be synchronized without co
 
 ### 6. Implement an outgoing channel
 
-`OutgoingChannel.start()` acquires binding-owned transport resources and returns only when sends can begin.
-`sendBatch()` is synchronous: it must not return until the connector's documented external success point is reached.
+`OutgoingChannel.start()` returns when the producer is ready to send. A successful `sendBatch()` returns only
+after the batch reaches the connector's documented success point. This example sends one record at a time and
+waits for the broker to acknowledge it before sending the next.
+
+For example, suppose a producer sends three records. The broker acknowledges the first, the second times out
+waiting for acknowledgment, and the third is never sent. Report outcomes in the original order:
+
+| Record index | Outcome | Reason |
+| --- | --- | --- |
+| 0 | `SUCCEEDED` | The broker acknowledged the send. |
+| 1 | `INDETERMINATE` | The broker might have accepted the record before the timeout. |
+| 2 | `NOT_ATTEMPTED` | The loop stopped before sending this record. |
 
 ```java
-final class AcmeOutgoingChannel implements OutgoingChannel {
-    private final AcmeOutgoingConfig config;
-    private final AcmeLifecycle lifecycle = new AcmeLifecycle();
-
-    AcmeOutgoingChannel(AcmeOutgoingConfig config) {
-        this.config = config;
+@Override
+public void sendBatch(MessageBatch<?> batch) {
+    AcmeProducer producer;
+    try {
+        producer = lifecycle.beginSend();
+    } catch (RuntimeException failure) {
+        throw beforeAnyAttempt(batch, failure);
     }
-
-    @Override
-    public void start() {
-        lifecycle.startInterruptibly(() -> AcmeProducer.open(config));
-    }
-
-    @Override
-    public void sendBatch(MessageBatch<?> batch) {
-        Objects.requireNonNull(batch);
-        AcmeProducer current;
-        try {
-            current = lifecycle.beginSend();
-        } catch (RuntimeException failure) {
-            throw beforeAnyAttempt(batch, failure);
-        }
-        try {
-            for (int i = 0; i < batch.size(); i++) {
-                try {
-                    // Await the transport acknowledgement or other documented success point.
-                    current.sendAndAwait(batch.get(i));
-                } catch (RuntimeException failure) {
-                    throw afterItemFailure(batch, i, failure);
-                }
-            }
-        } finally {
-            lifecycle.endSend();
-        }
-    }
-
-    private static BatchDeliveryException beforeAnyAttempt(MessageBatch<?> batch,
-                                                            RuntimeException failure) {
-        List<BatchItemOutcome> outcomes = new ArrayList<>(batch.size());
+    try {
         for (int i = 0; i < batch.size(); i++) {
-            outcomes.add(BatchItemOutcome.notAttempted(i));
-        }
-        return new BatchDeliveryException("Acme send failed before attempting the batch",
-                                          failure,
-                                          batch,
-                                          outcomes);
-    }
-
-    private static BatchDeliveryException afterItemFailure(MessageBatch<?> batch,
-                                                            int failedIndex,
-                                                            RuntimeException failure) {
-        List<BatchItemOutcome> outcomes = new ArrayList<>(batch.size());
-        for (int i = 0; i < batch.size(); i++) {
-            if (i < failedIndex) {
-                outcomes.add(BatchItemOutcome.succeeded(i));
-            } else if (i == failedIndex) {
-                outcomes.add(BatchItemOutcome.indeterminate(i, failure));
-            } else {
-                outcomes.add(BatchItemOutcome.notAttempted(i));
+            try {
+                producer.sendAndAwait(batch.get(i));
+            } catch (RuntimeException failure) {
+                throw afterItemFailure(batch, i, failure);
             }
         }
-        return new BatchDeliveryException("Acme send failed at batch index " + failedIndex,
-                                          failure,
-                                          batch,
-                                          outcomes);
-    }
-
-    @Override
-    public void forceClose() {
-        lifecycle.forceClose();
-    }
-
-    @Override
-    public void close() {
-        lifecycle.close();
+    } finally {
+        lifecycle.endSend();
     }
 }
 ```
 
-`AcmeLifecycle` in this outline is a connector-specific helper, not a core API. Implement it with a lock and a
-one-shot `NEW`, `STARTING`, `READY`, `CLOSED` state machine. It must publish or close a resource atomically when close
-races startup, track startup and active-send owners, and make `forceClose()` unblock all of them. Repeated or concurrent
-close calls must have one cleanup owner. Run every unblock/cleanup action even when one fails, then aggregate and throw
-the failures. `beginSend()` must reject non-ready state before any transport attempt. `endSend()` is non-throwing
-bookkeeping so it cannot mask a primary delivery failure.
+Both failure helpers construct a `BatchDeliveryException` with the original batch, the transport exception as its
+cause, and one indexed outcome per record. `beforeAnyAttempt` marks every record `NOT_ATTEMPTED`.
+`afterItemFailure` marks acknowledged records `SUCCEEDED` and later records `NOT_ATTEMPTED`. For the send that
+threw, use `FAILED` only if the transport establishes that it failed before its success point. Otherwise use
+`INDETERMINATE`. If the transport reports an unknown outcome for a whole batch, mark every record `INDETERMINATE`.
 
-The example reports an interrupted or failed item as indeterminate because the transport may have accepted it before
-throwing. Use `BatchItemOutcome.failed` only when the transport proves the item did not reach its success point. For a
-failure before any external attempt, construct one `NOT_ATTEMPTED` outcome per item as shown above. When the complete
-batch outcome is unknown, construct one `INDETERMINATE` outcome per item. Connector-private helpers may encode these
-transport-specific rules, then create `BatchDeliveryException` with the message, primary cause, original batch, and
-aligned outcomes.
-
-Preserve the original transport failure as the cause. Make send and startup paths interruptible; `forceClose()` itself
-must run promptly to completion and perform every unblock action. Make normal and forced cleanup safe when invoked
-concurrently with an active send.
+The connector's lifecycle helper makes the producer available after startup, rejects sends outside its active
+lifetime, and tracks in-progress sends. `endSend()` releases that bookkeeping without throwing. Forced close must
+promptly unblock startup and active sends. Coordinate resource publication and cleanup so concurrent close calls
+and late startup completion close each resource exactly once.
 
 ### 7. Map transport messages and enforce limits
 
