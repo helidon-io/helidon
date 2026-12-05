@@ -169,6 +169,11 @@ public abstract class JsonParserBase implements JsonParser {
         }
     }
 
+    // Wrappers account for a synthetic object on the parser that will skip its nested values.
+    JsonParserBase nestingContext() {
+        return this;
+    }
+
     /**
      * Records entry into an object or array structure.
      */

@@ -16,16 +16,34 @@
 
 package io.helidon.json.smile;
 
+import java.util.Optional;
+
 import io.helidon.builder.api.Option;
 import io.helidon.builder.api.Prototype;
 import io.helidon.common.Api;
+import io.helidon.common.Size;
 
 /**
  * Configuration of Smile encoding and decoding.
+ * Generators use the encoding options to write the header. Parsers obtain the encoding features from the input header.
  */
 @Api.Preview
-@Prototype.Blueprint
+@Prototype.Blueprint(decorator = SmileConfigSupport.class)
+@Prototype.Configured
+@Prototype.IncludeDefaultMethods
 interface SmileConfigBlueprint {
+
+    /**
+     * Maximum capacity to which a marked Smile stream input buffer may grow (unlimited when absent).
+     * Existing buffer capacity remains usable. Zero prevents marked growth.
+     * The parser fixes this limit at construction. The supported range is 0 through {@link Integer#MAX_VALUE} bytes.
+     *
+     * @return optional replay buffer size limit
+     */
+    @Option.Configured
+    default Optional<Size> maxReplaySize() {
+        return Optional.empty();
+    }
 
     /**
      * Whether to enable shared key string references.
@@ -33,26 +51,30 @@ interface SmileConfigBlueprint {
      * @return {@code true} to enable shared key string references, defaults to {@code true}
      */
     @Option.DefaultBoolean(true)
+    @Option.Configured
     boolean sharedKeyStrings();
 
     /**
-     * Whether to enable shared value string references.
+     * Whether to enable shared value string references (disabled by default).
      *
      * @return {@code true} to enable shared value string references
      */
+    @Option.Configured
     boolean sharedValueStrings();
 
     /**
-     * Whether to allow raw binary values in Smile content.
+     * Whether to allow raw binary values in Smile content (disabled by default).
      *
      * @return {@code true} to allow raw binary values
      */
+    @Option.Configured
     boolean rawBinaryEnabled();
 
     /**
-     * Whether to emit the optional Smile end marker when closing a generator.
+     * Whether to emit the optional Smile end marker when closing a generator (disabled by default).
      *
      * @return {@code true} to emit the end marker
      */
+    @Option.Configured
     boolean emitEndMark();
 }

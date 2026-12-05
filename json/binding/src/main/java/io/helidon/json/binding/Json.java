@@ -244,6 +244,24 @@ public final class Json {
 
         /**
          * Key used for keeping the alias information. This key is used as a JSON property name.
+         * The discriminator may appear anywhere in the object. Use a single occurrence
+         * for consistent subtype selection across input forms.
+         * <p>
+         * When binding directly from JSON text or Smile input, the first occurrence
+         * selects the subtype. That occurrence is consumed as type metadata. Any later
+         * occurrences remain visible to the selected subtype deserializer.
+         * When binding from a {@link io.helidon.json.JsonObject}, subtype selection uses
+         * the value stored in the object. Parsing JSON text into a {@code JsonObject} retains
+         * the last value for a repeated property name.
+         * <p>
+         * Serialization writes this property before the object's data properties.
+         * Generated concrete subtype deserializers skip this optional metadata without validating its alias,
+         * because the target type has already been selected. An ordinary deserializable property mapped to the same name
+         * retains its normal binding behavior.
+         * A level with only a default subtype has no discriminator. Its deserializer passes the complete object
+         * directly to that subtype. A level that declares any named subtype needs a distinct key,
+         * even when it also declares a default. A hierarchy must not assign different aliases to the same
+         * emitted discriminator property.
          * Default value is {@code @type}.
          *
          * @return JSON property name
@@ -253,8 +271,9 @@ public final class Json {
         /**
          * The default implementation/extending class to be used when alias is not provided.
          * The default value {@link java.lang.Object} is intended as a "not specified"
-         * marker. In that case, no default implementation/extending class will be used and an exception
-         * will be thrown instead.
+         * marker. Without an explicit default, a concrete polymorphic type is deserialized as itself when the
+         * discriminator is absent, including for an empty object. Its normal required-property checks still apply.
+         * An abstract polymorphic type requires a discriminator when no default is configured.
          *
          * @return the default implementation/extending class of the annotated type.
          */
