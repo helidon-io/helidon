@@ -28,24 +28,34 @@ import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.Consumer;
 import java.util.function.Supplier;
+import java.util.logging.Handler;
 import java.util.logging.Level;
+import java.util.logging.LogRecord;
 import java.util.logging.Logger;
+import java.util.logging.SimpleFormatter;
 import java.util.stream.Stream;
 
 import io.helidon.common.types.TypeName;
 
 import org.junit.jupiter.api.DynamicContainer;
+import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.TestFactory;
 import org.junit.jupiter.api.function.Executable;
 import org.junit.jupiter.api.parallel.Isolated;
 
 import static org.hamcrest.CoreMatchers.containsString;
+import static org.hamcrest.CoreMatchers.hasItem;
+import static org.hamcrest.CoreMatchers.hasItems;
 import static org.hamcrest.CoreMatchers.instanceOf;
 import static org.hamcrest.CoreMatchers.is;
+import static org.hamcrest.CoreMatchers.not;
 import static org.hamcrest.CoreMatchers.notNullValue;
 import static org.hamcrest.CoreMatchers.nullValue;
 import static org.hamcrest.CoreMatchers.sameInstance;
 import static org.hamcrest.MatcherAssert.assertThat;
+import static org.hamcrest.Matchers.contains;
+import static org.hamcrest.Matchers.empty;
+import static org.hamcrest.Matchers.hasSize;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.DynamicContainer.dynamicContainer;
 import static org.junit.jupiter.api.DynamicTest.dynamicTest;
@@ -134,6 +144,65 @@ class ScopedRegistryImplTest {
                         dynamicTest("failed initialization skips pre destroy",
                                     () -> withDebug(debug, this::failedInitializationSkipsPreDestroy))
                 )));
+    }
+
+    @Test
+    void traceIdentifiesRegistrationsWithoutResolvingThem() {
+        List<String> resolutions = new ArrayList<>();
+        Qualifier additional = Qualifier.create(Service.InstanceName.TYPE, "private-qualifier-value");
+        var orders = new Registration(() -> {
+            resolutions.add("orders");
+            return "orders";
+        }, Set.of(Qualifier.createNamed("orders-replica"), Qualifier.createNamed("orders"), additional));
+        var unused = new Registration(() -> {
+            resolutions.add("unused");
+            throw new IllegalStateException("The unused service cannot start.");
+        }, Set.of(Qualifier.createNamed("unused"), Qualifier.createNamed("unused\nbackup"), additional));
+        var manager = ServiceRegistryManager.create(ServiceRegistryConfig.builder()
+                .discoverServices(false)
+                .discoverServicesFromServiceLoader(false)
+                .putServiceInstance(ScopedRegistryImplTest_LazyServices__ServiceDescriptor.INSTANCE,
+                                    new LazyServices(List.of(orders, unused)))
+                .build());
+        var logger = Logger.getLogger(LookupTrace.class.getName());
+        Level previousLevel = logger.getLevel();
+        List<String> messages = new ArrayList<>();
+        var formatter = new SimpleFormatter();
+        Handler handler = new Handler() {
+            @Override
+            public void publish(LogRecord record) {
+                messages.add(formatter.formatMessage(record));
+            }
+
+            @Override
+            public void flush() {
+            }
+
+            @Override
+            public void close() {
+            }
+        };
+        try {
+            logger.addHandler(handler);
+            logger.setLevel(Level.ALL);
+            assertThat("TRACE is enabled for registry lookups", System.getLogger(logger.getName())
+                    .isLoggable(System.Logger.Level.TRACE), is(true));
+
+            // Both candidates share a provider. Only their qualifier values distinguish them in the trace.
+            var registry = manager.registry();
+            assertThat(registry.lookupInstances(Lookup.create(String.class)), hasSize(2));
+            assertThat("Enumeration must leave both services unresolved", resolutions, empty());
+            assertThat(messages, hasItems(containsString("names(orders, orders-replica)"),
+                                         containsString("names(unused, unused\\nbackup)")));
+            assertThat(messages, not(hasItem(containsString("private-qualifier-value"))));
+
+            assertThat(registry.getNamed(String.class, "orders"), is("orders"));
+            assertThat("Only the requested service is resolved, exactly once", resolutions, contains("orders"));
+        } finally {
+            logger.removeHandler(handler);
+            logger.setLevel(previousLevel);
+            manager.shutdown();
+        }
     }
 
     private static void withDebug(boolean debug, Executable action) throws Throwable {
@@ -632,9 +701,10 @@ class ScopedRegistryImplTest {
         registry.activator(descriptor, () -> activator);
         String scenario = "startingPhase=" + startingPhase + ", admitted=" + admitted;
         try {
-            assertThat(scenario + " limited activation", activator.activate(ActivationRequest.builder()
-                                                                                    .targetPhase(ActivationPhase.POST_CONSTRUCTING)
-                                                                                    .build()).success(), is(true));
+            ActivationRequest request = ActivationRequest.builder()
+                    .targetPhase(ActivationPhase.POST_CONSTRUCTING)
+                    .build();
+            assertThat(scenario + " limited activation", activator.activate(request).success(), is(true));
             continuation.set(true);
             ActivationResult result = activator.activate(ActivationRequest.builder()
                                                                 .startingPhase(startingPhase)
@@ -1178,6 +1248,34 @@ class ScopedRegistryImplTest {
         @Override
         public String description() {
             return descriptor.serviceType().fqName() + ":" + phase;
+        }
+    }
+
+    @Service.Singleton
+    @Service.Named(Service.Named.WILDCARD_NAME)
+    static class LazyServices implements Service.ServicesFactory<String> {
+        private final List<Service.QualifiedInstance<String>> registrations;
+
+        @Service.Inject
+        LazyServices() {
+            this(List.of());
+        }
+
+        LazyServices(List<Service.QualifiedInstance<String>> registrations) {
+            this.registrations = registrations;
+        }
+
+        @Override
+        public List<Service.QualifiedInstance<String>> services() {
+            return registrations;
+        }
+    }
+
+    private record Registration(Supplier<String> supplier, Set<Qualifier> qualifiers)
+            implements Service.QualifiedInstance<String> {
+        @Override
+        public String get() {
+            return supplier.get();
         }
     }
 }
