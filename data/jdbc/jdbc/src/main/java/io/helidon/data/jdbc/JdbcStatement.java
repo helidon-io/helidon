@@ -19,6 +19,8 @@ import java.sql.JDBCType;
 import java.util.List;
 import java.util.Objects;
 import java.util.Optional;
+import java.util.function.Function;
+import java.util.stream.Stream;
 
 /**
  * In-memory description of one JDBC statement assembled by an application or
@@ -210,9 +212,15 @@ final class JdbcStatement implements JdbcClient.Statement {
         return runner.list(operation(plan), mapper);
     }
 
-    /**
-     * Rejects changes after a terminal operation claims this stage.
-     */
+    <T, R> R handle(JdbcClient.RowMapper<T> mapper, JdbcPreparationPlan plan,
+                    Function<Stream<T>, R> calculation) {
+        ensureMutable();
+        if (plan.resultKind() != JdbcPreparationPlan.ResultKind.QUERY) {
+            throw new UnsupportedOperationException("Generated keys do not support streaming.");
+        }
+        return runner.handle(operation(plan), mapper, calculation);
+    }
+
     void ensureMutable() {
         if (terminalState) {
             throw new IllegalStateException("A JDBC statement can perform only one terminal operation.");

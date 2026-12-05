@@ -23,6 +23,8 @@ import java.sql.SQLFeatureNotSupportedException;
 import java.sql.Statement;
 import java.util.List;
 import java.util.Optional;
+import java.util.function.Function;
+import java.util.stream.Stream;
 
 import javax.sql.DataSource;
 
@@ -139,6 +141,10 @@ final class JdbcRunner {
         case GENERATED_KEYS -> run(operation, UNBOUNDED, scope -> updateHandler.list(scope, mapper));
         case UPDATE -> throw incompatibleTerminal(operation, "list");
         };
+    }
+
+    <T, R> R handle(JdbcOperation operation, JdbcClient.RowMapper<T> mapper, Function<Stream<T>, R> calculation) {
+        return run(operation, UNBOUNDED, scope -> queryHandler.handle(scope, mapper, calculation), true);
     }
 
     /**
@@ -292,25 +298,30 @@ final class JdbcRunner {
      * @param statement statement to close second
      * @param lease connection lease to close last
      * @param previousFailure earlier operation or cleanup failure
+     * @param streaming Whether cleanup follows the managed streaming failure policy.
      * @return first failure, or {@code null}
      */
     private static Throwable closeAll(JdbcOperation operation,
                                       ResultSet resultSet,
                                       PreparedStatement statement,
                                       JdbcConnectionLease lease,
-                                      Throwable previousFailure) {
+                                      Throwable previousFailure,
+                                      boolean streaming) {
         // SQL failures must enter the bounded sanitizer before cleanup is attached. Application and mapper failures
         // keep their original identity.
         if (previousFailure instanceof SQLException) {
-            Throwable failure = close(resultSet, "closing a result set", previousFailure);
-            failure = close(statement, "closing a statement", failure);
-            return close(lease, "closing a connection lease", failure);
+            Throwable failure = close(resultSet, "closing a result set", previousFailure, streaming);
+            failure = close(statement, "closing a statement", failure, streaming);
+            return close(lease, "closing a connection lease", failure, streaming);
         }
-        Throwable failure = close(resultSet, "closing a result set", null);
-        failure = close(statement, "closing a statement", failure);
-        failure = close(lease, "closing a connection lease", failure);
+        Throwable failure = close(resultSet, "closing a result set", null, streaming);
+        failure = close(statement, "closing a statement", failure, streaming);
+        failure = close(lease, "closing a connection lease", failure, streaming);
         if (previousFailure == null) {
             return failure;
+        }
+        if (streaming && failure instanceof Error && !(previousFailure instanceof Error)) {
+            return JdbcStreamScope.merge(previousFailure, failure);
         }
         if (failure != null) {
             previousFailure.addSuppressed(cleanupException(operation, failure));
@@ -324,16 +335,31 @@ final class JdbcRunner {
      * @param resource resource to close
      * @param operation stable cleanup operation label
      * @param previousFailure earlier cleanup failure
+     * @param streaming Whether cleanup follows the managed streaming failure policy.
      * @return first cleanup failure, or {@code null}
      */
-    private static Throwable close(AutoCloseable resource, String operation, Throwable previousFailure) {
+    private static Throwable close(AutoCloseable resource, String operation, Throwable previousFailure, boolean streaming) {
         if (resource == null) {
             return previousFailure;
         }
         try {
             resource.close();
         } catch (Throwable closeFailure) {
-            // Preserve a primary fatal error. An error attached below another failure is sanitized.
+            if (streaming && closeFailure instanceof Error) {
+                if (previousFailure == null) {
+                    return closeFailure;
+                }
+                if (previousFailure instanceof Error) {
+                    // Keep a diagnostic when the later error already refers to the first error.
+                    Throwable retained = closeFailure != previousFailure
+                            && JdbcStreamScope.contains(closeFailure, previousFailure)
+                            ? JdbcExceptionTranslator.sanitize(operation, closeFailure)
+                            : closeFailure;
+                    return JdbcStreamScope.merge(previousFailure, retained);
+                }
+                return JdbcStreamScope.merge(closeFailure,
+                        JdbcExceptionTranslator.sanitize("retaining an earlier cleanup failure", previousFailure));
+            }
             if (previousFailure == null && closeFailure instanceof Error) {
                 return closeFailure;
             }
@@ -403,6 +429,10 @@ final class JdbcRunner {
     private <T> T run(JdbcOperation operation,
                       ExecutionOptions options,
                       HandlerAction<T> action) {
+        return run(operation, options, action, false);
+    }
+
+    private <T> T run(JdbcOperation operation, ExecutionOptions options, HandlerAction<T> action, boolean streaming) {
         // Explicit cleanup preserves every failure in resource ownership order.
         JdbcConnectionLease lease = null;
         PreparedStatement statement = null;
@@ -421,23 +451,53 @@ final class JdbcRunner {
                 }
                 throw leaseFailure;
             }
+            if (streaming) {
+                lease.reserve();
+            }
             Connection connection = lease.connection();
             statement = prepare(connection, operation);
             applyOptions(statement, options);
             bind(statement, operation.binds());
-            scope = new ExecutionScope(operation, statement);
+            scope = new ExecutionScope(operation, statement, lease);
             result = action.execute(scope);
         } catch (Throwable caught) {
             failure = caught;
         }
 
         ResultSet resultSet = scope == null ? null : scope.resultSet();
-        failure = closeAll(operation, resultSet, statement, lease, failure);
+        failure = streaming && scope != null
+                ? scope.closeResources(failure)
+                : closeAll(operation, resultSet, statement, lease, failure, streaming);
+        if (streaming && lease != null) {
+            if (failure != null) {
+                lease.processingFailed();
+            }
+            lease.releaseReservation();
+        }
         if (failure != null) {
             rethrow(operation, failure);
         }
         return result;
     }
+
+    /**
+     * Operation-specific work performed inside the resource boundary.
+     *
+     * @param <T> terminal result type
+     */
+    @FunctionalInterface
+    private interface HandlerAction<T> {
+
+        /**
+         * Executes against a prepared and bound statement.
+         *
+         * @param scope runner-owned execution scope
+         * @return terminal result
+         * @throws SQLException when JDBC work fails
+         */
+        T execute(ExecutionScope scope) throws SQLException;
+    }
+
 
     /**
      * Runner-owned view of one prepared operation.
@@ -446,6 +506,9 @@ final class JdbcRunner {
 
         private final JdbcOperation operation;
         private final PreparedStatement statement;
+        private final JdbcConnectionLease lease;
+
+        private boolean resourcesClosed;
 
         // Registered here so the runner closes it on every exit path.
         private ResultSet resultSet;
@@ -457,12 +520,15 @@ final class JdbcRunner {
          * Creates an execution scope.
          *
          * @param operation immutable operation
-         * @param statement prepared statement
+         * @param statement The prepared statement belongs to this scope.
+         * @param lease The lease releases operation ownership independently of the reservation.
          */
         private ExecutionScope(JdbcOperation operation,
-                               PreparedStatement statement) {
+                               PreparedStatement statement,
+                               JdbcConnectionLease lease) {
             this.operation = operation;
             this.statement = statement;
+            this.lease = lease;
         }
 
         /**
@@ -567,6 +633,35 @@ final class JdbcRunner {
             return JdbcRunner.unexpectedResult(operation, resultPresent);
         }
 
+        void finishQuery(boolean validateResults) {
+            if (resourcesClosed) {
+                return;
+            }
+            Throwable failure = null;
+            if (validateResults && resultSet != null) {
+                try {
+                    rejectFollowingResults();
+                } catch (Throwable caught) {
+                    failure = caught;
+                }
+            }
+            failure = closeResources(failure);
+            if (failure != null) {
+                rethrow(operation, failure);
+            }
+        }
+
+        private Throwable closeResources(Throwable previousFailure) {
+            if (resourcesClosed) {
+                return previousFailure;
+            }
+            // Resource release must not release the enclosing callback reservation.
+            resourcesClosed = true;
+            Throwable failure = closeAll(operation, resultSet, statement, lease, previousFailure, true);
+            resultSet = null;
+            return failure;
+        }
+
         /**
          * Reads the current update count and remembers when this statement requires the legacy accessor.
          *
@@ -619,22 +714,5 @@ final class JdbcRunner {
         }
     }
 
-    /**
-     * Operation-specific work performed inside the resource boundary.
-     *
-     * @param <T> terminal result type
-     */
-    @FunctionalInterface
-    private interface HandlerAction<T> {
-
-        /**
-         * Executes against a prepared and bound statement.
-         *
-         * @param scope runner-owned execution scope
-         * @return terminal result
-         * @throws SQLException when JDBC work fails
-         */
-        T execute(ExecutionScope scope) throws SQLException;
-    }
 
 }
