@@ -487,6 +487,37 @@ class DataWriterSseSinkTest {
         assertThat("entity stream created after invalid response", entityStreamCreated.get(), is(false));
     }
 
+    @Test
+    void shouldPreserveTrailingNewlineInData() {
+        for (String ending : new String[] {"\r", "\n", "\r\n"}) {
+            ByteArrayOutputStream output = new ByteArrayOutputStream();
+            SseEvent event = SseEvent.create(
+                    ("hello" + ending).getBytes(StandardCharsets.UTF_8));
+
+            try (DataWriterSseSink sink = createSink(output)) {
+                sink.emit(event);
+                assertThat(output.toString(StandardCharsets.UTF_8),
+                           equalTo("data:hello\ndata:\n\n"));
+            }
+        }
+    }
+
+    @Test
+    void shouldPreserveTrailingNewlineInComment() {
+        for (String ending : new String[] {"\r", "\n", "\r\n"}) {
+            ByteArrayOutputStream output = new ByteArrayOutputStream();
+            SseEvent event = SseEvent.builder()
+                    .comment("hello" + ending)
+                    .build();
+
+            try (DataWriterSseSink sink = createSink(output)) {
+                sink.emit(event);
+                assertThat(output.toString(StandardCharsets.UTF_8),
+                           equalTo(":hello\n:\n\n"));
+            }
+        }
+    }
+
     private static DataWriterSseSink createSink(OutputStream output) {
         SinkProviderContext context = mock(SinkProviderContext.class);
         ServerResponse response = mock(ServerResponse.class);
