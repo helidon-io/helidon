@@ -550,6 +550,67 @@ class Http2ClientConnectionTest {
         }
     }
 
+    @ParameterizedTest
+    @CsvSource({"authority, example.com, false", "authority, example.com, true",
+            "status, 0200, false", "status, 0200, true", "status, abc, false", "status, abc, true"})
+    void invalidResponsePseudoHeaderResetsStreamAndPreservesHpackTable(String name,
+                                                                      String value,
+                                                                      boolean literalName) throws Exception {
+        try (MockedConnectionTestContext test = new MockedConnectionTestContext()) {
+            test.offerInbound(settingsFrame(10));
+            Http2ClientConnection connection = test.createConnection(false);
+            Http2ClientStream invalidStream = connection.createStream(STREAM_CONFIG);
+            Http2ClientStream siblingStream = connection.createStream(STREAM_CONFIG);
+            try {
+                invalidStream.writeHeaders(requestHeaders(), true);
+                siblingStream.writeHeaders(requestHeaders(), true);
+                assertThat(test.initialWriteNowCallsCompleted.await(TEST_WAIT_TIMEOUT.toMillis(), TimeUnit.MILLISECONDS),
+                           is(true));
+                test.writtenFrames.clear();
+
+                BufferData block = BufferData.create(128);
+                if (name.equals("authority")) {
+                    block.write(0x88); // Indexed :status: 200.
+                }
+                block.write(literalName ? 0 : name.equals("authority") ? 1 : 8);
+                if (literalName) {
+                    block.write(name.length() + 1);
+                    block.writeAscii(":" + name);
+                }
+                block.write(value.length());
+                block.writeAscii(value);
+                block.write(0x40); // Literal with incremental indexing and a literal name.
+                block.write(6);
+                block.writeAscii("x-sync");
+                block.write(2);
+                block.writeAscii("ok");
+                block.rewind();
+                test.offerInbound(rawHeaderFrame(invalidStream.streamId(), block));
+
+                Http2Exception failure = assertThrows(Http2Exception.class,
+                                                      () -> invalidStream.readHeaders(TEST_WAIT_TIMEOUT));
+                assertThat(failure.code(), is(Http2ErrorCode.PROTOCOL));
+                BufferData written = test.writtenFrames.poll(TEST_WAIT_TIMEOUT.toMillis(), TimeUnit.MILLISECONDS);
+                assertThat(written, notNullValue());
+                Http2FrameHeader reset = Http2FrameHeader.create(written);
+                assertThat(reset.type(), is(Http2FrameType.RST_STREAM));
+                assertThat(reset.streamId(), is(invalidStream.streamId()));
+                assertThat(Http2RstStream.create(written).errorCode(), is(Http2ErrorCode.PROTOCOL));
+
+                // Static :status: 200 followed by dynamic table entry 62 (x-sync: ok).
+                test.offerInbound(rawHeaderFrame(siblingStream.streamId(), BufferData.create(new byte[] {(byte) 0x88,
+                                                                                                       (byte) 0xbe})));
+                Http2Headers siblingHeaders = siblingStream.readHeaders(TEST_WAIT_TIMEOUT);
+                assertThat(siblingHeaders.status(), is(Status.OK_200));
+                assertThat(siblingHeaders.httpHeaders().get(HeaderNames.create("x-sync")).get(), is("ok"));
+            } finally {
+                invalidStream.close();
+                siblingStream.close();
+                connection.close();
+            }
+        }
+    }
+
     @Test
     void decodedResponseHeadersExceedingConfiguredLimitFailSiblingStreams() {
         int maxHeadersSize = 29;
@@ -3483,6 +3544,15 @@ class Http2ClientConnectionTest {
         data.writeHpackInt(tableSize, 0b00100000, 5);
         data.write(0x88);
         data.rewind();
+        Http2FrameHeader header = Http2FrameHeader.create(data.available(),
+                                                          Http2FrameTypes.HEADERS,
+                                                          Http2Flag.HeaderFlags.create(Http2Flag.END_OF_HEADERS
+                                                                                               | Http2Flag.END_OF_STREAM),
+                                                          streamId);
+        return new Http2FrameData(header, data);
+    }
+
+    private static Http2FrameData rawHeaderFrame(int streamId, BufferData data) {
         Http2FrameHeader header = Http2FrameHeader.create(data.available(),
                                                           Http2FrameTypes.HEADERS,
                                                           Http2Flag.HeaderFlags.create(Http2Flag.END_OF_HEADERS
