@@ -706,17 +706,20 @@ public class Http2Headers {
                                                      + LogFormatter.escape(name));
                 }
                 if (name.charAt(0) == ':') {
-                    throw new Http2Exception(Http2ErrorCode.PROTOCOL,
-                                             "Received invalid pseudo-header field "
-                                                     + "(or explicit value instead of indexed): "
-                                                     + LogFormatter.escape(name));
+                    StaticHeader known = StaticHeader.BY_NAME_NO_VALUE.get(name);
+                    if (known == null) {
+                        throw new Http2Exception(Http2ErrorCode.PROTOCOL,
+                                                 "Received invalid pseudo-header field: " + LogFormatter.escape(name));
+                    }
+                    headerName = known.headerName();
+                } else {
+                    try {
+                        HttpToken.validate(name);
+                    } catch (IllegalArgumentException e) {
+                        throw new Http2Exception(Http2ErrorCode.PROTOCOL, "Received an invalid header name", e);
+                    }
+                    headerName = HeaderNames.create(name);
                 }
-                try {
-                    HttpToken.validate(name);
-                } catch (IllegalArgumentException e) {
-                    throw new Http2Exception(Http2ErrorCode.PROTOCOL, "Received an invalid header name", e);
-                }
-                headerName = HeaderNames.create(name);
             } else {
                 headerName = record.headerName();
             }
@@ -840,7 +843,7 @@ public class Http2Headers {
                                                    Consumer<String> setter,
                                                    String value) {
         if (isSet.get()) {
-            // it is safe to print the pseudo header name here, as we are sure it came from StaticHeader index
+            // It is safe to print the pseudo header name here, as it is a recognized StaticHeader name.
             throw new Http2Exception(Http2ErrorCode.PROTOCOL, "Duplicated pseudo header: " + name);
         }
         setter.accept(value);
