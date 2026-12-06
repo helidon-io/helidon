@@ -24,6 +24,7 @@ import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.LongConsumer;
 
 import io.helidon.common.buffers.BufferData;
+import io.helidon.http.ClientResponseHeaders;
 import io.helidon.http.HeaderName;
 import io.helidon.http.HeaderNames;
 import io.helidon.http.Headers;
@@ -193,6 +194,37 @@ class Http2HeadersTest {
 
             response.validateResponse();
             assertThat(response.status().code(), is(299));
+        }
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void programmaticStatusNormalizesAndRoundTrips(boolean readOnly) {
+        WritableHeaders<?> input = WritableHeaders.create().add(Http2Headers.STATUS_NAME, "0200");
+        Http2Headers outbound = readOnly
+                ? Http2Headers.create(ClientResponseHeaders.create(input))
+                : Http2Headers.create(input);
+
+        assertThat(outbound.status(), is(Status.OK_200));
+        BufferData buffer = BufferData.growing(32);
+        outbound.write(DynamicTable.create(Http2Settings.create()), Http2HuffmanEncoder.create(), buffer);
+
+        Http2Headers decoded = headers(HexFormat.of().formatHex(buffer.readBytes()),
+                                       DynamicTable.create(Http2Settings.create()));
+        decoded.validateResponse();
+        assertThat(decoded.status(), is(Status.OK_200));
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void programmaticNonnumericStatusIsRejectedImmediately(boolean readOnly) {
+        WritableHeaders<?> input = WritableHeaders.create().add(Http2Headers.STATUS_NAME, "abc");
+
+        if (readOnly) {
+            Headers headers = ClientResponseHeaders.create(input);
+            assertThrows(IllegalArgumentException.class, () -> Http2Headers.create(headers));
+        } else {
+            assertThrows(IllegalArgumentException.class, () -> Http2Headers.create(input));
         }
     }
 
