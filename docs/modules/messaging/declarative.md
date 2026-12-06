@@ -83,6 +83,17 @@ To generate the `ApplicationBinding` used below, also run the Service Registry a
 </plugin>
 ```
 
+By default, `@Service.GenerateBinding` creates an `ApplicationBinding` stub in the annotated class's package.
+If the Maven plugin generates the full binding in a different package, `Main` uses the stub and the registry falls
+back to runtime service discovery. To align the packages, set this POM property to the package of your annotated
+`Main` class. For example, for `com.example.orders.Main`:
+
+```xml
+<properties>
+    <helidon.codegen.package-name>com.example.orders</helidon.codegen.package-name>
+</properties>
+```
+
 For the YAML example, add these directives to your application's `module-info.java`. The generated
 `ApplicationBinding` references service descriptors in the HTTP and Metrics API modules, so the application
 must read those modules as well.
@@ -114,6 +125,10 @@ public final class Main {
     }
 }
 ```
+
+`ServiceRegistryManager.start()` returns after startup. In a standalone consumer, keep `main` waiting for a
+shutdown signal because messaging's virtual threads alone do not keep the JVM alive. A running Helidon WebServer
+already keeps the JVM alive.
 
 ## Receive and process messages
 
