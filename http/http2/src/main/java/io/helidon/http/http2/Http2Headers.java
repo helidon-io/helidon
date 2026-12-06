@@ -387,6 +387,9 @@ public class Http2Headers {
         if (!pseudoHeaders.hasStatus()) {
             throw new Http2Exception(Http2ErrorCode.PROTOCOL, "Missing :status pseudo header");
         }
+        if (pseudoHeaders.invalidStatus || pseudoHeaders.status().code() < 100 || pseudoHeaders.status().code() > 599) {
+            throw new Http2Exception(Http2ErrorCode.PROTOCOL, "Invalid :status pseudo header");
+        }
         if (headers.contains(HeaderNames.CONNECTION)) {
             throw new Http2Exception(Http2ErrorCode.PROTOCOL, "Connection in response headers");
         }
@@ -398,6 +401,9 @@ public class Http2Headers {
         }
         if (pseudoHeaders.hasMethod()) {
             throw new Http2Exception(Http2ErrorCode.PROTOCOL, ":method in response headers");
+        }
+        if (pseudoHeaders.hasAuthority()) {
+            throw new Http2Exception(Http2ErrorCode.PROTOCOL, ":authority in response headers");
         }
     }
 
@@ -1705,6 +1711,7 @@ public class Http2Headers {
         private String path;
         private String scheme;
         private Status status;
+        private boolean invalidStatus;
         private int size;
 
         public int size() {
@@ -1762,11 +1769,22 @@ public class Http2Headers {
         }
 
         void status(String status) {
+            if (status.length() != 3
+                    || status.charAt(0) < '0' || status.charAt(0) > '9'
+                    || status.charAt(1) < '0' || status.charAt(1) > '9'
+                    || status.charAt(2) < '0' || status.charAt(2) > '9') {
+                // Finish decoding so subsequent streams can use the connection's updated HPACK table.
+                this.status = null;
+                invalidStatus = true;
+                size++;
+                return;
+            }
             status(Status.create(Integer.parseInt(status)));
         }
 
         PseudoHeaders status(Status status) {
             this.status = status;
+            this.invalidStatus = false;
             size++;
             return this;
         }
@@ -1807,7 +1825,7 @@ public class Http2Headers {
         }
 
         boolean hasStatus() {
-            return status != null;
+            return status != null || invalidStatus;
         }
 
         Status status() {
