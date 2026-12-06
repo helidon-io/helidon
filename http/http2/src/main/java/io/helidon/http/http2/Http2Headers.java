@@ -772,7 +772,7 @@ public class Http2Headers {
                 } else if (headerName.equals(SCHEME_NAME)) {
                     validateAndSetPseudoHeader(headerName, pseudoHeaders::hasScheme, pseudoHeaders::scheme, value);
                 } else if (headerName.equals(STATUS_NAME)) {
-                    validateAndSetPseudoHeader(headerName, pseudoHeaders::hasStatus, pseudoHeaders::status, value);
+                    validateAndSetPseudoHeader(headerName, pseudoHeaders::hasStatus, pseudoHeaders::decodedStatus, value);
                 }
             } else {
                 if (headerName == null || value == null) {
@@ -1696,7 +1696,7 @@ public class Http2Headers {
             return this;
         }
 
-        void status(String status) {
+        void decodedStatus(String status) {
             if (status.length() != 3
                     || status.charAt(0) < '0' || status.charAt(0) > '9'
                     || status.charAt(1) < '0' || status.charAt(1) > '9'
@@ -1707,6 +1707,10 @@ public class Http2Headers {
                 size++;
                 return;
             }
+            status(status);
+        }
+
+        void status(String status) {
             status(Status.create(Integer.parseInt(status)));
         }
 
