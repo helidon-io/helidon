@@ -317,6 +317,20 @@ class Http2ServerStream extends Http2SubProtocolWriter implements Runnable, Http
         return rapidReset;
     }
 
+    /**
+     * Whether the client reset this stream with {@code RST_STREAM}.
+     *
+     * @return {@code true} once a reset was received from the client
+     */
+    boolean remoteResetReceived() {
+        resetCompletionLock.lock();
+        try {
+            return remoteResetReceived;
+        } finally {
+            resetCompletionLock.unlock();
+        }
+    }
+
     void abortConnection() {
         Http2SubProtocolSelector.SubProtocolHandler handler = null;
         Thread runner;
