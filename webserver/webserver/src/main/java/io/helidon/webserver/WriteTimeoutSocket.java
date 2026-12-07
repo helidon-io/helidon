@@ -355,14 +355,14 @@ final class WriteTimeoutSocket implements HelidonSocket {
         }
     }
 
+    private static final class Write {
+        private long started;
+    }
+
     private final class TimeoutCheck implements Runnable {
         @Override
         public void run() {
             checkTimeout(this);
         }
-    }
-
-    private static final class Write {
-        private long started;
     }
 }
