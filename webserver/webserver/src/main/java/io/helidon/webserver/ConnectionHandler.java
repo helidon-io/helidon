@@ -567,6 +567,7 @@ class ConnectionHandler implements InterruptableTask<Void>, ConnectionContext, C
                 httpTransportOutcome(ConnectionOutcome.TIMEOUT);
             } finally {
                 abortSocket();
+                transport.log(LOGGER, DEBUG, "socket write timed out");
             }
         }, System::nanoTime);
     }
