@@ -371,13 +371,13 @@ class WriteTimeoutSocketTest {
         when(tls.channel.write(any(ByteBuffer.class))).thenAnswer(invocation -> {
             fixture.clock.set(110);
             fixture.tasks.getFirst().run();
+            verify(fixture.abort, timeout(5000)).run();
             return drain(invocation.getArgument(0));
         });
 
         var failure = assertThrows(SocketWriterException.class, fixture.socket::get);
 
         assertThat(failure.getCause(), instanceOf(SocketTimeoutException.class));
-        verify(fixture.abort, timeout(5000)).run();
     }
 
     @Test
