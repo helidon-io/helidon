@@ -35,11 +35,22 @@ class UriValidatorTest {
         validateScheme("https");
         validateScheme("ws");
         validateScheme("abc123+-.");
+        validateScheme("HTTP");
+        validateScheme("Custom9+-.Scheme");
 
         assertThrows(NullPointerException.class, () -> UriValidator.validateScheme(null));
 
+        validateBadScheme("", "Scheme is empty");
+        validateBadScheme("1http", "Scheme contains invalid char: 1http, index: 0, char: '1'");
+        validateBadScheme("+http", "Scheme contains invalid char: +http, index: 0, char: '+'");
+        validateBadScheme("-http", "Scheme contains invalid char: -http, index: 0, char: '-'");
+        validateBadScheme(".http", "Scheme contains invalid char: .http, index: 0, char: '.'");
+        validateBadScheme("\u00e9ttp", "Scheme contains invalid char (non-ASCII): ?ttp, index: 0, char: 0xe9");
+        validateBadScheme("h\u00e9ttp", "Scheme contains invalid char (non-ASCII): h?ttp, index: 1, char: 0xe9");
         validateBadScheme("čttp",
                           "Scheme contains invalid char (non-ASCII): ?ttp, index: 0, char: 0x10d");
+        validateBadScheme("hčttp",
+                          "Scheme contains invalid char (non-ASCII): h?ttp, index: 1, char: 0x10d");
         validateBadScheme("h_ttp",
                           "Scheme contains invalid char: h_ttp, index: 1, char: '_'");
         validateBadScheme("h~ttp",
@@ -304,8 +315,7 @@ class UriValidatorTest {
     }
 
     private static void validateBadScheme(String scheme, String expected) {
-        IllegalArgumentException exception = assertThrows(IllegalArgumentException.class,
-                                                          () -> validateScheme(scheme));
+        UriValidationException exception = assertThrows(UriValidationException.class, () -> validateScheme(scheme));
         assertThat(exception.getMessage(), is(expected));
     }
 

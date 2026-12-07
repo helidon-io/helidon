@@ -112,12 +112,13 @@ public final class UriValidator {
     }
 
     /**
-     * Validate a URI scheme.
+     * Validate a URI scheme: an ASCII letter followed by ASCII letters, digits, {@code +}, {@code -}, or {@code .}.
      *
      * @param scheme scheme to validate
-     * @throws io.helidon.common.uri.UriValidationException in case there are invalid characters in the scheme
+     * @throws io.helidon.common.uri.UriValidationException if the scheme is empty or contains invalid characters
      */
     public static void validateScheme(String scheme) {
+        Objects.requireNonNull(scheme);
         if ("http".equals(scheme)) {
             return;
         }
@@ -126,9 +127,21 @@ public final class UriValidator {
         }
         // ALPHA *( ALPHA / DIGIT / "+" / "-" / "." )
         char[] chars = scheme.toCharArray();
+        if (chars.length == 0) {
+            throw new UriValidationException(Segment.SCHEME, chars, "Scheme is empty");
+        }
         for (int i = 0; i < chars.length; i++) {
             char c = chars[i];
-            validateAscii(Segment.SCHEME, chars, i, c);
+            if (c > 0x7f) {
+                throw new UriValidationException(Segment.SCHEME,
+                                                 chars,
+                                                 "Scheme contains invalid char (non-ASCII)",
+                                                 i,
+                                                 c);
+            }
+            if (i == 0 && !Character.isLetter(c)) {
+                failInvalidChar(Segment.SCHEME, chars, i, c);
+            }
             if (Character.isLetterOrDigit(c)) {
                 continue;
             }

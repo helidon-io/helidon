@@ -152,6 +152,23 @@ class Http2HeadersTest {
     }
 
     @ParameterizedTest
+    @ValueSource(strings = {"01 e9", "02 68e9"})
+    void requestRejectsLatin1SchemeAfterDecodingEntireHeaderBlock(String rawValue) {
+        for (String encoded : new String[] {"46 " + rawValue, "40 07 3a736368656d65 " + rawValue}) {
+            DynamicTable table = DynamicTable.create(Http2Settings.create());
+            Http2Headers request = headers("82 " + encoded + " 84 01 " + lengthAndValue("example.com")
+                                                   + " " + literalWithNewName("x-proof", "decoded"), table);
+
+            Http2Exception exception = assertThrows(Http2Exception.class, request::validateRequest);
+            assertThat(exception.code(), is(Http2ErrorCode.PROTOCOL));
+
+            Http2Headers valid = headers("82 86 84 01 " + lengthAndValue("example.com") + " be", table);
+            valid.validateRequest();
+            assertThat(valid.httpHeaders().get(HeaderNames.create("x-proof")).get(), is("decoded"));
+        }
+    }
+
+    @ParameterizedTest
     @ValueSource(strings = {"HTTP", "Custom+Scheme.1-test"})
     void requestAcceptsCustomUriSchemes(String scheme) {
         for (String encoded : new String[] {literalWithIndexedName(6, scheme),
