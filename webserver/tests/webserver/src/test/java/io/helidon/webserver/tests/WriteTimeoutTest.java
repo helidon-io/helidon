@@ -16,13 +16,16 @@
 
 package io.helidon.webserver.tests;
 
+import java.io.BufferedReader;
 import java.io.IOException;
+import java.io.InputStreamReader;
 import java.net.InetSocketAddress;
 import java.net.Socket;
 import java.net.SocketTimeoutException;
 import java.nio.charset.StandardCharsets;
 import java.time.Duration;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.Semaphore;
 import java.util.concurrent.TimeUnit;
 import java.util.stream.Stream;
 
@@ -98,15 +101,17 @@ class WriteTimeoutTest {
     @ParameterizedTest(name = "nio={0}, tls={1}, queue={2}, smart={3}")
     @MethodSource("transports")
     void successiveWritesHaveIndependentDeadlines(boolean nio, boolean tls, int queueLength, boolean smart) throws Exception {
+        int bodyLength = 4;
+        var received = new Semaphore(0);
         WebServer server = serverBuilder(nio, tls, queueLength, smart)
                 .routing(routing -> routing.get("/", (_, res) -> {
-                    res.contentLength(4);
+                    res.contentLength(bodyLength);
                     var output = res.outputStream();
-                    for (int i = 0; i < 4; i++) {
-                        output.write('a');
+                    for (int i = 0; i < bodyLength; i++) {
+                        output.write('a' + i);
                         output.flush();
-                        if (i < 3) {
-                            Thread.sleep(WRITE_TIMEOUT.dividedBy(2));
+                        if (i < bodyLength - 1 && !received.tryAcquire(SOCKET_TIMEOUT_MILLIS, TimeUnit.MILLISECONDS)) {
+                            throw new IOException("Client did not acknowledge response byte " + (i + 1));
                         }
                     }
                 }))
@@ -115,12 +120,28 @@ class WriteTimeoutTest {
         try {
             try (Socket healthy = connect(server, tls)) {
                 request(healthy, "/");
-                String response = new String(healthy.getInputStream().readAllBytes(), StandardCharsets.US_ASCII);
-                assertThat(response, startsWith("HTTP/1.1 200 OK\r\n"));
-                assertThat("response lifetime may exceed the per-write timeout",
-                           response.endsWith("\r\n\r\naaaa"), is(true));
+                var response = new BufferedReader(new InputStreamReader(healthy.getInputStream(), StandardCharsets.US_ASCII));
+                assertThat(response.readLine(), is("HTTP/1.1 200 OK"));
+                String header;
+                do {
+                    header = response.readLine();
+                } while (header != null && !header.isEmpty());
+                assertThat("response headers end before the body", header, is(""));
+
+                for (int i = 0; i < bodyLength; i++) {
+                    assertThat("response byte " + (i + 1), response.read(), is('a' + i));
+                    if (i == 0) {
+                        // Keep the response open past the timeout between two separate socket writes.
+                        Thread.sleep(WRITE_TIMEOUT.multipliedBy(2));
+                    }
+                    if (i < bodyLength - 1) {
+                        received.release();
+                    }
+                }
+                assertThat("response ends after the expected body", response.read(), is(-1));
             }
         } finally {
+            received.release(bodyLength - 1);
             server.stop();
         }
     }
