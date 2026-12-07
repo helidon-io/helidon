@@ -22,6 +22,7 @@ import java.util.concurrent.CopyOnWriteArrayList;
 import io.helidon.telemetry.logging.LogBridgeContext;
 
 import io.opentelemetry.sdk.OpenTelemetrySdk;
+import io.opentelemetry.context.Context;
 import io.opentelemetry.sdk.common.CompletableResultCode;
 import io.opentelemetry.sdk.logs.SdkLoggerProvider;
 import io.opentelemetry.sdk.logs.data.LogRecordData;
@@ -30,6 +31,7 @@ import io.opentelemetry.sdk.logs.export.SimpleLogRecordProcessor;
 
 final class BridgeTestSupport extends LogBridgeContext implements AutoCloseable {
     final List<LogRecordData> records;
+    final List<Origin> origins = new CopyOnWriteArrayList<>();
     private final OpenTelemetrySdk sdk;
 
     BridgeTestSupport() {
@@ -76,6 +78,7 @@ final class BridgeTestSupport extends LogBridgeContext implements AutoCloseable 
 
     @Override
     protected void runIfActive(Runnable operation) {
+        origins.add(LogBridgeContext.origin(Context.current()));
         operation.run();
     }
 
