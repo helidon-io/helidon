@@ -125,6 +125,7 @@ provide per-binding quotas or strict fairness, and configuration fails when
 If a socket write exceeds the listener’s `write-timeout`, WebServer closes the
 connection, including any HTTP/2 streams sharing it. On NIO TLS listeners, the
 timeout also covers each control buffer the TLS engine produces during a handshake or graceful shutdown.
+On stream TLS listeners (`use-nio: false`), `write-timeout` applies only during application buffer writes.
 
 Binding runtime, factory, provider, planning, context, TLS-selection, and
 protocol-handoff contracts are internal Helidon integration APIs, not a
