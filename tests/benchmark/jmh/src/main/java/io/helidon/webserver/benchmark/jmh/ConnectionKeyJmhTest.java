@@ -23,6 +23,8 @@ import java.time.Duration;
 import java.util.Map;
 import java.util.concurrent.ConcurrentHashMap;
 
+import javax.net.ssl.SSLParameters;
+
 import io.helidon.common.task.DeadlineGuard;
 import io.helidon.common.tls.Tls;
 import io.helidon.http.ClientRequestHeaders;
@@ -48,6 +50,7 @@ public class ConnectionKeyJmhTest {
     private static final int PORT = 443;
     private static final Tls TLS = Tls.builder().enabled(false).build();
     private static final Tls TLS_ENABLED = Tls.builder().build();
+    private static final Tls TLS_NAMED_GROUPS = namedGroupsTls();
     private static final DnsResolver DNS_RESOLVER = DefaultDnsResolver.create();
     private static final DnsAddressLookup DNS_ADDRESS_LOOKUP = DnsAddressLookup.defaultLookup();
     private static final Proxy PROXY = Proxy.noProxy();
@@ -99,6 +102,7 @@ public class ConnectionKeyJmhTest {
                                                                                           DNS_ADDRESS_LOOKUP,
                                                                                           UDS_MISS_ADDRESS);
     private static final ConnectionKey SNI_KEY = sniKey(EXPLICIT_SNI, EMPTY_HEADERS);
+    private static final ConnectionKey NAMED_GROUPS_KEY = namedGroupsKey();
     private static final ConnectionKey SNI_MISS_KEY = sniKey(SniConfig.builder()
                                                                .mode(SniMode.EXPLICIT)
                                                                .host("miss.example")
@@ -169,6 +173,11 @@ public class ConnectionKeyJmhTest {
     }
 
     @Benchmark
+    public int namedGroupsConnectionKeyHashCode() {
+        return NAMED_GROUPS_KEY.hashCode();
+    }
+
+    @Benchmark
     public boolean tcpConnectionKeyEquals() {
         return TCP_KEY.equals(ConnectionKey.create(SCHEME, HOST, PORT, TLS, DNS_RESOLVER, DNS_ADDRESS_LOOKUP, PROXY));
     }
@@ -220,6 +229,16 @@ public class ConnectionKeyJmhTest {
     }
 
     @Benchmark
+    public ConnectionKey namedGroupsConnectionKeyCacheHit() {
+        return CONNECTION_CACHE.get(NAMED_GROUPS_KEY);
+    }
+
+    @Benchmark
+    public ConnectionKey namedGroupsConnectionKeyCreateAndCacheHit() {
+        return CONNECTION_CACHE.get(namedGroupsKey());
+    }
+
+    @Benchmark
     public ConnectionKey sniConnectionKeyCacheMiss() {
         return CONNECTION_CACHE.get(SNI_MISS_KEY);
     }
@@ -236,7 +255,18 @@ public class ConnectionKeyJmhTest {
         cache.put(TCP_KEY, TCP_KEY);
         cache.put(UDS_KEY, UDS_KEY);
         cache.put(SNI_KEY, SNI_KEY);
+        cache.put(NAMED_GROUPS_KEY, NAMED_GROUPS_KEY);
         return cache;
+    }
+
+    private static Tls namedGroupsTls() {
+        SSLParameters parameters = new SSLParameters();
+        parameters.setNamedGroups(new String[] {"X25519MLKEM768", "x25519"});
+        return Tls.builder().sslParameters(parameters).build();
+    }
+
+    private static ConnectionKey namedGroupsKey() {
+        return ConnectionKey.create(SCHEME, HOST, PORT, TLS_NAMED_GROUPS, DNS_RESOLVER, DNS_ADDRESS_LOOKUP, PROXY);
     }
 
     private static ConnectionKey sniKey(SniConfig sni, ClientRequestHeaders headers) {
