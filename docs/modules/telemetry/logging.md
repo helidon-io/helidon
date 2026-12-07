@@ -48,6 +48,28 @@ not supported. Optional MDC and source-location attributes are not
 enabled automatically. `System.Logger` records are captured when routed through
 the matching Helidon logging integration.
 
+## Explicit Record Origin
+
+Callers can attach execution origin with
+`LogBridgeContext.withOrigin(context, LogBridgeContext.Origin.APPLICATION)` or
+`Origin.RUNTIME`, and establish or propagate the returned OpenTelemetry context.
+`LogBridgeContext.origin(context)` returns `UNKNOWN` when no origin was established.
+Native producer-context capture preserves origin across asynchronous delivery.
+The admission callback sees the restored producer context and can use origin for
+routing without guessing from logger names or consumer threads.
+
+Origin metadata does not enable capture, select an SDK, or impose a routing policy.
+Those decisions remain with the caller. To send work to another thread while
+preserving its explicit origin:
+
+```java
+Context application = LogBridgeContext.withOrigin(Context.current(), LogBridgeContext.Origin.APPLICATION);
+executor.execute(application.wrap(task));
+```
+
+Here `Context` is `io.opentelemetry.context.Context` and `LogBridgeContext` is
+`io.helidon.telemetry.logging.LogBridgeContext`.
+
 ## Export-Time Suppression
 
 Add `io.helidon.telemetry:helidon-telemetry-logging-sdk` when owning an SDK. This

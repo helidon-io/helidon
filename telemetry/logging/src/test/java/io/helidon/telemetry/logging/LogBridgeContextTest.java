@@ -113,6 +113,33 @@ class LogBridgeContextTest {
         assertThrows(NullPointerException.class, () -> context.publish("application", null));
     }
 
+    @Test
+    void explicitOriginSurvivesAsyncCaptureAndRestoresTheConsumerContext() throws Exception {
+        assertThat(LogBridgeContext.origin(Context.root()), is(LogBridgeContext.Origin.UNKNOWN));
+        var application = LogBridgeContext.withOrigin(Context.root(), LogBridgeContext.Origin.APPLICATION);
+        var runtime = LogBridgeContext.withOrigin(Context.root(), LogBridgeContext.Origin.RUNTIME);
+        Context captured;
+        try (var _ = application.makeCurrent()) {
+            captured = LogBridgeContext.captureContext();
+        }
+        var bridge = context();
+        try (var executor = Executors.newVirtualThreadPerTaskExecutor()) {
+            executor.submit(() -> {
+                try (var _ = runtime.makeCurrent()) {
+                    bridge.publish("arbitrary-name", captured, () -> {
+                        assertThat(LogBridgeContext.origin(Context.current()), is(LogBridgeContext.Origin.APPLICATION));
+                    });
+                    assertThat(LogBridgeContext.origin(Context.current()), is(LogBridgeContext.Origin.RUNTIME));
+                }
+                assertThat(LogBridgeContext.origin(Context.current()), is(LogBridgeContext.Origin.UNKNOWN));
+            }).get(5, TimeUnit.SECONDS);
+        }
+        assertThat(LogBridgeContext.origin(Context.root()), is(LogBridgeContext.Origin.UNKNOWN));
+        assertThrows(NullPointerException.class, () -> LogBridgeContext.origin(null));
+        assertThrows(NullPointerException.class, () -> LogBridgeContext.withOrigin(null, LogBridgeContext.Origin.APPLICATION));
+        assertThrows(NullPointerException.class, () -> LogBridgeContext.withOrigin(Context.root(), null));
+    }
+
     private static LogBridgeContext context() {
         return new LogBridgeContext(OpenTelemetry.noop()) {
             @Override

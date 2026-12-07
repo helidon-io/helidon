@@ -38,6 +38,7 @@ import io.opentelemetry.context.Scope;
 public abstract class LogBridgeContext {
     private static final ScopedValue<LogBridgeContext> PUBLISHING = ScopedValue.newInstance();
     private static final ContextKey<Boolean> SUPPRESSED = ContextKey.named("helidon-logging-suppressed");
+    private static final ContextKey<Origin> ORIGIN = ContextKey.named("helidon-logging-origin");
     private final OpenTelemetry telemetry;
 
     /**
@@ -68,6 +69,31 @@ public abstract class LogBridgeContext {
     public static Context captureContext() {
         var current = Context.current();
         return PUBLISHING.isBound() ? current.with(SUPPRESSED, true) : current;
+    }
+
+    /**
+     * Associate log origin with an immutable context. Establish the returned context while running
+     * the corresponding work, and propagate it to asynchronous tasks whose records share that origin.
+     * Bridges preserve this metadata when capturing producer context; admission policy remains with
+     * the caller. Logger names are not evidence of record origin.
+     *
+     * @param context parent context
+     * @param origin explicit origin of the work
+     * @return context carrying the origin
+     */
+    public static Context withOrigin(Context context, Origin origin) {
+        return Objects.requireNonNull(context, "context").with(ORIGIN, Objects.requireNonNull(origin, "origin"));
+    }
+
+    /**
+     * Read explicit producer origin, without inferring it from logger names or thread identity.
+     *
+     * @param context producer context
+     * @return origin, or {@link Origin#UNKNOWN} if none was established
+     */
+    public static Origin origin(Context context) {
+        Origin origin = Objects.requireNonNull(context, "context").get(ORIGIN);
+        return origin == null ? Origin.UNKNOWN : origin;
     }
 
     /**
@@ -138,4 +164,18 @@ public abstract class LogBridgeContext {
      * @param operation formatting and emission operation
      */
     protected abstract void runIfActive(Runnable operation);
+
+    /**
+     * Explicit execution origin carried with a producer's logging context. This metadata does not
+     * select an SDK or enable capture; callers decide how each origin is routed.
+     */
+    @Api.Preview
+    public enum Origin {
+        /** Application-associated execution. */
+        APPLICATION,
+        /** Runtime-associated execution. */
+        RUNTIME,
+        /** No origin has been established. */
+        UNKNOWN
+    }
 }

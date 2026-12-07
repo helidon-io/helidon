@@ -26,6 +26,7 @@ import io.helidon.telemetry.logging.LogBridgeContext;
 import io.helidon.telemetry.logging.sdk.LogRecordExporters;
 
 import io.opentelemetry.api.trace.Span;
+import io.opentelemetry.context.Context;
 import io.opentelemetry.api.trace.SpanContext;
 import io.opentelemetry.api.trace.TraceFlags;
 import io.opentelemetry.api.trace.TraceState;
@@ -112,11 +113,13 @@ class Log4jAsyncTest {
         try (var support = new BridgeTestSupport(); var bridge = startBridge(support)) {
             var parent = SpanContext.create("11111111111111111111111111111111", "2222222222222222",
                                             TraceFlags.getSampled(), TraceState.builder().put("vendor", "producer-state").build());
-            try (var _ = Span.wrap(parent).makeCurrent()) {
+            try (var _ = Span.wrap(parent).makeCurrent();
+                 var _ = LogBridgeContext.withOrigin(Context.current(), LogBridgeContext.Origin.APPLICATION).makeCurrent()) {
                 LogManager.getLogger("async-application").error("async-record");
             }
             MatcherWithRetry.assertThatWithRetry("One asynchronous record", () -> support.records.size(), is(1), 50, 100);
             assertThat(support.records.getFirst().getSpanContext(), is(parent));
+            assertThat(support.origins.getFirst(), is(LogBridgeContext.Origin.APPLICATION));
         }
     }
 }
