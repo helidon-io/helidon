@@ -333,7 +333,7 @@ WebServer configuration bean
 </td>
 <td>
 </td>
-<td>Maximum time to write one buffer to the socket before closing the connection</td>
+<td>Maximum time to write one buffer to the socket before closing the connection, specified as a positive duration that fits in a signed 64-bit nanosecond count, with no deadline when omitted</td>
 </tr>
 <tr>
 <td>

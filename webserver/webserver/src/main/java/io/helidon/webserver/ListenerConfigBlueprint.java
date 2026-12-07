@@ -203,7 +203,8 @@ interface ListenerConfigBlueprint {
     int writeQueueLength();
 
     /**
-     * Maximum time to write one buffer to the socket before closing the connection.
+     * Maximum time to write one buffer to the socket before closing the connection, specified as a positive duration
+     * that fits in a signed 64-bit nanosecond count, with no deadline when omitted.
      *
      * @return the write timeout, or empty for no timeout
      */
