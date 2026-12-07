@@ -562,14 +562,15 @@ class ConnectionHandler implements InterruptableTask<Void>, ConnectionContext, C
         if (writeTimeoutExecutor == null) {
             return transport;
         }
-        return new WriteTimeoutSocket(transport, listenerConfig.writeTimeout().orElseThrow(), writeTimeoutExecutor, () -> {
-            try {
-                recordWriteTimeout();
-            } finally {
-                abortSocket();
-                transport.log(LOGGER, DEBUG, "socket write timed out");
-            }
-        }, System::nanoTime);
+        return new WriteTimeoutSocket(transport,
+                                      listenerConfig.writeTimeout().orElseThrow(),
+                                      writeTimeoutExecutor,
+                                      this::recordWriteTimeout,
+                                      () -> {
+                                          abortSocket();
+                                          transport.log(LOGGER, DEBUG, "socket write timed out");
+                                      },
+                                      System::nanoTime);
     }
 
     private void recordWriteTimeout() {

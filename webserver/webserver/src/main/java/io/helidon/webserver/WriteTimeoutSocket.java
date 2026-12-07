@@ -46,7 +46,8 @@ final class WriteTimeoutSocket implements HelidonSocket {
     private final Consumer<BufferData> bufferWrite;
     private final long timeoutNanos;
     private final ScheduledExecutorService scheduler;
-    private final Runnable timeoutAction;
+    private final Runnable recordTimeout;
+    private final Runnable abort;
     private final LongSupplier nanoTime;
     private final ReentrantLock lock = new ReentrantLock();
     private final Write primaryWrite = new Write();
@@ -63,13 +64,15 @@ final class WriteTimeoutSocket implements HelidonSocket {
     WriteTimeoutSocket(HelidonSocket delegate,
                        Duration timeout,
                        ScheduledExecutorService scheduler,
-                       Runnable timeoutAction,
+                       Runnable recordTimeout,
+                       Runnable abort,
                        LongSupplier nanoTime) {
         this.delegate = delegate;
         this.bufferWrite = delegate::write;
         this.timeoutNanos = timeout.toNanos();
         this.scheduler = scheduler;
-        this.timeoutAction = timeoutAction;
+        this.recordTimeout = recordTimeout;
+        this.abort = abort;
         this.nanoTime = nanoTime;
         if (delegate instanceof TlsNioSocket tlsSocket) {
             tlsSocket.controlWriteGuard(this::writeControl);
@@ -218,7 +221,7 @@ final class WriteTimeoutSocket implements HelidonSocket {
     }
 
     private boolean completeWrite(Write write) {
-        boolean abort = false;
+        boolean shouldAbort = false;
         boolean expired;
         lock.lock();
         try {
@@ -229,17 +232,23 @@ final class WriteTimeoutSocket implements HelidonSocket {
             }
             expired = timedOut || nanoTime.getAsLong() - write.started >= timeoutNanos;
             if (expired && !timedOut) {
-                timedOut = true;
-                abort = true;
+                markTimedOut();
+                shouldAbort = true;
                 stopTimer();
             }
         } finally {
             lock.unlock();
         }
-        if (abort) {
-            timeoutAction.run();
+        if (shouldAbort) {
+            abort.run();
         }
         return expired;
+    }
+
+    private void markTimedOut() {
+        // Record the connection outcome before a returning writer can observe expiry.
+        recordTimeout.run();
+        timedOut = true;
     }
 
     private void armTimer(long deadline) {
@@ -284,7 +293,7 @@ final class WriteTimeoutSocket implements HelidonSocket {
                 rearmTimeout(now + remaining);
                 return;
             }
-            timedOut = true;
+            markTimedOut();
         } finally {
             lock.unlock();
         }
@@ -292,7 +301,7 @@ final class WriteTimeoutSocket implements HelidonSocket {
         Thread.ofVirtual()
                 .name("helidon-write-timeout-abort")
                 .inheritInheritableThreadLocals(false)
-                .start(timeoutAction);
+                .start(abort);
     }
 
     private void rearmTimeout(long deadline) {
@@ -332,14 +341,14 @@ final class WriteTimeoutSocket implements HelidonSocket {
     }
 
     private void runFallbackTimer() {
-        boolean abort = false;
+        boolean shouldAbort = false;
         lock.lock();
         try {
             while (!closed && !timedOut && hasActiveWrites()) {
                 long remaining = remainingWriteTime(nanoTime.getAsLong());
                 if (remaining <= 0) {
-                    timedOut = true;
-                    abort = true;
+                    markTimedOut();
+                    shouldAbort = true;
                     break;
                 }
                 fallbackWakeup.awaitNanos(remaining);
@@ -350,8 +359,8 @@ final class WriteTimeoutSocket implements HelidonSocket {
             fallbackWakeup = null;
             lock.unlock();
         }
-        if (abort) {
-            timeoutAction.run();
+        if (shouldAbort) {
+            abort.run();
         }
     }
 

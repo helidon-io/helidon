@@ -340,6 +340,43 @@ class WriteTimeoutSocketTest {
     }
 
     @Test
+    void closeNotifyRecordsTimeoutBeforeReturningWithAbortPending() throws Exception {
+        var tls = new TlsFixture(true);
+        var fixture = tls.fixture;
+        var recordedBy = new AtomicReference<Thread>();
+        var releaseAbort = new CountDownLatch(1);
+        var abortFinished = new CountDownLatch(1);
+        doAnswer(_ -> {
+            recordedBy.set(Thread.currentThread());
+            return null;
+        }).when(fixture.recordTimeout).run();
+        doAnswer(_ -> {
+            try {
+                await(releaseAbort, "TLS close returned");
+            } finally {
+                abortFinished.countDown();
+            }
+            return null;
+        }).when(fixture.abort).run();
+        when(tls.channel.write(any(ByteBuffer.class))).thenAnswer(invocation -> {
+            fixture.clock.set(10);
+            fixture.tasks.getFirst().run();
+            return drain(invocation.getArgument(0));
+        });
+
+        try {
+            var failure = assertThrows(SocketWriterException.class, fixture.socket::close);
+            assertThat(failure.getCause(), instanceOf(SocketTimeoutException.class));
+            assertThat("Timer recorded the outcome before TLS close returned",
+                       recordedBy.get(), sameInstance(Thread.currentThread()));
+            assertThat("Channel abort is still pending", abortFinished.getCount(), is(1L));
+        } finally {
+            releaseAbort.countDown();
+            await(abortFinished, "Channel abort finished");
+        }
+    }
+
+    @Test
     void successfulCloseControlWriteCancelsItsTimer() throws Exception {
         var tls = new TlsFixture(true);
         var fixture = tls.fixture;
@@ -453,7 +490,8 @@ class WriteTimeoutSocketTest {
                                              clock.get() + invocation.<Long>getArgument(1), cancelled));
             return future;
         });
-        var socket = new WriteTimeoutSocket(delegate, Duration.ofSeconds(60), scheduler, () -> {
+        var recordTimeout = mock(Runnable.class);
+        var socket = new WriteTimeoutSocket(delegate, Duration.ofSeconds(60), scheduler, recordTimeout, () -> {
             aborts.incrementAndGet();
             aborted.countDown();
         }, nanoTime);
@@ -513,6 +551,7 @@ class WriteTimeoutSocketTest {
                        instanceOf(SocketWriterException.class));
             callbacks.getFirst().action().run();
             assertThat("Connection aborted exactly once", aborts.get(), is(1));
+            verify(recordTimeout).run();
         } finally {
             resumeFirst.countDown();
             finishWriting.countDown();
@@ -541,6 +580,7 @@ class WriteTimeoutSocketTest {
 
     private static final class Fixture {
         private final HelidonSocket delegate;
+        private final Runnable recordTimeout = mock(Runnable.class);
         private final Runnable abort = mock(Runnable.class);
         private final AtomicLong clock = new AtomicLong();
         private final List<Runnable> tasks = new ArrayList<>();
@@ -558,7 +598,7 @@ class WriteTimeoutSocketTest {
                 tasks.add(invocation.getArgument(0));
                 return future;
             });
-            socket = new WriteTimeoutSocket(delegate, Duration.ofNanos(10), scheduler, abort, clock::get);
+            socket = new WriteTimeoutSocket(delegate, Duration.ofNanos(10), scheduler, recordTimeout, abort, clock::get);
         }
     }
 
