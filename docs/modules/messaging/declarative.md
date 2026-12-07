@@ -109,7 +109,7 @@ Add the connector module required by the chosen extension. Keep the YAML depende
 generated `ApplicationBinding` code references its parser. The code generator is a build-time dependency and does not
 need a `requires` directive.
 
-## Start the application
+## Starting the application
 
 Generate an application binding and start the Service Registry. The registry discovers the generated messaging
 registrations and connector providers, validates the complete topology, and starts the graph:
@@ -130,7 +130,7 @@ public final class Main {
 shutdown signal because messaging's virtual threads alone do not keep the JVM alive. A running Helidon WebServer
 already keeps the JVM alive.
 
-## Receive and process messages
+## Receiving and processing messages
 
 A receiving method must belong to a concrete Service Registry service:
 
@@ -204,7 +204,7 @@ reactive publishers are not supported.
 Several services can receive from the same channel. Each receiver is a required output, so the delivery succeeds only
 after all of them succeed. One service cannot declare two receivers for the same channel.
 
-## Create messages and batches
+## Creating messages and batches
 
 `Message<T>` contains a required, non-null payload and immutable, ordered portable headers:
 
@@ -277,7 +277,7 @@ retained, so a later call can retry.
 A batch is a delivery and performance boundary, not necessarily a transport transaction. When batch delivery fails,
 `BatchDeliveryException` describes each item as `SUCCEEDED`, `FAILED`, `NOT_ATTEMPTED`, or `INDETERMINATE`.
 
-## Send messages
+## Sending messages
 
 Inject a generated `Emitter<T>` with exactly one named channel qualifier and a concrete payload type. Raw, wildcard,
 and unresolved generic emitter payload types are rejected during code generation:
@@ -404,7 +404,7 @@ Exhaustion has these results:
 `@Messaging.OnFailure` does not retry calls made through a local `Emitter`; an emitter returns its delivery exception
 directly.
 
-To configure the same policy in Java, see [Configure an incoming failure policy](imperative.md#configure-an-incoming-failure-policy).
+To configure the same policy in Java, see [Configuring an incoming failure policy](imperative.md#configuring-an-incoming-failure-policy).
 
 ## Configure execution limits
 

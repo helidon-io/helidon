@@ -14,7 +14,7 @@ consumer and emitter registrations into a typed `MessagingConfig`. `ChannelRegis
 builds the graph with `config.build()`. Delivery and failure handling use typed objects rather than configuration-tree
 lookups.
 
-## Build and run a graph
+## Building and running a graph
 
 ```java
 MessagingChannel<String> input = MessagingChannel.create("input", String.class);
@@ -117,7 +117,7 @@ try (MessagingGraph graph = builder.build()) {
 The configured `KafkaConnector` supplies the shared bootstrap servers. The graph reads execution overrides from the
 typed configurations, then asks the connector to create fresh channel connections whose resources belong to the graph.
 
-## Configure an incoming failure policy
+## Configuring an incoming failure policy
 
 Pass a `MessagingFailureConfig` to the incoming channel configuration builder's `failure(failure)` method.
 For example, to drop a delivery after one failed attempt:
@@ -134,7 +134,7 @@ MessagingFailureConfig failure = MessagingFailureConfig.builder()
 The runtime uses the supplied `Retry` instance directly. When building a `FailurePolicy`, pass it to
 `FailurePolicy.Builder.retry`. Use `applyOn` and `skipOn` on the retry builder to select which exceptions to retry.
 
-## Emit batches
+## Emitting batches
 
 The same `Message<T>`, `MessageBatch<T>`, and `Emitter<T>` contracts are used by both APIs:
 
@@ -150,7 +150,7 @@ Payload and message-envelope overloads create singleton batches. The batch overl
 boundary. All emitter calls wait for end-to-end completion. A partial or indeterminate failure throws
 `BatchDeliveryException` with an outcome aligned to every original item.
 
-## Configure execution and lifecycle
+## Configuring execution and lifecycle
 
 Configure graph-wide defaults directly on the graph builder:
 
