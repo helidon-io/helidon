@@ -564,12 +564,29 @@ class ConnectionHandler implements InterruptableTask<Void>, ConnectionContext, C
         }
         return new WriteTimeoutSocket(transport, listenerConfig.writeTimeout().orElseThrow(), writeTimeoutExecutor, () -> {
             try {
-                httpTransportOutcome(ConnectionOutcome.TIMEOUT);
+                recordWriteTimeout();
             } finally {
                 abortSocket();
                 transport.log(LOGGER, DEBUG, "socket write timed out");
             }
         }, System::nanoTime);
+    }
+
+    private void recordWriteTimeout() {
+        if (!httpTransportObserved) {
+            return;
+        }
+        closeLock.lock();
+        try {
+            // A close initiator can be recorded before a TLS shutdown write times out.
+            if (httpTransportOutcome == null
+                    || httpTransportOutcome == ConnectionOutcome.LOCAL_CLOSE
+                    || httpTransportOutcome == ConnectionOutcome.REMOTE_CLOSE) {
+                httpTransportOutcome = ConnectionOutcome.TIMEOUT;
+            }
+        } finally {
+            closeLock.unlock();
+        }
     }
 
     private HelidonSocket createNioSocket(Tls tls, SocketChannel channel, String channelId) throws IOException {

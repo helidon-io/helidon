@@ -20,6 +20,7 @@ import java.io.UncheckedIOException;
 import java.net.InetSocketAddress;
 import java.net.SocketException;
 import java.net.SocketTimeoutException;
+import java.nio.ByteBuffer;
 import java.nio.channels.ServerSocketChannel;
 import java.nio.channels.SocketChannel;
 import java.nio.channels.spi.SelectorProvider;
@@ -30,7 +31,9 @@ import java.util.Optional;
 import java.util.Set;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.logging.Handler;
 import java.util.logging.Level;
@@ -56,6 +59,7 @@ import io.helidon.webserver.spi.ServerConnectionSelector;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.parallel.ResourceLock;
 import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.EnumSource;
 import org.junit.jupiter.params.provider.ValueSource;
 
 import static org.hamcrest.CoreMatchers.is;
@@ -65,6 +69,7 @@ import static org.hamcrest.Matchers.hasSize;
 import static org.hamcrest.Matchers.sameInstance;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.anyInt;
 import static org.mockito.Mockito.CALLS_REAL_METHODS;
 import static org.mockito.Mockito.doAnswer;
 import static org.mockito.Mockito.doThrow;
@@ -322,6 +327,61 @@ class ConnectionHandlerTest {
                     thread.join(TimeUnit.SECONDS.toMillis(5));
                     assertThat("handler thread must be stopped", thread.isAlive(), is(false));
                 }
+            }
+        }
+    }
+
+    @ParameterizedTest
+    @EnumSource(value = ConnectionOutcome.class, names = {"LOCAL_CLOSE", "REMOTE_CLOSE"})
+    void writeTimeoutTakesPrecedenceOverCloseInitiator(ConnectionOutcome closeInitiator) throws Exception {
+        ListenerConfig config = ListenerConfig.builder().useNio(true).writeTimeout(Duration.ofMillis(100)).build();
+        ListenerContext listenerContext = mock(ListenerContext.class);
+        when(listenerContext.config()).thenReturn(config);
+        Tls tls = Tls.builder().enabled(false).build();
+        ConnectionObservation observation = mock(ConnectionObservation.class);
+        BufferData buffer = mock(BufferData.class);
+        when(buffer.consumed()).thenReturn(false, true);
+        ServerConnectionSelector selector = mock(ServerConnectionSelector.class);
+        when(selector.connection(any())).thenAnswer(invocation -> {
+            ConnectionContext context = invocation.getArgument(0);
+            ServerConnection connection = mock(ServerConnection.class);
+            doAnswer(_ -> {
+                HttpTransportObserverSupport.connectionOutcome(context, closeInitiator);
+                context.serverSocket().write(buffer);
+                return null;
+            }).when(connection).handle(any());
+            return connection;
+        });
+
+        try (var scheduler = Executors.newSingleThreadScheduledExecutor();
+             ServerSocketChannel listener = ServerSocketChannel.open()) {
+            listener.bind(new InetSocketAddress("127.0.0.1", 0));
+            try (SocketChannel client = SocketChannel.open(listener.getLocalAddress());
+                 SocketChannel accepted = listener.accept()) {
+                client.socket().setSoTimeout(5000);
+                AtomicBoolean peerSawEof = new AtomicBoolean();
+                // Hold the write open until the peer observes the timer closing the channel.
+                when(buffer.writeTo(any(ByteBuffer.class), anyInt())).thenAnswer(_ -> {
+                    peerSawEof.set(client.socket().getInputStream().read() == -1);
+                    return 0;
+                });
+                ConnectionHandler handler = new ConnectionHandler(listenerContext,
+                                                                  Optional.empty(),
+                                                                  mock(LimitAlgorithm.Token.class),
+                                                                  mock(Limit.class),
+                                                                  ConnectionProviders.create(List.of(selector)),
+                                                                  accepted,
+                                                                  "server",
+                                                                  Router.empty(),
+                                                                  tls,
+                                                                  VirtualHostRegistry.create("server", config, tls),
+                                                                  observation,
+                                                                  _ -> { },
+                                                                  scheduler);
+                handler.run();
+
+                assertThat("The peer sees the channel close before the write returns", peerSawEof.get(), is(true));
+                verify(observation).close(ConnectionOutcome.TIMEOUT);
             }
         }
     }
