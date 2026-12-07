@@ -184,12 +184,11 @@ class WriteTimeoutSocketTest {
         doAnswer(_ -> {
             fixture.clock.set(10);
             fixture.tasks.getFirst().run();
+            verify(fixture.abort, timeout(5000)).run();
             return null;
         }).when(fixture.delegate).close();
 
         assertThrows(SocketWriterException.class, () -> fixture.socket.write(BufferData.create("data")));
-
-        verify(fixture.abort, timeout(5000)).run();
     }
 
     @Test
@@ -200,12 +199,11 @@ class WriteTimeoutSocketTest {
             assertThrows(IllegalStateException.class, fixture.socket::close);
             fixture.clock.set(10);
             fixture.tasks.getFirst().run();
+            verify(fixture.abort, timeout(5000)).run();
             return null;
         }).when(fixture.delegate).write(any());
 
         assertThrows(SocketWriterException.class, () -> fixture.socket.write(BufferData.create("data")));
-
-        verify(fixture.abort, timeout(5000)).run();
     }
 
     @Test
