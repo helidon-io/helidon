@@ -43,6 +43,59 @@ class SchemaParseTest {
     }
 
     @Test
+    void preservesUntypedDialectAndEmbeddedBaseUri() {
+        var resource = JsonParser.create("""
+                {"$schema":"http://json-schema.org/draft-07/schema#","$id":"https://example.org/defs/child","$ref":"item"}
+                """).readJsonObject();
+        Schema child = Schema.parse(resource.toString());
+        assertThat(child.generateObject(), is(resource));
+        assertThat(child.generateObjectNoKeywords(), is(JsonParser.create("""
+                {"$ref":"item"}
+                """).readJsonObject()));
+        var parent = Schema.builder().rootObject(object -> object.addSchema("child", child)).build();
+        var properties = parent.generateObject().objectValue("properties").orElseThrow();
+        assertThat(properties.objectValue("child").orElseThrow(), is(resource));
+    }
+
+    @Test
+    void embeddedSchemaWithoutIdentifierInheritsTheParentDialect() {
+        var sameDialect = Schema.parse("""
+                {"$schema":"https://json-schema.org/draft/2020-12/schema","minLength":1}
+                """);
+        var parent = Schema.builder().rootObject(object -> object.addSchema("child", sameDialect)).build();
+        var child = parent.generateObject().objectValue("properties").orElseThrow().objectValue("child").orElseThrow();
+        assertThat(child, is(JsonParser.create("""
+                {"minLength":1}
+                """).readJsonObject()));
+
+        var otherDialect = Schema.parse("""
+                {"$schema":"http://json-schema.org/draft-07/schema#","minLength":1}
+                """);
+        assertThrows(JsonSchemaException.class, () -> SchemaObject.builder().addSchema("child", otherDialect));
+    }
+
+    @Test
+    void negativeNumberBounds() {
+        var document = JsonParser.create("""
+                {"type":"number","exclusiveMinimum":-2.5,"exclusiveMaximum":-0.5}
+                """).readJsonObject();
+        assertThat(Schema.parse(document.toString()).generateObjectNoKeywords(), is(document));
+    }
+
+    @Test
+    void conflictingObjectAndUntypedRoots() {
+        Schema untyped = Schema.parse("{}");
+        assertThrows(JsonSchemaException.class, () -> Schema.builder().rootObject(SchemaObject.create())
+                .rootFromSchema(untyped).build());
+        assertThrows(JsonSchemaException.class, () -> Schema.builder().rootFromSchema(untyped)
+                .rootObject(SchemaObject.create()).build());
+        Schema object = Schema.parse("""
+                {"type":"object"}
+                """);
+        assertThat(Schema.builder(object).build().generateObject(), is(object.generateObject()));
+    }
+
+    @Test
     void propertyWithoutType() {
         var keywords = JsonParser.create("""
                 {"$id":"urn:test:data","title":"Payload","description":"Arbitrary data","additionalProperties":true}

@@ -35,6 +35,8 @@ import io.helidon.service.registry.Qualifier;
 import io.helidon.service.registry.Services;
 
 final class SchemaSupport {
+    private static final String DEFAULT_DIALECT = "https://json-schema.org/draft/2020-12/schema";
+
     private SchemaSupport() {
     }
 
@@ -99,7 +101,7 @@ final class SchemaSupport {
         @Prototype.PrototypeMethod
         static JsonObject generateObject(Schema schema) {
             JsonObject.Builder builder = JsonObject.builder();
-            builder.set("$schema", "https://json-schema.org/draft/2020-12/schema");
+            builder.set("$schema", DEFAULT_DIALECT);
             schema.id().ifPresent(id -> builder.set("$id", id.toString()));
             schema.root().generate(builder);
             return builder.build();
@@ -116,7 +118,7 @@ final class SchemaSupport {
         static JsonObject generateObjectNoKeywords(Schema schema) {
             JsonObject.Builder builder = JsonObject.builder();
             schema.root().generate(builder);
-            return builder.build();
+            return builder.unset("$schema").unset("$id").build();
         }
 
         /**
@@ -149,8 +151,8 @@ final class SchemaSupport {
             SchemaType type = type(struct);
             switch (type) {
             case UNSPECIFIED -> {
-                // Schema owns the root dialect and identifier.
-                JsonObject keywords = JsonObject.builder().from(struct).unset("$schema").unset("$id").build();
+                // The root identifier is managed by Schema.id().
+                JsonObject keywords = JsonObject.builder().from(struct).unset("$id").build();
                 builder.root(new UntypedSchema(keywords, false));
             }
             case STRING -> builder.rootString(stringBuilder -> parseString(stringBuilder, struct));
@@ -301,23 +303,17 @@ final class SchemaSupport {
 
         @Override
         public void decorate(Schema.BuilderBase<?, ?> target) {
-            target.rootObject().ifPresent(target::root);
-            addRoot(target, target.rootArray());
-            addRoot(target, target.rootInteger());
-            addRoot(target, target.rootNumber());
-            addRoot(target, target.rootString());
-            addRoot(target, target.rootBoolean());
-            addRoot(target, target.rootNull());
-        }
-
-        @SuppressWarnings("OptionalUsedAsFieldOrParameterType")
-        private static void addRoot(Schema.BuilderBase<?, ?> target, Optional<? extends SchemaItem> item) {
-            item.ifPresent(schemaItem -> {
-                if (target.root().isPresent()) {
-                    throw new JsonSchemaException("Only one root type is supported");
+            Optional<? extends SchemaItem> root = target.root().filter(item -> item.schemaType() == SchemaType.UNSPECIFIED);
+            for (var candidate : List.of(target.rootObject(), target.rootArray(), target.rootInteger(), target.rootNumber(),
+                                         target.rootString(), target.rootBoolean(), target.rootNull())) {
+                if (candidate.isPresent()) {
+                    if (root.isPresent()) {
+                        throw new JsonSchemaException("Only one root type is supported");
+                    }
+                    root = candidate;
                 }
-                target.root(schemaItem);
-            });
+            }
+            root.ifPresent(target::root);
         }
 
     }
@@ -470,12 +466,6 @@ final class SchemaSupport {
                     throw new JsonSchemaException("Minimum value cannot be greater than the maximum value");
                 }
             }
-            if (minimumNumber.isPresent() && minimumNumber.get() < 0) {
-                throw new JsonSchemaException("Minimum value cannot be lower than 0");
-            }
-            if (maximumNumber.isPresent() && maximumNumber.get() < 0) {
-                throw new JsonSchemaException("Maximum value cannot be lower than 0");
-            }
         }
 
     }
@@ -501,12 +491,6 @@ final class SchemaSupport {
                     throw new JsonSchemaException("Minimum value cannot be greater than the maximum value");
                 }
             }
-            if (minimumNumber.isPresent() && minimumNumber.get() < 0) {
-                throw new JsonSchemaException("Minimum value cannot be lower than 0");
-            }
-            if (maximumNumber.isPresent() && maximumNumber.get() < 0) {
-                throw new JsonSchemaException("Maximum value cannot be lower than 0");
-            }
         }
 
     }
@@ -527,7 +511,20 @@ final class SchemaSupport {
         static void addSchema(SchemaObject.BuilderBase<?, ?> target, String name, Schema schema) {
             SchemaItem root = schema.root();
             switch (root.schemaType()) {
-            case UNSPECIFIED -> target.putProperty(name, root);
+            case UNSPECIFIED -> {
+                JsonObject.Builder keywords = JsonObject.builder();
+                root.generate(keywords);
+                if (schema.id().isPresent()) {
+                    keywords.set("$id", schema.id().get().toString());
+                } else {
+                    // A nested dialect declaration requires a schema resource boundary.
+                    if (!DEFAULT_DIALECT.equals(keywords.build().stringValue("$schema", DEFAULT_DIALECT))) {
+                        throw new JsonSchemaException("Embedding a schema with a different dialect requires an $id");
+                    }
+                    keywords.unset("$schema");
+                }
+                target.putProperty(name, new UntypedSchema(keywords.build(), root.required()));
+            }
             case OBJECT -> target.addObjectProperty(name, (SchemaObject) root);
             case ARRAY -> target.addArrayProperty(name, (SchemaArray) root);
             case NUMBER -> target.addNumberProperty(name, (SchemaNumber) root);

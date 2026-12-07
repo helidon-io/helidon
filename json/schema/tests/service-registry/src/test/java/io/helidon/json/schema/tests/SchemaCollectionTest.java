@@ -18,11 +18,13 @@ package io.helidon.json.schema.tests;
 
 import io.helidon.json.JsonObject;
 import io.helidon.json.JsonParser;
+import io.helidon.json.schema.Schema;
 
 import org.junit.jupiter.api.Test;
 
 import static org.hamcrest.CoreMatchers.is;
 import static org.hamcrest.MatcherAssert.assertThat;
+import static org.hamcrest.Matchers.greaterThan;
 
 class SchemaCollectionTest {
 
@@ -59,5 +61,51 @@ class SchemaCollectionTest {
 
         assertThat(schema.objectValue("properties").orElseThrow(), is(expected));
         assertThat(provider.schema().generateObject(), is(schema));
+    }
+
+    @Test
+    void genericCollectionItems() {
+        var provider = new SchemaBatches__JsonSchema();
+        var schema = JsonParser.create(provider.jsonSchema()).readJsonObject();
+        var properties = schema.objectValue("properties").orElseThrow();
+        assertThat(items(properties, "numbers").stringValue("type").orElseThrow(), is("number"));
+        var strings = items(properties, "strings").objectValue("properties").orElseThrow();
+        var integers = items(properties, "integers").objectValue("properties").orElseThrow();
+        assertThat(items(strings, "values").stringValue("type").orElseThrow(), is("string"));
+        assertThat(items(integers, "values").stringValue("type").orElseThrow(), is("integer"));
+
+        assertThat(items(strings, "scores").stringValue("type").orElseThrow(), is("number"));
+    }
+
+    @Test
+    void escapedDescriptionAndNegativeBoundsSurviveParsing() {
+        var provider = new SchemaBatches__JsonSchema();
+        var schema = JsonParser.create(provider.jsonSchema()).readJsonObject();
+        var properties = schema.objectValue("properties").orElseThrow();
+        var offset = items(properties, "strings").objectValue("properties").orElseThrow().objectValue("offset").orElseThrow();
+        assertThat(offset.stringValue("description").orElseThrow(), is("Use \"offset\" in C:\\data\n@some.Type@"));
+        assertThat(offset.intValue("minimum").orElseThrow(), is(-3));
+        assertThat(offset.intValue("maximum").orElseThrow(), is(-1));
+        assertThat(provider.schema().generateObject(), is(schema));
+        assertThat(Schema.find(SchemaBatches.class).orElseThrow().generateObject(), is(schema));
+    }
+
+    @Test
+    void nestedModelProviderLoadsItsOwnResource() {
+        var provider = new Batch__JsonSchema();
+        assertThat(provider.schemaClass(), is(SchemaBatches.Batch.class));
+        assertThat(provider.schema().generateObject(), is(JsonParser.create(provider.jsonSchema()).readJsonObject()));
+    }
+
+    @Test
+    void largeCollectionSchema() {
+        var provider = new SchemaTree__JsonSchema();
+        String document = provider.jsonSchema();
+        assertThat(document.length(), greaterThan(65_535));
+        assertThat(provider.schema().generateObject(), is(JsonParser.create(document).readJsonObject()));
+    }
+
+    private static JsonObject items(JsonObject properties, String property) {
+        return properties.objectValue(property).orElseThrow().objectValue("items").orElseThrow();
     }
 }

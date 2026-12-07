@@ -90,7 +90,7 @@ record SchemaInfo(TypeName generatedSchema, JsonObject schema) {
     static SchemaInfo create(TypeInfo annotatedType, RoundContext ctx) {
         TypeName annotatedTypeName = annotatedType.typeName();
         TypeName generatedTypeName = TypeName.builder()
-                .from(annotatedTypeName)
+                .from(annotatedTypeName.genericTypeName())
                 .className(annotatedTypeName.className() + "__JsonSchema")
                 .build();
 
@@ -102,7 +102,7 @@ record SchemaInfo(TypeName generatedSchema, JsonObject schema) {
         if (annotatedType.kind() == ElementKind.ENUM) {
             processEnum(schemaBuilder, annotatedType, new AtomicBoolean());
         } else {
-            processObject(schemaBuilder, annotatedType, ctx, new AtomicBoolean());
+            processObject(schemaBuilder, annotatedType, annotatedTypeName, ctx, new AtomicBoolean());
         }
         return new SchemaInfo(generatedTypeName, schemaBuilder.build());
     }
@@ -166,6 +166,7 @@ record SchemaInfo(TypeName generatedSchema, JsonObject schema) {
 
     private static void processObject(JsonObject.Builder builder,
                                       TypeInfo annotatedType,
+                                      TypeName useSite,
                                       RoundContext ctx,
                                       AtomicBoolean required) {
         builder.set("type", "object");
@@ -176,7 +177,8 @@ record SchemaInfo(TypeName generatedSchema, JsonObject schema) {
         JsonObject.Builder newBuilder = JsonObject.builder();
         objectProperties.forEach((name, properties) -> {
             AtomicBoolean requiredProperty = new AtomicBoolean();
-            newBuilder.set(name, propertySchema(ctx, properties, requiredProperty));
+            TypeName memberType = resolvePropertyType(ctx, annotatedType, useSite, properties.getLast());
+            newBuilder.set(name, propertySchema(ctx, memberType, properties, requiredProperty));
             if (requiredProperty.get()) {
                 requiredProperties.add(name);
             }
@@ -187,6 +189,39 @@ record SchemaInfo(TypeName generatedSchema, JsonObject schema) {
         if (!requiredProperties.isEmpty()) {
             builder.setStrings("required", List.copyOf(requiredProperties));
         }
+    }
+
+    private static TypeName resolvePropertyType(RoundContext ctx,
+                                                TypeInfo declaration,
+                                                TypeName useSite,
+                                                SchemaObjectProperty property) {
+        if (useSite.typeArguments().isEmpty()) {
+            return property.typeName();
+        }
+        if (property.annotated() instanceof TypedElementInfo element) {
+            if (element.kind() == ElementKind.PARAMETER) {
+                // A static creator's parameters cannot refer to the enclosing class's type variables.
+                return property.typeName();
+            }
+            if (!element.typeParameters().isEmpty()) {
+                // Method type parameters shadow class type parameters of the same name.
+                var arguments = new ArrayList<>(useSite.typeArguments());
+                List<String> parameters = declaration.declaredType().typeArguments().stream()
+                        .map(TypeName::className)
+                        .toList();
+                if (parameters.isEmpty()) {
+                    parameters = declaration.declaredType().typeParameters();
+                }
+                for (TypeName variable : element.typeParameters()) {
+                    int index = parameters.indexOf(variable.className());
+                    if (index >= 0 && index < arguments.size()) {
+                        arguments.set(index, variable);
+                    }
+                }
+                useSite = TypeName.builder(useSite).typeArguments(arguments).build();
+            }
+        }
+        return ctx.typeHierarchyResolver().resolveMemberType(declaration, useSite, property.typeName());
     }
 
     private static Map<String, List<SchemaObjectProperty>> obtainObjectProperties(TypeInfo annotatedType) {
@@ -297,11 +332,11 @@ record SchemaInfo(TypeName generatedSchema, JsonObject schema) {
     }
 
     private static JsonObject propertySchema(RoundContext ctx,
+                                             TypeName memberType,
                                              List<SchemaObjectProperty> properties,
                                              AtomicBoolean required) {
         SchemaObjectProperty last = properties.getLast();
-        TypeName lastElementTypeName = last.typeName();
-        TypeName parameterTypeName = BOXED_TO_PRIMITIVE.getOrDefault(lastElementTypeName, lastElementTypeName);
+        TypeName parameterTypeName = BOXED_TO_PRIMITIVE.getOrDefault(memberType, memberType);
         JsonObject.Builder newStructBuilder = JsonObject.builder();
         boolean doNotInspect = properties.stream()
                 .anyMatch(it -> it.annotated().hasAnnotation(SchemaTypes.JSON_SCHEMA_DO_NOT_INSPECT));
@@ -348,7 +383,7 @@ record SchemaInfo(TypeName generatedSchema, JsonObject schema) {
                 TypeInfo typeInfo = maybeTypeInfo
                         .orElseThrow(() -> new CodegenException("Could not process required type: " + parameterTypeName,
                                                                 last.annotated()));
-                processObject(newStructBuilder, typeInfo, ctx, required);
+                processObject(newStructBuilder, typeInfo, parameterTypeName, ctx, required);
                 properties.forEach(it -> {
                     //process annotations on the method/field so they override the defaults from the type
                     processObjectAnnotations(newStructBuilder, it.annotated(), required);
@@ -398,10 +433,13 @@ record SchemaInfo(TypeName generatedSchema, JsonObject schema) {
                 ? arrayType.componentType()
                 : arrayType.typeArguments().stream().findFirst();
         // An absent items keyword leaves elements unconstrained when their schema is unknown.
-        return itemType.flatMap(type -> type.generic() && !type.array()
-                        ? type.upperBounds().stream().findFirst()
-                        : Optional.of(type))
-                .map(type -> propertySchema(ctx, List.of(new SchemaObjectProperty(type, type)), new AtomicBoolean()))
+        while (itemType.isPresent() && itemType.get().generic() && !itemType.get().array()) {
+            itemType = itemType.get().upperBounds().stream().findFirst();
+        }
+        return itemType.map(type -> propertySchema(ctx,
+                                                   type,
+                                                   List.of(new SchemaObjectProperty(type, type)),
+                                                   new AtomicBoolean()))
                 .filter(schema -> schema.containsKey("type"));
     }
 
