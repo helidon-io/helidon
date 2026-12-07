@@ -20,14 +20,20 @@ import java.sql.SQLException;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.NoSuchElementException;
+import java.util.Objects;
 import java.util.Optional;
+import java.util.Spliterator;
+import java.util.function.Consumer;
+import java.util.function.Function;
+import java.util.stream.Stream;
+import java.util.stream.StreamSupport;
 
 import io.helidon.data.DataException;
 import io.helidon.data.NoResultException;
 import io.helidon.data.NonUniqueResultException;
 
 /**
- * Maps and materializes query-shaped JDBC results.
+ * Maps query results within their resource lifetime.
  * <p>
  * The runner owns every resource. This handler validates the result channel,
  * applies row mapping, and checks cardinality.
@@ -176,6 +182,99 @@ final class JdbcQueryHandler {
             values.add(cursor.next());
         }
         return List.copyOf(values);
+    }
+
+    <T, R> R handle(JdbcRunner.ExecutionScope scope, JdbcClient.RowMapper<T> mapper,
+                    Function<Stream<T>, R> calculation) throws SQLException {
+        ResultSet resultSet = executeQuery(scope);
+        if (resultSet == null) {
+            throw new DataException("The query did not provide the expected result set.");
+        }
+        scope.resultSet(resultSet);
+        JdbcColumnLayout columns = JdbcColumnLayout.create(
+                JdbcExceptionTranslator.invoke("reading JDBC result metadata", resultSet::getMetaData), scope.operation());
+        JdbcStreamScope lifetime = new JdbcStreamScope();
+        lifetime.onClose(() -> scope.finishQuery(!lifetime.failed()));
+        Spliterator<T> source = new Spliterator<>() {
+            private boolean exhausted;
+
+            @Override
+            public boolean tryAdvance(Consumer<? super T> consumer) {
+                Objects.requireNonNull(consumer, "The row consumer must not be null.");
+                lifetime.check();
+                if (exhausted) {
+                    return false;
+                }
+                Throwable processingFailure;
+                try {
+                    if (!JdbcExceptionTranslator.invoke("advancing a JDBC result set", resultSet::next)) {
+                        exhausted = true;
+                        scope.finishQuery(true);
+                        return false;
+                    }
+                    JdbcRow row = new JdbcRow(resultSet, columns, scope.operation(), lifetime);
+                    T value;
+                    try {
+                        value = mapper.map(row);
+                        if (value == null) {
+                            throw new DataException("The JDBC row mapper returned null.");
+                        }
+                        lifetime.check();
+                    } finally {
+                        row.expire();
+                    }
+                    consumer.accept(value);
+                    return true;
+                } catch (SQLException failure) {
+                    processingFailure = JdbcExceptionTranslator.translate(scope.operation(), failure);
+                } catch (RuntimeException | Error failure) {
+                    processingFailure = failure;
+                }
+                lifetime.record(processingFailure);
+                try {
+                    scope.finishQuery(false);
+                } catch (RuntimeException | Error failure) {
+                    lifetime.record(failure);
+                }
+                throw lifetime.fail(processingFailure);
+            }
+
+            @Override
+            public Spliterator<T> trySplit() {
+                lifetime.check();
+                return null;
+            }
+
+            @Override
+            public long estimateSize() {
+                return Long.MAX_VALUE;
+            }
+
+            @Override
+            public int characteristics() {
+                return Spliterator.ORDERED | Spliterator.NONNULL;
+            }
+        };
+        Stream<T> stream = StreamSupport.stream(source, false)
+                .onClose(lifetime::close).onClose(lifetime::runCloseHandlers);
+        R value = null;
+        try {
+            value = calculation.apply(new JdbcStream<>(stream, lifetime));
+            if (value == null) {
+                throw new DataException("The stream calculation returned null.");
+            }
+        } catch (RuntimeException | Error failure) {
+            lifetime.record(failure);
+        } finally {
+            try {
+                stream.close();
+            } catch (RuntimeException | Error failure) {
+                lifetime.record(failure);
+            }
+            lifetime.close();
+        }
+        lifetime.rethrow();
+        return value;
     }
 
     /**
