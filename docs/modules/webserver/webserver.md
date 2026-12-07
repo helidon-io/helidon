@@ -131,6 +131,9 @@ supported third-party transport SPI.
 Configure TLS either programmatically, or by the Helidon configuration
 framework.
 
+If you use `use-nio: false`, check your TLS settings when upgrading. Blocking
+listeners now enforce the configured protocols, cipher suites and client authentication.
+
 #### Configuring TLS in Your Code
 
 To configure TLS in WebServer programmatically create your keystore
@@ -364,6 +367,42 @@ server:
           resource:
             resource-path: "chain.pem"
 ```
+
+#### Requiring hybrid post-quantum key exchange
+
+With the JDK's SunJSSE provider, enable only TLS 1.3 and list only
+`X25519MLKEM768` under `named-groups`. Every full handshake then uses both
+X25519 and ML-KEM-768 for key exchange.
+Omitting `named-groups` uses the provider defaults, while `named-groups: []` disables group negotiation.
+
+Use OpenSSL to generate a P-256 private key for ECDSA server authentication.
+
+```shell
+openssl genpkey -algorithm EC -pkeyopt ec_paramgen_curve:prime256v1 -out server-key.pem
+```
+
+Restrict access to `server-key.pem` to the server account. Put the matching server
+certificate first in `server-chain.pem`, followed by any intermediate certificates.
+For the localhost example, include `DNS:localhost` in the certificate's subject alternative names.
+
+```yaml [application.yaml]
+server:
+  port: 8443
+  tls:
+    protocols: ["TLSv1.3"]
+    cipher-suite: ["TLS_AES_256_GCM_SHA384"]
+    named-groups: ["X25519MLKEM768"]
+    private-key:
+      pem:
+        key:
+          resource:
+            path: "server-key.pem"
+        cert-chain:
+          resource:
+            path: "server-chain.pem"
+```
+
+See the [matching WebClient configuration](../webclient.md#requiring-hybrid-post-quantum-key-exchange).
 
 #### Configuring TLS over Unix Domain Sockets
 
