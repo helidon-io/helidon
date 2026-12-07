@@ -81,6 +81,17 @@ TLS configuration, used by web server listeners, web client and other components
 </tr>
 <tr>
 <td>
+<code>named-<wbr>groups</code>
+</td>
+<td>
+<code>List&lt;<wbr>String&gt;</code>
+</td>
+<td>
+</td>
+<td>Named groups in preference order for group-based key exchange unless the caller supplies explicit SSL parameters</td>
+</tr>
+<tr>
+<td>
 <a id="private-key"></a>
 <a href="io.helidon.common.pki.Keys.md">
 <code>private-<wbr>key</code>

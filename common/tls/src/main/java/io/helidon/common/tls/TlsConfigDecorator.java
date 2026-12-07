@@ -119,6 +119,7 @@ class TlsConfigDecorator implements Prototype.BuilderDecorator<TlsConfig.Builder
         if (!target.enabledCipherSuites().isEmpty()) {
             parameters.setCipherSuites(target.enabledCipherSuites().toArray(new String[0]));
         }
+        target.namedGroups().ifPresent(groups -> parameters.setNamedGroups(groups.toArray(new String[0])));
         if (Tls.ENDPOINT_IDENTIFICATION_NONE.equals(target.endpointIdentificationAlgorithm())) {
             parameters.setEndpointIdentificationAlgorithm("");
         } else {

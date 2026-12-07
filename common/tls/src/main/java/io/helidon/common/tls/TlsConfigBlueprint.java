@@ -91,7 +91,7 @@ interface TlsConfigBlueprint extends TlsMaterialBlueprint, Prototype.Factory<Tls
 
     /**
      * Flag indicating whether Tls is enabled.
-     * When disabled, all other configuration is ignored.
+     * Disabling TLS skips SSL context initialization. Named groups are validated when the builder creates SSL parameters.
      *
      * @return enabled flag
      */
@@ -144,6 +144,23 @@ interface TlsConfigBlueprint extends TlsMaterialBlueprint, Prototype.Factory<Tls
     @Option.Configured("protocols")
     @Option.Singular
     List<String> enabledProtocols();
+
+    /**
+     * Named groups in preference order for group-based key exchange unless the caller supplies explicit SSL parameters.
+     * Omitting the list uses the TLS provider's default groups. An empty list disables named-group negotiation.
+     * Group names must be nonblank and unique when the builder creates the SSL parameters, even if TLS is disabled.
+     * When reusing a builder or copying a prototype, call {@code clearSslParameters()} to rebuild the parameters
+     * from the individual options.
+     * <p>
+     * Support depends on the TLS provider. A provider may ignore unknown names or the setting itself.
+     *
+     * @return optional ordered named groups
+     * @see #sslParameters()
+     * @see javax.net.ssl.SSLParameters#setNamedGroups(String[])
+     */
+    @Option.Configured
+    @Option.Singular
+    Optional<List<String>> namedGroups();
 
     /**
      * SSL session cache size.
