@@ -187,10 +187,7 @@ public class Http1Connection implements ServerConnection, InterruptableTask<Void
                 currentlyReadingPrologue = false;
                 lastRequestTimestamp = DateTime.timestamp();
                 recvListener.prologue(ctx, prologue);
-                currentEntitySize = 0;
-                currentEntitySizeRead = 0;
-                currentChunkRemaining = 0;
-                chunkTerminatorPending = false;
+                reset();
                 if (http1Config.validatePrologue()) {
                     validatePrologue(prologue);
                 }
