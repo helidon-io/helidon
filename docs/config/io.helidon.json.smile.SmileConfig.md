@@ -37,7 +37,7 @@ Configuration of Smile encoding and decoding
 </td>
 <td>
 </td>
-<td>Whether to allow raw binary values in Smile content (disabled by default)</td>
+<td>The writer emits raw binary when enabled and uses 7-bit encoding by default (false), while readers use the incoming Smile header to determine whether raw binary is permitted</td>
 </tr>
 <tr>
 <td>

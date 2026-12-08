@@ -63,9 +63,10 @@ interface SmileConfigBlueprint {
     boolean sharedValueStrings();
 
     /**
-     * Whether to allow raw binary values in Smile content (disabled by default).
+     * The writer emits raw binary when enabled and uses 7-bit encoding by default (false),
+     * while readers use the incoming Smile header to determine whether raw binary is permitted.
      *
-     * @return {@code true} to allow raw binary values
+     * @return {@code true} to write raw binary, {@code false} to write 7-bit encoded binary
      */
     @Option.Configured
     boolean rawBinaryEnabled();
