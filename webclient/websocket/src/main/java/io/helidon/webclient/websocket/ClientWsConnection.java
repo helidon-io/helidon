@@ -365,6 +365,9 @@ public class ClientWsConnection implements WsSession, Runnable {
             listener.onMessage(this, payload, frame.fin());
         }
         case CLOSE -> {
+            if (!frame.fin()) {
+                throw new WsCloseException("Close frame must be final", WsCloseCodes.PROTOCOL_ERROR);
+            }
             closeInitiated(ConnectionOutcome.REMOTE_CLOSE);
             int status = payload.available() == 0
                     ? WsCloseCodes.NO_STATUS_CODE
@@ -373,7 +376,7 @@ public class ClientWsConnection implements WsSession, Runnable {
             if (payload.available() > 0) {
                 reason = payload.readString(payload.available(), StandardCharsets.UTF_8);
             } else {
-                reason = "normal";
+                reason = "";
             }
             if (closeNotified.compareAndSet(false, true)) {
                 listener.onClose(this, status, reason);

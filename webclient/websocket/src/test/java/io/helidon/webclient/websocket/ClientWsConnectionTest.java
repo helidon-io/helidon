@@ -371,14 +371,38 @@ class ClientWsConnectionTest {
 
     @Test
     void acceptsEmptyPeerClose() {
-        AtomicReference<byte[]> inbound = new AtomicReference<>(new byte[] {(byte) 0x88, 0});
+        byte[] frame = {(byte) 0x88, 0};
+        assertThat(checkPeerClose(frame, WsCloseCodes.NO_STATUS_CODE, WsCloseCodes.NORMAL_CLOSE), is(""));
+    }
+
+    @Test
+    void receivesPeerCloseWithoutReason() {
+        byte[] frame = {(byte) 0x88, 2, 0x03, (byte) 0xe8};
+        assertThat(checkPeerClose(frame, WsCloseCodes.NORMAL_CLOSE, WsCloseCodes.NORMAL_CLOSE), is(""));
+    }
+
+    @Test
+    void receivesPeerCloseWithReason() {
+        byte[] frame = {(byte) 0x88, 6, 0x03, (byte) 0xe8, 'd', 'o', 'n', 'e'};
+        assertThat(checkPeerClose(frame, WsCloseCodes.NORMAL_CLOSE, WsCloseCodes.NORMAL_CLOSE), is("done"));
+    }
+
+    @Test
+    void rejectsNonFinalEmptyPeerClose() {
+        checkPeerClose(new byte[] {0x08, 0}, WsCloseCodes.PROTOCOL_ERROR, WsCloseCodes.PROTOCOL_ERROR);
+    }
+
+    private static String checkPeerClose(byte[] frame, int expectedStatus, int expectedReply) {
+        AtomicReference<byte[]> inbound = new AtomicReference<>(frame);
         CapturingDataWriter dataWriter = new CapturingDataWriter();
         AtomicReference<Integer> closeCode = new AtomicReference<>();
+        AtomicReference<String> closeReason = new AtomicReference<>();
         AtomicReference<Throwable> error = new AtomicReference<>();
         WsListener listener = new WsListener() {
             @Override
             public void onClose(WsSession session, int status, String reason) {
                 closeCode.set(status);
+                closeReason.set(reason);
             }
 
             @Override
@@ -392,11 +416,12 @@ class ClientWsConnectionTest {
         byte[] closeFrame = dataWriter.data.get();
         assertThat(closeFrame, notNullValue());
         assertAll(
-                () -> assertThat(closeCode.get(), is(WsCloseCodes.NO_STATUS_CODE)),
+                () -> assertThat(closeCode.get(), is(expectedStatus)),
                 () -> assertThat(error.get(), is(nullValue())),
                 () -> assertThat(closeFrame[0] & 0x0F, is(0x08)),
-                () -> assertThat(maskedCloseCode(closeFrame), is(WsCloseCodes.NORMAL_CLOSE))
+                () -> assertThat(maskedCloseCode(closeFrame), is(expectedReply))
         );
+        return closeReason.get();
     }
 
     @Test
@@ -414,6 +439,7 @@ class ClientWsConnectionTest {
         byte[] closeFrame = dataWriter.data.get();
         assertThat(closeFrame, notNullValue());
         assertAll(
+                () -> assertThat(closeFrame.length, is(6)),
                 () -> assertThat(closeFrame[0] & 0xFF, is(0x88)),
                 () -> assertThat(closeFrame[1] & 0xFF, is(0x80))
         );
