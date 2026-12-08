@@ -3,11 +3,32 @@ description: "Typed channels, batching, and connectors for Helidon Messaging"
 -->
 # Helidon Messaging
 
-Helidon Messaging provides typed logical channels, immutable message envelopes, bounded execution, and a transport
-connector SPI. This guide shows how to declare channels with annotations and named emitters. Helidon does most of the
-wiring at build time: it validates annotated methods and generates registrations for consumers and named emitters.
-At startup, the runtime combines those registrations with your configuration to build and validate the messaging graph.
-To build the graph directly in Java, see the [Imperative API](imperative.md).
+## Overview
+
+Helidon Messaging delivers messages over named, typed channels. A message carries a payload and can include headers.
+A connector links a channel in your application to an external system such as a message broker.
+
+For example, an order can reach a handler in three steps:
+
+1. A producer sends the order to a JMS queue named `orders-in`.
+2. The JMS connector reads the message from that queue and delivers it to the `orders` channel. The incoming
+   channel configuration maps the broker destination (`orders-in`) to the channel name used in Java (`orders`).
+3. Helidon calls the application's [receiver method](#receiving-and-processing-messages), annotated with
+   `@Messaging.ReceiveFrom("orders")`, to process the order.
+
+A channel can have only one incoming connector binding, but application code can also send to it through a named
+emitter. A processor can forward messages from another channel using `@Messaging.SendTo("orders")`. On the receiving
+side, Helidon invokes each configured output in turn. For example, an order handler and an audit handler can both
+receive from `orders`.
+
+In the diagram, `primary` is the name of the JMS connector used in the YAML snippets.
+
+![Java and YAML bindings for the orders channel: incoming connector, emitter, and processor inputs; receiver, processor, and outgoing connector outputs.](../../images/messaging/channel.svg)
+
+To set this up, add the [Messaging runtime and build dependencies](#dependencies-and-code-generation) and
+[configure a connector](connectors.md#configure-connectors) for your broker. See the
+[configuration reference](#configuration-reference) for channel and graph settings. To build the graph manually
+in Java, see the [Imperative API](imperative.md).
 
 The default delivery and settlement contract is synchronous and at least once. For each delivery, required outputs are
 invoked sequentially, and outputs completed before a later failure are not rolled back. Handlers and other
@@ -20,8 +41,9 @@ discarding an exhausted incoming delivery.
 
 ## Declarative API
 
-The declarative API builds a messaging graph from Service Registry services, annotated methods, named emitters, and
-[connector configuration](connectors.md).
+Declare channels with annotations and named emitters. Helidon does most of the wiring at build time: it validates
+annotated methods and generates registrations for consumers and named emitters. At startup, the runtime combines
+those registrations with your configuration to build and validate the messaging graph.
 
 ## Dependencies and code generation
 
