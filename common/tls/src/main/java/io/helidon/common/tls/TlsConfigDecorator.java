@@ -109,6 +109,8 @@ class TlsConfigDecorator implements Prototype.BuilderDecorator<TlsConfig.Builder
             return;
         }
         SSLParameters parameters = new SSLParameters();
+        // Prefer the server's cipher-suite order, as SunJSSE does by default.
+        parameters.setUseCipherSuitesOrder(true);
 
         if (!target.applicationProtocols().isEmpty()) {
             parameters.setApplicationProtocols(target.applicationProtocols().toArray(new String[0]));

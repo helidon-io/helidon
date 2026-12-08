@@ -16,11 +16,17 @@
 
 package io.helidon.webserver.tests;
 
+import java.io.IOException;
 import java.io.UncheckedIOException;
 import java.time.Duration;
+import java.util.List;
 
 import javax.net.ssl.SSLException;
+import javax.net.ssl.SSLParameters;
+import javax.net.ssl.SSLSocket;
 
+import io.helidon.common.tls.Tls;
+import io.helidon.common.tls.TlsConfig;
 import io.helidon.config.Config;
 import io.helidon.config.ConfigSources;
 import io.helidon.webclient.http1.Http1Client;
@@ -37,6 +43,8 @@ import static org.junit.jupiter.api.Assertions.assertThrows;
 
 class NamedGroupsTest {
     private static final Config CONFIG = Config.just(ConfigSources.classpath("namedGroupsConfig.yaml"));
+    private static final String SERVER_CIPHER = "TLS_AES_256_GCM_SHA384";
+    private static final String CLIENT_CIPHER = "TLS_AES_128_GCM_SHA256";
 
     @ParameterizedTest
     @ValueSource(booleans = {true, false})
@@ -52,6 +60,46 @@ class NamedGroupsTest {
     @Test
     void blockingListenerRestrictsProtocolsWithoutNamedGroups() {
         assertHandshakePolicy(false, "tls13-server", "tls13-client", "tls12-client");
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void blockingListenerUsesExpectedCipherSuiteOrder(boolean explicitClientPreference) throws IOException {
+        TlsConfig.Builder serverTls = Tls.builder()
+                .config(CONFIG.get("tls13-server.tls"))
+                .provider("SunJSSE")
+                .enabledCipherSuites(List.of(SERVER_CIPHER, CLIENT_CIPHER));
+        if (explicitClientPreference) {
+            SSLParameters parameters = serverTls.buildPrototype().sslParameters().orElseThrow();
+            parameters.setUseCipherSuitesOrder(false);
+            serverTls.sslParameters(parameters);
+        }
+
+        Tls clientTls = Tls.builder()
+                .config(CONFIG.get("tls13-client.tls"))
+                .provider("SunJSSE")
+                .build();
+        WebServer server = WebServer.builder()
+                .port(0)
+                .tls(serverTls.build())
+                .useNio(false)
+                .shutdownHook(false)
+                .routing(routing -> routing.get("/", (_, response) -> response.send("ok")))
+                .build()
+                .start();
+        try {
+            try (SSLSocket socket = (SSLSocket) clientTls.sslContext().getSocketFactory()
+                    .createSocket("localhost", server.port())) {
+                socket.setSoTimeout(5000);
+                socket.setEnabledProtocols(new String[] {"TLSv1.3"});
+                socket.setEnabledCipherSuites(new String[] {CLIENT_CIPHER, SERVER_CIPHER});
+                socket.startHandshake();
+                String expectedCipher = explicitClientPreference ? CLIENT_CIPHER : SERVER_CIPHER;
+                assertThat(socket.getSession().getCipherSuite(), is(expectedCipher));
+            }
+        } finally {
+            server.stop();
+        }
     }
 
     private static void assertHandshakePolicy(boolean useNio,
