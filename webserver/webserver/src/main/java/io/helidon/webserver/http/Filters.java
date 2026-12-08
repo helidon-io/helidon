@@ -128,18 +128,9 @@ public final class Filters implements ServerLifecycle {
             if (filters.hasNext()) {
                 var filter = filters.next();
 
-                FilterProceeder proceeder = new FilterProceeder(this);
-                filter.filter(proceeder, request, response);
-                if (!proceeder.proceeded && !response.isSent()) {
-                    ctx.log(LOGGER,
-                            System.Logger.Level.WARNING,
-                            "A filter neither called proceed() on the filter chain, nor sent a response, nor threw an "
-                                    + "exception. Filter class: %s",
-                            filter.getClass().getName());
-                    throw new HttpException("A filter neither called proceed() on the filter chain, nor sent a response, "
-                                                    + "nor threw an exception. This is invalid filter behavior.",
-                                            Status.INTERNAL_SERVER_ERROR_500);
-                }
+                // Recoverable failures and buffered commits finish before enclosing filters resume.
+                // Reuse the proceeder as the task rather than allocating another per-filter callback.
+                errorHandlers.runWithErrorHandling(ctx, request, response, new FilterProceeder(this, filter));
             } else {
                 errorHandlers.runWithErrorHandling(ctx, request, response, routingExecutor);
                 if (!response.isSent()) {
@@ -152,12 +143,30 @@ public final class Filters implements ServerLifecycle {
         }
     }
 
-    private static class FilterProceeder implements FilterChain {
-        private final FilterChain realChain;
+    private static class FilterProceeder implements FilterChain, Callable<Void> {
+        private final FilterChainImpl realChain;
+        private final Filter filter;
         private boolean proceeded;
 
-        FilterProceeder(FilterChain realChain) {
+        FilterProceeder(FilterChainImpl realChain, Filter filter) {
             this.realChain = realChain;
+            this.filter = filter;
+        }
+
+        @Override
+        public Void call() {
+            filter.filter(this, realChain.request, realChain.response);
+            if (!proceeded && !realChain.response.isSent()) {
+                realChain.ctx.log(LOGGER,
+                                  System.Logger.Level.WARNING,
+                                  "A filter neither called proceed() on the filter chain, nor sent a response, nor threw an "
+                                          + "exception. Filter class: %s",
+                                  filter.getClass().getName());
+                throw new HttpException("A filter neither called proceed() on the filter chain, nor sent a response, "
+                                                + "nor threw an exception. This is invalid filter behavior.",
+                                        Status.INTERNAL_SERVER_ERROR_500);
+            }
+            return null;
         }
 
         @Override

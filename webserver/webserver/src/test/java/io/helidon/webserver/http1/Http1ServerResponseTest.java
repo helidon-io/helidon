@@ -1981,6 +1981,24 @@ class Http1ServerResponseTest {
                                 .map(length -> Arguments.of(useNio, queueLength, length))));
     }
 
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void failedFirstTransportWriteDoesNotCountUnwrittenBytes(boolean streaming) throws Exception {
+        var writer = mock(DataWriter.class);
+        doThrow(new UncheckedIOException(new IOException("Synthetic disconnected transport")))
+                .when(writer).write(any(BufferData.class));
+        var response = createResponse(writer, Method.GET, ContentEncodingContext.create());
+        if (streaming) {
+            var output = response.outputStream();
+            output.write("buffered".getBytes(StandardCharsets.UTF_8));
+            output.close();
+            assertThrows(ServerConnectionException.class, response::commit);
+        } else {
+            assertThrows(ServerConnectionException.class, () -> response.send("buffered".getBytes(StandardCharsets.UTF_8)));
+        }
+        assertThat("Only bytes accepted by the transport count as written", response.bytesWritten(), is(0L));
+    }
+
     private static Http1ServerResponse createResponse(DataWriter dataWriter,
                                                       Method method,
                                                       ContentEncodingContext contentEncodingContext) {

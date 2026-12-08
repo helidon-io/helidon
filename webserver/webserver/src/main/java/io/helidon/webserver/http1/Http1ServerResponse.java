@@ -216,10 +216,9 @@ class Http1ServerResponse extends ServerResponseBase<Http1ServerResponse> implem
             int entityPosition = bytes == entity ? position : 0;
             int entityLength = noEntityResponse ? 0 : bytes == entity ? length : entity.length;
             BufferData bufferData = responseBuffer(entity, entityPosition, entityLength, headRequest);
-            bytesWritten = bufferData.available();
             isSent = true;
             request.reset();
-            writeResponse(dataWriter, bufferData, "Failed to write response");
+            bytesWritten = writeResponse(dataWriter, bufferData, "Failed to write response");
             afterSend();
         } else {
             // automatic encoders are skipped for an empty entity, but an explicit encoder still applies
@@ -293,12 +292,13 @@ class Http1ServerResponse extends ServerResponseBase<Http1ServerResponse> implem
 
         BufferData responseBuffer = BufferData.growing(256);
         nonEntityBytes(headers, Status.SWITCHING_PROTOCOLS_101, responseBuffer, true, validateHeaders);
-        bytesWritten = responseBuffer.available();
+        int responseSize = responseBuffer.available();
         isSent = true;
         request.reset();
         sendListener.data(ctx, responseBuffer);
         try {
             dataWriter.writeNow(responseBuffer);
+            bytesWritten = responseSize;
         } catch (SocketWriterException | UncheckedIOException e) {
             throw new ServerConnectionException("Failed to write switching protocols response", e);
         }
@@ -460,9 +460,11 @@ class Http1ServerResponse extends ServerResponseBase<Http1ServerResponse> implem
         }
     }
 
-    private static void writeResponse(DataWriter dataWriter, BufferData bufferData, String message) {
+    private static int writeResponse(DataWriter dataWriter, BufferData bufferData, String message) {
+        int size = bufferData.available();
         try {
             dataWriter.write(bufferData);
+            return size;
         } catch (SocketWriterException | UncheckedIOException e) {
             throw new ServerConnectionException(message, e);
         }
@@ -895,8 +897,7 @@ class Http1ServerResponse extends ServerResponseBase<Http1ServerResponse> implem
             BufferData bufferData = BufferData.growing(256);
             nonEntityBytes(headers, usedStatus, bufferData, keepAlive, validateHeaders);
             sendListener.data(ctx, bufferData);
-            responseBytesTotal += bufferData.available();
-            writeResponse(dataWriter, bufferData, "Failed to write response");
+            responseBytesTotal += writeResponse(dataWriter, bufferData, "Failed to write response");
             headResponseSent = true;
         }
 
@@ -963,8 +964,7 @@ class Http1ServerResponse extends ServerResponseBase<Http1ServerResponse> implem
                     sendListener.data(ctx, buffer);
                     // write single buffer headers and payload part
                     growing.write(buffer);
-                    responseBytesTotal += growing.available();
-                    writeResponse(dataWriter, growing, "Failed to write response");
+                    responseBytesTotal += writeResponse(dataWriter, growing, "Failed to write response");
                 } else {
                     // if not chunked, always write
                     writeContent(buffer);
@@ -1026,8 +1026,7 @@ class Http1ServerResponse extends ServerResponseBase<Http1ServerResponse> implem
             }
 
             sendListener.data(ctx, bufferData);
-            responseBytesTotal += bufferData.available();
-            writeResponse(dataWriter, bufferData, "Failed to write response");
+            responseBytesTotal += writeResponse(dataWriter, bufferData, "Failed to write response");
         }
 
         private void sendHeadersAndPrepare() {
@@ -1054,8 +1053,7 @@ class Http1ServerResponse extends ServerResponseBase<Http1ServerResponse> implem
             BufferData bufferData = BufferData.growing(256);
             nonEntityBytes(headers, usedStatus, bufferData, keepAlive, validateHeaders);
             sendListener.data(ctx, bufferData);
-            responseBytesTotal += bufferData.available();
-            writeResponse(dataWriter, bufferData, "Failed to write response headers");
+            responseBytesTotal += writeResponse(dataWriter, bufferData, "Failed to write response headers");
         }
 
         private void sendHeadResponse(boolean completeRepresentation) {
@@ -1081,8 +1079,7 @@ class Http1ServerResponse extends ServerResponseBase<Http1ServerResponse> implem
             BufferData bufferData = BufferData.growing(256);
             nonEntityBytes(headers, usedStatus, bufferData, keepAlive, validateHeaders);
             sendListener.data(ctx, bufferData);
-            responseBytesTotal += bufferData.available();
-            writeResponse(dataWriter, bufferData, "Failed to write response");
+            responseBytesTotal += writeResponse(dataWriter, bufferData, "Failed to write response");
             headResponseSent = true;
             responseSentRunnable.run();
         }
@@ -1111,8 +1108,7 @@ class Http1ServerResponse extends ServerResponseBase<Http1ServerResponse> implem
                 toWrite.write('\n');
 
                 sendListener.data(ctx, toWrite);
-                responseBytesTotal += toWrite.available();
-                writeResponse(dataWriter, toWrite, "Failed to write chunked response data");
+                responseBytesTotal += writeResponse(dataWriter, toWrite, "Failed to write chunked response data");
             }
         }
 
@@ -1130,8 +1126,7 @@ class Http1ServerResponse extends ServerResponseBase<Http1ServerResponse> implem
             // The writer may queue data after this method returns. It must not retain the caller's reusable array.
             BufferData ownedBuffer = buffer.copy();
             sendListener.data(ctx, ownedBuffer);
-            responseBytesTotal += ownedBuffer.available();
-            writeResponse(dataWriter, ownedBuffer, "Failed to write response content");
+            responseBytesTotal += writeResponse(dataWriter, ownedBuffer, "Failed to write response content");
         }
     }
 
