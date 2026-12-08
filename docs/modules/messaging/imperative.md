@@ -23,10 +23,11 @@ MessagingChannel<String> output = MessagingChannel.create("output", String.class
 MessagingConfig.Builder builder = MessagingGraph.builder()
         .channel(input)
         .channel(output)
-        .messageProcessor(input, output, message ->
-                Message.builder(message.entity().toUpperCase())
-                        .header("trace-id", message.header("trace-id").orElse("unknown"))
-                        .build())
+        .messageProcessor(input, output, message -> {
+            var result = Message.builder(message.entity().toUpperCase());
+            message.header("order-id").ifPresent(id -> result.header("order-id", id));
+            return result.build();
+        })
         .messageSink(output, message -> System.out.println(message.entity()));
 
 try (MessagingGraph graph = builder.build()) {
@@ -34,7 +35,7 @@ try (MessagingGraph graph = builder.build()) {
 
     Emitter<String> emitter = graph.emitter(input);
     emitter.emit(Message.builder("hello")
-                         .header("trace-id", "123")
+                         .header("order-id", "ORD-123")
                          .build());
 }
 ```
@@ -141,7 +142,7 @@ The same `Message<T>`, `MessageBatch<T>`, and `Emitter<T>` contracts are used by
 ```java
 MessageBatch<String> batch = MessageBatch.create(List.of(
         Message.create("first"),
-        Message.builder("second").header("trace-id", "123").build()));
+        Message.builder("second").header("order-id", "ORD-123").build()));
 
 graph.emitter(input).emit(batch);
 ```

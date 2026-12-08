@@ -197,10 +197,10 @@ declare at most one header parameter for each exact name:
 @Messaging.ReceiveFrom("orders")
 void receive(@Messaging.Entity Order order,
              @Messaging.HeaderParam("tenant") String tenant,
-             @Messaging.HeaderParam("trace-id") Optional<String> traceId,
+             @Messaging.HeaderParam("order-id") Optional<String> orderId,
              @Messaging.HeaderParam("attempt") MessageHeaderValue attempt,
              @Messaging.HeaderParam("routing") Optional<MessageHeaderValue> routing,
-             @Messaging.HeaderParam("tag") List<MessageHeaderValue> tags) {
+             @Messaging.HeaderParam("category") List<MessageHeaderValue> categories) {
     // Process one order and its selected headers.
 }
 ```
@@ -211,9 +211,9 @@ Use `@Messaging.SendTo` for a synchronous one-to-one processor:
 @Messaging.ReceiveFrom("orders")
 @Messaging.SendTo("validated-orders")
 Message<Order> validate(Message<Order> incoming) {
-    return Message.builder(validate(incoming.entity()))
-            .header("trace-id", incoming.header("trace-id").orElse("unknown"))
-            .build();
+    var result = Message.builder(validate(incoming.entity()));
+    incoming.header("order-id").ifPresent(id -> result.header("order-id", id));
+    return result.build();
 }
 ```
 
@@ -232,10 +232,10 @@ after all of them succeed. One service cannot declare two receivers for the same
 
 ```java
 Message<Order> message = Message.builder(order)
-        .header("trace-id", traceId)
+        .header("order-id", "ORD-123")
         .header("tenant", tenant)
-        .addHeader("tag", "first")
-        .addHeader("tag", "second")
+        .addHeader("category", "electronics")
+        .addHeader("category", "sale")
         .header("attempt", MessageHeaderValue.IntegerValue.create(3))
         .build();
 ```
@@ -255,16 +255,23 @@ appended; metadata maps are merged with incoming values replacing matching keys.
 its untouched collection defaults do not overwrite explicitly modified destination collections. Use a fresh builder
 such as `MessageConfig.builder(snapshot)` for an independent copy of a prototype.
 
-Use `Message.create(order)` when no headers are needed. `header` replaces all values with the same exact,
-case-sensitive name, while `addHeader` appends a duplicate-preserving entry. `MessageHeaders.entries()` is the
-authoritative globally ordered representation. Explicit `first`, `last`, and `all` lookups avoid imposing one
-transport's duplicate semantics on another; `valuesByName()` is only a derived grouped view and loses cross-name
-ordering. Name lookups share a lazily built immutable index; forwarding or iterating the ordered entries does not
-build it. The closed `MessageHeaderValue` model supports null, text, immutable binary, boolean, integer, decimal,
-32/64-bit floating point, timestamp, UUID, and opaque connector-encoded values. `Message.header(name)` remains a
-last-valued text convenience and never stringifies a typed value. `MessageHeader.create(name, value)` accepts the
-corresponding Java types directly, including boxed integral and floating-point values; use the `MessageHeaderValue`
-overload for explicit null and opaque connector-encoded values.
+Use `Message.create(order)` when no headers are needed. Header names are exact and case-sensitive.
+In the table, `headers` is the `MessageHeaders` returned by `message.headers()`.
+
+| Operation | API | Behavior |
+| --- | --- | --- |
+| Set a header | `builder.header(name, value)` | Replaces all entries with that name with one value. |
+| Add another value | `builder.addHeader(name, value)` | Appends an entry and keeps earlier values with the same name. |
+| Look up a typed value | `headers.first(name)`, `headers.last(name)` | Selects the first or last matching value. For `category` above, these are the text values `electronics` and `sale`. |
+| Read all values for a name | `headers.all(name)` | Returns every matching value in insertion order. |
+| Read a text header | `message.header(name)` | Returns the last value as text, or an empty optional if absent. Throws if the last value has another type. |
+| Iterate all entries | `headers.entries()` | Preserves insertion order across all names, including duplicates. |
+| Group values by name | `headers.valuesByName()` | Groups matching values together. Use `entries()` when order across names matters. |
+
+Name lookups share a lazily built immutable index. Forwarding or iterating the ordered entries does not build it.
+Header values can be null, text, immutable binary, boolean, integer, decimal, 32- or 64-bit floating point,
+timestamp, UUID, or opaque connector-encoded values. `MessageHeader.create(name, value)` accepts the corresponding
+Java types, including boxed numbers. Use the `MessageHeaderValue` overload for explicit null and opaque values.
 
 `localMetadata()` is a separate, immutable, exact-name map for values that follow the message envelope only inside the
 current process. It uses the same closed `MessageHeaderValue` value model, but it is single-valued and is never exposed through
