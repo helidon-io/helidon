@@ -666,7 +666,11 @@ class JsonConverterGenerator {
 
     private static void addExtraProperties(Method.Builder method, ConvertedTypeInfo converterInfo) {
         for (Map.Entry<String, String> entry : converterInfo.extraProperties().entrySet()) {
-            method.addContentLine("generator.write(\"" + entry.getKey() + "\", \"" + entry.getValue() + "\");");
+            method.addContent("generator.write(")
+                    .addContentLiteral(entry.getKey())
+                    .addContent(", ")
+                    .addContentLiteral(entry.getValue())
+                    .addContentLine(");");
         }
     }
 

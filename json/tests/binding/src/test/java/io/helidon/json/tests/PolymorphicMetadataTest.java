@@ -19,6 +19,7 @@ package io.helidon.json.tests;
 import java.util.List;
 
 import io.helidon.json.JsonException;
+import io.helidon.json.JsonParser;
 import io.helidon.json.binding.Json;
 import io.helidon.json.binding.JsonBinding;
 import io.helidon.json.tests.PolymorphicOrderTest.Input;
@@ -202,6 +203,16 @@ class PolymorphicMetadataTest {
 
     @ParameterizedTest
     @EnumSource(Input.class)
+    void defaultLeafPreservesEscapedDiscriminatorMetadata(Input input) {
+        var card = new EscapedCard("4242");
+        String json = binding.serialize(card, EscapedPayment.class);
+
+        assertThat(JsonParser.create(json).readJsonObject().stringValue("pay\"kind").orElseThrow(), is("card\\new"));
+        assertThat(binding.deserialize(input.parser(json), EscapedPayment.class), is(card));
+    }
+
+    @ParameterizedTest
+    @EnumSource(Input.class)
     void bareConcreteSubtypeUsesItsParentDiscriminator(Input input) {
         var card = new CreditCard("4242");
         String json = binding.serialize(card, Payment.class);
@@ -254,6 +265,21 @@ class PolymorphicMetadataTest {
         WithAlias result = binding.deserialize(input.parser(json), WithAlias.class);
         assertThat(result.getClass(), is(NamedChild.class));
         assertThat(result.number, is(9));
+    }
+
+    @Json.Entity
+    @Json.Polymorphic(key = "pay\"kind")
+    @Json.Subtype(value = EscapedCardPayment.class, alias = "card\\new")
+    interface EscapedPayment {
+    }
+
+    @Json.Entity
+    @Json.Polymorphic(EscapedCard.class)
+    interface EscapedCardPayment extends EscapedPayment {
+    }
+
+    @Json.Entity
+    record EscapedCard(String lastFour) implements EscapedCardPayment {
     }
 
     @Json.Entity
