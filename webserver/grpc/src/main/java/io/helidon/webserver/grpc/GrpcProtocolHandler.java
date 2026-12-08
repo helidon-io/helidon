@@ -21,7 +21,9 @@ import java.io.IOException;
 import java.io.InputStream;
 import java.io.OutputStream;
 import java.io.UncheckedIOException;
+import java.nio.charset.StandardCharsets;
 import java.time.Duration;
+import java.util.HexFormat;
 import java.util.List;
 import java.util.Objects;
 import java.util.Set;
@@ -91,6 +93,7 @@ import static java.lang.System.Logger.Level.ERROR;
 class GrpcProtocolHandler<REQ, RES> implements Http2SubProtocolSelector.SubProtocolHandler {
     private static final System.Logger LOGGER = System.getLogger(GrpcProtocolHandler.class.getName());
     private static final String MAX_MESSAGE_SIZE_EXCEEDED = "gRPC message exceeds maximum configured size";
+    private static final HexFormat HEX = HexFormat.of().withUpperCase();
 
     private static final HeaderName GRPC_TIMEOUT = HeaderNames.create("grpc-timeout");
     private static final HeaderName GRPC_ENCODING = HeaderNames.create("grpc-encoding");
@@ -879,6 +882,35 @@ class GrpcProtocolHandler<REQ, RES> implements Http2SubProtocolSelector.SubProto
         });
     }
 
+    static String encodeStatusDescription(String description) {
+        int length = description.length();
+        for (int i = 0; i < length; i++) {
+            if (requiresStatusEscape(description.charAt(i), i, length)) {
+                return percentEncodeStatusBytes(description.getBytes(StandardCharsets.UTF_8));
+            }
+        }
+        return description;
+    }
+
+    private static boolean requiresStatusEscape(int value, int index, int length) {
+        // gRPC permits spaces, but HTTP/2 field values cannot start or end with one.
+        return value < ' ' || value > '~' || value == '%' || (value == ' ' && (index == 0 || index == length - 1));
+    }
+
+    private static String percentEncodeStatusBytes(byte[] bytes) {
+        StringBuilder encoded = new StringBuilder(bytes.length);
+        for (int i = 0; i < bytes.length; i++) {
+            int b = Byte.toUnsignedInt(bytes[i]);
+            if (requiresStatusEscape(b, i, bytes.length)) {
+                encoded.append('%');
+                HEX.toHexDigits(encoded, bytes[i]);
+            } else {
+                encoded.append((char) b);
+            }
+        }
+        return encoded.toString();
+    }
+
     private enum ListenerTerminal {
         CANCEL,
         COMPLETE
@@ -1195,7 +1227,7 @@ class GrpcProtocolHandler<REQ, RES> implements Http2SubProtocolSelector.SubProto
                 writable.set(HeaderValues.create(GrpcStatus.STATUS_NAME, status.getCode().value()));
                 String description = status.getDescription();
                 if (description != null) {
-                    writable.set(HeaderValues.create(GrpcStatus.MESSAGE_NAME, description));
+                    writable.set(HeaderValues.create(GrpcStatus.MESSAGE_NAME, encodeStatusDescription(description)));
                 }
 
                 // write headers frame with trailers and EOS
