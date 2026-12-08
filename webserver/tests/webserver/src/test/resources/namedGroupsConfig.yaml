@@ -67,3 +67,46 @@ tls12-client:
     protocols: [TLSv1.2]
     endpoint-identification-algorithm: NONE
     trust: *client-trust
+
+aes128-server:
+  port: 0
+  tls:
+    protocols: [TLSv1.3]
+    cipher-suite: [TLS_AES_128_GCM_SHA256]
+    private-key: *server-key
+
+aes256-server:
+  port: 0
+  tls:
+    protocols: [TLSv1.3]
+    cipher-suite: [TLS_AES_256_GCM_SHA384]
+    private-key: *server-key
+
+aes128-client:
+  tls:
+    protocols: [TLSv1.3]
+    cipher-suite: [TLS_AES_128_GCM_SHA256]
+    endpoint-identification-algorithm: NONE
+    trust: *client-trust
+
+aes256-client:
+  tls:
+    protocols: [TLSv1.3]
+    cipher-suite: [TLS_AES_256_GCM_SHA384]
+    endpoint-identification-algorithm: NONE
+    trust: *client-trust
+
+mtls-server:
+  port: 0
+  tls:
+    protocols: [TLSv1.3]
+    client-auth: REQUIRED
+    private-key: *server-key
+    trust: *client-trust
+
+mtls-client:
+  tls:
+    protocols: [TLSv1.3]
+    endpoint-identification-algorithm: NONE
+    private-key: *server-key
+    trust: *client-trust

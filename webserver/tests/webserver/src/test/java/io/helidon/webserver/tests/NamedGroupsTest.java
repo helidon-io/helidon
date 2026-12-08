@@ -29,6 +29,7 @@ import io.helidon.common.tls.Tls;
 import io.helidon.common.tls.TlsConfig;
 import io.helidon.config.Config;
 import io.helidon.config.ConfigSources;
+import io.helidon.http.Status;
 import io.helidon.webclient.http1.Http1Client;
 import io.helidon.webserver.WebServer;
 
@@ -61,6 +62,17 @@ class NamedGroupsTest {
     @Test
     void blockingListenerRestrictsProtocolsWithoutNamedGroups() {
         assertHandshakePolicy(false, "tls13-server", "tls13-client", "tls12-client");
+    }
+
+    @Test
+    void blockingListenerRejectsExcludedCipherSuite() {
+        assertHandshakePolicy(false, "aes128-server", "aes128-client", "aes256-client");
+        assertHandshakePolicy(false, "aes256-server", "aes256-client", "aes128-client");
+    }
+
+    @Test
+    void blockingListenerRequiresClientCertificate() {
+        assertHandshakePolicy(false, "mtls-server", "mtls-client", "tls13-client");
     }
 
     @ParameterizedTest
@@ -118,7 +130,10 @@ class NamedGroupsTest {
             Http1Client allowed = client(server, allowedClient);
             Http1Client rejected = client(server, rejectedClient);
             try {
-                assertThat(allowed.get().requestEntity(String.class), is("ok"));
+                try (var response = allowed.get().request()) {
+                    assertThat(response.status(), is(Status.OK_200));
+                    assertThat(response.as(String.class), is("ok"));
+                }
 
                 UncheckedIOException failure = assertThrows(UncheckedIOException.class, () -> {
                     try (var response = rejected.get().request()) {
