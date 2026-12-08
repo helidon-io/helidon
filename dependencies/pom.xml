@@ -128,7 +128,7 @@
         <version.lib.mysql-connector-j>8.2.0</version.lib.mysql-connector-j>
         <version.lib.narayana>5.12.0.Final</version.lib.narayana>
         <version.lib.neo4j>5.28.3</version.lib.neo4j>
-        <version.lib.netty>4.1.141.Final</version.lib.netty>
+        <version.lib.netty>4.1.142.Final</version.lib.netty>
         <version.lib.netty-io_uring>0.0.19.Final</version.lib.netty-io_uring>
         <version.lib.oci>3.76.0</version.lib.oci>
         <version.lib.ojdbc8>21.15.0.0</version.lib.ojdbc8>
@@ -155,7 +155,7 @@
         <version.lib.tyrus>2.1.5</version.lib.tyrus>
         <version.lib.weld-api>4.0.SP1</version.lib.weld-api>
         <version.lib.weld>4.0.3.Final</version.lib.weld>
-        <version.lib.yasson>2.0.4</version.lib.yasson>
+        <version.lib.yasson>2.0.5</version.lib.yasson>
         <version.lib.zipkin.sender-urlconnection>2.12.0</version.lib.zipkin.sender-urlconnection>
         <version.lib.zipkin>2.12.5</version.lib.zipkin>
         <version.lib.zookeeper>3.5.7</version.lib.zookeeper>
@@ -382,6 +382,12 @@
             </dependency>
             <dependency>
                 <groupId>org.eclipse</groupId>
+                <artifactId>yasson</artifactId>
+                <!-- Preserve dependency management for customers using the old group ID; 2.0.5 uses org.eclipse.yasson. -->
+                <version>2.0.4</version>
+            </dependency>
+            <dependency>
+                <groupId>org.eclipse.yasson</groupId>
                 <artifactId>yasson</artifactId>
                 <version>${version.lib.yasson}</version>
             </dependency>
