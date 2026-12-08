@@ -882,18 +882,30 @@ class GrpcProtocolHandler<REQ, RES> implements Http2SubProtocolSelector.SubProto
         });
     }
 
-    private static String encodeStatusDescription(String description) {
-        byte[] bytes = description.getBytes(StandardCharsets.UTF_8);
+    static String encodeStatusDescription(String description) {
+        int length = description.length();
+        for (int i = 0; i < length; i++) {
+            if (requiresStatusEscape(description.charAt(i), i, length)) {
+                return percentEncodeStatusBytes(description.getBytes(StandardCharsets.UTF_8));
+            }
+        }
+        return description;
+    }
+
+    private static boolean requiresStatusEscape(int value, int index, int length) {
+        // gRPC permits spaces, but HTTP/2 field values cannot start or end with one.
+        return value < ' ' || value > '~' || value == '%' || (value == ' ' && (index == 0 || index == length - 1));
+    }
+
+    private static String percentEncodeStatusBytes(byte[] bytes) {
         StringBuilder encoded = new StringBuilder(bytes.length);
         for (int i = 0; i < bytes.length; i++) {
             int b = Byte.toUnsignedInt(bytes[i]);
-            // gRPC permits spaces, but HTTP/2 field values cannot start or end with one.
-            boolean edgeSpace = b == ' ' && (i == 0 || i == bytes.length - 1);
-            if (b >= ' ' && b <= '~' && b != '%' && !edgeSpace) {
-                encoded.append((char) b);
-            } else {
+            if (requiresStatusEscape(b, i, bytes.length)) {
                 encoded.append('%');
                 HEX.toHexDigits(encoded, bytes[i]);
+            } else {
+                encoded.append((char) b);
             }
         }
         return encoded.toString();

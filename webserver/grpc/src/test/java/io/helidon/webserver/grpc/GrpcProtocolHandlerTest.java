@@ -1908,6 +1908,25 @@ class GrpcProtocolHandlerTest {
     }
 
     @Test
+    void testWireSafeStatusDescriptionIsReused() {
+        for (String description : List.of("", "invalid argument", "! ~")) {
+            assertThat(GrpcProtocolHandler.encodeStatusDescription(description), sameInstance(description));
+        }
+    }
+
+    @Test
+    void testStatusDescriptionsRequiringEncoding() {
+        assertAll(
+                () -> assertThat(GrpcProtocolHandler.encodeStatusDescription("50%"), is("50%25")),
+                () -> assertThat(GrpcProtocolHandler.encodeStatusDescription(" leading"), is("%20leading")),
+                () -> assertThat(GrpcProtocolHandler.encodeStatusDescription("trailing "), is("trailing%20")),
+                () -> assertThat(GrpcProtocolHandler.encodeStatusDescription("a\tb"), is("a%09b")),
+                () -> assertThat(GrpcProtocolHandler.encodeStatusDescription("a\u007Fb"), is("a%7Fb")),
+                () -> assertThat(GrpcProtocolHandler.encodeStatusDescription("caf\u00E9"), is("caf%C3%A9"))
+        );
+    }
+
+    @Test
     void testHalfCloseExceptionSendsGrpcStatus() {
         AtomicInteger cancellations = new AtomicInteger();
         AtomicReference<Http2Headers> trailers = new AtomicReference<>();
