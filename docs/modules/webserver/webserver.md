@@ -133,6 +133,7 @@ framework.
 
 If you use `use-nio: false`, check your TLS settings when upgrading. Blocking
 listeners now enforce the configured protocols, cipher suites and client authentication.
+Helidon-generated TLS parameters now use server cipher-suite preference on both transports, correcting earlier NIO behavior.
 
 #### Configuring TLS in Your Code
 

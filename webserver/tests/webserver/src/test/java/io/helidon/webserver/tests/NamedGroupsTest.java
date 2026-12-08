@@ -34,6 +34,7 @@ import io.helidon.webserver.WebServer;
 
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.CsvSource;
 import org.junit.jupiter.params.provider.ValueSource;
 
 import static org.hamcrest.CoreMatchers.instanceOf;
@@ -63,8 +64,8 @@ class NamedGroupsTest {
     }
 
     @ParameterizedTest
-    @ValueSource(booleans = {false, true})
-    void blockingListenerUsesExpectedCipherSuiteOrder(boolean explicitClientPreference) throws IOException {
+    @CsvSource({"false, false", "false, true", "true, false", "true, true"})
+    void listenerUsesExpectedCipherSuiteOrder(boolean useNio, boolean explicitClientPreference) throws IOException {
         TlsConfig.Builder serverTls = Tls.builder()
                 .config(CONFIG.get("tls13-server.tls"))
                 .provider("SunJSSE")
@@ -82,7 +83,7 @@ class NamedGroupsTest {
         WebServer server = WebServer.builder()
                 .port(0)
                 .tls(serverTls.build())
-                .useNio(false)
+                .useNio(useNio)
                 .shutdownHook(false)
                 .routing(routing -> routing.get("/", (_, response) -> response.send("ok")))
                 .build()
