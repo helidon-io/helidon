@@ -114,10 +114,7 @@ record ConvertedTypeInfo(TypeName converterType,
                                                            properties,
                                                            resolvedGenerics))
                 .or(() -> processBuilderInfo(typeInfo, properties, ctx, resolvedGenerics));
-        Optional<PolymorphicInfo> polymorphismInfo = typeInfo.findAnnotation(JsonTypes.JSON_POLYMORPHIC)
-                .or(() -> typeInfo.findAnnotation(JsonTypes.JSON_SUBTYPES))
-                .or(() -> typeInfo.findAnnotation(JsonTypes.JSON_SUBTYPE))
-                .flatMap(_ -> processPolymorphismInfo(typeInfo, ctx));
+        Optional<PolymorphicInfo> polymorphismInfo = processPolymorphismInfo(typeInfo, ctx);
 
         String suffix = polymorphismInfo.isPresent() ? "__GeneratedPolyConverter" : "__GeneratedConverter";
         TypeName converterTypeName = TypeName.builder()
@@ -125,7 +122,10 @@ record ConvertedTypeInfo(TypeName converterType,
                 .className(typeName.classNameWithEnclosingNames().replace('.', '_') + suffix)
                 .build();
         LinkedHashMap<String, String> extraProperties = new LinkedHashMap<>();
-        discoverExtraProperties(extraProperties, new HashSet<>(), typeInfo, typeName);
+        var discriminators = inheritedDiscriminators(typeInfo, polymorphismInfo, ctx);
+        if (!discriminators.isEmpty()) {
+            discoverExtraProperties(extraProperties, new HashSet<>(), typeInfo, discriminators);
+        }
         polymorphismInfo.ifPresent(info -> {
             if (!info.defaultOnly() && extraProperties.containsKey(info.property())) {
                 throw new CodegenException("Conflicting polymorphic discriminator key \"" + info.property()
@@ -159,50 +159,76 @@ record ConvertedTypeInfo(TypeName converterType,
         return typeName.generic();
     }
 
+    private static Map<TypeName, Discriminator> inheritedDiscriminators(TypeInfo leaf,
+                                                                        Optional<PolymorphicInfo> leafPolymorphism,
+                                                                        CodegenContext ctx) {
+        SequencedMap<TypeName, TypeInfo> ancestors = new LinkedHashMap<>();
+        collectHierarchy(leaf, ancestors);
+        Set<TypeName> targets = new HashSet<>();
+        targets.add(leaf.rawType());
+        Map<TypeName, Discriminator> discriminators = new HashMap<>();
+
+        // Visit descendants before their ancestors, so all paths through a diamond contribute to the same decision.
+        for (TypeInfo ancestor : ancestors.reversed().values()) {
+            Optional<PolymorphicInfo> polymorphic = ancestor == leaf ? leafPolymorphism : processPolymorphismInfo(ancestor, ctx);
+            if (polymorphic.isEmpty()) {
+                continue;
+            }
+            PolymorphicInfo info = polymorphic.get();
+            // The writer considers named subtypes in this same most-specific-first order.
+            Optional<TypeName> registered = info.serializationTypes().stream()
+                    .filter(type -> targets.contains(type.genericTypeName()))
+                    .findFirst();
+            if (registered.isPresent()) {
+                String alias = info.aliases().entrySet().stream()
+                        .filter(entry -> entry.getValue().equals(registered.get()))
+                        .map(Map.Entry::getKey)
+                        .findFirst()
+                        .orElseThrow();
+                discriminators.put(ancestor.rawType(), new Discriminator(info.property(), alias));
+                targets.add(ancestor.rawType());
+            } else if (info.defaultSubtype().map(TypeName::genericTypeName).filter(targets::contains).isPresent()) {
+                targets.add(ancestor.rawType());
+            }
+        }
+        return discriminators;
+    }
+
+    private static void collectHierarchy(TypeInfo type, SequencedMap<TypeName, TypeInfo> hierarchy) {
+        if (!hierarchy.containsKey(type.rawType())) {
+            type.interfaceTypeInfo().forEach(parent -> collectHierarchy(parent, hierarchy));
+            type.superTypeInfo().ifPresent(parent -> collectHierarchy(parent, hierarchy));
+            hierarchy.put(type.rawType(), type);
+        }
+    }
+
     private static void discoverExtraProperties(SequencedMap<String, String> extraProperties,
                                                 Set<String> discriminatorKeys,
                                                 TypeInfo typeInfo,
-                                                TypeName targetType) {
-        Optional<Annotation> typeInfoAnnotation = typeInfo.findAnnotation(JsonTypes.JSON_POLYMORPHIC);
-        List<Annotation> subtypes = typeInfo.findAnnotation(JsonTypes.JSON_SUBTYPES)
-                .flatMap(Annotation::annotationValues)
-                .orElseGet(() -> typeInfo.findAnnotation(JsonTypes.JSON_SUBTYPE).stream().toList());
-        TypeName newTargetType = targetType;
-        String discriminatorKey = null;
-
-        for (Annotation annotation : subtypes) {
-            if (annotation.typeValue().orElseThrow().genericTypeName().equals(targetType.genericTypeName())) {
-                String key = typeInfoAnnotation.flatMap(it -> it.stringValue("key")).orElse("@type");
-                String alias = resolveAliasValue(annotation);
-                if (!discriminatorKeys.add(key)) {
-                    throw new CodegenException("Conflicting polymorphic discriminator key \"" + key
-                                                       + "\": use a distinct key at each polymorphic level", typeInfo);
-                }
-                String previousAlias = extraProperties.get(key);
-                if (previousAlias != null && !previousAlias.equals(alias)) {
-                    throw new CodegenException("Conflicting polymorphic discriminator key \"" + key
-                                                       + "\": aliases \"" + previousAlias + "\" and \"" + alias + "\"", typeInfo);
-                }
-                extraProperties.putFirst(key, alias);
-                discriminatorKey = key;
-                newTargetType = typeInfo.typeName();
-                break;
+                                                Map<TypeName, Discriminator> discriminators) {
+        Discriminator discriminator = discriminators.get(typeInfo.rawType());
+        if (discriminator != null) {
+            String key = discriminator.key();
+            String alias = discriminator.alias();
+            if (!discriminatorKeys.add(key)) {
+                throw new CodegenException("Conflicting polymorphic discriminator key \"" + key
+                                                   + "\": use a distinct key at each polymorphic level", typeInfo);
             }
-        }
-
-        if (typeInfoAnnotation.flatMap(Annotation::typeValue)
-                .filter(type -> type.genericTypeName().equals(targetType.genericTypeName()))
-                .isPresent()) {
-            newTargetType = typeInfo.typeName();
+            String previousAlias = extraProperties.get(key);
+            if (previousAlias != null && !previousAlias.equals(alias)) {
+                throw new CodegenException("Conflicting polymorphic discriminator key \"" + key
+                                                   + "\": aliases \"" + previousAlias + "\" and \"" + alias + "\"", typeInfo);
+            }
+            extraProperties.putFirst(key, alias);
         }
         for (TypeInfo interfaceInfo : typeInfo.interfaceTypeInfo()) {
-            discoverExtraProperties(extraProperties, discriminatorKeys, interfaceInfo, newTargetType);
+            discoverExtraProperties(extraProperties, discriminatorKeys, interfaceInfo, discriminators);
         }
         if (typeInfo.superTypeInfo().isPresent()) {
-            discoverExtraProperties(extraProperties, discriminatorKeys, typeInfo.superTypeInfo().get(), newTargetType);
+            discoverExtraProperties(extraProperties, discriminatorKeys, typeInfo.superTypeInfo().get(), discriminators);
         }
-        if (discriminatorKey != null) {
-            discriminatorKeys.remove(discriminatorKey);
+        if (discriminator != null) {
+            discriminatorKeys.remove(discriminator.key());
         }
     }
 
@@ -227,10 +253,13 @@ record ConvertedTypeInfo(TypeName converterType,
                     .filter(it -> !it.equals(OBJECT));
         }
 
-        List<Annotation> subtypeAnnotations = typeInfo.findAnnotation(JsonTypes.JSON_SUBTYPES)
-                .flatMap(Annotation::annotationValues)
+        Optional<Annotation> subtypeContainer = typeInfo.findAnnotation(JsonTypes.JSON_SUBTYPES);
+        List<Annotation> subtypeAnnotations = subtypeContainer.flatMap(Annotation::annotationValues)
                 .orElseGet(() -> typeInfo.findAnnotation(JsonTypes.JSON_SUBTYPE).stream().toList());
 
+        if (polymorphic.isEmpty() && subtypeContainer.isEmpty() && subtypeAnnotations.isEmpty()) {
+            return Optional.empty();
+        }
         Map<String, TypeName> aliases = new LinkedHashMap<>();
         for (Annotation subtypeAnnotation : subtypeAnnotations) {
             String alias = resolveAliasValue(subtypeAnnotation);
@@ -747,6 +776,9 @@ record ConvertedTypeInfo(TypeName converterType,
             builder.addTypeArgument(transformTo);
         }
         return builder.build();
+    }
+
+    private record Discriminator(String key, String alias) {
     }
 
 }

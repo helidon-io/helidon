@@ -130,6 +130,38 @@ class PolymorphicSerializationOrderTest {
         assertThat(((GenericChild) actual).number, is(42));
     }
 
+    @ParameterizedTest
+    @EnumSource(BindingMethod.class)
+    void writesDirectlyRegisteredDefaultLeaf(BindingMethod method) {
+        var card = new CreditCard("4242");
+        String json = method.serialize(binding, card, Payment.class);
+
+        assertThat(json, containsString("\"kind\":\"credit-card\""));
+        assertThat(method.deserialize(binding, json, Payment.class), is(card));
+    }
+
+    @ParameterizedTest
+    @EnumSource(BindingMethod.class)
+    void prefersDirectRegistrationAcrossNamedAndDefaultPaths(BindingMethod method) {
+        var leaf = new DefaultLeaf("value");
+        String json = method.serialize(binding, leaf, OverlappingRoot.class);
+
+        assertThat(json, containsString("\"@type\":\"leaf\""));
+        assertThat(json, containsString("\"branch\":\"named-leaf\""));
+        assertThat(method.deserialize(binding, json, OverlappingRoot.class), is(leaf));
+    }
+
+    @ParameterizedTest
+    @EnumSource(BindingMethod.class)
+    void choosesOneRootAliasAcrossPathsToRegisteredIntermediates(BindingMethod method) {
+        var leaf = new DiamondLeaf("value");
+        String json = method.serialize(binding, leaf, DiamondRoot.class);
+
+        assertThat(json, containsString("\"kind\":\"narrow\""));
+        assertThat(json, containsString("\"branch\":\"leaf\""));
+        assertThat(method.deserialize(binding, json, DiamondRoot.class), is(leaf));
+    }
+
     private static BrownCat brownCat() {
         BrownCat value = new BrownCat();
         value.name = "Milo";
@@ -144,6 +176,67 @@ class PolymorphicSerializationOrderTest {
         assertThat(value.name, is("Milo"));
         assertThat(value.lives, is(9));
         assertThat(value.shade, is("chocolate"));
+    }
+
+    @Json.Entity
+    @Json.Polymorphic(key = "kind")
+    @Json.Subtype(value = CreditCard.class, alias = "credit-card")
+    interface Payment {
+    }
+
+    @Json.Entity
+    @Json.Polymorphic(CreditCard.class)
+    interface CardPayment extends Payment {
+    }
+
+    @Json.Entity
+    record CreditCard(String lastFour) implements CardPayment {
+    }
+
+    @Json.Entity
+    @Json.Subtype(value = NamedMiddle.class, alias = "middle")
+    @Json.Subtype(value = DefaultLeaf.class, alias = "leaf")
+    interface OverlappingRoot {
+    }
+
+    @Json.Entity
+    @Json.Polymorphic(DefaultLeaf.class)
+    interface DefaultMiddle extends OverlappingRoot {
+    }
+
+    @Json.Entity
+    @Json.Polymorphic(key = "branch")
+    @Json.Subtype(value = DefaultLeaf.class, alias = "named-leaf")
+    interface NamedMiddle extends OverlappingRoot {
+    }
+
+    @Json.Entity
+    record DefaultLeaf(String value) implements DefaultMiddle, NamedMiddle {
+    }
+
+    @Json.Entity
+    @Json.Polymorphic(key = "kind")
+    @Json.Subtype(value = Broad.class, alias = "broad")
+    @Json.Subtype(value = Narrow.class, alias = "narrow")
+    interface DiamondRoot {
+    }
+
+    @Json.Entity
+    @Json.Polymorphic(key = "branch", value = Narrow.class)
+    @Json.Subtype(value = DiamondLeaf.class, alias = "leaf")
+    interface Broad extends DiamondRoot {
+    }
+
+    @Json.Entity
+    @Json.Polymorphic(DiamondLeaf.class)
+    interface Narrow extends Broad {
+    }
+
+    interface OtherPath extends Broad {
+    }
+
+    @Json.Entity
+    record DiamondLeaf(String value) implements Narrow, OtherPath {
     }
 
     @Json.Entity
