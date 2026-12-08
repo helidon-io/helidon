@@ -85,7 +85,7 @@ as a String. The result looks like this:
 The declarative approach lets you define JSON Schema through annotations in a
 [`JsonSchema`][jsonschema] class. At compile time, the
 `helidon-json-schema-codegen` generator processes these annotations and produces
-a class containing the schema definition. This approach keeps your schema
+a provider class and a UTF-8 JSON resource in the same package. This approach keeps your schema
 definitions close to your data model and ensures schemas are generated
 automatically without manual coding.
 
@@ -122,9 +122,12 @@ In addition, the following section must be added to the `build` of the Maven
 </plugins>
 ```
 
-Once compiled, the class with the following name will be generated
-`ExampleSchema__JsonSchema`. This class contains the String format of the schema
-and is automatically discovered via ServiceRegistry. Because of that, it is
+Compilation writes `ExampleSchema__JsonSchema.class` and
+`ExampleSchema__JsonSchema.json` into the model package in the compiler class
+output. The generated provider loads the resource relative to `ExampleSchema.class`.
+A standard Maven JAR includes both files. When filtering or shading a JAR, keep
+the companion JSON resource in the same package as the model.
+The service registry discovers the provider automatically, so it is
 possible to inject the [`Schema`][schema] with the
 [`@Service.Named`][service-named] and desired class (such as
 `ExampleSchema.class`) as a value.

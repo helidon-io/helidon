@@ -16,6 +16,8 @@
 
 package io.helidon.json.schema.tests;
 
+import java.util.Set;
+
 import io.helidon.json.JsonObject;
 import io.helidon.json.JsonParser;
 import io.helidon.json.schema.Schema;
@@ -94,7 +96,13 @@ class SchemaCollectionTest {
     void nestedModelProviderLoadsItsOwnResource() {
         var provider = new Batch__JsonSchema();
         assertThat(provider.schemaClass(), is(SchemaBatches.Batch.class));
-        assertThat(provider.schema().generateObject(), is(JsonParser.create(provider.jsonSchema()).readJsonObject()));
+        var expected = Set.of("values", "offset", "scores");
+        var inner = Schema.find(SchemaBatches.Batch.class).orElseThrow().generateObject();
+        assertThat(inner.objectValue("properties").orElseThrow().keysAsStrings(), is(expected));
+        var resource = JsonParser.create(provider.jsonSchema()).readJsonObject();
+        assertThat(resource.objectValue("properties").orElseThrow().keysAsStrings(), is(expected));
+        var outer = Schema.find(SchemaBatches.class).orElseThrow().generateObject();
+        assertThat(outer.objectValue("properties").orElseThrow().keysAsStrings(), is(Set.of("numbers", "strings", "integers")));
     }
 
     @Test

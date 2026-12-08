@@ -134,6 +134,8 @@ final class SchemaSupport {
         @Prototype.PrototypeFactoryMethod
         static Optional<Schema> find(Class<?> clazz) {
             return Services.first(JsonSchemaProvider.class, Qualifier.createNamed(clazz))
+                    .or(() -> Optional.of(clazz).filter(Class::isMemberClass).map(Class::getCanonicalName)
+                            .flatMap(name -> Services.first(JsonSchemaProvider.class, Qualifier.createNamed(name))))
                     .map(JsonSchemaProvider::schema);
         }
 
