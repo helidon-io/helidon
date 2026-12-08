@@ -61,6 +61,7 @@ class NamedGroupsTest {
 
     @Test
     void blockingListenerRestrictsProtocolsWithoutNamedGroups() {
+        assertHandshakePolicy(false, "tls12-server", "tls12-client", "tls13-client");
         assertHandshakePolicy(false, "tls13-server", "tls13-client", "tls12-client");
     }
 

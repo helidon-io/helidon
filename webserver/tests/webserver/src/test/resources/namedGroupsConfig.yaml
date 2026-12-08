@@ -32,6 +32,12 @@ classical-server:
     named-groups: [x25519]
     private-key: *server-key
 
+tls12-server:
+  port: 0
+  tls:
+    protocols: [TLSv1.2]
+    private-key: *server-key
+
 tls13-server:
   port: 0
   tls:
