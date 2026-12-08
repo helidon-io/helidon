@@ -88,7 +88,7 @@ TLS configuration, used by web server listeners, web client and other components
 </td>
 <td>
 </td>
-<td>Named groups for key exchange when Helidon creates SSL parameters, with preference order interpreted by the TLS provider</td>
+<td>When Helidon creates SSL parameters, omit this option to use the TLS provider's default key exchange groups, supply an empty list to disable named-group negotiation, or list groups in preference order as interpreted by the provider</td>
 </tr>
 <tr>
 <td>
