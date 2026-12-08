@@ -20,6 +20,7 @@ import java.io.ByteArrayInputStream;
 import java.io.ByteArrayOutputStream;
 import java.nio.charset.StandardCharsets;
 import java.util.List;
+import java.util.Set;
 
 import io.helidon.common.GenericType;
 import io.helidon.json.JsonException;
@@ -272,25 +273,28 @@ class PolymorphicOrderTest {
     @ParameterizedTest
     @EnumSource(Input.class)
     void customDeserializerReceivesCompleteObjectWithoutDiscriminator(Input input) {
-        JsonBinding custom = JsonBinding.builder()
-                .addDeserializer(new JsonDeserializer<Sample>() {
-                    @Override
-                    public Sample deserialize(JsonParser parser) {
-                        JsonObject value = parser.readJsonObject();
-                        assertThat(value.size(), is(2));
-                        return new Sample(value.stringValue("name").orElseThrow(), value.intValue("count").orElseThrow(), null);
-                    }
-
-                    @Override
-                    public GenericType<Sample> type() {
-                        return GenericType.create(Sample.class);
-                    }
-                })
-                .build();
+        JsonBinding custom = objectReadingBinding(Set.of("name", "count"));
         for (String json : List.of("{\"kind\":\"sample\",\"name\":\"x\",\"count\":2}",
                                    "{\"name\":\"x\",\"kind\":\"sample\",\"count\":2}",
                                    "{\"name\":\"x\",\"count\":2,\"kind\":\"sample\"}")) {
             assertThat(custom.deserialize(input.parser(json), Base.class), is(new Sample("x", 2, null)));
+        }
+    }
+
+    @ParameterizedTest
+    @EnumSource(value = Input.class, names = {"ARRAY", "STREAM"})
+    void customObjectReaderCountsOuterObjectTowardNestingLimit(Input input) {
+        JsonBinding custom = objectReadingBinding(Set.of("name", "count", "data"));
+        String kind = "\"kind\":\"sample\"";
+        String name = "\"name\":\"x\"";
+        String atLimit = "[".repeat(JsonParser.MAX_NESTING_DEPTH - 1) + "0" + "]".repeat(JsonParser.MAX_NESTING_DEPTH - 1);
+        for (String prefix : List.of(kind + "," + name, name + "," + kind)) {
+            String object = "{" + prefix + ",\"count\":2,\"data\":%s}";
+            assertThat(custom.deserialize(input.parser(object.formatted(atLimit)), Base.class), is(new Sample("x", 2, null)));
+
+            JsonParser tooDeep = input.parser(object.formatted("[" + atLimit + "]"));
+            JsonException exception = assertThrows(JsonException.class, () -> custom.deserialize(tooDeep, Base.class));
+            assertThat(exception.getMessage(), containsString("Maximum JSON nesting depth exceeded"));
         }
     }
 
@@ -354,6 +358,24 @@ class PolymorphicOrderTest {
             parser.resetToMark();
             assertThat(parser.readString(), is("name"));
         }
+    }
+
+    private static JsonBinding objectReadingBinding(Set<String> expectedKeys) {
+        return JsonBinding.builder()
+                .addDeserializer(new JsonDeserializer<Sample>() {
+                    @Override
+                    public Sample deserialize(JsonParser parser) {
+                        JsonObject value = parser.readJsonObject();
+                        assertThat(value.keysAsStrings(), is(expectedKeys));
+                        return new Sample(value.stringValue("name").orElseThrow(), value.intValue("count").orElseThrow(), null);
+                    }
+
+                    @Override
+                    public GenericType<Sample> type() {
+                        return GenericType.create(Sample.class);
+                    }
+                })
+                .build();
     }
 
     enum Input {

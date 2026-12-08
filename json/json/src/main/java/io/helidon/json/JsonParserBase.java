@@ -58,7 +58,8 @@ public abstract class JsonParserBase implements JsonParser {
         if (currentByte() != '{') {
             throw createException("Object start expected", currentByte());
         }
-        enterStructure();
+        JsonParserBase context = nestingContext();
+        context.enterStructure();
         try {
             byte b = nextToken();
             if (b == '}') {
@@ -104,7 +105,7 @@ public abstract class JsonParserBase implements JsonParser {
             }
             throw createException("Unexpected end of the object. Possibly incomplete JSON");
         } finally {
-            exitStructure();
+            context.exitStructure();
         }
     }
 
@@ -169,7 +170,7 @@ public abstract class JsonParserBase implements JsonParser {
         }
     }
 
-    // Wrappers account for a synthetic object on the parser that will skip its nested values.
+    // Wrappers count a synthetic object on the parser that reads or skips its nested values.
     JsonParserBase nestingContext() {
         return this;
     }
