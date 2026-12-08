@@ -135,7 +135,7 @@
             <scope>test</scope>
         </dependency>
         <dependency>
-            <groupId>org.eclipse.yasson</groupId>
+            <groupId>org.eclipse</groupId>
             <artifactId>yasson</artifactId>
             <scope>test</scope>
         </dependency>

@@ -39,7 +39,7 @@
             <artifactId>helidon-media-common</artifactId>
         </dependency>
         <dependency>
-            <groupId>org.eclipse.yasson</groupId>
+            <groupId>org.eclipse</groupId>
             <artifactId>yasson</artifactId>
         </dependency>
         <dependency>

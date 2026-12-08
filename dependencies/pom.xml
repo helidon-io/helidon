@@ -155,7 +155,7 @@
         <version.lib.tyrus>2.1.5</version.lib.tyrus>
         <version.lib.weld-api>4.0.SP1</version.lib.weld-api>
         <version.lib.weld>4.0.3.Final</version.lib.weld>
-        <version.lib.yasson>2.0.5</version.lib.yasson>
+        <version.lib.yasson>2.0.4</version.lib.yasson>
         <version.lib.zipkin.sender-urlconnection>2.12.0</version.lib.zipkin.sender-urlconnection>
         <version.lib.zipkin>2.12.5</version.lib.zipkin>
         <version.lib.zookeeper>3.5.7</version.lib.zookeeper>
@@ -382,12 +382,6 @@
             </dependency>
             <dependency>
                 <groupId>org.eclipse</groupId>
-                <artifactId>yasson</artifactId>
-                <!-- Preserve dependency management for customers using the old group ID; 2.0.5 uses org.eclipse.yasson. -->
-                <version>2.0.4</version>
-            </dependency>
-            <dependency>
-                <groupId>org.eclipse.yasson</groupId>
                 <artifactId>yasson</artifactId>
                 <version>${version.lib.yasson}</version>
             </dependency>
@@ -929,10 +923,6 @@
                 <artifactId>jersey-media-json-binding</artifactId>
                 <version>${version.lib.jersey}</version>
                 <exclusions>
-                    <exclusion>
-                        <groupId>org.eclipse</groupId>
-                        <artifactId>yasson</artifactId>
-                    </exclusion>
                     <exclusion>
                         <groupId>org.glassfish.hk2.external</groupId>
                         <artifactId>jakarta.inject</artifactId>
