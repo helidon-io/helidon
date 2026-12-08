@@ -13,7 +13,7 @@ For example, an order can reach a handler in three steps:
 1. A producer sends the order to a JMS queue named `orders-in`.
 2. The JMS connector reads the message from that queue and delivers it to the `orders` channel. The incoming
    channel configuration maps the broker destination (`orders-in`) to the channel name used in Java (`orders`).
-3. Helidon calls the application's [receiver method](#receiving-and-processing-messages), annotated with
+3. Helidon calls the application's [receiver method](#receiving-messages), annotated with
    `@Messaging.ReceiveFrom("orders")`, to process the order.
 
 A channel can have only one incoming connector binding, but application code can also send to it through a named
@@ -152,81 +152,7 @@ public final class Main {
 shutdown signal because messaging's virtual threads alone do not keep the JVM alive. A running Helidon WebServer
 already keeps the JVM alive.
 
-## Receiving and processing messages
-
-A receiving method must belong to a concrete Service Registry service:
-
-```java
-@Service.Singleton
-final class OrderHandler {
-    @Messaging.ReceiveFrom("orders")
-    void receive(Order order) {
-        // Process one order.
-    }
-}
-```
-
-The primary method parameter can expose one of three views of a delivery:
-
-| Parameter | Invocation |
-| --- | --- |
-| `T` | Once for each message, with its payload. |
-| `Message<T>` | Once for each message, with its immutable envelope and portable headers. |
-| `MessageBatch<T>` | Once for the complete, ordered delivery batch. |
-
-Connector-specific immutable `Message` subtypes, such as the Kafka and JMS message types, can also be declared for
-messages originating from that connector. A default message emitted locally does not satisfy a handler that requires
-one of those subtypes. In a multi-parameter method, a payload is identified with `@Messaging.Entity`. This explicit
-marker selects the payload view even when the parameter type implements `Message`; only an unannotated `Message<T>` or
-connector-specific subtype selects the envelope view. Other parameters use `@Messaging.HeaderParam`. Header names are
-exact and case-sensitive:
-
-| Parameter type | Selected value | When absent |
-| --- | --- | --- |
-| `String` | Last value, which must be `MessageHeaderValue.TextValue` | Delivery fails |
-| `Optional<String>` | Last value, which must be text when present | `Optional.empty()` |
-| `MessageHeaderValue` | Last value of any kind | Delivery fails |
-| `Optional<MessageHeaderValue>` | Last value of any kind | `Optional.empty()` |
-| `List<MessageHeaderValue>` | Immutable list of all matching values in message-entry order | Empty list |
-
-An explicit `MessageHeaderValue.NullValue` is present data, including as
-`Optional.of(MessageHeaderValue.NullValue.create())`. Header values are never converted automatically. A handler can
-declare at most one header parameter for each exact name:
-
-```java
-@Messaging.ReceiveFrom("orders")
-void receive(@Messaging.Entity Order order,
-             @Messaging.HeaderParam("tenant") String tenant,
-             @Messaging.HeaderParam("order-id") Optional<String> orderId,
-             @Messaging.HeaderParam("attempt") MessageHeaderValue attempt,
-             @Messaging.HeaderParam("routing") Optional<MessageHeaderValue> routing,
-             @Messaging.HeaderParam("category") List<MessageHeaderValue> categories) {
-    // Process one order and its selected headers.
-}
-```
-
-Use `@Messaging.SendTo` for a synchronous one-to-one processor:
-
-```java
-@Messaging.ReceiveFrom("orders")
-@Messaging.SendTo("validated-orders")
-Message<Order> validate(Message<Order> incoming) {
-    var result = Message.builder(validate(incoming.entity()));
-    incoming.header("order-id").ifPresent(id -> result.header("order-id", id));
-    return result.build();
-}
-```
-
-A processor can return a payload or a `Message<T>`. A payload is wrapped in a new message without the input headers;
-return a message envelope when headers must be retained or changed. A return type that implements `Message` is always
-treated as an envelope; wrap it in an outer `Message<P>` to produce a message-valued payload `P`. Terminal receivers
-and batch handlers return `void`, and a batch handler cannot use `@Messaging.SendTo`. Asynchronous return types and
-reactive publishers are not supported.
-
-Several services can receive from the same channel. Each receiver is a required output, so the delivery succeeds only
-after all of them succeed. One service cannot declare two receivers for the same channel.
-
-## Creating messages and batches
+## Creating messages
 
 `Message<T>` contains a required, non-null payload and immutable, ordered portable headers:
 
@@ -291,20 +217,80 @@ field.
 cannot provide the required value equality, and keeps immutable snapshots and metadata-safe `toString()` behavior
 under Helidon control. Their factories and builders are the only construction path.
 
-Every delivery is a non-empty, ordered `MessageBatch<T>`. Payload and message receivers are called once per item,
-while a batch receiver is called once for the whole delivery:
+## Receiving messages
+
+A receiving method must belong to a concrete Service Registry service. A terminal receiver returns `void`:
 
 ```java
-MessageBatch<Order> batch = MessageBatch.create(List.of(firstMessage, secondMessage));
+@Service.Singleton
+final class OrderHandler {
+    @Messaging.ReceiveFrom("orders")
+    void receive(Order order) {
+        // Process one order.
+    }
+}
 ```
 
-`payloads()` initializes an immutable payload snapshot lazily. Calls that overlap before publication may each read every
-message entity; message accessors must therefore support repeated concurrent invocation and return stable values.
-The first successfully published snapshot is retained and returned to every successful caller. A failed candidate is not
-retained, so a later call can retry.
+The primary method parameter can expose one of three views of a delivery:
 
-A batch is a delivery and performance boundary, not necessarily a transport transaction. When batch delivery fails,
-`BatchDeliveryException` describes each item as `SUCCEEDED`, `FAILED`, `NOT_ATTEMPTED`, or `INDETERMINATE`.
+| Parameter | Invocation |
+| --- | --- |
+| `T` | Once for each message, with its payload. |
+| `Message<T>` | Once for each message, with its immutable envelope and portable headers. |
+| `MessageBatch<T>` | Once for the complete, ordered delivery batch (see [Batching](#batching)). |
+
+Connector-specific immutable `Message` subtypes, such as the Kafka and JMS message types, can also be declared for
+messages originating from that connector. A default message emitted locally does not satisfy a handler that requires
+one of those subtypes. In a multi-parameter method, a payload is identified with `@Messaging.Entity`. This explicit
+marker selects the payload view even when the parameter type implements `Message`; only an unannotated `Message<T>` or
+connector-specific subtype selects the envelope view. Other parameters use `@Messaging.HeaderParam`. Header names are
+exact and case-sensitive:
+
+| Parameter type | Selected value | When absent |
+| --- | --- | --- |
+| `String` | Last value, which must be `MessageHeaderValue.TextValue` | Delivery fails |
+| `Optional<String>` | Last value, which must be text when present | `Optional.empty()` |
+| `MessageHeaderValue` | Last value of any kind | Delivery fails |
+| `Optional<MessageHeaderValue>` | Last value of any kind | `Optional.empty()` |
+| `List<MessageHeaderValue>` | Immutable list of all matching values in message-entry order | Empty list |
+
+An explicit `MessageHeaderValue.NullValue` is present data, including as
+`Optional.of(MessageHeaderValue.NullValue.create())`. Header values are never converted automatically. A handler can
+declare at most one header parameter for each exact name:
+
+```java
+@Messaging.ReceiveFrom("orders")
+void receive(@Messaging.Entity Order order,
+             @Messaging.HeaderParam("tenant") String tenant,
+             @Messaging.HeaderParam("order-id") Optional<String> orderId,
+             @Messaging.HeaderParam("attempt") MessageHeaderValue attempt,
+             @Messaging.HeaderParam("routing") Optional<MessageHeaderValue> routing,
+             @Messaging.HeaderParam("category") List<MessageHeaderValue> categories) {
+    // Process one order and its selected headers.
+}
+```
+
+Several services can receive from the same channel. Each receiver is a required output, so the delivery succeeds only
+after all of them succeed. One service cannot declare two receivers for the same channel.
+
+## Processing messages
+
+Use `@Messaging.SendTo` for a synchronous one-to-one processor:
+
+```java
+@Messaging.ReceiveFrom("orders")
+@Messaging.SendTo("validated-orders")
+Message<Order> validate(Message<Order> incoming) {
+    var result = Message.builder(validate(incoming.entity()));
+    incoming.header("order-id").ifPresent(id -> result.header("order-id", id));
+    return result.build();
+}
+```
+
+A processor can return a payload or a `Message<T>`. A payload is wrapped in a new message without the input headers;
+return a message envelope when headers must be retained or changed. A return type that implements `Message` is always
+treated as an envelope; wrap it in an outer `Message<P>` to produce a message-valued payload `P`. Asynchronous
+return types and reactive publishers are not supported.
 
 ## Sending messages
 
@@ -346,9 +332,99 @@ validating null handling.
 Emitter calls are synchronous. A successful return means every required local receiver, processor route, and outgoing
 connector completed. The target channel must have at least one receiver or configured outgoing connector.
 
-## Retry, drop, and dead-letter handling
+## Batching
 
-`@Messaging.OnFailure` supplies a default policy for a configured incoming connector channel:
+A `MessageBatch<T>` is an ordered group of one or more messages delivered together on a channel. An incoming
+connector can deliver several records as a batch. Sending a single payload or message creates a one-item batch.
+To send two orders together through an `Emitter<Order>` named `orders`:
+
+```java
+MessageBatch<Order> batch = MessageBatch.create(List.of(firstMessage, secondMessage));
+orders.emit(batch);
+```
+
+Choose the receiver parameter to match the work. If you process each order independently, accept `Order` or
+`Message<Order>` and Helidon calls the method once per item. If your store supports bulk writes, accept
+`MessageBatch<Order>` so the store can send one bulk request instead of a separate request for each order:
+
+```java
+@Messaging.ReceiveFrom("orders")
+void storeOrders(MessageBatch<Order> batch) {
+    orderStore.saveAll(batch.payloads());
+}
+```
+
+A batch receiver returns `void` and cannot use `@Messaging.SendTo`.
+
+`payloads()` initializes an immutable payload snapshot lazily. Calls that overlap before publication may each read every
+message entity; message accessors must therefore support repeated concurrent invocation and return stable values.
+The first successfully published snapshot is retained and returned to every successful caller. A failed candidate is not
+retained, so a later call can retry.
+
+A batch alone does not make the bulk write atomic. When batch delivery fails,
+`BatchDeliveryException` describes each item as `SUCCEEDED`, `FAILED`, `NOT_ATTEMPTED`, or `INDETERMINATE`.
+
+## Failure handling
+
+For a configured incoming connector channel, use `@Messaging.OnFailure` on a receiver or set
+`messaging.incoming.<channel>.failure` in configuration. The policy covers the entire delivery, including other
+receivers on the same channel and downstream outputs. If several receivers declare a policy, their effective
+policies must agree.
+
+When retries are exhausted, the default `FAIL` disposition propagates the failure and leaves the transport delivery
+unsettled. Choose `DROP` to discard failed messages or `DEAD_LETTER` to route them to another channel. Calls to a
+local `Emitter` return delivery failures directly. For programmatic configuration, see
+[Configuring an incoming failure policy](imperative.md#configuring-an-incoming-failure-policy).
+
+### Retry
+
+Use retry for a delivery that might succeed on a later attempt. For example,
+`@Messaging.OnFailure(maxAttempts = 3, retryDelay = "PT0.25S")` allows up to three attempts **including the first**
+and waits 250 milliseconds before the first retry.
+
+Messaging uses `io.helidon.faulttolerance.Retry`. Its shared messaging default allows `Integer.MAX_VALUE` calls
+with a one-second initial delay, factor-two exponential backoff, a one-minute maximum delay, and an overall timeout
+of about 292 years. The annotation's `maxAttempts = 0` keeps the default call limit.
+
+To override retry in configuration, set `failure.retry` on the incoming channel. It accepts the fault tolerance
+options `calls`, `delay`, `delay-factor`, `jitter`, `jitter-factor`, `max-delay`, `overall-timeout`, and
+`enable-metrics`. An explicit `retry` replaces the declared retry instance as a whole. Omitted options use the
+fault tolerance defaults, including three calls, a 200-millisecond initial delay, and a one-second overall timeout.
+Without a `retry` override, the runtime uses the receiver's declared retry policy or the shared messaging default.
+
+Messaging retries `RuntimeException` by default and never retries `Error` or `MessagingRejectedException`. For a
+structured batch failure, the runtime uses the application cause to decide whether to retry the failed subset.
+Failed and deferred subsets share the original delivery's overall timeout. A transport mapping failure reported
+through `startFailed` or `tryStartFailed` is exhausted after the first attempt because only the connector can repeat
+the mapping.
+
+### Drop
+
+Choose `DROP` when discarding a failed message is acceptable. The runtime logs the failure and settles the failed
+delivery without forwarding it. This example makes one attempt and drops the message if it fails:
+
+```yaml
+messaging:
+  incoming:
+    orders:
+      connector: primary
+      destination: orders-in
+      destination-type: QUEUE
+      failure:
+        retry:
+          calls: 1
+        on-exhausted: DROP
+```
+
+Configuration selects the retry instance, exhaustion disposition, and dead-letter target independently. Here,
+`calls: 1` disables retries. Selecting `DROP` also clears any dead-letter target inherited from an annotation.
+
+### Dead-letter queue (DLQ)
+
+Choose `DEAD_LETTER` when failed messages need to be inspected or processed separately. Helidon routes a
+`DeadLetterMessage<T>` containing the original envelope to a distinct logical channel. That channel can have a local
+receiver, as below, or an outgoing connector bound to a broker queue. The source delivery settles only after
+dead-letter delivery succeeds.
 
 ```java
 @Messaging.ReceiveFrom("orders")
@@ -368,28 +444,9 @@ void deadLetter(DeadLetterMessage<Order> failed) {
 }
 ```
 
-The policy uses `io.helidon.faulttolerance.Retry`; messaging defaults to `Integer.MAX_VALUE` calls, a one-second
-initial delay with factor-two exponential backoff, a one-minute maximum delay, and an overall
-timeout of about 292 years. The annotation's `retryDelay` changes the initial delay, and a positive `maxAttempts`
-changes the FT `calls`; zero retains the messaging call default. `DEAD_LETTER` requires a distinct logical target
-channel with an actual output. The target is represented by the optional `DeadLetterConfig` nested in the failure
-policy.
-
-Configuration can use the FT retry keys `calls`, `delay`, `delay-factor`, `jitter`, `jitter-factor`, `max-delay`,
-`overall-timeout`, and `enable-metrics`. Messaging retries `RuntimeException` by default
-and never retries `Error` or `MessagingRejectedException`. The overall timeout continues across failed and deferred
-subsets of the same retained delivery; partial success never resets its retry budget. For a structured batch failure,
-throwable selection uses the aligned delivery exception's application cause and applies that decision to the current
-failed subset.
-
-When an incoming channel's `failure` configuration includes `retry`, omitted retry options use the FT defaults
-of three calls, a 200-millisecond initial delay, and a one-second overall timeout. Retry options do not inherit
-individual values from the declared policy or messaging defaults. When `retry` is absent, the runtime uses the handler's
-declared `Retry`, or the shared messaging default described above if no handler policy is supplied.
-
-A dead-letter target must use the source payload type. Its local receivers must accept `DeadLetterMessage<T>` or a
-compatible `Message<T>` envelope, and dead-letter routes cannot form cycles. These constraints are validated before
-the messaging graph starts.
+The target channel must have an output and use the source payload type. Local receivers on the target must accept
+`DeadLetterMessage<T>` or a compatible `Message<T>` envelope. Dead-letter routes cannot form cycles. Helidon validates
+these constraints before the graph starts. The failure policy represents the target as an optional `DeadLetterConfig`.
 
 Portable dead-letter headers contain the source channel and attempt count. Failure type and message are stored in the
 dead-letter envelope's `localMetadata()` under `FAILURE_TYPE_METADATA` and `FAILURE_MESSAGE_METADATA`; the convenience
@@ -397,43 +454,6 @@ accessors `failureType()` and `failureMessage()` read those values. The original
 retained, but a connector never maps local metadata to the wire. Failure diagnostics may expose sensitive implementation
 details or unbounded exception text. To publish them, a local dead-letter consumer must create a new message with
 explicitly redacted and bounded application headers.
-
-The policy belongs to the incoming channel and retained delivery, not only to the annotated method call. It covers
-sibling receivers and downstream outputs reached by that delivery. If several receivers on one channel declare a
-policy, their effective policies must agree.
-
-Configuration selects the retry instance, exhaustion disposition, and dead-letter target independently:
-
-```yaml
-messaging:
-  incoming:
-    orders:
-      connector: primary
-      destination: orders
-      destination-type: QUEUE
-      failure:
-        retry:
-          calls: 1
-        on-exhausted: DROP
-```
-
-This replaces the annotation's retry instance with a new FT `Retry` configured for one call; its other options use FT
-defaults. It also replaces `DEAD_LETTER` with `DROP` and clears the inherited dead-letter configuration. Without either
-an annotation or configuration, an incoming connector uses the shared messaging retry default described above and `FAIL`.
-A mapping failure reported through `ConnectorDeliveryReservation.startFailed` is terminal after its initial attempt
-because the runtime cannot repeat connector-owned transport mapping.
-
-Exhaustion has these results:
-
-- `FAIL` propagates the failure and leaves the transport delivery unsettled.
-- `DROP` logs the failure and settles the transport delivery without forwarding it.
-- `DEAD_LETTER` routes a `DeadLetterMessage<T>` with the original envelope, source channel, attempt count, and local
-  failure diagnostics. The source is settled only after dead-letter delivery succeeds.
-
-`@Messaging.OnFailure` does not retry calls made through a local `Emitter`; an emitter returns its delivery exception
-directly.
-
-To configure the same policy in Java, see [Configuring an incoming failure policy](imperative.md#configuring-an-incoming-failure-policy).
 
 ## Configure execution limits
 

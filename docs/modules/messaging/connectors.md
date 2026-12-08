@@ -18,20 +18,20 @@ from third-party providers. For example, an application using the JMS connector 
 ```yaml
 messaging:
   connector:
-    primary:
+    primary: # Name of this connector instance
       type: helidon-jms
-      connection-factory: primary-jms
+      connection-factory: primary-jms # JMS ConnectionFactory registered under this name
 
   incoming:
-    orders:
-      connector: primary
-      destination: orders
+    orders: # Logical channel used by @Messaging.ReceiveFrom("orders")
+      connector: primary # Use the connector instance declared above
+      destination: orders-in # JMS queue to read from
       destination-type: QUEUE
 
   outgoing:
-    validated-orders:
+    validated-orders: # Logical channel used by @Messaging.SendTo("validated-orders")
       connector: primary
-      destination: validated-orders
+      destination: orders-out # JMS queue to write to
       destination-type: QUEUE
 ```
 
