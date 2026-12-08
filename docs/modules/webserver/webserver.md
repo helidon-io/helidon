@@ -373,6 +373,8 @@ server:
 With the JDK's SunJSSE provider, enable only TLS 1.3 and list only
 `X25519MLKEM768` under `named-groups`. Every full handshake then uses both
 X25519 and ML-KEM-768 for key exchange.
+If you also allow a classical group, SunJSSE can accept a key share for it even
+when the hybrid group is listed first.
 Omitting `named-groups` uses the provider defaults, while `named-groups: []` disables group negotiation.
 
 Use OpenSSL to generate a P-256 private key for ECDSA server authentication.

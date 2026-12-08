@@ -146,7 +146,7 @@ interface TlsConfigBlueprint extends TlsMaterialBlueprint, Prototype.Factory<Tls
     List<String> enabledProtocols();
 
     /**
-     * Named groups in preference order for group-based key exchange unless the caller supplies explicit SSL parameters.
+     * Named groups for key exchange when Helidon creates SSL parameters, with preference order interpreted by the TLS provider.
      * Omitting the list uses the TLS provider's default groups. An empty list disables named-group negotiation.
      * Group names must be nonblank and unique when the builder creates the SSL parameters, even if TLS is disabled.
      * When reusing a builder or copying a prototype, call {@code clearSslParameters()} to rebuild the parameters
