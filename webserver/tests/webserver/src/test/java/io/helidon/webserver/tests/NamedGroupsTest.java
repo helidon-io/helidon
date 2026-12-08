@@ -120,7 +120,11 @@ class NamedGroupsTest {
             try {
                 assertThat(allowed.get().requestEntity(String.class), is("ok"));
 
-                UncheckedIOException failure = assertThrows(UncheckedIOException.class, () -> rejected.get().request());
+                UncheckedIOException failure = assertThrows(UncheckedIOException.class, () -> {
+                    try (var response = rejected.get().request()) {
+                        throw new AssertionError("Request using the disallowed TLS policy returned HTTP " + response.status());
+                    }
+                });
                 assertThat(failure.getCause(), instanceOf(SSLException.class));
             } finally {
                 allowed.closeResource();
