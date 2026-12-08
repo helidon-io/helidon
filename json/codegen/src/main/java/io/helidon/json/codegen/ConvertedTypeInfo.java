@@ -250,7 +250,7 @@ record ConvertedTypeInfo(TypeName converterType,
             Annotation annotation = polymorphic.get();
             key = annotation.stringValue("key").orElse(key);
             defaultSubtype = annotation.typeValue()
-                    .filter(it -> !it.equals(OBJECT));
+                    .filter(type -> !type.equals(OBJECT) && !type.genericTypeName().equals(typeInfo.rawType()));
         }
 
         Optional<Annotation> subtypeContainer = typeInfo.findAnnotation(JsonTypes.JSON_SUBTYPES);
@@ -258,6 +258,10 @@ record ConvertedTypeInfo(TypeName converterType,
                 .orElseGet(() -> typeInfo.findAnnotation(JsonTypes.JSON_SUBTYPE).stream().toList());
 
         if (polymorphic.isEmpty() && subtypeContainer.isEmpty() && subtypeAnnotations.isEmpty()) {
+            return Optional.empty();
+        }
+        boolean classConverterMethods = !typeInfo.elementModifiers().contains(Modifier.ABSTRACT) && defaultSubtype.isEmpty();
+        if (polymorphic.isPresent() && classConverterMethods && subtypeAnnotations.isEmpty()) {
             return Optional.empty();
         }
         Map<String, TypeName> aliases = new LinkedHashMap<>();
@@ -271,7 +275,6 @@ record ConvertedTypeInfo(TypeName converterType,
             aliases.put(alias, subtype);
         }
 
-        boolean classConverterMethods = !typeInfo.elementModifiers().contains(Modifier.ABSTRACT) && defaultSubtype.isEmpty();
         return Optional.of(new PolymorphicInfo(key,
                                               defaultSubtype,
                                               aliases,

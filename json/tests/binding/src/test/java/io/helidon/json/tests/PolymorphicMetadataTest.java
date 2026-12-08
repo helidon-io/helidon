@@ -200,6 +200,101 @@ class PolymorphicMetadataTest {
         assertThat(exception.getMessage(), containsString("required"));
     }
 
+    @ParameterizedTest
+    @EnumSource(Input.class)
+    void bareConcreteSubtypeUsesItsParentDiscriminator(Input input) {
+        var card = new CreditCard("4242");
+        String json = binding.serialize(card, Payment.class);
+
+        assertThat(json, is("{\"@type\":\"card\",\"lastFour\":\"4242\"}"));
+        assertThat(binding.deserialize(input.parser(json), Payment.class), is(card));
+        assertThat(binding.deserialize(input.parser(json), CreditCard.class), is(card));
+        String untagged = "{\"lastFour\":\"4242\"}";
+        assertThat(binding.deserialize(input.parser(untagged), CreditCard.class), is(card));
+        JsonException missing = assertThrows(JsonException.class,
+                                             () -> binding.deserialize(input.parser(untagged), Payment.class));
+        assertThat(missing.getMessage(), containsString("Missing property containing alias"));
+    }
+
+    @ParameterizedTest
+    @EnumSource(Input.class)
+    void bareExtensibleSubtypeUsesTheDeclaredConverter(Input input) {
+        String json = "{\"@type\":\"account\",\"number\":7}";
+        Account account = binding.deserialize(input.parser(json), Account.class);
+        assertThat(account.number, is(7));
+
+        var business = new BusinessAccount();
+        business.number = 7;
+        business.company = "Acme";
+        assertThat(binding.serialize(business, Account.class), is(json));
+        assertThat(binding.serialize(business, BusinessAccount.class), containsString("\"company\":\"Acme\""));
+    }
+
+    @ParameterizedTest
+    @EnumSource(Input.class)
+    void selfDefaultWithoutAliasesBindsOrdinaryDiscriminatorProperty(Input input) {
+        var expected = new SelfDefault("data");
+        String json = binding.serialize(expected, SelfDefault.class);
+
+        assertThat(json, is("{\"@type\":\"data\"}"));
+        assertThat(binding.deserialize(input.parser(json), SelfDefault.class), is(expected));
+    }
+
+    @ParameterizedTest
+    @EnumSource(Input.class)
+    void selfDefaultWithNamedSubtypeDispatchesOrReadsItself(Input input) {
+        WithAlias base = binding.deserialize(input.parser("{\"number\":7}"), WithAlias.class);
+        assertThat(base.getClass(), is(WithAlias.class));
+        assertThat(base.number, is(7));
+
+        var child = new NamedChild();
+        child.number = 9;
+        String json = binding.serialize(child, WithAlias.class);
+        assertThat(json, is("{\"@type\":\"child\",\"number\":9}"));
+        WithAlias result = binding.deserialize(input.parser(json), WithAlias.class);
+        assertThat(result.getClass(), is(NamedChild.class));
+        assertThat(result.number, is(9));
+    }
+
+    @Json.Entity
+    @Json.Polymorphic(SelfDefault.class)
+    record SelfDefault(@Json.Property("@type") String tag) {
+    }
+
+    @Json.Entity
+    @Json.Polymorphic(WithAlias.class)
+    @Json.Subtype(value = NamedChild.class, alias = "child")
+    static class WithAlias {
+        public int number;
+    }
+
+    @Json.Entity
+    static class NamedChild extends WithAlias {
+    }
+
+    @Json.Entity
+    @Json.Subtype(value = CreditCard.class, alias = "card")
+    @Json.Subtype(value = Account.class, alias = "account")
+    interface Payment {
+    }
+
+    @Json.Entity
+    @Json.Polymorphic
+    @Json.FailOnUnknown
+    record CreditCard(String lastFour) implements Payment {
+    }
+
+    @Json.Entity
+    @Json.Polymorphic
+    static class Account implements Payment {
+        public int number;
+    }
+
+    @Json.Entity
+    static class BusinessAccount extends Account {
+        public String company;
+    }
+
     @Json.Entity
     @Json.Polymorphic(key = "kind")
     @Json.Subtype(value = Empty.class, alias = "empty")
