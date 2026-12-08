@@ -272,6 +272,7 @@ public final class Json {
          * The default implementation/extending class to be used when alias is not provided.
          * The default value {@link java.lang.Object} is intended as a "not specified"
          * marker. Specifying the annotated type itself is equivalent to leaving the default unspecified.
+         * A final type (including a record) may omit the default or specify itself. A different default is a compilation error.
          * A concrete type with no named subtypes and no distinct default uses the regular converter for its declared type.
          * Without an explicit default, a concrete polymorphic type is deserialized as itself when the
          * discriminator is absent, including for an empty object. Its normal required-property checks still apply.
@@ -284,8 +285,9 @@ public final class Json {
     }
 
     /**
-     * Polymorphic subtype information.
-     * Contains alias and specific type bound to it.
+     * Registers a named subtype of the annotated type.
+     * A final type (including a record) can be registered as a subtype of its parent.
+     * Declaring a subtype on the final type itself is a compilation error.
      */
     @Repeatable(Subtypes.class)
     @Retention(RetentionPolicy.CLASS)

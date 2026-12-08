@@ -260,6 +260,11 @@ record ConvertedTypeInfo(TypeName converterType,
         if (polymorphic.isEmpty() && subtypeContainer.isEmpty() && subtypeAnnotations.isEmpty()) {
             return Optional.empty();
         }
+        if (typeInfo.elementModifiers().contains(Modifier.FINAL)
+                && (defaultSubtype.isPresent() || !subtypeAnnotations.isEmpty())) {
+            throw new CodegenException("Final type " + typeInfo.rawType().fqName()
+                                               + " cannot declare named subtypes or a different default subtype", typeInfo);
+        }
         boolean classConverterMethods = !typeInfo.elementModifiers().contains(Modifier.ABSTRACT) && defaultSubtype.isEmpty();
         if (polymorphic.isPresent() && classConverterMethods && subtypeAnnotations.isEmpty()) {
             return Optional.empty();

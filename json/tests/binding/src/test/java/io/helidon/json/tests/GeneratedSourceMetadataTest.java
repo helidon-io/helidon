@@ -33,6 +33,8 @@ import io.helidon.json.binding.Json;
 import io.helidon.service.registry.Service;
 
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 
 import static org.hamcrest.CoreMatchers.is;
 import static org.hamcrest.MatcherAssert.assertThat;
@@ -867,6 +869,31 @@ class GeneratedSourceMetadataTest {
             assertThat(String.join(System.lineSeparator(), result.diagnostics()),
                        containsString("Conflicting polymorphic discriminator key"));
         }
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {
+            "@Json.Polymorphic(String.class) public final class Leaf {}",
+            "@Json.Polymorphic(String.class) public record Leaf() {}",
+            "@Json.Subtype(Leaf.class) public record Leaf() {}",
+            "@Json.Polymorphic(Leaf.class) @Json.Subtype(Leaf.class) public final class Leaf {}",
+            "@Json.Subtypes({@Json.Subtype(String.class), @Json.Subtype(Integer.class)}) public final class Leaf {}"
+    })
+    void rejectsSubtypeMappingsDeclaredOnFinalTypes(String declaration) {
+        var result = compile("Leaf.java", """
+                package io.helidon.json.tests.generated;
+
+                import io.helidon.json.binding.Json;
+
+                @SuppressWarnings("helidon:api:preview")
+                @Json.Entity
+                %s
+                """.formatted(declaration));
+
+        assertThat(result.success(), is(false));
+        assertThat(String.join(System.lineSeparator(), result.diagnostics()),
+                   containsString("Final type " + PACKAGE_NAME + ".Leaf"
+                                          + " cannot declare named subtypes or a different default subtype"));
     }
 
     @Test
