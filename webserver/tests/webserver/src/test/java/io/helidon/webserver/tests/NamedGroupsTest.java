@@ -18,6 +18,7 @@ package io.helidon.webserver.tests;
 
 import java.io.IOException;
 import java.io.UncheckedIOException;
+import java.net.SocketException;
 import java.time.Duration;
 import java.util.List;
 
@@ -33,11 +34,13 @@ import io.helidon.http.Status;
 import io.helidon.webclient.http1.Http1Client;
 import io.helidon.webserver.WebServer;
 
+import org.hamcrest.Matcher;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.CsvSource;
 import org.junit.jupiter.params.provider.ValueSource;
 
+import static org.hamcrest.CoreMatchers.anyOf;
 import static org.hamcrest.CoreMatchers.instanceOf;
 import static org.hamcrest.CoreMatchers.is;
 import static org.hamcrest.MatcherAssert.assertThat;
@@ -73,7 +76,9 @@ class NamedGroupsTest {
 
     @Test
     void blockingListenerRequiresClientCertificate() {
-        assertHandshakePolicy(false, "mtls-server", "mtls-client", "tls13-client");
+        // The server can close the socket before the client reads the TLS alert.
+        assertHandshakePolicy(false, "mtls-server", "mtls-client", "tls13-client",
+                              anyOf(instanceOf(SSLException.class), instanceOf(SocketException.class)));
     }
 
     @ParameterizedTest
@@ -120,6 +125,14 @@ class NamedGroupsTest {
                                               String serverNode,
                                               String allowedClient,
                                               String rejectedClient) {
+        assertHandshakePolicy(useNio, serverNode, allowedClient, rejectedClient, instanceOf(SSLException.class));
+    }
+
+    private static void assertHandshakePolicy(boolean useNio,
+                                              String serverNode,
+                                              String allowedClient,
+                                              String rejectedClient,
+                                              Matcher<Throwable> rejection) {
         WebServer server = WebServer.builder()
                 .config(CONFIG.get(serverNode))
                 .useNio(useNio)
@@ -141,7 +154,7 @@ class NamedGroupsTest {
                         throw new AssertionError("Request using the disallowed TLS policy returned HTTP " + response.status());
                     }
                 });
-                assertThat(failure.getCause(), instanceOf(SSLException.class));
+                assertThat(failure.getCause(), rejection);
             } finally {
                 allowed.closeResource();
                 rejected.closeResource();
