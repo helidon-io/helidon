@@ -395,6 +395,8 @@ For the localhost example, include `DNS:localhost` in the certificate's subject 
 server:
   port: 8443
   tls:
+    # Uncomment if SunJSSE is installed but another TLS provider is the default.
+    # provider: SunJSSE
     protocols: ["TLSv1.3"]
     cipher-suite: ["TLS_AES_256_GCM_SHA384"]
     named-groups: ["X25519MLKEM768"]
