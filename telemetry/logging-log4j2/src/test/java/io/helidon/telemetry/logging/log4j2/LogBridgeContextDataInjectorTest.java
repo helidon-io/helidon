@@ -27,6 +27,7 @@ import org.apache.logging.log4j.core.ContextDataInjector;
 import org.apache.logging.log4j.core.config.Property;
 import org.apache.logging.log4j.core.impl.ContextDataFactory;
 import org.apache.logging.log4j.core.impl.Log4jLogEvent;
+import org.apache.logging.log4j.core.layout.PatternLayout;
 import org.apache.logging.log4j.util.ReadOnlyStringMap;
 import org.apache.logging.log4j.util.SortedArrayStringMap;
 import org.apache.logging.log4j.util.StringMap;
@@ -34,7 +35,9 @@ import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.ValueSource;
 
 import static org.hamcrest.MatcherAssert.assertThat;
+import static org.hamcrest.Matchers.containsString;
 import static org.hamcrest.Matchers.is;
+import static org.hamcrest.Matchers.not;
 import static org.hamcrest.Matchers.sameInstance;
 
 class LogBridgeContextDataInjectorTest {
@@ -85,6 +88,23 @@ class LogBridgeContextDataInjectorTest {
         context.publish("application", calls::incrementAndGet);
         assertThat(calls.get(), is(1));
         assertThat(Delegate.data.size(), is(1));
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void nativeMdcLayoutsDoNotRevealProducerContext(boolean raw) {
+        var injector = injector(false);
+        var producer = Context.root().with(ContextKey.named("private-producer-key"), "secret-producer-value");
+        ReadOnlyStringMap data;
+        try (var _ = producer.makeCurrent()) {
+            data = raw ? injector.rawContextData() : injector.injectContextData(List.of(), new SortedArrayStringMap());
+        }
+        var record = event(data);
+        String rendered = PatternLayout.newBuilder().withPattern("%X").build().toSerializable(record);
+        assertThat(rendered, containsString("application=value"));
+        assertThat(rendered, not(containsString("private-producer-key")));
+        assertThat(rendered, not(containsString("secret-producer-value")));
+        assertThat(LogBridgeContextDataInjector.context(record), sameInstance(producer));
     }
 
     private static Log4jLogEvent event(ReadOnlyStringMap data) {

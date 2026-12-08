@@ -55,13 +55,13 @@ public final class Log4jLogBridgeProvider implements LogBridgeProvider {
     @Override
     public boolean supports(LoggingProvider provider) {
         return Objects.requireNonNull(provider, "provider") instanceof Log4jProvider
-                && LogManager.getContext(false) instanceof LoggerContext;
+                && LogManager.getContext(Thread.currentThread().getContextClassLoader(), false) instanceof LoggerContext;
     }
 
     @Override
     public LogBridge create(LogBridgeContext context) {
         Objects.requireNonNull(context, "context");
-        if (!(LogManager.getContext(false) instanceof LoggerContext logging)) {
+        if (!(LogManager.getContext(Thread.currentThread().getContextClassLoader(), false) instanceof LoggerContext logging)) {
             throw new IllegalStateException("Log4j logging adapter requires an active Log4j Core logger context");
         }
         return new Registration(logging, context);
@@ -98,23 +98,37 @@ public final class Log4jLogBridgeProvider implements LogBridgeProvider {
 
         @Override
         public void start() {
-            lock.lock();
+            boolean changed;
+            boolean started = false;
             try {
-                if (state != State.NEW) {
-                    throw new IllegalStateException("Logging bridge startup requires the new state");
+                lock.lock();
+                try {
+                    if (state != State.NEW) {
+                        throw new IllegalStateException("Logging bridge startup requires the new state");
+                    }
+                    state = State.STARTING;
+                    started = true;
+                    delegate.start();
+                    logging.addPropertyChangeListener(this);
+                    changed = attach();
+                    state = State.ACTIVE;
+                } finally {
+                    lock.unlock();
                 }
-                state = State.STARTING;
-                delegate.start();
-                logging.addPropertyChangeListener(this);
-                attach();
-                state = State.ACTIVE;
+                if (changed) {
+                    // Native notifications can enter other registrations. Never hold our lock here.
+                    logging.updateLoggers();
+                }
             } catch (RuntimeException | Error failure) {
-                if (state == State.STARTING) {
-                    state = State.STOPPING;
+                lock.lock();
+                try {
+                    if (started && (state == State.STARTING || state == State.ACTIVE)) {
+                        state = State.STOPPING;
+                    }
+                } finally {
+                    lock.unlock();
                 }
                 throw failure;
-            } finally {
-                lock.unlock();
             }
         }
 
@@ -130,15 +144,28 @@ public final class Log4jLogBridgeProvider implements LogBridgeProvider {
 
         @Override
         public void stop() {
+            boolean notify;
             lock.lock();
             try {
-                if (state != State.STOPPED && state != State.CLOSED) {
-                    state = State.STOPPING;
-                    logging.removePropertyChangeListener(this);
-                    if (installed != null) {
-                        detach(installed);
-                        logging.updateLoggers();
-                    }
+                if (state == State.STOPPED || state == State.CLOSED) {
+                    return;
+                }
+                state = State.STOPPING;
+                logging.removePropertyChangeListener(this);
+                notify = installed != null;
+                if (notify) {
+                    detach(installed);
+                }
+            } finally {
+                lock.unlock();
+            }
+            // Keep STOPPING if notification fails so cleanup retries also retry native notification.
+            if (notify) {
+                logging.updateLoggers();
+            }
+            lock.lock();
+            try {
+                if (state == State.STOPPING) {
                     state = State.STOPPED;
                 }
             } finally {
@@ -148,12 +175,12 @@ public final class Log4jLogBridgeProvider implements LogBridgeProvider {
 
         @Override
         public void close() {
+            stop();
             lock.lock();
             try {
                 if (state == State.CLOSED) {
                     return;
                 }
-                stop();
                 if (installed != null) {
                     installed.getAppenders().remove(appender.getName(), appender);
                 }
@@ -168,7 +195,28 @@ public final class Log4jLogBridgeProvider implements LogBridgeProvider {
         @Override
         public void propertyChange(PropertyChangeEvent event) {
             if (LoggerContext.PROPERTY_CONFIG.equals(event.getPropertyName())) {
-                attach();
+                try {
+                    boolean changed;
+                    lock.lock();
+                    try {
+                        changed = attach();
+                    } finally {
+                        lock.unlock();
+                    }
+                    if (changed) {
+                        logging.updateLoggers();
+                    }
+                } catch (RuntimeException | Error failure) {
+                    lock.lock();
+                    try {
+                        if (state == State.STARTING || state == State.ACTIVE) {
+                            state = State.STOPPING;
+                        }
+                    } finally {
+                        lock.unlock();
+                    }
+                    throw failure;
+                }
             }
         }
 
@@ -190,32 +238,27 @@ public final class Log4jLogBridgeProvider implements LogBridgeProvider {
             };
         }
 
-        private void attach() {
-            lock.lock();
-            try {
-                if (state != State.STARTING && state != State.ACTIVE) {
-                    return;
-                }
-                var configuration = logging.getConfiguration();
-                // updateLoggers itself notifies configuration listeners; do not reinstall our own hook.
-                if (installed == configuration && appender.isStarted()
-                        && configuration.getRootLogger().getAppenders().get(appender.getName()) == appender) {
-                    return;
-                }
-                if (installed != null && installed != configuration) {
-                    detach(installed);
-                    installed.getAppenders().remove(appender.getName(), appender);
-                }
-                installed = configuration;
-                if (!appender.isStarted()) {
-                    appender.start();
-                }
-                configuration.addAppender(appender);
-                configuration.getRootLogger().addAppender(appender, null, null);
-                logging.updateLoggers();
-            } finally {
-                lock.unlock();
+        // Caller holds the registration lock. Native listener notification belongs outside that lock.
+        private boolean attach() {
+            if (state != State.STARTING && state != State.ACTIVE) {
+                return false;
             }
+            var configuration = logging.getConfiguration();
+            if (installed == configuration && appender.isStarted()
+                    && configuration.getRootLogger().getAppenders().get(appender.getName()) == appender) {
+                return false;
+            }
+            if (installed != null && installed != configuration) {
+                detach(installed);
+                installed.getAppenders().remove(appender.getName(), appender);
+            }
+            installed = configuration;
+            if (!appender.isStarted()) {
+                appender.start();
+            }
+            configuration.addAppender(appender);
+            configuration.getRootLogger().addAppender(appender, null, null);
+            return true;
         }
 
         private enum State {

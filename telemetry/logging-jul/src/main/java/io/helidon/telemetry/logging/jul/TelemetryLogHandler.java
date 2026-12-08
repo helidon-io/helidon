@@ -15,7 +15,10 @@
  */
 package io.helidon.telemetry.logging.jul;
 
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.ConcurrentMap;
 import java.util.concurrent.TimeUnit;
+import java.util.logging.ErrorManager;
 import java.util.logging.Handler;
 import java.util.logging.Level;
 import java.util.logging.LogRecord;
@@ -34,26 +37,33 @@ final class TelemetryLogHandler extends Handler {
     private static final AttributeKey<String> LOGGER_NAME = AttributeKey.stringKey("log.logger");
 
     private final LogBridgeContext context;
-    private final Logger logger;
+    private final ConcurrentMap<String, Logger> loggers = new ConcurrentHashMap<>();
     private final SimpleFormatter formatter = new SimpleFormatter();
 
     TelemetryLogHandler(LogBridgeContext context) {
         this.context = context;
-        this.logger = context.telemetry().getLogsBridge().loggerBuilder("io.helidon.telemetry.logging").build();
         setLevel(Level.ALL);
     }
 
     @Override
     public void publish(LogRecord record) {
-        if (!isLoggable(record)) {
-            return;
-        }
-        context.publish(record.getLoggerName() == null ? "" : record.getLoggerName(), () -> {
-            Severity severity = severity(record.getLevel());
-            if (logger.isEnabled(severity)) {
-                emit(record, severity);
+        try {
+            if (!isLoggable(record)) {
+                return;
             }
-        });
+            String name = record.getLoggerName();
+            context.publish(name == null ? "" : name, () -> {
+                String scope = name == null || name.isEmpty() ? "io.helidon.telemetry.logging" : name;
+                var logger = loggers.computeIfAbsent(scope, context.telemetry().getLogsBridge()::get);
+                Severity severity = severity(record.getLevel());
+                if (logger.isEnabled(severity)) {
+                    emit(logger, record, severity);
+                }
+            });
+        } catch (RuntimeException failure) {
+            // Use JUL's non-logging error channel so subsequent native handlers still receive this record.
+            reportError("OpenTelemetry log publication failed", failure, ErrorManager.WRITE_FAILURE);
+        }
     }
 
     @Override
@@ -77,10 +87,16 @@ final class TelemetryLogHandler extends Handler {
         if (value >= Level.INFO.intValue()) {
             return Severity.INFO;
         }
-        return value >= Level.FINE.intValue() ? Severity.DEBUG : Severity.TRACE;
+        if (value >= Level.CONFIG.intValue()) {
+            return Severity.DEBUG3;
+        }
+        if (value >= Level.FINE.intValue()) {
+            return Severity.DEBUG2;
+        }
+        return value >= Level.FINER.intValue() ? Severity.DEBUG : Severity.TRACE;
     }
 
-    private void emit(LogRecord record, Severity severity) {
+    private void emit(Logger logger, LogRecord record, Severity severity) {
         var builder = logger.logRecordBuilder()
                 .setTimestamp(record.getInstant())
                 .setObservedTimestamp(System.currentTimeMillis(), TimeUnit.MILLISECONDS)

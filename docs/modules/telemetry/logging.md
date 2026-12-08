@@ -40,11 +40,18 @@ on the current thread; shutdown that drains active operations must reject calls
 from its own publication to avoid waiting for itself.
 
 The adapters preserve timestamps, severity, exceptions, and trace correlation.
+JUL uses the record's logger name as its instrumentation scope, with
+`io.helidon.telemetry.logging` as the fallback for unnamed records. Its fine-grained
+levels retain numerical ordering: `FINEST`, `FINER`, `FINE`, and `CONFIG` map to
+`TRACE`, `DEBUG`, `DEBUG2`, and `DEBUG3`.
 Log4j 2 selects a full-context injector through `log4j2.component.properties`
 at JVM bootstrap. This preserves producer context, including trace state, with
 asynchronous loggers. An application-provided context-data injector must delegate
-to `LogBridgeContextDataInjector`; changing injectors after Log4j initializes is
-not supported. Optional MDC and source-location attributes are not
+to the preview delegation API
+`io.helidon.telemetry.logging.log4j2.LogBridgeContextDataInjector`; changing
+injectors after Log4j initializes is not supported. Captured context is carried
+as opaque values when rendered by ordinary MDC layouts; its keys and values
+are not added to native log output. Optional MDC and source-location attributes are not
 enabled automatically. `System.Logger` records are captured when routed through
 the matching Helidon logging integration.
 
@@ -80,6 +87,21 @@ construction, use `LogRecordExporters.suppressLogging(exporter)` before adding a
 exporter to its processor. Install suppression as the outermost decorator;
 repeated decoration is harmless.
 
+Helidon's declarative OpenTelemetry logging configuration constructs its processors
+and exporters directly; it does not run OpenTelemetry SDK autoconfiguration.
+Adding `helidon-telemetry-logging-sdk` alone therefore does **not** install
+suppression on that path. The declarative path currently has no automatic exporter
+decoration hook for this adapter. When using native log capture, construct the
+logging processors programmatically with each exporter wrapped by
+`LogRecordExporters.suppressLogging(exporter)`, then supply those processors to
+the logging configuration or SDK. Do not also configure unwrapped exporters for
+the same capture pipeline. For example:
+
+```java
+LogRecordExporter protectedExporter = LogRecordExporters.suppressLogging(exporter);
+BatchLogRecordProcessor processor = BatchLogRecordProcessor.builder(protectedExporter).build();
+```
+
 Export-time suppression covers batch-worker callbacks and is carried through
 native async logging queues. Custom exporters launching their own asynchronous
 work must propagate `Context.current()` to those tasks. The decorator forwards
@@ -91,11 +113,18 @@ owner; a bridge never reconfigures an existing SDK or agent.
 
 `io.helidon.telemetry.logging.LogBridges.findProvider(ClassLoader)` discovers an
 optional `LogBridgeProvider` through the supplied class loader. It validates that
-there is at most one adapter and that it matches the logging provider already
-selected by `LogConfig`. Discovery does not create a bridge or attach hooks.
+there is at most one adapter and that it matches the provider selected by
+`LogConfig`. With a visible adapter, discovery can be the first use of `LogConfig`,
+which initializes and configures the native backend. In JUL, loading a
+`logging.properties` file can replace handlers previously installed programmatically.
+Call `LogConfig.configureRuntime()` before installing custom native handlers when
+that ordering matters. Discovery does not create a bridge or attach its hooks.
 Without an adapter, the caller can continue using OpenTelemetry APIs normally.
 
-Pass the context to `LogBridgeProvider.create(context)`. Retain the returned,
+Pass the context to `LogBridgeProvider.create(context)`. For Log4j 2, establish the
+application's thread context class loader for this call; the adapter selects that
+loader's `LoggerContext` and retains it for the registration lifetime.
+Retain the returned,
 unstarted `LogBridge` before calling `start()`, so partially attached hooks can
 be cleaned up even if startup fails. Preserve startup failures and suppress any
 cleanup failures behind the original exception; retain the bridge for retry when
@@ -114,11 +143,16 @@ During shutdown:
 Start is permitted once, and `active()` reports whether the registration is active.
 A stopped Logback context terminates its registration: it becomes inactive and
 will not attach again after backend restart. Close that registration and create
-a fresh bridge after restarting the backend. Ordinary configuration reset
+a fresh bridge after restarting the backend. A Logback configuration reset
 preserves an active registration. A failed start or stop keeps the registration stopping,
 with reattachment disabled. Stop and close are idempotent after success and
-retryable after failure. Backend reconfiguration or reset reattaches an active
+retryable after failure. Backend configuration reload reattaches an active
 adapter's hook; shutdown removes only integration-owned hooks and listeners.
+A standalone JUL `LogManager.reset()` removes handlers without notifying configuration
+listeners: capture stops and `active()` reports false until a configuration read or
+update notifies the registration and restores its handler. The adapter does not
+replace JUL's log manager or poll for reset; use a configuration read/update when
+continued capture is required.
 Native logging queues remain application-owned: draining admitted callbacks does
 not imply that every record queued in an asynchronous backend has been delivered.
 

@@ -21,8 +21,8 @@ module io.helidon.telemetry.logging.log4j2 {
     requires io.helidon.common;
     requires transitive io.helidon.telemetry.logging;
     requires io.helidon.logging.log4j;
-    requires org.apache.logging.log4j;
-    requires org.apache.logging.log4j.core;
+    requires transitive org.apache.logging.log4j;
+    requires transitive org.apache.logging.log4j.core;
     requires io.opentelemetry.instrumentation.log4j_appender_2_17;
     requires java.desktop;
 

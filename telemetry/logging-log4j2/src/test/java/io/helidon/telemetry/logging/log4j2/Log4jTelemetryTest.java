@@ -15,6 +15,11 @@
  */
 package io.helidon.telemetry.logging.log4j2;
 
+import java.beans.PropertyChangeListener;
+import java.net.URI;
+import java.net.URL;
+import java.net.URLClassLoader;
+import java.util.List;
 import java.util.concurrent.atomic.AtomicInteger;
 
 import io.helidon.telemetry.logging.LogBridge;
@@ -28,16 +33,19 @@ import io.opentelemetry.api.trace.TraceState;
 import org.apache.logging.log4j.Level;
 import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.ThreadContext;
+import org.apache.logging.log4j.core.Appender;
 import org.apache.logging.log4j.core.LoggerContext;
 import org.apache.logging.log4j.core.appender.NullAppender;
 import org.apache.logging.log4j.core.config.DefaultConfiguration;
 import org.apache.logging.log4j.core.impl.Log4jLogEvent;
+import org.apache.logging.log4j.core.selector.ClassLoaderContextSelector;
 import org.apache.logging.log4j.message.Message;
 import org.apache.logging.log4j.message.SimpleMessage;
 import org.junit.jupiter.api.Test;
 
 import static org.hamcrest.MatcherAssert.assertThat;
 import static org.hamcrest.Matchers.is;
+import static org.hamcrest.Matchers.not;
 import static org.hamcrest.Matchers.nullValue;
 import static org.hamcrest.Matchers.sameInstance;
 import static org.junit.jupiter.api.Assertions.assertThrows;
@@ -51,6 +59,95 @@ class Log4jTelemetryTest {
         } catch (RuntimeException | Error failure) {
             bridge.close();
             throw failure;
+        }
+    }
+
+    @Test
+    void parentLoadedAdapterUsesTheApplicationClassLoaderContext() throws Exception {
+        var parent = (LoggerContext) LogManager.getContext(false);
+        var selector = new ClassLoaderContextSelector();
+        try (var loader = new URLClassLoader(new URL[0], getClass().getClassLoader());
+             var support = new BridgeTestSupport()) {
+            var application = selector.getContext(getClass().getName(), loader, false,
+                    URI.create("file:/application-test-context.xml"));
+            assertThat(application, not(sameInstance(parent)));
+            application.start(new DefaultConfiguration());
+            var thread = Thread.currentThread();
+            var previous = thread.getContextClassLoader();
+            try {
+                thread.setContextClassLoader(loader);
+                try (var bridge = startBridge(support)) {
+                    application.getLogger("application-child").error("child-context-record");
+                    parent.getLogger("parent-runtime").error("parent-context-record");
+                    assertThat(support.records.stream().map(record -> record.getBodyValue().asString()).toList(),
+                               is(List.of("child-context-record")));
+                }
+            } finally {
+                thread.setContextClassLoader(previous);
+                application.stop();
+                selector.removeContext(application);
+            }
+        }
+    }
+
+    @Test
+    void rejectedSecondStartPreservesTheActiveRegistration() {
+        try (var support = new BridgeTestSupport(); var bridge = startBridge(support)) {
+            assertThrows(IllegalStateException.class, bridge::start);
+            assertThat(bridge.active(), is(true));
+            LogManager.getLogger("application").error("still-active-after-rejected-start");
+            assertThat(support.records.size(), is(1));
+        }
+    }
+
+    @Test
+    void failedReattachmentDisablesFurtherAttachmentAndCanBeClosed() {
+        var logging = (LoggerContext) LogManager.getContext(false);
+        try (var support = new BridgeTestSupport(); var bridge = startBridge(support)) {
+            var broken = new DefaultConfiguration() {
+                @Override
+                public void addAppender(Appender appender) {
+                    if (appender.getName().startsWith("helidon-otel-logging-")) {
+                        throw new IllegalStateException("Synthetic reattachment failure");
+                    }
+                    super.addAppender(appender);
+                }
+            };
+            try {
+                assertThrows(IllegalStateException.class, () -> logging.setConfiguration(broken));
+                assertThat(bridge.active(), is(false));
+                bridge.close();
+                bridge.close();
+            } finally {
+                logging.setConfiguration(new DefaultConfiguration());
+            }
+        }
+    }
+
+    @Test
+    void failedStopNotificationCanBeRetriedWithoutReopeningCapture() {
+        var logging = (LoggerContext) LogManager.getContext(false);
+        try (var support = new BridgeTestSupport(); var bridge = startBridge(support)) {
+            PropertyChangeListener broken = _ -> { throw new IllegalStateException("Synthetic notification failure"); };
+            logging.addPropertyChangeListener(broken);
+            try {
+                assertThrows(IllegalStateException.class, bridge::stop);
+                assertThat(bridge.active(), is(false));
+            } finally {
+                logging.removePropertyChangeListener(broken);
+            }
+            var notifications = new AtomicInteger();
+            PropertyChangeListener counter = _ -> notifications.incrementAndGet();
+            logging.addPropertyChangeListener(counter);
+            try {
+                bridge.stop();
+                assertThat(notifications.get(), is(1));
+                assertThat(bridge.active(), is(false));
+                bridge.close();
+                bridge.close();
+            } finally {
+                logging.removePropertyChangeListener(counter);
+            }
         }
     }
 

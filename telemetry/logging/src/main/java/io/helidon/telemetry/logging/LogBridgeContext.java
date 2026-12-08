@@ -139,7 +139,8 @@ public abstract class LogBridgeContext {
         Objects.requireNonNull(producerContext, "producerContext");
         Objects.requireNonNull(operation, "operation");
         if (PUBLISHING.isBound() || Boolean.TRUE.equals(producerContext.get(SUPPRESSED))
-                || Boolean.TRUE.equals(Context.current().get(SUPPRESSED)) || loggerName.startsWith("io.opentelemetry")) {
+                || Boolean.TRUE.equals(Context.current().get(SUPPRESSED))
+                || loggerName.equals("io.opentelemetry") || loggerName.startsWith("io.opentelemetry.")) {
             return;
         }
         ScopedValue.where(PUBLISHING, this).run(() -> {
