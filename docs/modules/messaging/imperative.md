@@ -16,6 +16,10 @@ lookups.
 
 ## Building and running a graph
 
+A messaging graph connects named channels to the code that processes their messages. In this example, an emitter
+sends `"hello"` to the `input` channel. A processor converts the payload to uppercase and sends it to the
+`output` channel, where a sink prints `HELLO`.
+
 ```java
 MessagingChannel<String> input = MessagingChannel.create("input", String.class);
 MessagingChannel<String> output = MessagingChannel.create("output", String.class);
@@ -45,10 +49,9 @@ a simple payload type or `GenericType<T>` to retain a parameterized payload type
 `builder.channel(handle)` before adding sources, sinks, or routes that use it. `build()` freezes and validates the
 topology, and `start()` must complete before an emitter can emit.
 
-Use each messaging builder and its configuration to create one graph. Do not reuse either after a graph build attempt,
-whether it succeeds or fails. You may take `buildPrototype()` snapshots before that attempt, but snapshots retain the
-same streams and channel connections; they do not duplicate owned resources and must not be used to build additional
-graphs.
+Create a fresh builder for every graph. After a build attempt, successful or failed, do not reuse the builder or its
+configuration to build another graph. A `buildPrototype()` snapshot taken before the attempt shares the same streams
+and channel connections, so it cannot be used to build a second graph.
 
 ## Build a topology
 
@@ -71,7 +74,7 @@ The builder supports these elements:
 Every channel must have at least one output. Synchronous routing cycles are rejected. A channel can have at most one
 stream source, and downstream paths from distinct stream sources cannot converge.
 
-The imperative builder accepts configured connectors and typed incoming and outgoing configurations.
+Use the builder to register connectors and configure their incoming and outgoing channels.
 The built graph exposes typed emitters for application-originated input and owns registered streams and channel
 connections. It manages channel startup, incoming delivery admission, draining, and shutdown. Generated consumer
 registrations contribute annotation-based `@Messaging.OnFailure` policies to the same graph.
