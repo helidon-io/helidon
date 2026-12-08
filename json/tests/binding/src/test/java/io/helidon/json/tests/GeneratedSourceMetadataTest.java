@@ -910,6 +910,49 @@ class GeneratedSourceMetadataTest {
                    containsString("Payment uses JSON name \"kind\" for both subtype selection and property " + accessor));
     }
 
+    @ParameterizedTest
+    @CsvSource(delimiter = '|', value = {
+            "String kind | kind | kind()",
+            "@Json.Property(\"network\") String category | network | category()"
+    })
+    void rejectsPropertiesSharingAnAncestorDiscriminator(String component, String key, String accessor) {
+        var result = compile("Payment.java", """
+                package io.helidon.json.tests.generated;
+
+                import io.helidon.json.binding.Json;
+
+                @SuppressWarnings("helidon:api:preview")
+                @Json.Entity
+                @Json.Polymorphic(key = "kind")
+                @Json.Subtype(value = CardPayment.class, alias = "card")
+                public interface Payment {
+                }
+
+                @SuppressWarnings("helidon:api:preview")
+                @Json.Entity
+                @Json.Polymorphic(key = "network")
+                @Json.Subtype(value = Network.class, alias = "credit")
+                interface CardPayment extends Payment {
+                }
+
+                @SuppressWarnings("helidon:api:preview")
+                @Json.Entity
+                @Json.Polymorphic(CreditCard.class)
+                interface Network extends CardPayment {
+                }
+
+                @SuppressWarnings("helidon:api:preview")
+                @Json.Entity
+                record CreditCard(%s) implements Network {
+                }
+                """.formatted(component));
+
+        assertThat(result.success(), is(false));
+        assertThat(String.join(System.lineSeparator(), result.diagnostics()),
+                   containsString("CreditCard uses JSON name \"" + key + "\" for both subtype selection and property "
+                                          + accessor));
+    }
+
     @Test
     void allowsPropertiesThatDoNotWriteTheSubtypeDiscriminator() {
         assertCompilationSuccess(compilePayment("kind", "@Json.Property(\"category\") public String kind;"));
@@ -1115,8 +1158,7 @@ class GeneratedSourceMetadataTest {
                     %s
                 }
 
-                @SuppressWarnings("helidon:api:preview")
-                @Json.Entity
+                // Only generate Payment's converter so the diagnostic comes from its own writer.
                 class Card extends Payment {
                 }
                 """.formatted(discriminator, member));

@@ -658,7 +658,7 @@ class JsonConverterGenerator {
                     .map(getterName -> getterName + "()")
                     .or(jsonProperty::fieldName)
                     .orElseThrow();
-            if (discriminator.filter(key::equals).isPresent()) {
+            if (converterInfo.extraProperties().containsKey(key) || discriminator.filter(key::equals).isPresent()) {
                 TypeName owner = converterInfo.originalType().genericTypeName();
                 throw new CodegenException(owner.fqName() + " uses JSON name \"" + key
                                                    + "\" for both subtype selection and property " + accessor

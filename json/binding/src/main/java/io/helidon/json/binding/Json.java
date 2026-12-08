@@ -260,9 +260,10 @@ public final class Json {
          * retains its normal binding behavior.
          * A level with only a default subtype has no discriminator. Its deserializer passes the complete object
          * directly to that subtype. A level that declares any named subtype needs a distinct key,
-         * even when it also declares a default. When a concrete type declares named subtypes and can serialize itself,
-         * a data property that it writes under its discriminator key is a compilation error. Use a distinct key or rename
-         * the serialized property with {@link io.helidon.json.binding.Json.Property}.
+         * even when it also declares a default. A data property must have a different serialized name from every
+         * discriminator the type writes, including inherited discriminators, and from any key used for its own named
+         * subtype selection when it serializes itself. A collision is a compilation error. Use a distinct discriminator
+         * key or rename the serialized property with {@link io.helidon.json.binding.Json.Property}.
          * A hierarchy must not assign different aliases to the same
          * emitted discriminator property.
          * Default value is {@code @type}.

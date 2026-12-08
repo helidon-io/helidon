@@ -193,12 +193,23 @@ class PolymorphicMetadataTest {
 
     @ParameterizedTest
     @EnumSource(Input.class)
-    void explicitPropertyKeepsItsRequiredAndCustomDeserializerContracts(Input input) {
-        assertThat(binding.deserialize(input.parser("{\"kind\":\"data\"}"), ExplicitProperty.class),
-                   is(new ExplicitProperty("data_deserialized")));
+    void inputOnlyPropertyKeepsItsRequiredAndCustomDeserializerContracts(Input input) {
+        var value = binding.deserialize(input.parser("{\"kind\":\"data\"}"), ExplicitProperty.class);
+        assertThat(value, is(new ExplicitProperty("data_deserialized")));
+        assertThat(binding.serialize(value, ExplicitPropertyBase.class), is("{\"kind\":\"metadata\"}"));
         JsonException exception = assertThrows(JsonException.class,
                                               () -> binding.deserialize(input.parser("{}"), ExplicitProperty.class));
         assertThat(exception.getMessage(), containsString("required"));
+    }
+
+    @ParameterizedTest
+    @EnumSource(Input.class)
+    void renamedPropertyRoundTripsAlongsideInheritedDiscriminator(Input input) {
+        var value = new RenamedProperty("personal");
+        String json = binding.serialize(value, ExplicitPropertyBase.class);
+
+        assertThat(json, is("{\"kind\":\"renamed\",\"category\":\"personal\"}"));
+        assertThat(binding.deserialize(input.parser(json), ExplicitPropertyBase.class), is(value));
     }
 
     @ParameterizedTest
@@ -343,6 +354,7 @@ class PolymorphicMetadataTest {
     @Json.Entity
     @Json.Polymorphic(key = "kind")
     @Json.Subtype(value = ExplicitProperty.class, alias = "metadata")
+    @Json.Subtype(value = RenamedProperty.class, alias = "renamed")
     interface ExplicitPropertyBase {
     }
 
@@ -367,5 +379,13 @@ class PolymorphicMetadataTest {
                             @Json.Required
                             @Json.Deserializer(CustomConverterTest.StringConverter.class) String value)
             implements ExplicitPropertyBase {
+        @Json.Ignore
+        public String value() {
+            return value;
+        }
+    }
+
+    @Json.Entity
+    record RenamedProperty(@Json.Property("category") String kind) implements ExplicitPropertyBase {
     }
 }
