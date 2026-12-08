@@ -15,7 +15,9 @@
  */
 package io.helidon.telemetry.logging.log4j2;
 
+import java.nio.file.Path;
 import java.util.Collection;
+import java.util.List;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
@@ -26,10 +28,10 @@ import io.helidon.telemetry.logging.LogBridgeContext;
 import io.helidon.telemetry.logging.sdk.LogRecordExporters;
 
 import io.opentelemetry.api.trace.Span;
-import io.opentelemetry.context.Context;
 import io.opentelemetry.api.trace.SpanContext;
 import io.opentelemetry.api.trace.TraceFlags;
 import io.opentelemetry.api.trace.TraceState;
+import io.opentelemetry.context.Context;
 import io.opentelemetry.sdk.OpenTelemetrySdk;
 import io.opentelemetry.sdk.common.CompletableResultCode;
 import io.opentelemetry.sdk.logs.SdkLoggerProvider;
@@ -38,12 +40,44 @@ import io.opentelemetry.sdk.logs.export.LogRecordExporter;
 import io.opentelemetry.sdk.logs.export.SimpleLogRecordProcessor;
 import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.core.async.AsyncLoggerContext;
-import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.io.TempDir;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 
 import static org.hamcrest.MatcherAssert.assertThat;
 import static org.hamcrest.Matchers.is;
 
 class Log4jAsyncTest {
+    @TempDir
+    Path directory;
+
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void exporterLoggingCannotFeedBackThroughAsynchronousDelivery(boolean webapp) throws Exception {
+        runAsync(webapp, "feedback");
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void asynchronousDeliveryUsesTheProducerContextAndEmitsOnce(boolean webapp) throws Exception {
+        runAsync(webapp, "correlation");
+    }
+
+    public static void main(String[] args) throws Exception {
+        assertThat(LogManager.getContext(false) instanceof AsyncLoggerContext, is(true));
+        switch (args[0]) {
+        case "feedback" -> checkExportFeedback();
+        case "correlation" -> checkProducerContext();
+        default -> throw new IllegalArgumentException("Unknown async test case");
+        }
+    }
+
+    private void runAsync(boolean webapp, String scenario) throws Exception {
+        Log4jTestProcess.run(directory, getClass(), List.of(
+                "-DLog4jContextSelector=org.apache.logging.log4j.core.async.AsyncLoggerContextSelector",
+                "-Dlog4j2.isWebapp=" + webapp), scenario);
+    }
+
     private static LogBridge startBridge(BridgeTestSupport support) {
         var bridge = new Log4jLogBridgeProvider().create(support);
         try {
@@ -55,8 +89,7 @@ class Log4jAsyncTest {
         }
     }
 
-    @Test
-    void exporterLoggingCannotFeedBackThroughAsynchronousDelivery() throws Exception {
+    private static void checkExportFeedback() throws Exception {
         var firstExport = new CountDownLatch(1);
         var barrier = new CountDownLatch(1);
         var attempts = new AtomicInteger();
@@ -107,8 +140,7 @@ class Log4jAsyncTest {
         }
     }
 
-    @Test
-    void asynchronousDeliveryUsesTheProducerContextAndEmitsOnce() {
+    private static void checkProducerContext() {
         assertThat(LogManager.getContext(false) instanceof AsyncLoggerContext, is(true));
         try (var support = new BridgeTestSupport(); var bridge = startBridge(support)) {
             var parent = SpanContext.create("11111111111111111111111111111111", "2222222222222222",
@@ -117,8 +149,13 @@ class Log4jAsyncTest {
                  var _ = LogBridgeContext.withOrigin(Context.current(), LogBridgeContext.Origin.APPLICATION).makeCurrent()) {
                 LogManager.getLogger("async-application").error("async-record");
             }
-            MatcherWithRetry.assertThatWithRetry("One asynchronous record", () -> support.records.size(), is(1), 50, 100);
-            assertThat(support.records.getFirst().getSpanContext(), is(parent));
+            LogManager.getLogger("async-application").error("async-delivery-barrier");
+            MatcherWithRetry.assertThatWithRetry("Asynchronous queue drained through the barrier",
+                    () -> support.records.stream().anyMatch(log -> log.getBodyValue().asString().equals("async-delivery-barrier")),
+                    is(true), 50, 100);
+            var records = support.records.stream().filter(log -> log.getBodyValue().asString().equals("async-record")).toList();
+            assertThat(records.size(), is(1));
+            assertThat(records.getFirst().getSpanContext(), is(parent));
             assertThat(support.origins.getFirst(), is(LogBridgeContext.Origin.APPLICATION));
         }
     }

@@ -49,6 +49,7 @@ public final class JulLogBridgeProvider implements LogBridgeProvider {
         return new Registration(Objects.requireNonNull(context, "context"));
     }
 
+    // REGISTERED retains the configuration listener; a bare JUL reset can temporarily detach its handler.
     private static final class Registration implements LogBridge {
         private final ReentrantLock lock = new ReentrantLock();
         private final Logger root = Logger.getLogger("");
@@ -70,7 +71,7 @@ public final class JulLogBridgeProvider implements LogBridgeProvider {
                 state = State.STARTING;
                 LogManager.getLogManager().addConfigurationListener(reconfigure);
                 attach();
-                state = State.ACTIVE;
+                state = State.REGISTERED;
             } catch (RuntimeException | Error failure) {
                 if (state == State.STARTING) {
                     state = State.STOPPING;
@@ -85,7 +86,7 @@ public final class JulLogBridgeProvider implements LogBridgeProvider {
         public boolean active() {
             lock.lock();
             try {
-                return state == State.ACTIVE;
+                return state == State.REGISTERED && Arrays.asList(root.getHandlers()).contains(handler);
             } finally {
                 lock.unlock();
             }
@@ -124,7 +125,7 @@ public final class JulLogBridgeProvider implements LogBridgeProvider {
         private void attach() {
             lock.lock();
             try {
-                if ((state == State.STARTING || state == State.ACTIVE)
+                if ((state == State.STARTING || state == State.REGISTERED)
                         && !Arrays.asList(root.getHandlers()).contains(handler)) {
                     root.addHandler(handler);
                 }
@@ -136,7 +137,7 @@ public final class JulLogBridgeProvider implements LogBridgeProvider {
         private enum State {
             NEW,
             STARTING,
-            ACTIVE,
+            REGISTERED,
             STOPPING,
             STOPPED,
             CLOSED

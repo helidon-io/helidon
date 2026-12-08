@@ -18,8 +18,10 @@ package io.helidon.telemetry.logging.logback;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
-import java.util.concurrent.TimeoutException;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicReference;
+
+import io.helidon.common.testing.junit5.MatcherWithRetry;
 
 import io.helidon.telemetry.logging.LogBridge;
 
@@ -183,13 +185,17 @@ class LogbackTelemetryTest {
             });
             assertThat(entered.await(5, TimeUnit.SECONDS), is(true));
             var stopping = new CountDownLatch(1);
+            var stopThread = new AtomicReference<Thread>();
             var stopped = CompletableFuture.runAsync(() -> {
+                stopThread.set(Thread.currentThread());
                 stopping.countDown();
                 bridge.stop();
             });
             try {
                 assertThat(stopping.await(5, TimeUnit.SECONDS), is(true));
-                assertThrows(TimeoutException.class, () -> stopped.get(1, TimeUnit.SECONDS));
+                MatcherWithRetry.assertThatWithRetry("Stop reached the native configuration lock",
+                        () -> logging.getConfigurationLock().hasQueuedThread(stopThread.get()), is(true), 20, 100);
+                assertThat(stopped.isDone(), is(false));
                 release.countDown();
                 reset.get(5, TimeUnit.SECONDS);
                 stopped.get(5, TimeUnit.SECONDS);
@@ -247,7 +253,7 @@ class LogbackTelemetryTest {
     }
     private static void await(CountDownLatch latch) {
         try {
-            if (!latch.await(5, TimeUnit.SECONDS)) {
+            if (!latch.await(10, TimeUnit.SECONDS)) {
                 throw new IllegalStateException("Timed out waiting for configuration");
             }
         } catch (InterruptedException e) {

@@ -15,10 +15,10 @@
  */
 package io.helidon.telemetry.logging;
 
+import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
-import java.util.stream.IntStream;
 
 import io.opentelemetry.api.OpenTelemetry;
 import io.opentelemetry.context.Context;
@@ -76,19 +76,40 @@ class LogBridgeContextTest {
     void concurrentPublicationsHaveIndependentActivations() throws Exception {
         var context = context();
         var calls = new AtomicInteger();
+        var firstEntered = new CountDownLatch(1);
+        var secondEntered = new CountDownLatch(1);
         try (var executor = Executors.newVirtualThreadPerTaskExecutor()) {
-            var tasks = IntStream.range(0, 8).mapToObj(_ -> executor.submit(() -> {
-                context.publish("application", () -> {
-                    assertThat(context.publishing(), is(true));
-                    calls.incrementAndGet();
-                });
-                assertThat(context.publishing(), is(false));
-            })).toList();
-            for (var task : tasks) {
-                task.get(5, TimeUnit.SECONDS);
+            var first = executor.submit(() -> context.publish("first", () -> {
+                assertThat(context.publishing(), is(true));
+                calls.incrementAndGet();
+                firstEntered.countDown();
+                await(secondEntered);
+            }));
+            assertThat(firstEntered.await(5, TimeUnit.SECONDS), is(true));
+            var second = executor.submit(() -> context.publish("second", () -> {
+                assertThat(context.publishing(), is(true));
+                calls.incrementAndGet();
+                secondEntered.countDown();
+            }));
+            try {
+                second.get(5, TimeUnit.SECONDS);
+                first.get(5, TimeUnit.SECONDS);
+            } finally {
+                secondEntered.countDown();
             }
         }
-        assertThat(calls.get(), is(8));
+        assertThat(calls.get(), is(2));
+        assertThat(context.publishing(), is(false));
+    }
+
+    @Test
+    void similarlyNamedApplicationLoggerIsNotAnOpenTelemetryDiagnostic() {
+        var context = context();
+        var calls = new AtomicInteger();
+        context.publish("io.opentelemetry", calls::incrementAndGet);
+        context.publish("io.opentelemetry.exporter", calls::incrementAndGet);
+        context.publish("io.opentelemetryexample.Service", calls::incrementAndGet);
+        assertThat(calls.get(), is(1));
     }
 
     @Test
@@ -138,6 +159,17 @@ class LogBridgeContextTest {
         assertThrows(NullPointerException.class, () -> LogBridgeContext.origin(null));
         assertThrows(NullPointerException.class, () -> LogBridgeContext.withOrigin(null, LogBridgeContext.Origin.APPLICATION));
         assertThrows(NullPointerException.class, () -> LogBridgeContext.withOrigin(Context.root(), null));
+    }
+
+    private static void await(CountDownLatch latch) {
+        try {
+            if (!latch.await(5, TimeUnit.SECONDS)) {
+                throw new AssertionError("Concurrent publication did not enter while the first was active");
+            }
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            throw new AssertionError(e);
+        }
     }
 
     private static LogBridgeContext context() {

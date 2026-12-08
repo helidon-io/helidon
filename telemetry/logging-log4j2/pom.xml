@@ -118,41 +118,4 @@
             <scope>test</scope>
         </dependency>
     </dependencies>
-    <build>
-        <plugins>
-            <plugin>
-                <groupId>org.apache.maven.plugins</groupId>
-                <artifactId>maven-surefire-plugin</artifactId>
-                <executions>
-                    <execution>
-                        <id>default-test</id>
-                        <configuration>
-                            <excludes><exclude>**/Log4jAsyncTest.java</exclude></excludes>
-                        </configuration>
-                    </execution>
-                    <execution>
-                        <id>async-logging</id>
-                        <goals><goal>test</goal></goals>
-                        <configuration>
-                            <includes><include>**/Log4jAsyncTest.java</include></includes>
-                            <systemPropertyVariables>
-                                <Log4jContextSelector>org.apache.logging.log4j.core.async.AsyncLoggerContextSelector</Log4jContextSelector>
-                            </systemPropertyVariables>
-                        </configuration>
-                    </execution>
-                    <execution>
-                        <id>async-webapp-logging</id>
-                        <goals><goal>test</goal></goals>
-                        <configuration>
-                            <includes><include>**/Log4jAsyncTest.java</include></includes>
-                            <systemPropertyVariables>
-                                <log4j2.isWebapp>true</log4j2.isWebapp>
-                                <Log4jContextSelector>org.apache.logging.log4j.core.async.AsyncLoggerContextSelector</Log4jContextSelector>
-                            </systemPropertyVariables>
-                        </configuration>
-                    </execution>
-                </executions>
-            </plugin>
-        </plugins>
-    </build>
 </project>

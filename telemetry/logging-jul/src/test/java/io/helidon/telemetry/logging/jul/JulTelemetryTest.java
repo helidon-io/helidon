@@ -21,10 +21,12 @@ import java.time.Duration;
 import java.time.Instant;
 import java.util.Collection;
 import java.util.List;
+import java.util.Locale;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.logging.ErrorManager;
 import java.util.logging.Handler;
 import java.util.logging.Level;
 import java.util.logging.LogManager;
@@ -49,6 +51,8 @@ import io.opentelemetry.sdk.logs.data.LogRecordData;
 import io.opentelemetry.sdk.logs.export.BatchLogRecordProcessor;
 import io.opentelemetry.sdk.logs.export.LogRecordExporter;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.parallel.ResourceLock;
+import org.junit.jupiter.api.parallel.Resources;
 
 import static org.hamcrest.MatcherAssert.assertThat;
 import static org.hamcrest.Matchers.is;
@@ -150,12 +154,12 @@ class JulTelemetryTest {
         try (var support = new BridgeTestSupport()) {
             var handler = new TelemetryLogHandler(support);
             var levels = List.of(Level.FINEST, Level.FINER, Level.FINE, Level.CONFIG, Level.INFO, Level.WARNING, Level.SEVERE);
-            var severities = List.of(Severity.TRACE, Severity.TRACE, Severity.DEBUG, Severity.DEBUG,
+            var severities = List.of(Severity.TRACE, Severity.DEBUG, Severity.DEBUG2, Severity.DEBUG3,
                                      Severity.INFO, Severity.WARN, Severity.ERROR);
             var timestamp = Instant.parse("2026-01-02T03:04:05.123456789Z");
             for (int i = 0; i < levels.size(); i++) {
                 var record = new LogRecord(levels.get(i), "message {0}");
-                record.setParameters(new Object[] {i});
+                record.setParameters(new Object[] {Integer.toString(i)});
                 record.setLoggerName("jul-test-" + i);
                 record.setInstant(timestamp);
                 handler.publish(record);
@@ -166,10 +170,22 @@ class JulTelemetryTest {
                 assertThat(record.getBodyValue().asString(), is("message " + i));
                 assertThat(record.getSeverity(), is(severities.get(i)));
                 assertThat(record.getSeverityText(), is(levels.get(i).getName()));
-                assertThat(record.getInstrumentationScopeInfo().getName(), is("io.helidon.telemetry.logging"));
+                assertThat(record.getInstrumentationScopeInfo().getName(), is("jul-test-" + i));
                 assertThat(record.getAttributes().get(AttributeKey.stringKey("log.logger")), is("jul-test-" + i));
                 assertThat(record.getTimestampEpochNanos(), is(timestamp.getEpochSecond() * 1_000_000_000L + timestamp.getNano()));
             }
+        }
+    }
+
+    @Test
+    @ResourceLock(Resources.LOCALE)
+    void parameterSubstitutionIsIndependentOfTheDefaultFormattingLocale() {
+        var previous = Locale.getDefault(Locale.Category.FORMAT);
+        try {
+            Locale.setDefault(Locale.Category.FORMAT, Locale.forLanguageTag("ar-EG-u-nu-arab"));
+            preservesSeverityTimestampScopeLoggerNameAndFormatting();
+        } finally {
+            Locale.setDefault(Locale.Category.FORMAT, previous);
         }
     }
 
@@ -223,10 +239,87 @@ class JulTelemetryTest {
                     throw new IllegalStateException("Synthetic record failure");
                 }
             };
-            assertThrows(IllegalStateException.class, () -> handler.publish(broken));
-            handler.publish(new LogRecord(Level.INFO, "after-failure"));
+            var errors = new AtomicInteger();
+            handler.setErrorManager(new ErrorManager() {
+                @Override
+                public void error(String message, Exception failure, int code) {
+                    assertThat(code, is(ErrorManager.WRITE_FAILURE));
+                    errors.incrementAndGet();
+                }
+            });
+            var nativeRecords = new AtomicInteger();
+            var later = new Handler() {
+                @Override
+                public void publish(LogRecord record) { nativeRecords.incrementAndGet(); }
+                @Override
+                public void flush() { }
+                @Override
+                public void close() { }
+            };
+            var nativeLogger = Logger.getAnonymousLogger();
+            nativeLogger.setUseParentHandlers(false);
+            nativeLogger.addHandler(handler);
+            nativeLogger.addHandler(later);
+            try {
+                nativeLogger.log(broken);
+                nativeLogger.log(new LogRecord(Level.INFO, "after-failure"));
+                assertThat(nativeRecords.get(), is(2));
+                assertThat(errors.get(), is(1));
+            } finally {
+                nativeLogger.removeHandler(handler);
+                nativeLogger.removeHandler(later);
+            }
             assertThat(support.records.size(), is(1));
             assertThat(support.records.getFirst().getBodyValue().asString(), is("after-failure"));
+        }
+    }
+
+    @Test
+    void fineLevelsPreserveTheirDistinctNumericalSeverities() {
+        try (var support = new BridgeTestSupport()) {
+            var handler = new TelemetryLogHandler(support);
+            for (var level : List.of(Level.FINEST, Level.FINER, Level.FINE, Level.CONFIG)) {
+                handler.publish(new LogRecord(level, "fine-level"));
+            }
+            assertThat(support.records.stream().map(LogRecordData::getSeverity).toList(),
+                       is(List.of(Severity.TRACE, Severity.DEBUG, Severity.DEBUG2, Severity.DEBUG3)));
+        }
+    }
+
+    @Test
+    void unnamedRecordsUseTheFallbackScope() {
+        try (var support = new BridgeTestSupport()) {
+            var handler = new TelemetryLogHandler(support);
+            for (String name : new String[] {null, ""}) {
+                var record = new LogRecord(Level.INFO, "unnamed");
+                record.setLoggerName(name);
+                handler.publish(record);
+            }
+            for (var record : support.records) {
+                assertThat(record.getInstrumentationScopeInfo().getName(), is("io.helidon.telemetry.logging"));
+            }
+            assertThat(support.records.size(), is(2));
+        }
+    }
+
+    @Test
+    void standaloneResetReportsInactiveAndConfigurationReadRestoresCapture() throws Exception {
+        var root = Logger.getLogger("");
+        var previous = root.getHandlers();
+        var level = root.getLevel();
+        try (var support = new BridgeTestSupport(); var bridge = startBridge(support)) {
+            LogManager.getLogManager().reset();
+            assertThat("Standalone reset removed the bridge handler", bridge.active(), is(false));
+            LogManager.getLogManager().readConfiguration(new ByteArrayInputStream(".level=ALL\n".getBytes(StandardCharsets.UTF_8)));
+            assertThat(bridge.active(), is(true));
+            Logger.getLogger("reset-test").warning("after-reset-and-read");
+            assertThat(support.records.stream().filter(record ->
+                    record.getBodyValue().asString().equals("after-reset-and-read")).count(), is(1L));
+        } finally {
+            for (var handler : previous) {
+                root.addHandler(handler);
+            }
+            root.setLevel(level);
         }
     }
 
