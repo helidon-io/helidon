@@ -62,6 +62,8 @@ public class TlsBlockingHandshakeJmhBenchmark {
             \r
             """.getBytes(StandardCharsets.US_ASCII);
 
+    private final byte[] response = new byte[1_024];
+
     @Param({"x25519", "X25519MLKEM768"})
     public String namedGroup;
 
@@ -72,7 +74,6 @@ public class TlsBlockingHandshakeJmhBenchmark {
     private SSLSocketFactory clientSockets;
     private SSLParameters parameters;
     private long connectionId;
-    private final byte[] response = new byte[1_024];
 
     @Setup
     public void setup() throws IOException {
