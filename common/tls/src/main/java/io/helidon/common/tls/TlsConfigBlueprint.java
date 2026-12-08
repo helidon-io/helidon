@@ -35,6 +35,7 @@ import io.helidon.common.tls.spi.TlsManagerProvider;
 @Prototype.Blueprint(decorator = TlsConfigDecorator.class)
 @Prototype.Configured
 @Prototype.CustomMethods(TlsConfigSupport.CustomMethods.class)
+@Prototype.IncludeDefaultMethods("namedGroups")
 interface TlsConfigBlueprint extends TlsMaterialBlueprint, Prototype.Factory<Tls> {
     /**
      * Provide a fully configured {@link javax.net.ssl.SSLContext}. If defined, a custom TLS manager and options for
@@ -160,7 +161,9 @@ interface TlsConfigBlueprint extends TlsMaterialBlueprint, Prototype.Factory<Tls
      */
     @Option.Configured
     @Option.Singular
-    Optional<List<String>> namedGroups();
+    default Optional<List<String>> namedGroups() {
+        return Optional.empty();
+    }
 
     /**
      * SSL session cache size.
