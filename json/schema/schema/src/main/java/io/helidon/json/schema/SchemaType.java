@@ -64,7 +64,7 @@ public enum SchemaType {
     NULL("null"),
 
     /**
-     * The schema has no explicit {@code type} keyword.
+     * The schema has no single explicit JSON type.
      *
      * @since 28.0.0
      */

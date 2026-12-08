@@ -28,7 +28,19 @@ import io.helidon.json.JsonObject;
  */
 @Api.Incubating
 @Prototype.Blueprint
+@Prototype.IncludeDefaultMethods("additionalKeywords")
 interface SchemaItemBlueprint {
+
+    /**
+     * Schema keywords without a corresponding typed option.
+     *
+     * @return additional keywords, when present
+     * @since 28.0.0
+     */
+    @Option.Access("")
+    default Optional<JsonObject> additionalKeywords() {
+        return Optional.empty();
+    }
 
     /**
      * Title of the item.
@@ -68,6 +80,7 @@ interface SchemaItemBlueprint {
      */
     @Api.Internal
     default void generate(JsonObject.Builder builder) {
+        additionalKeywords().ifPresent(builder::from);
         title().ifPresent(title -> builder.set("title", title));
         description().ifPresent(description -> builder.set("description", description));
         if (schemaType() != SchemaType.UNSPECIFIED) {

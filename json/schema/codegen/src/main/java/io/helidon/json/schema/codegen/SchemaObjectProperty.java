@@ -1,5 +1,5 @@
 /*
- * Copyright (c) 2025 Oracle and/or its affiliates.
+ * Copyright (c) 2025, 2026 Oracle and/or its affiliates.
  *
  * Licensed under the Apache License, Version 2.0 (the "License");
  * you may not use this file except in compliance with the License.
@@ -16,8 +16,14 @@
 
 package io.helidon.json.schema.codegen;
 
+import java.util.Optional;
+
 import io.helidon.common.types.Annotated;
 import io.helidon.common.types.TypeName;
+import io.helidon.common.types.TypedElementInfo;
 
-record SchemaObjectProperty(Annotated annotated, TypeName typeName) {
+record SchemaObjectProperty(Annotated annotated, TypeName typeName, Optional<TypedElementInfo> creator) {
+    SchemaObjectProperty(Annotated annotated, TypeName typeName) {
+        this(annotated, typeName, Optional.empty());
+    }
 }

@@ -52,9 +52,10 @@ class SchemaCollectionTest {
                         "items": {"type": "array", "items": {"type": "string"}}
                     },
                     "counts": {"type": "array", "items": {"type": "integer"}},
-                    "dates": {"type": "array", "items": {"type": "string", "format": "date"}},
+                    "dates": {"type": "array", "items": {"anyOf": [{"type":"string","format":"date"},{"type":"null"}]}},
                     "states": {"type": "array", "items": {"type": "string", "enum": ["ON", "OFF"]}},
-                    "numbers": {"type": "array", "items": {"type": "number"}},
+                    "numbers": {"type":"array","items":{"anyOf":[{"type":"number"},
+                              {"type":"string","pattern":"^-?(0|[1-9][0-9]*)([.][0-9]+)?([eE][+-]?[0-9]+)?$"}]}},
                     "data": {"description": "Arbitrary notification payload", "additionalProperties": true},
                     "values": {"type": "array"},
                     "opaqueCars": {"type": "array"}
@@ -70,13 +71,13 @@ class SchemaCollectionTest {
         var provider = new SchemaBatches__JsonSchema();
         var schema = JsonParser.create(provider.jsonSchema()).readJsonObject();
         var properties = schema.objectValue("properties").orElseThrow();
-        assertThat(items(properties, "numbers").stringValue("type").orElseThrow(), is("number"));
+        assertThat(numericBranch(items(properties, "numbers")).stringValue("type").orElseThrow(), is("number"));
         var strings = items(properties, "strings").objectValue("properties").orElseThrow();
         var integers = items(properties, "integers").objectValue("properties").orElseThrow();
         assertThat(items(strings, "values").stringValue("type").orElseThrow(), is("string"));
         assertThat(items(integers, "values").stringValue("type").orElseThrow(), is("integer"));
 
-        assertThat(items(strings, "scores").stringValue("type").orElseThrow(), is("number"));
+        assertThat(numericBranch(items(strings, "scores")).stringValue("type").orElseThrow(), is("number"));
     }
 
     @Test
@@ -106,11 +107,47 @@ class SchemaCollectionTest {
     }
 
     @Test
+    void specializedItemSchemas() {
+        var provider = new SchemaTypeArguments__JsonSchema();
+        var schema = JsonParser.create(provider.jsonSchema()).readJsonObject();
+        var properties = schema.objectValue("properties").orElseThrow();
+        for (String property : Set.of("bounded", "created", "strings", "integers", "dependent", "repeated")) {
+            String type = switch (property) {
+            case "bounded" -> "number";
+            case "integers", "dependent" -> "integer";
+            default -> "string";
+            };
+            var members = items(properties, property).objectValue("properties").orElseThrow();
+            var value = items(members, "values");
+            if (property.equals("bounded")) {
+                value = numericBranch(value);
+            }
+            assertThat(property, value.stringValue("type").orElseThrow(), is(type));
+        }
+        assertThat(properties.objectValue("object").orElseThrow().booleanValue("additionalProperties").orElseThrow(), is(false));
+        var boxed = items(properties, "boxed").objectValue("properties").orElseThrow();
+        assertThat(boxed.objectValue("value").orElseThrow().stringValue("type").orElseThrow(), is("array"));
+        assertThat(items(properties, "arrays").stringValue("type").orElseThrow(), is("array"));
+        assertThat(items(properties, "structures"), is(JsonParser.create("""
+                {"type":["object","array"]}
+                """).readJsonObject()));
+        assertThat(items(properties, "matrix"), is(JsonParser.create("""
+                {"anyOf":[{"type":"array","items":{"anyOf":[{"type":"string"},{"type":"null"}]}},{"type":"null"}]}
+                """).readJsonObject()));
+        assertThat(items(properties, "primitive").stringValue("type").orElseThrow(), is("integer"));
+        assertThat(provider.schema().generateObject(), is(schema));
+    }
+
+    @Test
     void largeCollectionSchema() {
         var provider = new SchemaTree__JsonSchema();
         String document = provider.jsonSchema();
         assertThat(document.length(), greaterThan(65_535));
         assertThat(provider.schema().generateObject(), is(JsonParser.create(document).readJsonObject()));
+    }
+
+    private static JsonObject numericBranch(JsonObject schema) {
+        return schema.arrayValue("anyOf").orElseThrow().values().getFirst().asObject();
     }
 
     private static JsonObject items(JsonObject properties, String property) {
