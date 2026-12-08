@@ -466,8 +466,17 @@ public class Http2Headers {
             if (!pseudoHeaders.hasScheme()) {
                 throw new Http2Exception(Http2ErrorCode.PROTOCOL, "Missing :scheme pseudo header");
             }
+            String scheme = pseudoHeaders.scheme();
+            if (scheme.isEmpty() || !Character.isLetter(scheme.charAt(0))) {
+                throw new Http2Exception(Http2ErrorCode.PROTOCOL, "Invalid :scheme pseudo header", true);
+            }
+            for (int i = 0; i < scheme.length(); i++) {
+                if (scheme.charAt(i) > 0x7f) {
+                    throw new Http2Exception(Http2ErrorCode.PROTOCOL, "Invalid :scheme pseudo header", true);
+                }
+            }
             try {
-                UriValidator.validateScheme(pseudoHeaders.scheme());
+                UriValidator.validateScheme(scheme);
             } catch (IllegalArgumentException _) {
                 throw new Http2Exception(Http2ErrorCode.PROTOCOL, "Invalid :scheme pseudo header", true);
             }

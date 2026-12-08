@@ -24,6 +24,7 @@ import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.LongConsumer;
 
 import io.helidon.common.buffers.BufferData;
+import io.helidon.common.uri.UriValidator;
 import io.helidon.http.ClientResponseHeaders;
 import io.helidon.http.HeaderName;
 import io.helidon.http.HeaderNames;
@@ -133,6 +134,18 @@ class Http2HeadersTest {
         }
     }
 
+    @Test
+    void emptySchemeIsAcceptedByUriValidatorButRejectedByHttp2() {
+        UriValidator.validateScheme("");
+
+        DynamicTable table = DynamicTable.create(Http2Settings.create());
+        Http2Headers request = headers("82 " + literalWithIndexedName(6, "") + " 84 01 "
+                                               + lengthAndValue("example.com"), table);
+        Http2Exception exception = assertThrows(Http2Exception.class, request::validateRequest);
+        assertThat(exception.code(), is(Http2ErrorCode.PROTOCOL));
+        assertThat(exception.requestTarget(), is(true));
+    }
+
     @ParameterizedTest
     @ValueSource(strings = {"", "1http", "+http", ".http", "-http", "ht_tp", "http:", "ht tp"})
     void requestRejectsInvalidSchemeAfterDecodingEntireHeaderBlock(String scheme) {
@@ -144,6 +157,7 @@ class Http2HeadersTest {
 
             Http2Exception exception = assertThrows(Http2Exception.class, request::validateRequest);
             assertThat(exception.code(), is(Http2ErrorCode.PROTOCOL));
+            assertThat(exception.requestTarget(), is(true));
 
             Http2Headers valid = headers("82 86 84 01 " + lengthAndValue("example.com") + " be", table);
             valid.validateRequest();
@@ -161,6 +175,7 @@ class Http2HeadersTest {
 
             Http2Exception exception = assertThrows(Http2Exception.class, request::validateRequest);
             assertThat(exception.code(), is(Http2ErrorCode.PROTOCOL));
+            assertThat(exception.requestTarget(), is(true));
 
             Http2Headers valid = headers("82 86 84 01 " + lengthAndValue("example.com") + " be", table);
             valid.validateRequest();
