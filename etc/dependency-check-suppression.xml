@@ -622,5 +622,18 @@ https://github.com/jeremylong/DependencyCheck/issues/7019
     <cve>CVE-2026-53914</cve>
 </suppress>
 
+<!--
+  This CVE applies to processing Kotlin Multiplatform dependency metadata at build time.
+  Helidon does not use Kotlin Multiplatform build tooling. Kotlin standard library artifacts
+  are transitive runtime dependencies and do not perform the affected metadata processing.
+-->
+<suppress>
+    <notes><![CDATA[
+    Kotlin standard library runtime dependencies; Kotlin Multiplatform build tooling is not used.
+    ]]></notes>
+    <packageUrl regex="true">^pkg:maven/org\.jetbrains\.kotlin/kotlin-stdlib.*@.*$</packageUrl>
+    <cve>CVE-2026-135284</cve>
+</suppress>
+
 
 </suppressions>
