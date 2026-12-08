@@ -134,6 +134,9 @@ framework.
 If you use `use-nio: false`, check your TLS settings when upgrading. Blocking
 listeners now enforce the configured protocols, cipher suites and client authentication.
 Helidon-generated TLS parameters now use server cipher-suite preference on both transports, correcting earlier NIO behavior.
+On listeners that serve HTTP/2 over TLS 1.2, configure `tls.cipher-suite` to offer only suites permitted for HTTP/2.
+If the server selects a prohibited suite, an HTTP/2 peer can close the connection with `INADEQUATE_SECURITY`
+as described in [RFC 9113 §9.2.2](https://www.rfc-editor.org/rfc/rfc9113#section-9.2.2).
 
 #### Configuring TLS in Your Code
 
