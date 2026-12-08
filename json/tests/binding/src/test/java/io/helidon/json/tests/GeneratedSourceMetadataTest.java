@@ -34,6 +34,7 @@ import io.helidon.service.registry.Service;
 
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.CsvSource;
 import org.junit.jupiter.params.provider.ValueSource;
 
 import static org.hamcrest.CoreMatchers.is;
@@ -896,6 +897,27 @@ class GeneratedSourceMetadataTest {
                                           + " cannot declare named subtypes or a different default subtype"));
     }
 
+    @ParameterizedTest
+    @CsvSource(delimiter = '|', value = {
+            "public String kind; | kind",
+            "@Json.Property(\"kind\") public String category; | category",
+            "@Json.Property(\"kind\") public String getCategory() { return null; } | getCategory()"
+    })
+    void rejectsSerializedPropertiesSharingTheSubtypeDiscriminator(String member, String accessor) {
+        var result = compilePayment("kind", member);
+        assertThat(result.success(), is(false));
+        assertThat(String.join(System.lineSeparator(), result.diagnostics()),
+                   containsString("Payment uses JSON name \"kind\" for both subtype selection and property " + accessor));
+    }
+
+    @Test
+    void allowsPropertiesThatDoNotWriteTheSubtypeDiscriminator() {
+        assertCompilationSuccess(compilePayment("kind", "@Json.Property(\"category\") public String kind;"));
+        assertCompilationSuccess(compilePayment("@type", "public String kind;"));
+        assertCompilationSuccess(compilePayment("kind", "@Json.Ignore public String kind;"));
+        assertCompilationSuccess(compilePayment("kind", "public void setKind(String kind) {}"));
+    }
+
     @Test
     void defaultWithANamedSubtypeNeedsADistinctDiscriminator() {
         String source = """
@@ -1077,6 +1099,27 @@ class GeneratedSourceMetadataTest {
         for (int index = 0; index < names.size(); index++) {
             assertThat(content, containsString("private static final int " + names.get(index) + " = " + index + ";"));
         }
+    }
+
+    private static TestCompiler.Result compilePayment(String discriminator, String member) {
+        return compile("Payment.java", """
+                package io.helidon.json.tests.generated;
+
+                import io.helidon.json.binding.Json;
+
+                @SuppressWarnings("helidon:api:preview")
+                @Json.Entity
+                @Json.Polymorphic(key = "%s")
+                @Json.Subtype(value = Card.class, alias = "card")
+                public class Payment {
+                    %s
+                }
+
+                @SuppressWarnings("helidon:api:preview")
+                @Json.Entity
+                class Card extends Payment {
+                }
+                """.formatted(discriminator, member));
     }
 
     private static TestCompiler.Result compile(String sourceName, String source) {

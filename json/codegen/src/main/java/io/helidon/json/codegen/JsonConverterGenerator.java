@@ -29,6 +29,7 @@ import java.util.function.Consumer;
 import java.util.function.Supplier;
 import java.util.stream.Collectors;
 
+import io.helidon.codegen.CodegenException;
 import io.helidon.codegen.classmodel.Annotation;
 import io.helidon.codegen.classmodel.ClassBase;
 import io.helidon.codegen.classmodel.Executable;
@@ -596,6 +597,9 @@ class JsonConverterGenerator {
                                  o2.serializationName().orElseThrow()))
                 .toList();
 
+        Optional<String> discriminator = converterInfo.polymorphicInfo()
+                .filter(info -> !info.aliases().isEmpty())
+                .map(PolymorphicInfo::property);
         Set<String> createdSerializers = new HashSet<>();
         for (JsonProperty jsonProperty : jsonProperties) {
             String key = jsonProperty.serializationName().orElseThrow();
@@ -654,6 +658,13 @@ class JsonConverterGenerator {
                     .map(getterName -> getterName + "()")
                     .or(jsonProperty::fieldName)
                     .orElseThrow();
+            if (discriminator.filter(key::equals).isPresent()) {
+                TypeName owner = converterInfo.originalType().genericTypeName();
+                throw new CodegenException(owner.fqName() + " uses JSON name \"" + key
+                                                   + "\" for both subtype selection and property " + accessor
+                                                   + ". Choose a different discriminator key or rename the JSON property.",
+                                           owner);
+            }
 
             method.addContent(JsonTypes.JSON_SERIALIZERS)
                     .addContentLine(".serialize(generator, " + fieldName + ", "
