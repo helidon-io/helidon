@@ -18,6 +18,7 @@ package io.helidon.json.tests;
 
 import java.io.ByteArrayInputStream;
 import java.nio.charset.StandardCharsets;
+import java.util.concurrent.atomic.AtomicInteger;
 
 import io.helidon.json.JsonException;
 import io.helidon.json.JsonParser;
@@ -41,6 +42,7 @@ import static org.junit.jupiter.api.Assertions.assertThrows;
 class HashCollisionDispatchTest {
     // FNV-1a("project") == FNV-1a("unknown-IpUce6").
     private static final String COLLIDING_PROPERTY = "{\"unknown-IpUce6\":\"payments\"}";
+    private static final ScopedValue<AtomicInteger> BEAN_CONSTRUCTIONS = ScopedValue.newInstance();
 
     private final JsonBinding jsonBinding;
 
@@ -333,7 +335,10 @@ class HashCollisionDispatchTest {
     @EnumSource(BindingMethod.class)
     void dispatchesEachMemberOnceWhenAnOrderedRetryMisses(BindingMethod method) {
         String duplicate = "{\"id\":1,\"extra\":[{\"label\":0}],\"id\":2,\"label\":\"done\",\"count\":3}";
-        SetterSequence result = method.deserialize(jsonBinding, duplicate, SetterSequence.class);
+        var constructions = new AtomicInteger();
+        var result = ScopedValue.where(BEAN_CONSTRUCTIONS, constructions)
+                .call(() -> method.deserialize(jsonBinding, duplicate, SetterSequence.class));
+        assertThat(constructions.get(), is(1));
         assertThat(result.writes(), is("iilc"));
         assertThat(result.id(), is(2));
         String twoUnknown = "{\"id\":1,\"extra\":2,\"other\":{\"count\":0},\"count\":3,\"label\":\"done\"}";
@@ -486,6 +491,12 @@ class HashCollisionDispatchTest {
         private String label;
         private int count;
         private String writes = "";
+
+        SetterSequence() {
+            if (BEAN_CONSTRUCTIONS.isBound()) {
+                BEAN_CONSTRUCTIONS.get().incrementAndGet();
+            }
+        }
 
         public int id() {
             return id;
