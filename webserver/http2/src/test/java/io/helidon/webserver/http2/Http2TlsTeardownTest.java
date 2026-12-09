@@ -17,6 +17,7 @@
 package io.helidon.webserver.http2;
 
 import java.net.InetSocketAddress;
+import java.nio.ByteBuffer;
 import java.nio.channels.ServerSocketChannel;
 import java.nio.channels.SocketChannel;
 import java.time.Duration;
@@ -28,6 +29,7 @@ import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
 
 import javax.net.ssl.SSLEngine;
+import javax.net.ssl.SSLEngineResult;
 
 import io.helidon.common.buffers.BufferData;
 import io.helidon.common.configurable.Resource;
@@ -42,6 +44,7 @@ import io.helidon.http.HttpTransportObserver.Initiator;
 import io.helidon.http.HttpTransportObserver.StreamObservation;
 import io.helidon.http.HttpTransportObserver.StreamOutcome;
 
+import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.Timeout;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.CsvSource;
@@ -61,6 +64,33 @@ import static org.mockito.Mockito.when;
 @Timeout(20)
 class Http2TlsTeardownTest {
     private static final byte[] TERMINAL_DATA = {0, 0, 3, 0, 1, 0, 0, 0, 1, 'e', 'n', 'd'};
+
+    @Test
+    void peerTls13HalfClosePreservesPendingResponse() throws Exception {
+        try (TlsPair pair = TlsPair.create("TLSv1.3")) {
+            pair.clientEngine.closeOutbound();
+            ByteBuffer closeNotify = ByteBuffer.allocate(pair.clientEngine.getSession().getPacketBufferSize());
+            SSLEngineResult result = pair.clientEngine.wrap(ByteBuffer.allocate(0), closeNotify);
+            assertThat("client closes its TLS write side", result.getStatus(), is(SSLEngineResult.Status.CLOSED));
+            assertThat("client produced close_notify", result.bytesProduced() > 0, is(true));
+            closeNotify.flip();
+            while (closeNotify.hasRemaining()) {
+                pair.clientChannel.write(closeNotify);
+            }
+
+            assertThat("client closed its write side", pair.server.get(), nullValue());
+            assertThat("subsequent read stays at EOF", pair.server.get(), nullValue());
+            assertThat("half-closed socket cannot be reused", pair.server.isConnected(), is(false));
+            pair.server.write(BufferData.create(TERMINAL_DATA));
+
+            assertThat("response survives the client's TLS half-close", pair.client.get(), is(TERMINAL_DATA));
+            assertThat("server write side remains open until the response is sent",
+                       pair.clientEngine.isInboundDone(), is(false));
+            pair.server.close();
+            pair.client.get();
+            assertThat("server closes TLS after sending the response", pair.clientEngine.isInboundDone(), is(true));
+        }
+    }
 
     @ParameterizedTest
     @CsvSource({"TLSv1.2, 1", "TLSv1.2, 2", "TLSv1.3, 1", "TLSv1.3, 2"})
