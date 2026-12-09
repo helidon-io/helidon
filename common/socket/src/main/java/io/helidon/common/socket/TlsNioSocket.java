@@ -291,7 +291,7 @@ public final class TlsNioSocket extends NioSocket {
                 SSLEngineResult.Status status = result.getStatus();
 
                 if (status == SSLEngineResult.Status.CLOSED) {
-                    if (!inboundClosed) {
+                    if (closed) {
                         doClosure();
                     }
                     return peerAppData.position() == 0 ? null : appBytes();
@@ -499,6 +499,9 @@ public final class TlsNioSocket extends NioSocket {
         SSLEngineResult result;
         SSLEngineResult.Status status;
         if (closed || inboundClosed) {
+            if (engine.getUseClientMode() && !inboundClosed) {
+                throw new SSLException("TLS input closed without receiving close_notify");
+            }
             throw new DataReader.InsufficientDataAvailableException();
         }
         boolean needData;
@@ -521,6 +524,9 @@ public final class TlsNioSocket extends NioSocket {
                     x = read(peerNetData);
                 } while (x == 0);
                 if (x == -1) {
+                    if (engine.getUseClientMode()) {
+                        throw new SSLException("TLS transport closed without receiving close_notify");
+                    }
                     throw new DataReader.InsufficientDataAvailableException();
                 }
                 peerNetData.flip();
@@ -552,6 +558,7 @@ public final class TlsNioSocket extends NioSocket {
                 } else {
                     closed = true;
                 }
+                inboundClosed = true;
                 return result;
             }
         } while (status != SSLEngineResult.Status.OK);
