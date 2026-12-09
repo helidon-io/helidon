@@ -134,7 +134,7 @@ public class CorsValidatorTest {
         var response = response(responseHeaders);
 
         boolean success = validator.checkOptions(request(Method.OPTIONS, "/test", WritableHeaders.create()),
-                                                 response);
+                                                 response).shouldContinue();
 
         assertThat("CORS should succeed, as this is not a CORS request", success, is(true));
         verify(response, never()).status(statusCaptor.capture());
@@ -160,7 +160,7 @@ public class CorsValidatorTest {
         var response = response(responseHeaders);
 
         boolean success = validator.checkOptions(request(Method.OPTIONS, "/test", requestHeaders),
-                                                 response);
+                                                 response).shouldContinue();
 
         assertThat("CORS should succeed, as this is a same origin CORS request", success, is(true));
         verify(response, never()).status(statusCaptor.capture());
@@ -186,7 +186,7 @@ public class CorsValidatorTest {
         when(response.status(statusCaptor.capture())).thenReturn(response);
 
         boolean success = validator.checkOptions(request(Method.OPTIONS, "/test", requestHeaders),
-                                                 response);
+                                                 response).shouldContinue();
 
         assertThat("CORS should succeed, as this is a GET request and defaults are configured", success, is(true));
         verify(response, never()).status(statusCaptor.capture());
@@ -246,7 +246,7 @@ public class CorsValidatorTest {
         var response = response(responseHeaders);
 
         boolean success = validator.checkOptions(request(Method.OPTIONS, "/test", requestHeaders),
-                                                 response);
+                                                 response).shouldContinue();
 
         assertThat("CORS should ignore disabled preflight paths and continue with the next match", success, is(true));
         assertThat(responseHeaders, hasHeaderValue(ACCESS_CONTROL_ALLOW_ORIGIN, is(origin)));
@@ -368,7 +368,7 @@ public class CorsValidatorTest {
 
         // even GET method fails, as we disabled defaults
         boolean success = validator.checkOptions(request(Method.OPTIONS, "/test", requestHeaders),
-                                                 response);
+                                                 response).shouldContinue();
 
         assertThat("CORS should fail, as this is a PUT request with default config", success, is(false));
         assertThat(statusCaptor.getValue(), is(Status.FORBIDDEN_403));
@@ -426,7 +426,7 @@ public class CorsValidatorTest {
 
         // even GET method fails, as we disabled defaults
         boolean success = validator.checkOptions(request(Method.OPTIONS, "/test", requestHeaders),
-                                                 response);
+                                                 response).shouldContinue();
 
         assertThat("CORS should fail, as this is a PUT request and no defaults are configured", success, is(false));
         assertThat(statusCaptor.getValue(), is(Status.FORBIDDEN_403));
@@ -456,7 +456,7 @@ public class CorsValidatorTest {
 
         // even GET method fails, as we disabled defaults
         boolean success = validator.checkOptions(request(Method.OPTIONS, "/test", requestHeaders),
-                                                 response);
+                                                 response).shouldContinue();
 
         assertThat("CORS should fail, as this is a bad origin CORS request (all should be forbidden)", success, is(false));
         assertThat(statusCaptor.getValue(), is(Status.FORBIDDEN_403));

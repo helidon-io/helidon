@@ -16,10 +16,17 @@
 
 package io.helidon.webserver.http;
 
+import java.io.IOException;
+import java.io.UncheckedIOException;
 import java.util.List;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.Map;
 import java.util.concurrent.atomic.AtomicBoolean;
 
+import io.helidon.http.BadRequestException;
+import io.helidon.http.DirectHandler;
+import io.helidon.http.HttpPrologue;
+import io.helidon.http.Method;
 import io.helidon.webserver.CloseConnectionException;
 import io.helidon.webserver.ConnectionContext;
 
@@ -43,6 +50,7 @@ class FiltersTest {
         when(response.isSent()).thenAnswer(_ -> sent.get());
         var context = mock(ConnectionContext.class, RETURNS_DEEP_STUBS);
         var request = mock(RoutingRequest.class, RETURNS_DEEP_STUBS);
+        when(request.prologue()).thenReturn(HttpPrologue.create("HTTP/1.1", "HTTP", "1.1", Method.GET, "/", true));
         var handlers = ErrorHandlers.create(Map.of(IllegalStateException.class, (_, _, _) -> sent.set(true)));
         var filters = Filters.create(handlers, List.of((chain, _, _) -> {
             try {
@@ -64,6 +72,7 @@ class FiltersTest {
         var response = mock(RoutingResponse.class);
         var context = mock(ConnectionContext.class, RETURNS_DEEP_STUBS);
         var request = mock(RoutingRequest.class, RETURNS_DEEP_STUBS);
+        when(request.prologue()).thenReturn(HttpPrologue.create("HTTP/1.1", "HTTP", "1.1", Method.GET, "/", true));
         var failure = new CloseConnectionException("Synthetic closed connection");
         var filters = Filters.create(ErrorHandlers.create(Map.of()), List.of((chain, _, _) -> {
             try {
@@ -79,4 +88,50 @@ class FiltersTest {
                 () -> filters.filter(context, request, response, () -> null)), sameInstance(failure));
         assertThat(observed.get(), is(true));
     }
+    @Test
+    void rawIoFailureRemainsTerminalAcrossEveryFilterBoundary() {
+        var response = mock(RoutingResponse.class);
+        when(response.resetEntity()).thenReturn(true);
+        var context = mock(ConnectionContext.class, RETURNS_DEEP_STUBS);
+        var request = mock(RoutingRequest.class, RETURNS_DEEP_STUBS);
+        when(request.prologue()).thenReturn(HttpPrologue.create("HTTP/1.1", "HTTP", "1.1", Method.GET, "/", true));
+        var handlersInvoked = new AtomicInteger();
+        var failure = new UncheckedIOException(new IOException("Synthetic transport failure"));
+        var observed = new AtomicBoolean();
+        var filters = Filters.create(ErrorHandlers.create(Map.of(UncheckedIOException.class,
+                (_, _, _) -> handlersInvoked.incrementAndGet())), List.of((chain, _, _) -> {
+                    try {
+                        chain.proceed();
+                    } catch (UncheckedIOException e) {
+                        observed.set(e == failure);
+                        throw e;
+                    }
+                }, (_, _, _) -> { throw failure; }));
+        assertThat(assertThrows(UncheckedIOException.class,
+                () -> filters.filter(context, request, response, () -> null)), sameInstance(failure));
+        assertThat(observed.get(), is(true));
+        assertThat(handlersInvoked.get(), is(0));
+    }
+
+    @Test
+    void failingDirectHandlerIsNotRedispatchedByEnclosingFilters() {
+        var response = mock(RoutingResponse.class);
+        when(response.resetEntity()).thenReturn(true);
+        var context = mock(ConnectionContext.class, RETURNS_DEEP_STUBS);
+        var request = mock(RoutingRequest.class, RETURNS_DEEP_STUBS);
+        when(request.prologue()).thenReturn(HttpPrologue.create("HTTP/1.1", "HTTP", "1.1", Method.GET, "/", true));
+        var invocations = new AtomicInteger();
+        var failure = new BadRequestException("Synthetic direct-handler failure");
+        when(context.listenerContext().directHandlers()).thenReturn(DirectHandlers.builder()
+                .addHandler(DirectHandler.EventType.BAD_REQUEST, (_, _, _, _, _) -> {
+                    invocations.incrementAndGet();
+                    throw failure;
+                }).build());
+        var filters = Filters.create(ErrorHandlers.create(Map.of()), List.of(
+                (chain, _, _) -> chain.proceed(), (chain, _, _) -> chain.proceed(),
+                (_, _, _) -> { throw new BadRequestException("Synthetic routing failure"); }));
+        assertThrows(CloseConnectionException.class, () -> filters.filter(context, request, response, () -> null));
+        assertThat(invocations.get(), is(1));
+    }
+
 }

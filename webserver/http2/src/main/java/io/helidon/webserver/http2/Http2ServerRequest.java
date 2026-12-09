@@ -80,6 +80,7 @@ class Http2ServerRequest implements RoutingRequest {
     private UnaryOperator<InputStream> streamFilter = UnaryOperator.identity();
     private String matchingPattern;
     private Supplier<Optional<String>> matchingPatternSupplier;
+    private boolean resetRequested;
 
     Http2ServerRequest(ConnectionContext ctx,
                        HttpSecurity security,
@@ -155,6 +156,12 @@ class Http2ServerRequest implements RoutingRequest {
 
     @Override
     public void reset() {
+        // The runner cancels unread DATA after the final response has been published.
+        resetRequested = true;
+    }
+
+    boolean resetRequested() {
+        return resetRequested;
     }
 
     @Override

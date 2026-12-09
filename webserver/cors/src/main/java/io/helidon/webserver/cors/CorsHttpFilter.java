@@ -53,8 +53,9 @@ class CorsHttpFilter implements Filter {
     }
 
     private void optionsMethod(FilterChain chain, RoutingRequest req, RoutingResponse res) {
-        if (validator.checkOptions(req, res)) {
-            if (CorsValidator.isPreflight(req)) {
+        var result = validator.checkOptions(req, res);
+        if (result.shouldContinue()) {
+            if (result.preflight()) {
                 // A validated preflight needs no endpoint. Filters handle downstream failures before
                 // proceed() returns, so select the fallback status at the response boundary instead.
                 res.beforeSend(() -> {

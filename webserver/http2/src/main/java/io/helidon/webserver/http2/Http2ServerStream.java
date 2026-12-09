@@ -130,6 +130,11 @@ class Http2ServerStream extends Http2SubProtocolWriter implements Runnable, Http
     private volatile boolean resetStreamSent;
     private volatile boolean remoteCompleteAfterReset;
     private volatile boolean ignoreInboundDataAfterReset;
+    /**
+     * Rejection cleanup awaits terminal response publication after inbound work has stopped.
+     * Guarded by resetCompletionLock; the publisher claims the action once. NONE only means no cleanup is pending.
+     */
+    private RejectionCompletion pendingRejectionCompletion = RejectionCompletion.NONE;
     private boolean windowUpdatesClosed;
     private volatile boolean connectionAborted;
     // used from this instance and from connection
@@ -1247,6 +1252,7 @@ class Http2ServerStream extends Http2SubProtocolWriter implements Runnable, Http
     }
 
     private void publishCloseFromLocal() {
+        RejectionCompletion completion = RejectionCompletion.NONE;
         resetCompletionLock.lock();
         try {
             if (state == Http2StreamState.HALF_CLOSED_REMOTE || state == Http2StreamState.CLOSED) {
@@ -1258,8 +1264,15 @@ class Http2ServerStream extends Http2SubProtocolWriter implements Runnable, Http
             if (transportObservation != null) {
                 transportObservation.localEnd();
             }
+            if (pendingRejectionCompletion != RejectionCompletion.NONE) {
+                completion = pendingRejectionCompletion;
+                pendingRejectionCompletion = RejectionCompletion.NONE;
+            }
         } finally {
             resetCompletionLock.unlock();
+        }
+        if (completion != RejectionCompletion.NONE) {
+            completeRejectedStream(Http2ErrorCode.CANCEL, completion == RejectionCompletion.CANCEL_UPLOAD, false, false);
         }
     }
 
@@ -1648,6 +1661,7 @@ class Http2ServerStream extends Http2SubProtocolWriter implements Runnable, Http
                                                          http2Config.validateResponseHeaders(),
                                                          altSvcHeader);
             }
+            boolean terminalFailure = false;
             try {
                 if (outcome.disposition() == LimitAlgorithm.Outcome.Disposition.ACCEPTED) {
                     LimitAlgorithm.Outcome.Accepted accepted = (LimitAlgorithm.Outcome.Accepted) outcome;
@@ -1688,26 +1702,72 @@ class Http2ServerStream extends Http2SubProtocolWriter implements Runnable, Http
                 if (!handleHttpException(e)) {
                     return;
                 }
+            } catch (CloseConnectionException | UncheckedIOException failure) {
+                terminalFailure = true;
+                closeAfterRoutingFailure(failure);
+                throw failure;
             } finally {
-                try {
-                    if (this.state != Http2StreamState.CLOSED) {
-                        request.content().consume();
-                    }
-                } catch (RequestException e) {
-                    if (this.state != Http2StreamState.CLOSED) {
-                        throw e;
-                    }
-                }
-                if (this.state == Http2StreamState.CLOSED) {
-                    // already closed
-                } else if (this.state == Http2StreamState.HALF_CLOSED_REMOTE) {
-                    this.state = Http2StreamState.CLOSED;
-                } else {
-                    this.state = Http2StreamState.HALF_CLOSED_LOCAL;
+                if (!terminalFailure) {
+                    completeRequest(request);
                 }
             }
         } else {
             handleSubProtocol(selectedSubProtocol);
+        }
+    }
+
+    private void closeAfterRoutingFailure(Throwable failure) {
+        // Do not drain a body after a terminal routing/direct-handler failure.
+        try {
+            closeRejectedStream(Http2ErrorCode.INTERNAL, true);
+        } catch (RuntimeException | Error cleanup) {
+            if (cleanup != failure) {
+                failure.addSuppressed(cleanup);
+            }
+        }
+    }
+
+    private void completeRequest(Http2ServerRequest request) {
+        if (request.resetRequested()) {
+            completeRoutingRejection();
+            return;
+        }
+        try {
+            if (state != Http2StreamState.CLOSED) {
+                request.content().consume();
+            }
+        } catch (RequestException e) {
+            if (state != Http2StreamState.CLOSED) {
+                throw e;
+            }
+        }
+        if (state == Http2StreamState.HALF_CLOSED_REMOTE) {
+            state = Http2StreamState.CLOSED;
+        } else if (state != Http2StreamState.CLOSED) {
+            state = Http2StreamState.HALF_CLOSED_LOCAL;
+        }
+    }
+
+    private void completeRoutingRejection() {
+        boolean completeNow;
+        boolean resetRequestBody;
+        resetCompletionLock.lock();
+        try {
+            if (connectionAborted || remoteResetReceived) {
+                return;
+            }
+            resetRequestBody = prepareRejectedStream(false);
+            // This path does not run normal cleanup's state update, so local closure proves terminal publication.
+            completeNow = state == Http2StreamState.HALF_CLOSED_LOCAL || state == Http2StreamState.CLOSED;
+            if (!completeNow) {
+                pendingRejectionCompletion = resetRequestBody
+                        ? RejectionCompletion.CANCEL_UPLOAD : RejectionCompletion.CLOSE_STREAM;
+            }
+        } finally {
+            resetCompletionLock.unlock();
+        }
+        if (completeNow) {
+            completeRejectedStream(Http2ErrorCode.CANCEL, resetRequestBody, false, false);
         }
     }
 
@@ -1820,6 +1880,12 @@ class Http2ServerStream extends Http2SubProtocolWriter implements Runnable, Http
         if (transportObservation != null) {
             transportObservation.requestFailed();
         }
+    }
+
+    private enum RejectionCompletion {
+        NONE,
+        CLOSE_STREAM,
+        CANCEL_UPLOAD
     }
 
     private enum ControlEvent implements StreamEvent {

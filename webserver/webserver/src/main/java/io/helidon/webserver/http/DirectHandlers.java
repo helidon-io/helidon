@@ -97,12 +97,22 @@ public class DirectHandlers {
                 DirectHandler.TransportRequest request,
                 ServerResponse res,
                 boolean keepAlive) {
-        DirectHandler.TransportResponse response = handler(httpException.eventType()).handle(
-                request,
-                httpException.eventType(),
-                httpException.status(),
-                httpException.responseHeaders(),
-                httpException);
+        DirectHandler handler = handler(httpException.eventType());
+        DirectHandler.TransportResponse response;
+        if (httpException.eventType() == EventType.BAD_REQUEST && listenerContext != null) {
+            // Routing bad requests follow the same disclosure policy as protocol rejections.
+            String message = null;
+            if (listenerContext.config().errorHandling().includeEntity()) {
+                message = httpException.safeMessage()
+                        ? httpException.getMessage()
+                        : "Bad request, see server log for more information";
+            }
+            response = handler.handle(request, httpException.eventType(), httpException.status(),
+                                      httpException.responseHeaders(), message);
+        } else {
+            response = handler.handle(request, httpException.eventType(), httpException.status(),
+                                      httpException.responseHeaders(), httpException);
+        }
         var entity = response.entity();
         Status status = response.status();
         boolean headRequest = Method.HEAD_NAME.equals(request.method());

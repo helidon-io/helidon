@@ -16,9 +16,12 @@
 
 package io.helidon.webserver.cors;
 
+import java.net.URI;
+
 import io.helidon.http.HeaderNames;
 import io.helidon.http.HttpException;
 import io.helidon.http.Method;
+import io.helidon.http.Status;
 import io.helidon.http.NotFoundException;
 import io.helidon.webclient.http1.Http1Client;
 import io.helidon.webserver.WebServerConfig;
@@ -27,6 +30,7 @@ import io.helidon.webserver.testing.junit5.ServerTest;
 import io.helidon.webserver.testing.junit5.SetUpRoute;
 import io.helidon.webserver.testing.junit5.SetUpServer;
 
+import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.CsvSource;
 
@@ -37,9 +41,11 @@ import static org.hamcrest.Matchers.is;
 @ServerTest
 class CorsFilterErrorTest {
     private final Http1Client client;
+    private final URI uri;
 
-    CorsFilterErrorTest(Http1Client client) {
+    CorsFilterErrorTest(Http1Client client, URI uri) {
         this.client = client;
+        this.uri = uri;
     }
 
     @SetUpServer
@@ -79,4 +85,14 @@ class CorsFilterErrorTest {
             response.entity().consume();
         }
     }
+    @Test
+    void sameOriginOptionsWithPreflightHeadersRetainsNotFound() {
+        try (var response = client.method(Method.OPTIONS).path("/404")
+                .header(HeaderNames.ORIGIN, uri.getScheme() + "://" + uri.getRawAuthority())
+                .header(HeaderNames.ACCESS_CONTROL_REQUEST_METHOD, "GET").request()) {
+            assertThat(response.status(), is(Status.NOT_FOUND_404));
+            response.entity().consume();
+        }
+    }
+
 }

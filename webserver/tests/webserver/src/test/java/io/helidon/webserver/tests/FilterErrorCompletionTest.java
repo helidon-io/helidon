@@ -41,8 +41,9 @@ import static org.hamcrest.Matchers.is;
 
 class FilterErrorCompletionTest {
     @ParameterizedTest
-    @CsvSource({"false, false", "false, true", "true, false", "true, true"})
-    void badRequestCompletesBeforeEnclosingFiltersReturn(boolean customHandler, boolean fromRoute) throws Exception {
+    @CsvSource({"false, false, false", "false, true, false", "true, false, false", "true, true, false",
+                "false, false, true", "false, true, true", "true, false, true", "true, true, true"})
+    void badRequestCompletesBeforeEnclosingFiltersReturn(boolean customHandler, boolean fromRoute, boolean includeEntity) throws Exception {
         var invocations = new AtomicInteger();
         var directInvocations = new AtomicInteger();
         var observedStatus = new AtomicInteger();
@@ -52,6 +53,7 @@ class FilterErrorCompletionTest {
         var fallback = DirectHandler.defaultHandler();
         var server = WebServer.builder()
                 .host("127.0.0.1")
+                .errorHandling(it -> it.includeEntity(includeEntity))
                 .directHandlers(DirectHandlers.builder()
                         .addHandler(DirectHandler.EventType.BAD_REQUEST, (request, type, status, headers, message) -> {
                             directInvocations.incrementAndGet();
@@ -85,7 +87,13 @@ class FilterErrorCompletionTest {
             var client = Http1Client.builder().baseUri("http://127.0.0.1:" + server.port()).build();
             try (var response = client.get().request()) {
                 assertThat(response.status(), is(Status.BAD_REQUEST_400));
-                response.entity().consume();
+                assertThat(response.entity().hasEntity(), is(includeEntity));
+                if (includeEntity) {
+                    assertThat(response.entity().as(String.class), is(failure.getMessage()));
+                } else {
+                    assertThat(response.headers().contentLength().orElseThrow(), is(0L));
+                    response.entity().consume();
+                }
             }
             assertThat("The observer completed", finished.await(5, TimeUnit.SECONDS), is(true));
             assertThat("The routing handler runs once", invocations.get(), is(customHandler ? 1 : 0));

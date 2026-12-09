@@ -16,6 +16,7 @@
 
 package io.helidon.webserver.http;
 
+import java.io.UncheckedIOException;
 import java.net.SocketException;
 import java.util.IdentityHashMap;
 import java.util.Map;
@@ -82,7 +83,7 @@ public final class ErrorHandlers {
             if (response.hasEntity()) {
                 response.commit();
             }
-        } catch (CloseConnectionException e) {
+        } catch (CloseConnectionException | UncheckedIOException e) {
             // these errors must "bubble up"
             throw e;
         } catch (RequestException e) {
@@ -187,15 +188,25 @@ public final class ErrorHandlers {
             }
         }
         prepareContentEncoding(ctx, request, response);
-        ctx.listenerContext()
-                .directHandlers()
-                .handle(ctx.listenerContext(),
-                        e,
-                        DirectTransportRequest.create(request.prologue(), request.headers()),
-                        response,
-                        keepAlive);
-
-        response.commit();
+        try {
+            ctx.listenerContext()
+                    .directHandlers()
+                    .handle(ctx.listenerContext(),
+                            e,
+                            DirectTransportRequest.create(request.prologue(), request.headers()),
+                            response,
+                            keepAlive);
+            response.commit();
+            if (e.eventType() == DirectHandler.EventType.BAD_REQUEST) {
+                // Once the rejection is sent, the transport may discard an unfinished upload.
+                request.reset();
+            }
+        } catch (CloseConnectionException | UncheckedIOException failure) {
+            throw failure;
+        } catch (RuntimeException | Error failure) {
+            // Direct-handler failures cannot be redispatched through enclosing filter boundaries.
+            throw new CloseConnectionException("Direct error handler failed to complete the response", failure);
+        }
     }
 
     @SuppressWarnings("unchecked")
@@ -262,7 +273,7 @@ public final class ErrorHandlers {
                 return;
             }
             ctx.log(LOGGER, System.Logger.Level.TRACE, "Exception not handled.", e);
-        } catch (CloseConnectionException ex) {
+        } catch (CloseConnectionException | UncheckedIOException ex) {
             // A transport failure may have written a partial response. Never attempt a replacement.
             throw ex;
         } catch (HttpException ex) {

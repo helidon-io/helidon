@@ -61,10 +61,29 @@ class LimitsRoutingFeature implements HttpFeature, Weighted {
 
         try {
             chain.proceed();
-            token.success();
-        } catch (Throwable e) {
-            token.dropped();
-            throw e;
+        } catch (Throwable failure) {
+            try {
+                token.dropped();
+            } catch (RuntimeException | Error cleanup) {
+                if (cleanup != failure) {
+                    failure.addSuppressed(cleanup);
+                }
+            }
+            throw failure;
+        }
+        // Error handling completes before proceed() returns; classify the response just as transport limits do.
+        if (res.status().code() == Status.NOT_FOUND_404.code()) {
+            token.ignore();
+        } else {
+            boolean successful = switch (res.status().family()) {
+            case INFORMATIONAL, SUCCESSFUL, REDIRECTION -> true;
+            case CLIENT_ERROR, SERVER_ERROR, OTHER -> false;
+            };
+            if (successful) {
+                token.success();
+            } else {
+                token.dropped();
+            }
         }
     }
 }

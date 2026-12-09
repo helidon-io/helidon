@@ -76,17 +76,16 @@ class CorsValidator {
      *
      * @param req request
      * @param res response
-     * @return whether the check was a success, and we can invoke a (possible) endpoint
+     * @return whether processing may continue, retaining the validated preflight classification
      */
-    boolean checkOptions(ServerRequest req, ServerResponse res) {
+    OptionsResult checkOptions(ServerRequest req, ServerResponse res) {
         if (nonCorsRequest(req)) {
-            return true;
+            return OptionsResult.CONTINUE;
         }
-        // now we have a CORS request
         if (req.headers().contains(HeaderNames.ACCESS_CONTROL_REQUEST_METHOD)) {
-            return preFlightCheck(req, res);
+            return preFlightCheck(req, res) ? OptionsResult.PREFLIGHT : OptionsResult.STOP;
         }
-        return flightCheck(req, res);
+        return flightCheck(req, res) ? OptionsResult.CONTINUE : OptionsResult.STOP;
     }
 
     /**
@@ -171,4 +170,18 @@ class CorsValidator {
         // and forbids all - why was it not invoked?
         // throw new IllegalStateException("Failed to validated CORS in request.");
     }
+    enum OptionsResult {
+        CONTINUE,
+        PREFLIGHT,
+        STOP;
+
+        boolean shouldContinue() {
+            return this != STOP;
+        }
+
+        boolean preflight() {
+            return this == PREFLIGHT;
+        }
+    }
+
 }
