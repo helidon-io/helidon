@@ -8,6 +8,10 @@ description: "Typed channels, batching, and connectors for Helidon Messaging"
 Helidon Messaging delivers messages over named, typed channels. A message carries a payload and can include headers.
 A connector links a channel in your application to an external system such as a message broker.
 
+Declare channels with annotations and named emitters. Helidon does most of the wiring at build time: it validates
+annotated methods and generates registrations for consumers and named emitters. At startup, the runtime combines
+those registrations with your configuration to build and validate the messaging graph.
+
 For example, an order can reach a handler in three steps:
 
 1. A producer sends the order to a JMS queue named `orders-in`.
@@ -25,7 +29,7 @@ In the diagram, `primary` is the name of the JMS connector used in the YAML snip
 
 ![Java and YAML bindings for the orders channel: incoming connector, emitter, and processor inputs; receiver, processor, and outgoing connector outputs.](../../images/messaging/channel.svg)
 
-To set this up, add the [Messaging runtime and build dependencies](#dependencies-and-code-generation) and
+To set this up, add the [Messaging dependencies](#maven-coordinates), configure [code generation](#code-generation), and
 [configure a connector](connectors.md#configure-connectors) for your broker. See the
 [configuration reference](#configuration-reference) for channel and graph settings. To build the graph manually
 in Java, see the [Imperative API](imperative.md).
@@ -39,17 +43,10 @@ discarding an exhausted incoming delivery.
 > Helidon Messaging is a preview feature. Its API is supported for external
 > use and may change incompatibly between minor releases.
 
-## Declarative API
+## Maven Coordinates
 
-Declare channels with annotations and named emitters. Helidon does most of the wiring at build time: it validates
-annotated methods and generates registrations for consumers and named emitters. At startup, the runtime combines
-those registrations with your configuration to build and validate the messaging graph.
-
-## Dependencies and code generation
-
-Add the messaging runtime. Its version is normally managed by the Helidon application parent or BOM. The processor
-and plugin examples below use `${helidon.version}`; define that property when it is not inherited from a Helidon
-application parent. Add the configuration parser used by the application as a regular dependency:
+Add the messaging runtime and the configuration parser your application uses. The Helidon application parent or BOM
+normally manages their versions. This example uses YAML:
 
 ```xml
 <dependencies>
@@ -68,6 +65,11 @@ Concrete Kafka, JMS, and Pulsar connector implementations are in the
 [Helidon Extensions repository](https://github.com/helidon-io/helidon-extensions) and are consumed separately once
 they are built against this core API. Their artifacts and connector-specific configuration documentation are versioned
 there. The core runtime discovers connector providers through the Service Registry.
+
+## Code generation
+
+The examples below use `${helidon.version}` for the annotation processor and Maven plugin. Define that property
+if your application does not inherit it from a Helidon application parent.
 
 Configure the Helidon annotation-processor bundle on the compiler annotation processor path. The bundle includes the
 Service Registry and declarative code generators, including messaging:
@@ -339,7 +341,7 @@ Helidon rejects wildcard types, raw emitters, and unresolved type variables duri
 Emitter<?> orders;
 ```
 
-### Choosing an emit overload
+### Emitter overloads
 
 Java selects the overload from the declared emitter and argument types. With the injected `Emitter<Order>` above,
 each line below sends one delivery:

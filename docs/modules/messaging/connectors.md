@@ -121,7 +121,7 @@ runtime but should be present while compiling a typed connector configuration:
 
 Also add the transport client used by the connector.
 
-Use the [annotation-processor setup](declarative.md#dependencies-and-code-generation). It generates the configuration prototype and the
+Use the [annotation-processor setup](declarative.md#code-generation). It generates the configuration prototype and the
 Service Registry descriptor for the provider. A JPMS connector module using a generated public configuration typically
 has this shape:
 
