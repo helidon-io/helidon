@@ -208,20 +208,21 @@ final class ConfigSourcesRuntime {
                     .map(objectNode -> (ObjectNode) ConfigNodeHelper.fromSource(objectNode, source.description()))));
         }
 
-        Set<String> allKeys = loadedData.stream()
-                .map(RuntimeWithData::data)
-                .flatMap(Optional::stream)
-                .flatMap(this::streamKeys)
-                .collect(Collectors.toSet());
-
-        if (allKeys.isEmpty()) {
+        if (loadedData.stream().noneMatch(data -> data.data().isPresent())) {
             return Optional.empty();
         }
 
-        // now we have all the keys, let's load them from the lazy sources
-        for (RuntimeWithData data : loadedData) {
-            if (data.runtime().isLazy()) {
-                data.data(loadLazy(data.runtime(), allKeys));
+        if (loadedData.stream().anyMatch(data -> data.runtime().isLazy())) {
+            Set<String> allKeys = loadedData.stream()
+                    .map(RuntimeWithData::data)
+                    .flatMap(Optional::stream)
+                    .flatMap(this::streamKeys)
+                    .collect(Collectors.toSet());
+
+            for (RuntimeWithData data : loadedData) {
+                if (data.runtime().isLazy()) {
+                    data.data(loadLazy(data.runtime(), allKeys));
+                }
             }
         }
 
