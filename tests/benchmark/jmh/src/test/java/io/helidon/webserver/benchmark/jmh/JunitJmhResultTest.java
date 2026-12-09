@@ -16,10 +16,13 @@
 
 package io.helidon.webserver.benchmark.jmh;
 
+import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.TimeUnit;
+
+import io.helidon.common.Errors;
 
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
@@ -127,29 +130,23 @@ class JunitJmhResultTest {
     @EnumSource(value = Mode.class, names = {"AverageTime", "Throughput"})
     void retainResultModeAndUnit(Mode mode) {
         RunResult result = runResult(mode);
-        String unit = result.getPrimaryResult().getScoreUnit();
         Map<String, BaseLine> baselines = new HashMap<>();
-        baselines.put(BENCHMARK_NAME, new BaseLine(BENCHMARK_NAME, 10, unit));
+        var baseline = BaseLine.create(runResult(mode, 10));
+        baselines.put(baseline.key(), baseline);
 
         var benchmark = Histogram.create(List.of(result), baselines).benchmarks.getFirst();
 
         assertThat(benchmark.mode(), is(mode));
-        assertThat(benchmark.scoreUnit(), is(unit));
+        assertThat(benchmark.scoreUnit(), is(result.getPrimaryResult().getScoreUnit()));
         assertThat(benchmark.baseLineScore(), is(10.0));
         assertThat(benchmark.currentScore(), is(20.0));
     }
 
     @ParameterizedTest
     @EnumSource(value = Mode.class, names = {"AverageTime", "Throughput"})
-    void createMissingBaseline(Mode mode) {
-        RunResult result = runResult(mode);
-        Map<String, BaseLine> baselines = new HashMap<>();
-
-        var benchmark = Histogram.create(List.of(result), baselines).benchmarks.getFirst();
-
-        assertThat(benchmark.baseLineScore(), is(20.0));
-        assertThat(baselines.get(BENCHMARK_NAME).getPrimaryMetric().getScoreUnit(), is(benchmark.scoreUnit()));
-        new JunitJmhRunnerTest().renderResult(benchmark);
+    void rejectMissingBaseline(Mode mode) {
+        assertThrows(Errors.ErrorMessagesException.class,
+                     () -> Histogram.create(List.of(runResult(mode)), new HashMap<>()));
     }
 
     @ParameterizedTest
@@ -157,28 +154,35 @@ class JunitJmhResultTest {
     void rejectIncompatibleBaselineUnit(String baselineUnit) {
         RunResult result = runResult(Mode.AverageTime);
         Map<String, BaseLine> baselines = new HashMap<>();
-        baselines.put(BENCHMARK_NAME, new BaseLine(BENCHMARK_NAME, 10, baselineUnit));
+        baselines.put(BaseLine.create(result).key(), new BaseLine(BENCHMARK_NAME, 10, baselineUnit));
 
-        var error = assertThrows(IllegalArgumentException.class, () -> Histogram.create(List.of(result), baselines));
+        var error = assertThrows(Errors.ErrorMessagesException.class, () -> Histogram.create(List.of(result), baselines));
 
         assertThat(error.getMessage(), containsString(BENCHMARK_NAME));
-        assertThat(error.getMessage(), containsString("baseline unit " + baselineUnit));
-        assertThat(error.getMessage(), containsString("current unit ns/op"));
+        assertThat(error.getMessage(), containsString("primary score unit must match the baseline"));
         assertThat(error.getMessage(), containsString("webserver.jmh.resetBaseline=true"));
     }
 
     private static RunResult runResult(Mode mode) {
+        return runResult(mode, 20);
+    }
+
+    private static RunResult runResult(Mode mode, int score) {
         var warmup = new IterationParams(IterationType.WARMUP, 0, TimeValue.NONE, 1);
-        var measurement = new IterationParams(IterationType.MEASUREMENT, 1, TimeValue.seconds(1), 1);
+        var measurement = new IterationParams(IterationType.MEASUREMENT, 4, TimeValue.seconds(1), 1);
         var params = new BenchmarkParams(BENCHMARK_NAME, BENCHMARK_NAME, false, 1, new int[] {1}, List.of(),
                                          1, 0, warmup, measurement, mode, new WorkloadParams(), TimeUnit.NANOSECONDS, 1,
                                          "java", List.of(), "test", "test", "test", "test", TimeValue.seconds(1));
-        var iteration = new IterationResult(params, measurement, new IterationResultMetaData(1, 1));
-        if (mode == Mode.Throughput) {
-            iteration.addResult(new ThroughputResult(ResultRole.PRIMARY, BENCHMARK_NAME, 20, 1, TimeUnit.NANOSECONDS));
-        } else {
-            iteration.addResult(new AverageTimeResult(ResultRole.PRIMARY, BENCHMARK_NAME, 1, 20, TimeUnit.NANOSECONDS));
+        var iterations = new ArrayList<IterationResult>();
+        for (int i = 0; i < 4; i++) {
+            var iteration = new IterationResult(params, measurement, new IterationResultMetaData(1, 1));
+            if (mode == Mode.Throughput) {
+                iteration.addResult(new ThroughputResult(ResultRole.PRIMARY, BENCHMARK_NAME, score, 1, TimeUnit.NANOSECONDS));
+            } else {
+                iteration.addResult(new AverageTimeResult(ResultRole.PRIMARY, BENCHMARK_NAME, 1, score, TimeUnit.NANOSECONDS));
+            }
+            iterations.add(iteration);
         }
-        return new RunResult(params, List.of(new BenchmarkResult(params, List.of(iteration))));
+        return new RunResult(params, List.of(new BenchmarkResult(params, iterations)));
     }
 }

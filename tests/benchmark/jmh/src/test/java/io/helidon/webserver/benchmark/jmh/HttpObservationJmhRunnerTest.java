@@ -16,7 +16,15 @@
 
 package io.helidon.webserver.benchmark.jmh;
 
+import java.io.IOException;
+import java.nio.file.Path;
+
+import io.helidon.common.Errors;
+
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.parallel.ResourceAccessMode;
+import org.junit.jupiter.api.parallel.ResourceLock;
+import org.junit.jupiter.api.parallel.Resources;
 import org.openjdk.jmh.profile.GCProfiler;
 import org.openjdk.jmh.results.format.ResultFormatType;
 import org.openjdk.jmh.runner.Runner;
@@ -24,22 +32,34 @@ import org.openjdk.jmh.runner.RunnerException;
 import org.openjdk.jmh.runner.options.OptionsBuilder;
 import org.openjdk.jmh.runner.options.TimeValue;
 
+@ResourceLock(value = Resources.SYSTEM_PROPERTIES, mode = ResourceAccessMode.READ)
 class HttpObservationJmhRunnerTest {
     @Test
-    void run() throws RunnerException {
-        new Runner(new OptionsBuilder()
+    void run() throws RunnerException, IOException {
+        Path baseline = Path.of(System.getProperty("http.observation.jmh.baseline", "http-observation-jmh-baseline.json"));
+        boolean reset = Boolean.getBoolean("webserver.jmh.resetBaseline");
+        JunitJmhRunnerTest.requireBaseline(baseline, reset);
+        var results = new Runner(new OptionsBuilder()
                 .include(".*HttpObservationJmhBenchmark.*")
                 .forks(Integer.getInteger("http.observation.jmh.forks", 3))
                 .threads(Integer.getInteger("http.observation.jmh.threads", 1))
                 .warmupIterations(Integer.getInteger("http.observation.jmh.warmupIterations", 5))
-                .warmupTime(TimeValue.seconds(1))
+                .warmupTime(TimeValue.milliseconds(Long.getLong("http.observation.jmh.iterationMillis", 1000)))
                 .measurementIterations(Integer.getInteger("http.observation.jmh.measurementIterations", 8))
-                .measurementTime(TimeValue.seconds(1))
+                .measurementTime(TimeValue.milliseconds(Long.getLong("http.observation.jmh.iterationMillis", 1000)))
                 .jvmArgsAppend("-Xms512m", "-Xmx512m")
                 .addProfiler(GCProfiler.class)
                 .shouldFailOnError(true)
                 .resultFormat(ResultFormatType.JSON)
                 .result(System.getProperty("http.observation.jmh.result", "target/http-observation-jmh.json"))
                 .build()).run();
+        var errors = Errors.collector();
+        for (var result : results) {
+            if (!result.getSecondaryResults().containsKey(BaseLine.ALLOCATION)) {
+                errors.fatal(result.getParams().getBenchmark() + " requires the gc.alloc.rate.norm allocation measurement");
+            }
+        }
+        errors.collect().checkValid();
+        JunitJmhRunnerTest.verifyResults(baseline, results, reset);
     }
 }

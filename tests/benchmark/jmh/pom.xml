@@ -312,6 +312,8 @@
                         <groupId>org.apache.maven.plugins</groupId>
                         <artifactId>maven-surefire-plugin</artifactId>
                         <configuration>
+                            <!-- Helidon bootstrap in another test must not install a serialization filter in a JMH host VM. -->
+                            <reuseForks>false</reuseForks>
                             <excludes combine.self="override">
                                 <exclude>**/*$*</exclude>
                             </excludes>

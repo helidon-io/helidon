@@ -3,15 +3,29 @@ Benchmarks
 
 # JMH
 
-JMH tests are being executed with maven profile `mvn clean install -Pjmh`, baseline result is created if
-file `benchmarks/jmh/jmh-baseline.json` doesn't exist. Baseline is used for current result comparison, if regression larger than
-error margin(15% by default)
-is detected, build fails.
+JMH campaigns run when the Maven `jmh` profile is enabled. `JunitJmhRunnerTest` compares the webserver suite against
+`tests/benchmark/jmh/jmh-baseline.json`; `HttpObservationJmhRunnerTest` also compares its HTTP filter/write cases
+automatically, using a separate baseline. Both use the shared Java `BaseLine` and `Histogram` infrastructure.
 
-The comparison treats higher throughput and lower average, sampled, or single-shot time as improvements. The error margin
-is a percentage of the current score. Histograms show the score unit reported by JMH; an existing baseline with a different
-unit must be regenerated before comparison. Deterministic runner tests execute with the ordinary `tests` profile;
-benchmark campaigns additionally require the `jmh` profile.
+Baseline creation or replacement requires `-Dwebserver.jmh.resetBaseline=true`. Verification fails if a baseline is missing,
+incompatible, or lacks any selected method/mode/parameter combination; it never creates or updates a baseline implicitly.
+Legacy baselines must be regenerated explicitly because they lack mode/parameter/configuration/confidence information.
+`webserver.jmh.baseline` selects the general webserver suite's baseline file.
+
+The comparison treats higher throughput and lower average, sampled, or single-shot time as improvements. It retains the
+existing timing tolerance: `webserver.jmh.errorMargin`, 15% of the **current** score by default. For these suites, benchmarks
+with a GC profiler also compare `gc.alloc.rate.norm` using `webserver.jmh.allocationMargin`, an absolute allowance of
+8 B/op by default. These configurable guardrails are not blanket acceptance of smaller regressions. An over-budget mean fails even
+when confidence intervals overlap; the failure distinguishes an established regression from an inconclusive comparison
+requiring more measurements. Units, mode, JVM/version/options, thread/fork counts, iteration settings, and parameter
+coverage must agree. Configuration violations are collected and reported without echoing JVM option values.
+
+Deterministic runner/fixture tests execute with the ordinary `tests` profile. Performance campaigns and comparisons run
+automatically for these two suites with `jmh`, on a host with a deliberately established baseline; no separate comparison
+command is needed. Other subsystem runners retain their existing behavior.
+The profile is not enabled in ordinary PR CI. It uses a separate Surefire JVM for each test class so Helidon bootstrap
+in another test cannot install a process-wide serialization filter that blocks JMH communication. Use a controlled
+performance host for timing gates.
 
 ```shell
 [ERROR] Failures: 
@@ -34,49 +48,44 @@ requests/responses and a consuming in-memory writer, excluding sockets, client s
 operations. Setup checks a completed 200 response and the expected entity before measurement. The GC profiler reports
 allocation per operation. These are successful-request hot-path measurements; correctness tests cover failing requests.
 
-Prepare the benchmark classes and dependency classpath after installing the prerequisites described above:
+After installing the appropriate baseline server artifacts and other prerequisites, establish a baseline explicitly:
 
 ```shell
-mvn -ntp -nsu -f tests/benchmark/jmh/pom.xml -DskipTests test-compile dependency:build-classpath \
-    -Dmdep.outputFile=target/http-observation-classpath.txt
+mvn -ntp -nsu -f tests/benchmark/jmh/pom.xml -Ptests,jmh \
+    -Dtest=HttpObservationJmhRunnerTest \
+    -Dhttp.observation.jmh.baseline=/path/to/reviewed-http-baseline.json \
+    -Dwebserver.jmh.resetBaseline=true test
 ```
 
-Build the baseline and candidate `helidon-webserver` JARs in separate checkouts using the same JDK, build settings, and
-prerequisites. Retain copies outside Maven's shared local repository. Then run both with identical benchmark bytecode
-and dependency JARs on the same idle machine:
+Install the candidate server artifacts, then run the same benchmark code and dependencies against that baseline:
 
 ```shell
-python3 tests/benchmark/jmh/scripts/run_http_observation.py \
-    --baseline-jar /path/to/baseline/helidon-webserver-28.0.0-SNAPSHOT.jar \
-    --candidate-jar /path/to/candidate/helidon-webserver-28.0.0-SNAPSHOT.jar \
-    --output /path/to/new-comparison-directory
+mvn -ntp -nsu -f tests/benchmark/jmh/pom.xml -Ptests,jmh \
+    -Dtest=HttpObservationJmhRunnerTest \
+    -Dhttp.observation.jmh.baseline=/path/to/reviewed-http-baseline.json test
 ```
 
-The runner uses three JVM forks, five one-second warmup iterations, eight one-second measurement iterations, one
-benchmark thread, and a fixed 512-MiB heap. `--forks`, `--threads`, `--warmups`, `--measurements`, and `--seconds` override
-these settings for both campaigns; `--include` selects the same benchmark-method regex in each. Preserve the JSON, logs,
-and manifest with the reviewed result: the manifest records
-the machine/JVM, server JAR hashes, benchmark bytecode hashes, and exact commands. It refuses an existing output directory.
-Repeat with the candidate/baseline run order reversed before accepting a borderline result. CPU frequency scaling,
-thermal drift, and other workloads still require a controlled performance host; this does not measure network throughput
-or tail latency under load. `HttpObservationJmhRunnerTest` provides the same default microbenchmark campaign under
-`-Ptests,jmh -Dtest=HttpObservationJmhRunnerTest` when only a single artifact is needed.
+The second command measures **and checks** timing/allocation for all ten parameter combinations. In a full module test
+run with `-Ptests,jmh`, Surefire selects this runner automatically alongside the existing runners; `-Dtest` above merely
+limits the campaign. Missing baselines fail before the campaign starts. Baseline establishment is explicitly identified
+as setup, not regression verification. Keep the baseline outside `target` so `clean` preserves it. The default file is
+`http-observation-jmh-baseline.json` in the benchmark module and is ignored by Git.
 
-The paired runner exits nonzero on a regression or inconclusive comparison. To check a future result against a retained,
-reviewed baseline separately:
+Use the same machine, JDK, benchmark bytecode, dependency versions, and measurement settings for both campaigns. Install
+baseline and candidate server artifacts in turn from their respective checkouts, or use isolated Maven repositories;
+Maven dependency selection determines which server is measured. Retain the exact artifacts and raw JMH JSON with the
+reviewed result. This runner does not swap artifacts or establish that two separate machines are comparable.
 
-```shell
-python3 tests/benchmark/jmh/scripts/compare_http_observation.py baseline.json candidate.json
-python3 -B -m unittest discover -s tests/benchmark/jmh/scripts -p 'test_*.py'
-```
+The default campaign uses three JVM forks, five one-second warmup iterations, eight one-second measurement iterations,
+one benchmark thread, a fixed 512-MiB heap, and the GC profiler. The properties `http.observation.jmh.forks`,
+`http.observation.jmh.threads`, `http.observation.jmh.warmupIterations`, `http.observation.jmh.measurementIterations`, and
+`http.observation.jmh.iterationMillis` override measurement settings. `http.observation.jmh.result` selects the raw JSON
+output (default `target/http-observation-jmh.json`); `http.observation.jmh.baseline` selects the saved baseline.
+Baseline metadata records the settings, parameter values, score units, confidence intervals, and normalized allocation.
+Every HTTP observation case requires the allocation measurement; unavailable allocation data fails verification.
 
-The comparison keys results by method **and parameters**, requires identical coverage, JVM/options, thread/fork counts,
-iteration settings, modes, and units, and never creates or silently updates a baseline. Its default budgets are a 10%
-increase in execution cost and 8 additional allocated bytes per operation; use `--max-slowdown` and `--max-allocation` to
-set agreed budgets. Exit 1 identifies a budget regression supported by separated JMH confidence intervals. Exit 2 identifies
-invalid inputs or an over-budget mean whose confidence intervals are inconclusive, requiring longer/repeated measurements.
-Timing gates belong on a controlled performance host, not ordinary shared CI workers. The comparator's deterministic
-unit tests cover deliberate timing/allocation regressions and invalid comparisons without timing-dependent assertions.
+Repeat borderline results with the run order reversed on an otherwise idle machine. CPU frequency scaling, thermal drift,
+and other workloads affect these microbenchmarks; they do not measure network throughput or tail latency under load.
 
 ## Adding JMH tests
 
@@ -259,7 +268,8 @@ repeated invocations within an iteration, and modes other than single-shot with 
 
 ## Troubleshooting
 
-When tests fails repeatedly without any code change, try regenerating baseline file
-with `mvn clean install -Pjmh -Dwebserver.jmh.resetBaseline=true`. If that doesn't help, you can also set different error margin (in
-percents) with
-`mvn clean install -Pjmh -Dwebserver.jmh.errorMargin=15`.
+When comparisons fail, inspect the reported configuration mismatch, budget regression, or inconclusive measurement first.
+Repeat measurements on the same idle performance host when appropriate. Replace a baseline only after reviewing and
+accepting the change, using `-Dwebserver.jmh.resetBaseline=true`; that invocation establishes a baseline and does not verify
+performance against the old one. `webserver.jmh.errorMargin` and `webserver.jmh.allocationMargin` configure the timing
+and allocation budgets respectively.

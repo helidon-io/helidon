@@ -16,16 +16,14 @@
 
 package io.helidon.webserver.benchmark.jmh;
 
-import java.io.File;
 import java.io.IOException;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.Collection;
-import java.util.Map;
-import java.util.function.Function;
-import java.util.stream.Collectors;
 import java.util.stream.Stream;
+
+import io.helidon.common.Errors;
 
 import org.hamcrest.MatcherAssert;
 import org.hamcrest.Matchers;
@@ -43,9 +41,12 @@ import org.openjdk.jmh.runner.options.Options;
 import org.openjdk.jmh.runner.options.OptionsBuilder;
 import org.openjdk.jmh.runner.options.TimeValue;
 
+import static org.junit.jupiter.api.Assertions.assertAll;
+
 @ResourceLock(value = Resources.SYSTEM_PROPERTIES, mode = ResourceAccessMode.READ)
 public class JunitJmhRunnerTest {
 
+    private static final String ALLOCATION_MARGIN_DEFAULT = "8";
     private static final String ERROR_MARGIN_PERCENT_DEFAULT = "15";
     private static final String ALL_BENCHMARKS = ".*JmhTest";
     private static final String HTTP2_REUSE_BENCHMARK =
@@ -55,6 +56,9 @@ public class JunitJmhRunnerTest {
     private static final int HTTP2_REUSE_THREADS = 1;
 
     static Stream<Histogram.Benchmark> httpBenchmarks() throws RunnerException, IOException {
+        Path baseline = Path.of(System.getProperty("webserver.jmh.baseline", "jmh-baseline.json"));
+        boolean reset = Boolean.getBoolean("webserver.jmh.resetBaseline");
+        requireBaseline(baseline, reset);
         Options defaultOptions = optionsBuilder("./target/benchmark-result.json")
                 .include(ALL_BENCHMARKS)
                 .exclude(HTTP2_REUSE_BENCHMARK)
@@ -78,24 +82,92 @@ public class JunitJmhRunnerTest {
         runResults.addAll(new Runner(http2ReuseOptions).run());
         runResults.addAll(new Runner(http2FlowControlOptions).run());
 
-        boolean resetBaseline = Boolean.parseBoolean(System.getProperty("webserver.jmh.resetBaseline", "false"));
+        return comparisons(baseline, runResults, reset).stream();
+    }
 
-        File baseLineFile = Path.of("jmh-baseline.json").toFile();
-        Map<String, BaseLine> baseLineMap;
-        if (resetBaseline || !baseLineFile.exists()) {
-            Files.deleteIfExists(baseLineFile.toPath());
-            baseLineMap = runResults.stream()
-                    .map(BaseLine::create)
-                    .collect(Collectors.toMap(BaseLine::getBenchmark, Function.identity()));
-        } else {
-            baseLineMap = BaseLine.load(baseLineFile.toPath());
+    static void requireBaseline(Path file, boolean reset) {
+        if (!reset && !Files.isRegularFile(file)) {
+            throw new IllegalStateException("JMH baseline file is required; establish one explicitly with "
+                                                    + "-Dwebserver.jmh.resetBaseline=true");
         }
+    }
 
-        Histogram histogram = Histogram.create(runResults, baseLineMap);
+    static Collection<Histogram.Benchmark> comparisons(Path file, Collection<RunResult> results, boolean reset)
+            throws IOException {
+        requireBaseline(file, reset);
+        margins();
+        var current = BaseLine.index(results.stream().map(BaseLine::create).toList());
+        var baseline = reset ? current : BaseLine.load(file);
+        Histogram histogram = Histogram.create(results, baseline);
+        if (reset) {
+            BaseLine.save(file, current);
+            System.out.println("JMH baseline explicitly established; this run is not regression verification.");
+        }
+        return histogram.benchmarks;
+    }
 
-        BaseLine.save(baseLineFile.toPath(), baseLineMap);
+    static void verifyResults(Path file, Collection<RunResult> results, boolean reset) throws IOException {
+        var comparisons = comparisons(file, results, reset);
+        var runner = new JunitJmhRunnerTest();
+        assertAll(comparisons.stream().map(benchmark -> () -> runner.renderResult(benchmark)));
+    }
 
-        return histogram.benchmarks.stream();
+    @ParameterizedTest(name = "{0}")
+    @MethodSource("httpBenchmarks")
+    void renderResult(Histogram.Benchmark benchmark) {
+        String render = benchmark.render();
+
+        Margins margins = margins();
+        double errorMargin = margins.percent();
+        double allocationMargin = margins.allocation();
+        boolean allocation = benchmark.scoreUnit().equals("B/op");
+        double errMargin = allocation ? allocationMargin : (benchmark.currentScore() / 100) * errorMargin;
+        String errMarginDesc = allocation ? allocationMargin + " B/op" : String.format("%.2f%%(%.2f)", errorMargin, errMargin);
+        boolean higherIsBetter = benchmark.higherIsBetter();
+        boolean separated = allocation
+                ? benchmark.current().lower() > benchmark.baseline().upper() + allocationMargin
+                : higherIsBetter
+                        ? benchmark.current().upper() * (1 + errorMargin / 100) < benchmark.baseline().lower()
+                        : benchmark.current().lower() * (1 - errorMargin / 100) > benchmark.baseline().upper();
+        String diagnosis = separated ? " regression detected." : " comparison inconclusive; budget exceeded; repeat measurements.";
+        MatcherAssert.assertThat(
+                "\n" + render + "\n" + benchmark.name() + diagnosis + " Error margin " + errMarginDesc,
+                higherIsBetter ? benchmark.currentScore() + errMargin : benchmark.currentScore() - errMargin,
+                higherIsBetter ? Matchers.greaterThanOrEqualTo(benchmark.baseLineScore())
+                        : Matchers.lessThanOrEqualTo(benchmark.baseLineScore()));
+
+        System.out.println(render);
+
+        if (benchmark.regression()) {
+            System.out.println("⚠ Still within the error margin " + errMarginDesc);
+        }
+    }
+
+    private static Margins margins() {
+        var errors = Errors.collector();
+        double percent = margin("webserver.jmh.errorMargin", ERROR_MARGIN_PERCENT_DEFAULT, true, errors);
+        double allocation = margin("webserver.jmh.allocationMargin", ALLOCATION_MARGIN_DEFAULT, false, errors);
+        errors.collect().checkValid();
+        return new Margins(percent, allocation);
+    }
+
+    private static double margin(String key, String defaultValue, boolean percentage, Errors.Collector errors) {
+        double value = Double.NaN;
+        try {
+            value = Double.parseDouble(System.getProperty(key, defaultValue));
+        } catch (NumberFormatException _) {
+            // Report the constraint without echoing the rejected property value.
+        }
+        if (!Double.isFinite(value)) {
+            errors.fatal(key + " must be a finite number");
+        }
+        if (value < 0) {
+            errors.fatal(key + " must be nonnegative");
+        }
+        if (percentage && value >= 100) {
+            errors.fatal(key + " must be less than 100 percent");
+        }
+        return value;
     }
 
     private static ChainedOptionsBuilder optionsBuilder(String resultFile) {
@@ -110,26 +182,6 @@ public class JunitJmhRunnerTest {
                 .measurementTime(TimeValue.seconds(2));
     }
 
-    @ParameterizedTest(name = "{0}")
-    @MethodSource("httpBenchmarks")
-    void renderResult(Histogram.Benchmark benchmark) {
-        String render = benchmark.render();
-
-        int errorMargin = Integer.parseInt(System.getProperty("webserver.jmh.errorMargin", ERROR_MARGIN_PERCENT_DEFAULT));
-        double errMargin = (benchmark.currentScore() / 100) * errorMargin;
-        String errMarginDesc = String.format("%s%%(%.2f)", errorMargin, errMargin);
-        boolean higherIsBetter = benchmark.higherIsBetter();
-        MatcherAssert.assertThat(
-                "\n" + render + "\n" +
-                        benchmark.name() + " regression detected. Error margin " + errMarginDesc,
-                higherIsBetter ? benchmark.currentScore() + errMargin : benchmark.currentScore() - errMargin,
-                higherIsBetter ? Matchers.greaterThanOrEqualTo(benchmark.baseLineScore())
-                        : Matchers.lessThanOrEqualTo(benchmark.baseLineScore()));
-
-        System.out.println(render);
-
-        if (benchmark.regression()) {
-            System.out.println("⚠ Still within the error margin " + errMarginDesc);
-        }
+    private record Margins(double percent, double allocation) {
     }
 }
