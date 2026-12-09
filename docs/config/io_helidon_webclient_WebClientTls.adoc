@@ -1,6 +1,6 @@
 ///////////////////////////////////////////////////////////////////////////////
 
-    Copyright (c) 2022 Oracle and/or its affiliates.
+    Copyright (c) 2022, 2026 Oracle and/or its affiliates.
 
     Licensed under the Apache License, Version 2.0 (the "License");
     you may not use this file except in compliance with the License.
@@ -43,6 +43,8 @@ Type: link:{javadoc-base-url}/io.helidon.webclient/io/helidon/webclient/WebClien
 |key |type |default value |description
 
 |`client.keystore` |xref:{rootdir}/config/io_helidon_common_pki_KeyConfig.adoc[KeyConfig] |{nbsp} |Client key store which contains client private key and certificate
+|`named-groups` |string[&#93; |{nbsp} |Ordered key exchange groups. Omission preserves provider defaults. An empty list disables named-group negotiation on providers that honor it. Requires the `SSLParameters.setNamedGroups` runtime API and provider support. Names must be nonblank and unique.
+|`protocols` |string[&#93; |{nbsp} |TLS protocols to enable. An empty list preserves provider defaults.
 |`server.cipher-suite` |string[&#93; |{nbsp} |List of allowed ciphers. If set, replaces those present by default
 |`server.disable-hostname-verification` |boolean |`false` |Whether this client should perform hostname verification
 |`server.trust-all` |boolean |`false` |Whether this client should trust all certificates

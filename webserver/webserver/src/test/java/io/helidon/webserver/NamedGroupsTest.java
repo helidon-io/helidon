@@ -1,0 +1,148 @@
+/*
+ * Copyright (c) 2026 Oracle and/or its affiliates.
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+package io.helidon.webserver;
+
+import java.time.Duration;
+import java.util.Arrays;
+import java.util.List;
+import java.util.Map;
+import java.util.concurrent.ExecutionException;
+import java.util.concurrent.TimeUnit;
+
+import javax.net.ssl.SSLException;
+import javax.net.ssl.SSLContext;
+import javax.net.ssl.SSLParameters;
+
+import io.helidon.common.configurable.Resource;
+import io.helidon.common.pki.KeyConfig;
+import io.helidon.config.Config;
+import io.helidon.config.ConfigSources;
+import io.helidon.webclient.WebClient;
+import io.helidon.webclient.WebClientTls;
+
+import org.junit.jupiter.api.Test;
+
+import static org.hamcrest.CoreMatchers.is;
+import static org.hamcrest.MatcherAssert.assertThat;
+import static org.junit.jupiter.api.Assertions.assertThrows;
+import static org.junit.jupiter.api.Assumptions.assumeTrue;
+
+class NamedGroupsTest {
+    private static final Duration TIMEOUT = Duration.ofSeconds(20);
+
+    @Test
+    void unsupportedRuntimeFailsClosed() {
+        assumeTrue(!supportsNamedGroups(), "Runtime supports SSLParameters.setNamedGroups");
+        assertThrows(IllegalStateException.class, () -> WebServerTls.builder().namedGroups(List.of("x25519")).build());
+    }
+
+    @Test
+    void classicalGroupsAndTlsReload() throws Exception {
+        assumeTrue(supportsNamedGroups(), "Runtime lacks SSLParameters.setNamedGroups");
+        WebServer server = start(serverTls("x25519"));
+        try {
+            assertThat(request(server, client("x25519")), is("named groups"));
+            assertRejected(server, client("secp256r1"));
+            server.updateTls(serverTls("secp256r1"));
+            assertThat(request(server, client("secp256r1")), is("named groups"));
+            assertRejected(server, client("x25519"));
+        } finally {
+            server.shutdown().await(TIMEOUT);
+        }
+    }
+
+    @Test
+    void hybridTls13FromConfigurationRejectsClassicalPeer() throws Exception {
+        assumeTrue(supportsHybridTls(), "Default SunJSSE runtime does not support X25519MLKEM768");
+        Config config = Config.create(ConfigSources.classpath("named-groups.yaml"));
+        WebServer server = WebServer.builder()
+                .config(config.get("server"))
+                .routing(routing -> routing.any((req, res) -> res.send("named groups")))
+                .build().start().await(TIMEOUT);
+        try {
+            WebClient hybrid = WebClient.builder().config(config.get("webclient")).keepAlive(false).build();
+            assertThat(request(server, hybrid), is("named groups"));
+            assertRejected(server, client("x25519"));
+        } finally {
+            server.shutdown().await(TIMEOUT);
+        }
+        WebServer classicalServer = start(serverTls("x25519"));
+        try {
+            assertRejected(classicalServer, client("X25519MLKEM768"));
+        } finally {
+            classicalServer.shutdown().await(TIMEOUT);
+        }
+    }
+
+    private static boolean supportsHybridTls() throws Exception {
+        SSLContext context = SSLContext.getDefault();
+        if (!"SunJSSE".equals(context.getProvider().getName())) {
+            return false;
+        }
+        try {
+            String[] groups = (String[]) SSLParameters.class.getMethod("getNamedGroups")
+                    .invoke(context.getSupportedSSLParameters());
+            return groups != null && Arrays.stream(groups).anyMatch("X25519MLKEM768"::equalsIgnoreCase);
+        } catch (NoSuchMethodException e) {
+            return false;
+        }
+    }
+
+    private static boolean supportsNamedGroups() {
+        try {
+            SSLParameters.class.getMethod("setNamedGroups", String[].class);
+            return true;
+        } catch (NoSuchMethodException e) {
+            return false;
+        }
+    }
+
+    private static WebServer start(WebServerTls tls) {
+        return WebServer.builder().tls(tls)
+                .routing(routing -> routing.any((req, res) -> res.send("named groups")))
+                .build().start().await(TIMEOUT);
+    }
+
+    private static WebServerTls serverTls(String group) {
+        Config config = Config.just(ConfigSources.create(Map.of("protocols.0", "TLSv1.3", "named-groups.0", group)));
+        return WebServerTls.builder().config(config)
+                .privateKey(KeyConfig.pemBuilder()
+                                    .key(Resource.create("ssl/key.pkcs8.pem"))
+                                    .certChain(Resource.create("ssl/certificate.pem")))
+                .build();
+    }
+
+    private static WebClient client(String group) {
+        return WebClient.builder().keepAlive(false)
+                .tls(WebClientTls.builder().trustAll(true).enabledProtocols(List.of("TLSv1.3"))
+                                     .namedGroups(List.of(group)).build())
+                .build();
+    }
+
+    private static String request(WebServer server, WebClient client) throws Exception {
+        return client.get().uri("https://localhost:" + server.port()).request(String.class)
+                .toCompletableFuture().get(TIMEOUT.toSeconds(), TimeUnit.SECONDS);
+    }
+
+    private static void assertRejected(WebServer server, WebClient client) {
+        ExecutionException failure = assertThrows(ExecutionException.class, () -> request(server, client));
+        Throwable cause = failure;
+        while (cause.getCause() != null && !(cause instanceof SSLException)) {
+            cause = cause.getCause();
+        }
+        assertThat("expected a TLS failure, got " + failure, cause instanceof SSLException, is(true));
+    }
+}

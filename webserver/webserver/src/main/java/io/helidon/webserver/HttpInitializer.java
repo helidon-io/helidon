@@ -28,6 +28,7 @@ import java.util.logging.Level;
 import java.util.logging.Logger;
 
 import javax.net.ssl.SSLEngine;
+import javax.net.ssl.SSLParameters;
 import javax.net.ssl.SSLPeerUnverifiedException;
 
 import io.helidon.webserver.ReferenceHoldingQueue.IndirectReference;
@@ -62,7 +63,7 @@ class HttpInitializer extends ChannelInitializer<SocketChannel> {
     private final SocketConfiguration soConfig;
     private final Router router;
     private final AtomicBoolean clearLock = new AtomicBoolean();
-    private volatile SslContext sslContext;
+    private volatile TlsContext tlsContext;
 
     /**
      * Reference queue that collects ReferenceHoldingQueue's when they become
@@ -85,7 +86,7 @@ class HttpInitializer extends ChannelInitializer<SocketChannel> {
                     DirectHandlers directHandlers) {
         this.soConfig = soConfig;
         this.router = router;
-        this.sslContext = sslContext;
+        this.tlsContext = sslContext == null ? null : new TlsContext(sslContext, soConfig.tls().orElseThrow());
         this.webServer = webServer;
         this.directHandlers = directHandlers;
     }
@@ -132,15 +133,15 @@ class HttpInitializer extends ChannelInitializer<SocketChannel> {
         });
     }
 
-    void updateSslContext(SslContext context) {
-        if (sslContext == null) {
+    void updateSslContext(SslContext context, WebServerTls tls) {
+        if (tlsContext == null) {
             throw new IllegalStateException("Current TLS context is not set, update not allowed");
         }
-        sslContext = context;
+        tlsContext = new TlsContext(context, tls);
     }
 
     boolean hasTls() {
-        return sslContext != null;
+        return tlsContext != null;
     }
 
     /**
@@ -155,10 +156,13 @@ class HttpInitializer extends ChannelInitializer<SocketChannel> {
         final ChannelPipeline p = ch.pipeline();
 
         SSLEngine sslEngine = null;
-        SslContext context = sslContext;
+        TlsContext context = tlsContext;
         if (context != null) {
-            SslHandler sslHandler = context.newHandler(ch.alloc());
+            SslHandler sslHandler = context.sslContext().newHandler(ch.alloc());
             sslEngine = sslHandler.engine();
+            SSLParameters parameters = sslEngine.getSSLParameters();
+            context.tls().configure(parameters);
+            sslEngine.setSSLParameters(parameters);
             p.addLast(sslHandler);
             sslHandler.handshakeFuture().addListener(future -> obtainClientCN(future, ch, sslHandler));
         }
@@ -257,5 +261,8 @@ class HttpInitializer extends ChannelInitializer<SocketChannel> {
             String channelId = channel != null ? channel.id().toString() : "N/A";
             LOGGER.finer("[Initializer: " + System.identityHashCode(this) + ", Channel: 0x" + channelId + "] " + msg);
         }
+    }
+
+    private record TlsContext(SslContext sslContext, WebServerTls tls) {
     }
 }

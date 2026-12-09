@@ -994,6 +994,45 @@ include::{rootdir}/includes/server/access-log-config-common.adoc[leveloffset=+1]
 
 Configure TLS either programmatically, or by the Helidon configuration framework.
 
+[[hybrid-key-exchange]]
+=== Hybrid key exchange
+
+`tls.named-groups` specifies an ordered list of key exchange groups. Omitting it preserves provider defaults.
+An empty list disables named-group negotiation on providers that honor it. Names must be nonblank and unique.
+Per-connection configuration uses `SSLParameters.setNamedGroups`, introduced in JDK 20.
+The runtime must expose that API. Explicit configuration fails if it is unavailable.
+Providers determine support for group names and may ignore this setting.
+
+The first Oracle JDK update providing SunJSSE `X25519MLKEM768` is
+https://www.oracle.com/java/technologies/javase/25-0-5-relnotes.html[Oracle JDK 25.0.5].
+On that runtime, the following configuration requires hybrid key exchange on full TLS 1.3 handshakes.
+Oracle's https://blogs.oracle.com/java/post-quantum-cryptography-in-long-term-support-jdk-releases[post-quantum roadmap]
+announces hybrid TLS key exchange for JDK 17 and JDK 21 in H1 2027.
+That schedule identifies planned support. A specific released update and its per-connection named-group API
+must be verified before using this configuration on those releases.
+
+[source,yaml]
+----
+server:
+  tls:
+    protocols: [TLSv1.3]
+    named-groups: [X25519MLKEM768]
+    private-key:
+      pem:
+        key:
+          resource:
+            resource-path: "ssl/key.pkcs8.pem"
+        cert-chain:
+          resource:
+            resource-path: "ssl/named-groups-certificate.pem"
+----
+
+Load the `server` node using `WebServer.create(routing, config.get("server"))`.
+The builder equivalent is `WebServerTls.builder().enabledProtocols("TLSv1.3")`
+with `.namedGroups(List.of("X25519MLKEM768"))` and the configured private key.
+Use the paired xref:webclient.adoc[WebClient configuration], then start a fresh client offering only `x25519`
+and verify the handshake fails. Use fresh TLS contexts and connections to avoid session resumption.
+
 === Configuring TLS in your code
 
 To configure TLS in WebServer programmatically create your keystore configuration and pass it to the WebServer builder.

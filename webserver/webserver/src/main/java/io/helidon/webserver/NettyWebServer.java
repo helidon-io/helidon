@@ -1,5 +1,5 @@
 /*
- * Copyright (c) 2017, 2023 Oracle and/or its affiliates.
+ * Copyright (c) 2017, 2026 Oracle and/or its affiliates.
  *
  * Licensed under the Apache License, Version 2.0 (the "License");
  * you may not use this file except in compliance with the License.
@@ -170,7 +170,7 @@ class NettyWebServer implements WebServer {
                     .map(WebServerTls::manager)
                     .ifPresent(manager -> manager.subscribe(newCtx -> {
                         SslContext newSslCtx = createSslContext(webServerTls.get(), newCtx);
-                        childHandler.updateSslContext(newSslCtx);
+                        childHandler.updateSslContext(newSslCtx, webServerTls.get());
                     }));
         }
 
@@ -478,7 +478,7 @@ class NettyWebServer implements WebServer {
                 throw new IllegalStateException("Tls could not be updated. WebServerTls is required to be enabled");
             }
             SslContext context = createSslContext(tls);
-            httpInitializer.updateSslContext(context);
+            httpInitializer.updateSslContext(context, tls);
         }
     }
 

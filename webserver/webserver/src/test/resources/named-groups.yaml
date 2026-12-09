@@ -1,0 +1,22 @@
+server:
+  port: 0
+  tls:
+    protocols: [TLSv1.3]
+    named-groups: [X25519MLKEM768]
+    private-key:
+      pem:
+        key:
+          resource:
+            resource-path: "ssl/key.pkcs8.pem"
+        cert-chain:
+          resource:
+            resource-path: "ssl/named-groups-certificate.pem"
+webclient:
+  tls:
+    protocols: [TLSv1.3]
+    named-groups: [X25519MLKEM768]
+    server:
+      pem:
+        certificates:
+          resource:
+            resource-path: "ssl/named-groups-certificate.pem"
