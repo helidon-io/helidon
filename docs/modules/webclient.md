@@ -667,6 +667,32 @@ WebClient.builder()
 2. Passing the client configuration node
 <!--@mdc :: -->
 
+#### Requiring hybrid post-quantum key exchange
+
+With the JDK's SunJSSE provider, enable only TLS 1.3 and offer only
+`X25519MLKEM768`. A full handshake fails if the server cannot use that group.
+Omitting `named-groups` uses the provider defaults, while `named-groups: []` disables group negotiation.
+
+```yaml [application.yaml]
+client:
+  base-uri: "https://localhost:8443"
+  tls:
+    # Uncomment if SunJSSE is installed but another TLS provider is the default.
+    # provider: SunJSSE
+    protocols: ["TLSv1.3"]
+    cipher-suite: ["TLS_AES_256_GCM_SHA384"]
+    named-groups: ["X25519MLKEM768"]
+    trust:
+      pem:
+        certificates:
+          resource:
+            path: "ca.pem"
+```
+
+Put the issuing CA's certificate in `ca.pem`, or omit `trust` if the JDK already
+trusts the server's certificate. The certificate must cover the hostname in `base-uri`.
+See the [matching WebServer configuration](webserver/webserver.md#requiring-hybrid-post-quantum-key-exchange).
+
 #### Configuring TLS SNI
 
 When `sni` is not configured, WebClient preserves the configured TLS
