@@ -23,6 +23,7 @@ import java.io.UncheckedIOException;
 import java.lang.invoke.MethodHandles;
 import java.lang.invoke.VarHandle;
 import java.net.SocketException;
+import java.net.SocketTimeoutException;
 import java.util.ArrayDeque;
 import java.util.List;
 import java.util.Objects;
@@ -734,6 +735,9 @@ class Http2ServerStream extends Http2SubProtocolWriter implements Runnable, Http
         boolean connectionFailed = false;
         boolean resetSent = false;
         try {
+            if (ctx.writeTimedOut()) {
+                throw new SocketWriterException(new SocketTimeoutException("Socket write timed out"));
+            }
             handle();
             completed = true;
         } catch (SocketWriterException e) {
@@ -1701,6 +1705,12 @@ class Http2ServerStream extends Http2SubProtocolWriter implements Runnable, Http
                 decoder = ContentDecoder.NO_OP;
             }
             LimitAlgorithm.Outcome outcome = requestLimit.tryAcquireOutcome(true);
+            if (ctx.writeTimedOut()) {
+                if (outcome instanceof LimitAlgorithm.Outcome.Accepted accepted) {
+                    accepted.token().dropped();
+                }
+                throw new SocketWriterException(new SocketTimeoutException("Socket write timed out"));
+            }
             Http2ServerRequest request = Http2ServerRequest.create(ctx,
                                                                    routing.security(),
                                                                    prologue,
