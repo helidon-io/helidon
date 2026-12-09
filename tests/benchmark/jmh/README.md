@@ -26,6 +26,15 @@ Expected: a value equal to or greater than <44877.471663551245>
 New JMH tests classes should be created in `benchmarks/jmh/src/main/java/io/helidon/tests/benchmark/jmh/`
 with simple name ending with `JMHTest`.
 
+The blocking TLS handshake benchmark measures a fresh TLS 1.3 connection and a small HTTP/1 response.
+It runs with `x25519` and `X25519MLKEM768`, each with the listener using its default TLS parameters
+and with the listener restricted to the client's protocol, cipher suite, and group.
+Run it on a TLS provider supporting `X25519MLKEM768`, such as Oracle JDK 25.0.5 or JDK 27.
+
+```shell
+mvn test -Ptests,jmh -pl :helidon-tests-benchmark-jmh -Dtest=TlsBlockingHandshakeJmhRunnerTest
+```
+
 ## Troubleshooting
 
 When tests fails repeatedly without any code change, try regenerating baseline file

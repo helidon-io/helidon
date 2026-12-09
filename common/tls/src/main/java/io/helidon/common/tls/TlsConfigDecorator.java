@@ -1,5 +1,5 @@
 /*
- * Copyright (c) 2023 Oracle and/or its affiliates.
+ * Copyright (c) 2023, 2026 Oracle and/or its affiliates.
  *
  * Licensed under the Apache License, Version 2.0 (the "License");
  * you may not use this file except in compliance with the License.
@@ -37,6 +37,8 @@ class TlsConfigDecorator implements Prototype.BuilderDecorator<TlsConfig.Builder
             return;
         }
         SSLParameters parameters = new SSLParameters();
+        // Prefer the server's cipher-suite order, as SunJSSE does by default.
+        parameters.setUseCipherSuitesOrder(true);
 
         if (!target.applicationProtocols().isEmpty()) {
             parameters.setApplicationProtocols(target.applicationProtocols().toArray(new String[0]));
@@ -47,6 +49,7 @@ class TlsConfigDecorator implements Prototype.BuilderDecorator<TlsConfig.Builder
         if (!target.enabledCipherSuites().isEmpty()) {
             parameters.setCipherSuites(target.enabledCipherSuites().toArray(new String[0]));
         }
+        target.namedGroups().ifPresent(groups -> parameters.setNamedGroups(groups.toArray(new String[0])));
         if (Tls.ENDPOINT_IDENTIFICATION_NONE.equals(target.endpointIdentificationAlgorithm())) {
             parameters.setEndpointIdentificationAlgorithm("");
         } else {

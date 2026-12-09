@@ -70,6 +70,17 @@ TLS configuration - common for server and client
 </tr>
 <tr>
 <td>
+<code>named-<wbr>groups</code>
+</td>
+<td>
+<code>List&lt;<wbr>String&gt;</code>
+</td>
+<td>
+</td>
+<td>When Helidon creates SSL parameters, omitting this option preserves the provider's default key exchange groups, while providers that honor the setting disable named-group negotiation for an empty list and interpret the preference order of a nonempty list</td>
+</tr>
+<tr>
+<td>
 <code>endpoint-<wbr>identification-<wbr>algorithm</code>
 </td>
 <td>

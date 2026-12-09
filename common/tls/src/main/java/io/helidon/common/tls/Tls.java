@@ -59,6 +59,7 @@ public class Tls implements RuntimeType.Api<TlsConfig> {
 
     private final SSLContext sslContext;
     private final SSLParameters sslParameters;
+    private final int namedGroupsHash;
     private final SSLSocketFactory sslSocketFactory;
     private final SSLServerSocketFactory sslServerSocketFactory;
     private final boolean enabled;
@@ -70,6 +71,7 @@ public class Tls implements RuntimeType.Api<TlsConfig> {
         // of the manager to provide
         this.tlsConfig = Objects.requireNonNull(config);
         this.sslParameters = copySslParameters(config.sslParameters().orElseThrow());
+        this.namedGroupsHash = Arrays.hashCode(sslParameters.getNamedGroups());
         this.enabled = config.enabled();
 
         if (config.enabled()) {
@@ -160,7 +162,7 @@ public class Tls implements RuntimeType.Api<TlsConfig> {
     @Override
     public int hashCode() {
         if (enabled) {
-            return 31 * Objects.hash(sslContext()) + hashCode(sslParameters());
+            return 31 * Objects.hash(sslContext()) + sslParametersHashCode();
         }
         return Objects.hash(Tls.class);
     }
@@ -294,19 +296,20 @@ public class Tls implements RuntimeType.Api<TlsConfig> {
         return parameters;
     }
 
-    private static int hashCode(SSLParameters first) {
-        int result = Objects.hash(first.getAlgorithmConstraints(),
-                                  first.getEnableRetransmissions(),
-                                  first.getEndpointIdentificationAlgorithm(),
-                                  first.getMaximumPacketSize(),
-                                  first.getNeedClientAuth(),
-                                  first.getUseCipherSuitesOrder(),
-                                  first.getWantClientAuth(),
-                                  first.getServerNames(),
-                                  first.getSNIMatchers());
-        result = 31 * result + Arrays.hashCode(first.getApplicationProtocols());
-        result = 31 * result + Arrays.hashCode(first.getCipherSuites());
-        result = 31 * result + Arrays.hashCode(first.getProtocols());
+    private int sslParametersHashCode() {
+        int result = Objects.hash(sslParameters.getAlgorithmConstraints(),
+                                  sslParameters.getEnableRetransmissions(),
+                                  sslParameters.getEndpointIdentificationAlgorithm(),
+                                  sslParameters.getMaximumPacketSize(),
+                                  sslParameters.getNeedClientAuth(),
+                                  sslParameters.getUseCipherSuitesOrder(),
+                                  sslParameters.getWantClientAuth(),
+                                  sslParameters.getServerNames(),
+                                  sslParameters.getSNIMatchers());
+        result = 31 * result + Arrays.hashCode(sslParameters.getApplicationProtocols());
+        result = 31 * result + Arrays.hashCode(sslParameters.getCipherSuites());
+        result = 31 * result + namedGroupsHash;
+        result = 31 * result + Arrays.hashCode(sslParameters.getProtocols());
 
         return result;
     }
@@ -315,6 +318,7 @@ public class Tls implements RuntimeType.Api<TlsConfig> {
         return Objects.equals(first.getAlgorithmConstraints(), second.getAlgorithmConstraints())
                 && Arrays.equals(first.getApplicationProtocols(), second.getApplicationProtocols())
                 && Arrays.equals(first.getCipherSuites(), second.getCipherSuites())
+                && Arrays.equals(first.getNamedGroups(), second.getNamedGroups())
                 && (first.getEnableRetransmissions() == second.getEnableRetransmissions())
                 && Objects.equals(first.getEndpointIdentificationAlgorithm(), second.getEndpointIdentificationAlgorithm())
                 && (first.getMaximumPacketSize() == second.getMaximumPacketSize())

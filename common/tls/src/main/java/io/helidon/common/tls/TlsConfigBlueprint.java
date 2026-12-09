@@ -1,5 +1,5 @@
 /*
- * Copyright (c) 2023, 2025 Oracle and/or its affiliates.
+ * Copyright (c) 2023, 2026 Oracle and/or its affiliates.
  *
  * Licensed under the Apache License, Version 2.0 (the "License");
  * you may not use this file except in compliance with the License.
@@ -34,6 +34,7 @@ import io.helidon.common.tls.spi.TlsManagerProvider;
 @Prototype.Blueprint(decorator = TlsConfigDecorator.class)
 @Prototype.Configured
 @Prototype.CustomMethods(TlsConfigSupport.CustomMethods.class)
+@Prototype.IncludeDefaultMethods("namedGroups")
 interface TlsConfigBlueprint extends Prototype.Factory<Tls> {
     /**
      * The default protocol is set to {@value}.
@@ -193,6 +194,7 @@ interface TlsConfigBlueprint extends Prototype.Factory<Tls> {
 
     /**
      * Flag indicating whether Tls is enabled.
+     * Named groups are validated when the builder creates SSL parameters.
      *
      * @return enabled flag
      */
@@ -257,6 +259,26 @@ interface TlsConfigBlueprint extends Prototype.Factory<Tls> {
     @Option.Configured("protocols")
     @Option.Singular
     List<String> enabledProtocols();
+
+    /**
+     * When Helidon creates SSL parameters, omitting this option preserves the provider's default key exchange groups,
+     * while providers that honor the setting disable named-group negotiation for an empty list and interpret the preference
+     * order of a nonempty list.
+     * Group names must be nonblank and unique when the builder creates the SSL parameters, even if TLS is disabled.
+     * When reusing a builder or copying a prototype, call {@code clearSslParameters()} to rebuild the parameters
+     * from the individual options.
+     * <p>
+     * Support depends on the TLS provider. A provider may ignore unknown names or the setting itself.
+     *
+     * @return optional ordered named groups
+     * @see #sslParameters()
+     * @see javax.net.ssl.SSLParameters#setNamedGroups(String[])
+     */
+    @Option.Configured
+    @Option.Singular
+    default Optional<List<String>> namedGroups() {
+        return Optional.empty();
+    }
 
     /**
      * SSL session cache size.
