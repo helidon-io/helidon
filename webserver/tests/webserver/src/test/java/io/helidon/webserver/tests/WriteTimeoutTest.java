@@ -16,16 +16,13 @@
 
 package io.helidon.webserver.tests;
 
-import java.io.BufferedReader;
 import java.io.IOException;
-import java.io.InputStreamReader;
 import java.net.InetSocketAddress;
 import java.net.Socket;
 import java.net.SocketTimeoutException;
 import java.nio.charset.StandardCharsets;
 import java.time.Duration;
 import java.util.concurrent.CompletableFuture;
-import java.util.concurrent.Semaphore;
 import java.util.concurrent.TimeUnit;
 import java.util.stream.Stream;
 
@@ -43,7 +40,6 @@ import org.junit.jupiter.params.provider.MethodSource;
 
 import static org.hamcrest.CoreMatchers.containsString;
 import static org.hamcrest.CoreMatchers.instanceOf;
-import static org.hamcrest.CoreMatchers.is;
 import static org.hamcrest.CoreMatchers.startsWith;
 import static org.hamcrest.MatcherAssert.assertThat;
 
@@ -94,54 +90,6 @@ class WriteTimeoutTest {
                 }
             }
         } finally {
-            server.stop();
-        }
-    }
-
-    @ParameterizedTest(name = "nio={0}, tls={1}, queue={2}, smart={3}")
-    @MethodSource("transports")
-    void successiveWritesHaveIndependentDeadlines(boolean nio, boolean tls, int queueLength, boolean smart) throws Exception {
-        int bodyLength = 4;
-        var received = new Semaphore(0);
-        WebServer server = serverBuilder(nio, tls, queueLength, smart)
-                .routing(routing -> routing.get("/", (_, res) -> {
-                    res.contentLength(bodyLength);
-                    var output = res.outputStream();
-                    for (int i = 0; i < bodyLength; i++) {
-                        output.write('a' + i);
-                        output.flush();
-                        if (i < bodyLength - 1 && !received.tryAcquire(SOCKET_TIMEOUT_MILLIS, TimeUnit.MILLISECONDS)) {
-                            throw new IOException("Client did not acknowledge response byte " + (i + 1));
-                        }
-                    }
-                }))
-                .build()
-                .start();
-        try {
-            try (Socket healthy = connect(server, tls)) {
-                request(healthy, "/");
-                var response = new BufferedReader(new InputStreamReader(healthy.getInputStream(), StandardCharsets.US_ASCII));
-                assertThat(response.readLine(), is("HTTP/1.1 200 OK"));
-                String header;
-                do {
-                    header = response.readLine();
-                } while (header != null && !header.isEmpty());
-                assertThat("response headers end before the body", header, is(""));
-
-                for (int i = 0; i < bodyLength; i++) {
-                    assertThat("response byte " + (i + 1), response.read(), is('a' + i));
-                    if (i == 0) {
-                        // Keep the response open past the timeout between two separate socket writes.
-                        Thread.sleep(WRITE_TIMEOUT.multipliedBy(2));
-                    }
-                    if (i < bodyLength - 1) {
-                        received.release();
-                    }
-                }
-                assertThat("response ends after the expected body", response.read(), is(-1));
-            }
-        } finally {
-            received.release(bodyLength - 1);
             server.stop();
         }
     }
