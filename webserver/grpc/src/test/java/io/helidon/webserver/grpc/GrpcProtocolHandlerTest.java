@@ -1804,13 +1804,33 @@ class GrpcProtocolHandlerTest {
     }
 
     @Test
+    void testWireSafeStatusDescriptionIsReused() {
+        for (String description : List.of("", "invalid argument", "! ~")) {
+            assertThat(GrpcProtocolHandler.encodeStatusDescription(description), sameInstance(description));
+        }
+    }
+
+    @Test
+    void testStatusDescriptionsRequiringEncoding() {
+        assertAll(
+                () -> assertThat(GrpcProtocolHandler.encodeStatusDescription("50%"), is("50%25")),
+                () -> assertThat(GrpcProtocolHandler.encodeStatusDescription(" leading"), is("%20leading")),
+                () -> assertThat(GrpcProtocolHandler.encodeStatusDescription("trailing "), is("trailing%20")),
+                () -> assertThat(GrpcProtocolHandler.encodeStatusDescription("a\tb"), is("a%09b")),
+                () -> assertThat(GrpcProtocolHandler.encodeStatusDescription("a\u007Fb"), is("a%7Fb")),
+                () -> assertThat(GrpcProtocolHandler.encodeStatusDescription("caf\u00E9"), is("caf%C3%A9"))
+        );
+    }
+
+    @Test
     void testHalfCloseExceptionSendsGrpcStatus() {
         AtomicInteger cancellations = new AtomicInteger();
         AtomicReference<Http2Headers> trailers = new AtomicReference<>();
         ServerCall.Listener<String> listener = new ServerCall.Listener<>() {
             @Override
             public void onHalfClose() {
-                throw Status.INVALID_ARGUMENT.withDescription("bad request").asRuntimeException();
+                throw Status.INVALID_ARGUMENT.withDescription(" bad request: %20 + caf\u00E9\t\u007F ")
+                        .asRuntimeException();
             }
 
             @Override
@@ -1849,7 +1869,7 @@ class GrpcProtocolHandlerTest {
                 () -> assertThat(trailers.get().httpHeaders().first(GrpcStatus.STATUS_NAME),
                                  is(Optional.of(String.valueOf(Status.Code.INVALID_ARGUMENT.value())))),
                 () -> assertThat(trailers.get().httpHeaders().first(GrpcStatus.MESSAGE_NAME),
-                                 is(Optional.of("bad request")))
+                                 is(Optional.of("%20bad request: %2520 + caf%C3%A9%09%7F%20")))
         );
     }
 
