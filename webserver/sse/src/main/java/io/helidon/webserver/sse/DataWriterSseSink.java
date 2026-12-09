@@ -70,6 +70,8 @@ class DataWriterSseSink implements SseSink {
     private static final byte[] SSE_DATA = "data:".getBytes(StandardCharsets.UTF_8);
     private static final byte[] SSE_EVENT = "event:".getBytes(StandardCharsets.UTF_8);
     private static final byte[] SSE_COMMENT = ":".getBytes(StandardCharsets.UTF_8);
+    private static final byte[] SSE_EMPTY_COMMENT = ":\n".getBytes(StandardCharsets.UTF_8);
+    private static final byte[] SSE_EMPTY_DATA = "data:\n".getBytes(StandardCharsets.UTF_8);
     private static final byte[] OK_200 = "HTTP/1.1 200 OK\r\n".getBytes(StandardCharsets.UTF_8);
     private static final byte[] DATE = "Date: ".getBytes(StandardCharsets.UTF_8);
     private static final WritableHeaders<?> EMPTY_HEADERS = WritableHeaders.create();
@@ -136,7 +138,7 @@ class DataWriterSseSink implements SseSink {
         try {
             Optional<String> comment = sseEvent.comment();
             if (comment.isPresent()) {
-                writeSseMultiLineField(SSE_COMMENT, comment.get().getBytes(StandardCharsets.UTF_8));
+                writeSseMultiLineField(SSE_COMMENT, SSE_EMPTY_COMMENT, comment.get().getBytes(StandardCharsets.UTF_8));
             }
             Optional<String> id = sseEvent.id();
             if (id.isPresent()) {
@@ -153,7 +155,7 @@ class DataWriterSseSink implements SseSink {
             Object data = sseEvent.data();
             if (data != SseEvent.NO_DATA) {
                 MediaType mediaType = sseEvent.mediaType().orElse(MediaTypes.TEXT_PLAIN);
-                writeSseMultiLineField(SSE_DATA, serializeData(data, mediaType));
+                writeSseMultiLineField(SSE_DATA, SSE_EMPTY_DATA, serializeData(data, mediaType));
             }
             outputStream.write(SSE_NL);
 
@@ -298,22 +300,28 @@ class DataWriterSseSink implements SseSink {
         outputStream.write(SSE_NL);
     }
 
-    private void writeSseMultiLineField(byte[] field, byte[] value) throws IOException {
+    private void writeSseMultiLineField(byte[] field, byte[] emptyLine, byte[] value) throws IOException {
         int start = 0;
         for (int i = 0; i < value.length; i++) {
             byte b = value[i];
             if (b == '\r' || b == '\n') {
-                outputStream.write(field);
-                outputStream.write(value, start, i - start);
-                outputStream.write(SSE_NL);
+                writeFieldLine(field, emptyLine, value, start, i - start);
                 if (b == '\r' && i + 1 < value.length && value[i + 1] == '\n') {
                     i++;
                 }
                 start = i + 1;
             }
         }
+        writeFieldLine(field, emptyLine, value, start, value.length - start);
+    }
+
+    private void writeFieldLine(byte[] field, byte[] emptyLine, byte[] value, int start, int length) throws IOException {
+        if (length == 0) {
+            outputStream.write(emptyLine);
+            return;
+        }
         outputStream.write(field);
-        outputStream.write(value, start, value.length - start);
+        outputStream.write(value, start, length);
         outputStream.write(SSE_NL);
     }
 
