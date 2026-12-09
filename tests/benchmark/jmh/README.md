@@ -26,6 +26,58 @@ Expected: a value equal to or greater than <44877.471663551245>
 [ERROR] Tests run: 2, Failures: 1, Errors: 0, Skipped: 0
 ```
 
+## HTTP filter completion and response byte accounting
+
+`HttpObservationJmhBenchmark` measures the real filter/error-handler dispatch with 0, 1, 4, and 16 pass-through
+filters, plus direct, buffered, and flushed/chunked HTTP/1 writes with 32-byte and 16-KiB payloads. It uses real native
+requests/responses and a consuming in-memory writer, excluding sockets, client scheduling, and mocks from the measured
+operations. Setup checks a completed 200 response and the expected entity before measurement. The GC profiler reports
+allocation per operation. These are successful-request hot-path measurements; correctness tests cover failing requests.
+
+Prepare the benchmark classes and dependency classpath after installing the prerequisites described above:
+
+```shell
+mvn -ntp -nsu -f tests/benchmark/jmh/pom.xml -DskipTests test-compile dependency:build-classpath \
+    -Dmdep.outputFile=target/http-observation-classpath.txt
+```
+
+Build the baseline and candidate `helidon-webserver` JARs in separate checkouts using the same JDK, build settings, and
+prerequisites. Retain copies outside Maven's shared local repository. Then run both with identical benchmark bytecode
+and dependency JARs on the same idle machine:
+
+```shell
+python3 tests/benchmark/jmh/scripts/run_http_observation.py \
+    --baseline-jar /path/to/baseline/helidon-webserver-28.0.0-SNAPSHOT.jar \
+    --candidate-jar /path/to/candidate/helidon-webserver-28.0.0-SNAPSHOT.jar \
+    --output /path/to/new-comparison-directory
+```
+
+The runner uses three JVM forks, five one-second warmup iterations, eight one-second measurement iterations, one
+benchmark thread, and a fixed 512-MiB heap. `--forks`, `--threads`, `--warmups`, `--measurements`, and `--seconds` override
+these settings for both campaigns; `--include` selects the same benchmark-method regex in each. Preserve the JSON, logs,
+and manifest with the reviewed result: the manifest records
+the machine/JVM, server JAR hashes, benchmark bytecode hashes, and exact commands. It refuses an existing output directory.
+Repeat with the candidate/baseline run order reversed before accepting a borderline result. CPU frequency scaling,
+thermal drift, and other workloads still require a controlled performance host; this does not measure network throughput
+or tail latency under load. `HttpObservationJmhRunnerTest` provides the same default microbenchmark campaign under
+`-Ptests,jmh -Dtest=HttpObservationJmhRunnerTest` when only a single artifact is needed.
+
+The paired runner exits nonzero on a regression or inconclusive comparison. To check a future result against a retained,
+reviewed baseline separately:
+
+```shell
+python3 tests/benchmark/jmh/scripts/compare_http_observation.py baseline.json candidate.json
+python3 -B -m unittest discover -s tests/benchmark/jmh/scripts -p 'test_*.py'
+```
+
+The comparison keys results by method **and parameters**, requires identical coverage, JVM/options, thread/fork counts,
+iteration settings, modes, and units, and never creates or silently updates a baseline. Its default budgets are a 10%
+increase in execution cost and 8 additional allocated bytes per operation; use `--max-slowdown` and `--max-allocation` to
+set agreed budgets. Exit 1 identifies a budget regression supported by separated JMH confidence intervals. Exit 2 identifies
+invalid inputs or an over-budget mean whose confidence intervals are inconclusive, requiring longer/repeated measurements.
+Timing gates belong on a controlled performance host, not ordinary shared CI workers. The comparator's deterministic
+unit tests cover deliberate timing/allocation regressions and invalid comparisons without timing-dependent assertions.
+
 ## Adding JMH tests
 
 New JMH benchmark classes should be created under `src/main/java` using a package appropriate for the subsystem being measured.
