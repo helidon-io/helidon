@@ -376,6 +376,16 @@ class ClientWsConnectionTest {
     }
 
     @Test
+    void rejectsEmptyPeerCloseWithExtendedLength() {
+        byte[] shortLength = {(byte) 0x88, 126, 0, 0};
+        byte[] longLength = {(byte) 0x88, 127, 0, 0, 0, 0, 0, 0, 0, 0};
+        assertAll(
+                () -> checkPeerClose(shortLength, WsCloseCodes.PROTOCOL_ERROR, WsCloseCodes.PROTOCOL_ERROR),
+                () -> checkPeerClose(longLength, WsCloseCodes.PROTOCOL_ERROR, WsCloseCodes.PROTOCOL_ERROR)
+        );
+    }
+
+    @Test
     void receivesPeerCloseWithoutReason() {
         byte[] frame = {(byte) 0x88, 2, 0x03, (byte) 0xe8};
         assertThat(checkPeerClose(frame, WsCloseCodes.NORMAL_CLOSE, WsCloseCodes.NORMAL_CLOSE), is(""));
