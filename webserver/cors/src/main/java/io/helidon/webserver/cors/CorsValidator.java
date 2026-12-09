@@ -126,8 +126,7 @@ class CorsValidator {
             // there are either no colons, or two colons in the origin, assume port is present
             return origin;
         }
-        String scheme = origin.substring(0, endOfScheme);
-        return origin + ":" + ("https".equals(scheme) ? "443" : "80");
+        return origin + (origin.startsWith("https:") ? ":443" : ":80");
     }
 
     private static String hostLocation(ServerRequest req) {

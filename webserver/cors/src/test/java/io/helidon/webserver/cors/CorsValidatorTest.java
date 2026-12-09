@@ -34,6 +34,8 @@ import io.helidon.webserver.http.ServerRequest;
 import io.helidon.webserver.http.ServerResponse;
 
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.CsvSource;
 import org.mockito.ArgumentCaptor;
 import org.mockito.Mockito;
 
@@ -53,6 +55,29 @@ A unit test for CorsValidator
 This ensures that various CORS requests are handled as expected without the involvement of WebServer
  */
 public class CorsValidatorTest {
+    @ParameterizedTest
+    @CsvSource({"http://www.example.com, http, 80, CONTINUE",
+                "http://www.example.com:80, http, 80, CONTINUE",
+                "http://www.example.com, http, 443, PREFLIGHT",
+                "https://www.example.com, https, 443, CONTINUE",
+                "https://www.example.com:443, https, 443, CONTINUE",
+                "https://www.example.com:8443, https, 8443, CONTINUE",
+                "https://www.example.com, https, 80, PREFLIGHT",
+                "httpsx://www.example.com, httpsx, 80, CONTINUE",
+                "HTTPS://www.example.com, HTTPS, 80, CONTINUE"})
+    void originDefaultPortClassification(String origin, String scheme, int port, CorsValidator.OptionsResult expected) {
+        var validator = CorsValidator.create(CorsConfig.create(), WebServer.DEFAULT_SOCKET_NAME);
+        var requestHeaders = WritableHeaders.create()
+                .set(HeaderNames.ORIGIN, origin)
+                .set(HeaderNames.ACCESS_CONTROL_REQUEST_METHOD, "GET");
+        var request = request(Method.OPTIONS, "/test", requestHeaders);
+        when(request.requestedUri()).thenReturn(UriInfo.builder().scheme(scheme).host("www.example.com").port(port).build());
+
+        var responseHeaders = ServerResponseHeaders.create();
+        assertThat(validator.checkOptions(request, response(responseHeaders)), is(expected));
+        assertThat(responseHeaders.contains(ACCESS_CONTROL_ALLOW_ORIGIN), is(expected.preflight()));
+    }
+
     @Test
     public void testNoDefaultsNonCors() {
         CorsValidator validator = CorsValidator.create(CorsConfig.builder()
