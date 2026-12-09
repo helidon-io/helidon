@@ -215,7 +215,7 @@ class Http1ClientResponseImplTest {
     }
 
     @ParameterizedTest
-    @ValueSource(strings = {"content-length", "chunked"})
+    @ValueSource(strings = {"content-length", "close-delimited", "chunked"})
     void zeroLengthReadReturnsZeroAfterEndOfResponse(String framing) throws IOException {
         String data = framing.equals("chunked") ? "1\r\na\r\n0\r\n\r\n" : "a";
         var whenComplete = new CompletableFuture<WebClientServiceResponse>();

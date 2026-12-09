@@ -723,17 +723,17 @@ abstract class Http1CallChainBase implements WebClientService.Chain {
                 return;
             }
 
-            reader.ensureAvailable();
-            int toRead = Math.min(reader.available(), estimate);
-
-            // read between 0 and available bytes (or estimate, which is the number of requested bytes)
-            currentBuffer = reader.readBuffer(toRead);
-            if (currentBuffer == null || currentBuffer == BufferData.empty()) {
-                entityProcessedRunnable.run();
+            try {
+                reader.ensureAvailable();
+            } catch (DataReader.InsufficientDataAvailableException e) {
+                // The peer closing the connection marks the end of a close-delimited stream.
                 finished = true;
-            } else {
-                recvListener.data(helidonSocket, currentBuffer);
+                entityProcessedRunnable.run();
+                return;
             }
+            int toRead = Math.min(reader.available(), estimate);
+            currentBuffer = reader.readBuffer(toRead);
+            recvListener.data(helidonSocket, currentBuffer);
         }
     }
 
