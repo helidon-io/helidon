@@ -219,8 +219,9 @@ under Helidon control. Their factories and builders are the only construction pa
 
 ## Receiving messages
 
-A receiving method must belong to a concrete [Service Registry service](../injection/injection.md).
-A terminal receiver returns `void`:
+A receiver is a method Helidon calls when messages arrive on a named channel.
+
+Declare it on a concrete [Service Registry service](../injection/injection.md). A terminal receiver returns `void`:
 
 ```java
 @Service.Singleton
@@ -276,8 +277,14 @@ after all of them succeed. One service cannot declare two receivers for the same
 
 ## Processing messages
 
-Use `@Messaging.SendTo` for a synchronous one-to-one processor. Suppose a message on `orders` has the text header
-`order-id: ORD-123`. The following examples show two alternatives for the same processor.
+A processor transforms each input message into one result, much like Java’s `Stream.map` transforms each element.
+Use `@Messaging.ReceiveFrom` and `@Messaging.SendTo` to declare the input and output channels, then write the
+transformation as a synchronous Java method.
+
+![A processor receives an Order from the orders channel and returns a Receipt for the receipt channel.](../../images/messaging/processor.svg)
+
+Suppose a message on `orders` has the text header `order-id: ORD-123`. The following examples show two alternatives
+for the same processor.
 
 Return the validated `Order` when only the payload is needed downstream. Helidon wraps it in a new message,
 so the receiver on `validated-orders` gets the order with no headers.
@@ -309,36 +316,42 @@ return types and reactive publishers are not supported.
 
 ## Sending messages
 
-Inject a generated `Emitter<T>` with exactly one named channel qualifier and a concrete payload type. Raw, wildcard,
-and unresolved generic emitter payload types are rejected during code generation:
+An `Emitter<T>` lets application code send messages with payloads of type `T` to a named channel.
+
+**Valid injection.** Specify exactly one named channel and a concrete payload type. This service can send
+`Order` messages to the `orders` channel:
 
 ```java
 @Service.Singleton
 final class OrderPublisher {
-    private final Emitter<Order> orders;
-
     @Service.Inject
-    OrderPublisher(@Service.Named("orders") Emitter<Order> orders) {
-        this.orders = orders;
-    }
-
-    void publish(Order order) {
-        orders.emit(order);
-    }
-
-    void publish(Message<Order> order) {
-        orders.emit(order);
-    }
-
-    void publish(MessageBatch<Order> orders) {
-        this.orders.emit(orders);
-    }
+    @Service.Named("orders")
+    Emitter<Order> orders;
 }
 ```
 
-`emit` is overloaded for payloads, message envelopes, and batches. Java selects the overload from the declared emitter
-and argument types, not from the argument's runtime class. When the message overload is selected, connector-specific
-message subtypes retain their metadata; when the batch overload is selected, the supplied batch remains one delivery.
+**Rejected at build time.** Replacing the field above with this declaration leaves the payload type unknown.
+Helidon rejects wildcard types, raw emitters, and unresolved type variables during code generation.
+
+```java
+@Service.Inject
+@Service.Named("orders")
+Emitter<?> orders;
+```
+
+### Choosing an emit overload
+
+Java selects the overload from the declared emitter and argument types. With the injected `Emitter<Order>` above,
+each line below sends one delivery:
+
+```java
+void sendExamples(Order order, Message<Order> message, MessageBatch<Order> batch) {
+    orders.emit(order);   // Wraps the payload in a new message with no headers.
+    orders.emit(message); // Sends the supplied envelope with its headers and metadata.
+    orders.emit(batch);   // Sends the entire ordered batch as one delivery.
+}
+```
+
 If a `Message` or `MessageBatch` object is itself the intended payload and a structural overload would otherwise apply,
 make the nesting explicit with an outer message, for example `emitter.emit(Message.create(messagePayload))`. All three
 overloads reject null; an uncast null literal is ambiguous among the overloads, so use a typed variable or cast when
@@ -349,14 +362,20 @@ connector completed. The target channel must have at least one receiver or confi
 
 ## Batching
 
-A `MessageBatch<T>` is an ordered group of one or more messages delivered together on a channel. An incoming
-connector can deliver several records as a batch. Sending a single payload or message creates a one-item batch.
+A `MessageBatch<T>` is an ordered group of one or more messages delivered together on a channel.
+Batching can substantially improve throughput when a connector supports bulk reads or writes. An incoming connector
+can fetch several records in one broker request, and an outgoing connector can send several in one request.
+In both cases, the messages share the cost of a network round trip.
+
+Sending a single payload or message creates a one-item batch.
 To send two orders together through an `Emitter<Order>` named `orders`:
 
 ```java
 MessageBatch<Order> batch = MessageBatch.create(List.of(firstMessage, secondMessage));
 orders.emit(batch);
 ```
+
+![Three orders arrive in one batch. A per-message receiver is called for A, then B, then C. A batch receiver is called once with all three.](../../images/messaging/batching.svg)
 
 Choose the receiver parameter to match the work. If you process each order independently, accept `Order` or
 `Message<Order>` and Helidon calls the method once per item. If your store supports bulk writes, accept
@@ -441,6 +460,8 @@ Choose `DEAD_LETTER` when failed messages need to be inspected or processed sepa
 receiver, as below, or an outgoing connector bound to a broker queue. The source delivery settles only after
 dead-letter delivery succeeds.
 
+![Order A succeeds. After order B fails on all three attempts, Helidon routes it to orders-dlq. Once that delivery succeeds, order C proceeds normally.](../../images/messaging/dead-letter.svg)
+
 ```java
 @Messaging.ReceiveFrom("orders")
 @Messaging.OnFailure(
@@ -449,7 +470,7 @@ dead-letter delivery succeeds.
         onExhausted = FailureDisposition.DEAD_LETTER,
         deadLetterChannel = "orders-dlq")
 void receive(Order order) {
-    throw new IllegalArgumentException("Invalid order");
+    process(order); // Throws IllegalArgumentException for an invalid order.
 }
 
 @Messaging.ReceiveFrom("orders-dlq")
@@ -470,7 +491,12 @@ retained, but a connector never maps local metadata to the wire. Failure diagnos
 details or unbounded exception text. To publish them, a local dead-letter consumer must create a new message with
 explicitly redacted and bounded application headers.
 
-## Configure execution limits
+## Execution limits
+
+Execution limits bound how much work can accumulate when producers send messages faster than a channel can process
+them. In Reactive Streams, a subscriber applies backpressure by requesting only as many elements as it can receive
+with `Subscription.request(n)`. Helidon checks the channel’s available capacity on each send.
+When capacity runs out, a send can wait for space or fail.
 
 Each channel processes one delivery at a time. If its handler is busy, `queue-capacity` limits how many additional
 deliveries the channel can accept into its queue. A batch takes one queue slot, but each message in the batch
@@ -496,6 +522,8 @@ messaging:
       execution:
         queue-capacity: 32
 ```
+
+![An open valve admits orders. At 1,024 messages in flight, the inlet closes while the handler continues to drain the channel.](../../images/messaging/execution-limits.svg)
 
 In this example, channels use no internal queue by default, while `orders` can queue up to 32 deliveries.
 A batch larger than the 1,024-message in-flight limit is rejected immediately with reason `OVERSIZED`.
