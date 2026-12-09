@@ -1,5 +1,5 @@
 /*
- * Copyright (c) 2022, 2025 Oracle and/or its affiliates.
+ * Copyright (c) 2022, 2026 Oracle and/or its affiliates.
  *
  * Licensed under the Apache License, Version 2.0 (the "License");
  * you may not use this file except in compliance with the License.
@@ -18,6 +18,7 @@ package io.helidon.http;
 
 import java.net.URI;
 import java.time.ZonedDateTime;
+import java.time.format.DateTimeParseException;
 import java.util.List;
 import java.util.Optional;
 
@@ -75,16 +76,10 @@ public interface ServerRequestHeaders extends Headers {
      * <p>
      * Allows a 304 Not Modified to be returned if content is unchanged.
      *
-     * @return Content of {@link HeaderNames#IF_MODIFIED_SINCE} header.
+     * @return the parsed date, or empty if the header is absent or does not contain a single valid HTTP-date
      */
     default Optional<ZonedDateTime> ifModifiedSince() {
-        if (contains(HeaderNames.IF_MODIFIED_SINCE)) {
-            return Optional.of(get(HeaderNames.IF_MODIFIED_SINCE))
-                    .map(Header::get)
-                    .map(DateTime::parse);
-        }
-
-        return Optional.empty();
+        return conditionalDate(HeaderNames.IF_MODIFIED_SINCE);
     }
 
     /**
@@ -92,15 +87,10 @@ public interface ServerRequestHeaders extends Headers {
      * <p>
      * <i>Only send the response if the entity has not been modified since a specific time.</i>
      *
-     * @return Content of {@link HeaderNames#IF_UNMODIFIED_SINCE} header.
+     * @return the parsed date, or empty if the header is absent or does not contain a single valid HTTP-date
      */
     default Optional<ZonedDateTime> ifUnmodifiedSince() {
-        if (contains(HeaderNames.IF_UNMODIFIED_SINCE)) {
-            return Optional.of(get(HeaderNames.IF_UNMODIFIED_SINCE))
-                    .map(Header::get)
-                    .map(DateTime::parse);
-        }
-        return Optional.empty();
+        return conditionalDate(HeaderNames.IF_UNMODIFIED_SINCE);
     }
 
     /**
@@ -259,5 +249,16 @@ public interface ServerRequestHeaders extends Headers {
             }
         }
         return false;
+    }
+
+    private Optional<ZonedDateTime> conditionalDate(HeaderName name) {
+        try {
+            return find(name)
+                    .filter(header -> header.valueCount() == 1)
+                    .map(Header::get)
+                    .map(DateTime::parse);
+        } catch (DateTimeParseException _) {
+            return Optional.empty();
+        }
     }
 }
