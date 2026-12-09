@@ -16,7 +16,10 @@
 
 package io.helidon.webserver.benchmark.jmh;
 
+import java.util.Arrays;
 import java.util.regex.Pattern;
+
+import io.helidon.common.tls.Tls;
 
 import org.junit.jupiter.api.Test;
 import org.openjdk.jmh.runner.Runner;
@@ -27,9 +30,15 @@ import org.openjdk.jmh.runner.options.TimeValue;
 class TlsBlockingHandshakeJmhRunnerTest {
     @Test
     void runBlockingHandshake() throws RunnerException {
+        String[] supportedGroups = Tls.builder().build().sslContext().getSupportedSSLParameters().getNamedGroups();
+        String[] namedGroups = {"x25519"};
+        if (supportedGroups != null && Arrays.stream(supportedGroups).anyMatch("X25519MLKEM768"::equalsIgnoreCase)) {
+            namedGroups = new String[] {"x25519", "X25519MLKEM768"};
+        }
         var options = new OptionsBuilder()
                 .include("^" + Pattern.quote(TlsBlockingHandshakeJmhBenchmark.class.getName())
                                  + "\\.connectHandshakeAndExchange$")
+                .param("namedGroup", namedGroups)
                 .threads(1)
                 .forks(1)
                 .warmupIterations(2)
