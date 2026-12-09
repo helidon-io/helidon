@@ -534,8 +534,9 @@ A batch larger than the 1,024-message in-flight limit is rejected immediately wi
 When the queue is full or the next batch would exceed the remaining in-flight capacity, a top-level `emit` call
 can wait. Waiting callers and open connector reservations share the per-channel limits of 64 pending admissions
 and 1,024 pending messages. If those limits are exhausted or the dispatcher is too busy to register the caller,
-`emit` throws `MessagingRejectedException` with reason `SATURATED`. A caller that waits five seconds without
-gaining capacity gets `TIMEOUT`. This timeout limits the admission wait, not the handler's execution time.
+`emit` throws `MessagingRejectedException` with reason `SATURATED`. After the five-second admission timeout expires,
+the caller gets `TIMEOUT` if the dispatcher still cannot admit the delivery when it rechecks. The timeout applies
+only to admission.
 
 A handler that emits synchronously to another channel cannot wait for capacity there. If that channel cannot
 start the delivery immediately, the nested call fails with `SATURATED`.

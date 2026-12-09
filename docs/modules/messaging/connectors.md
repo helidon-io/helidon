@@ -44,7 +44,7 @@ The runnable examples use Apache Artemis. For Oracle WebLogic JMS, the standard 
 “The Java Message Service is a Java API that allows applications to create, send, receive, and read messages.”
 [The Java EE Tutorial: Overview of the JMS API](https://docs.oracle.com/javaee/7/tutorial/jms-concepts001.htm)
 
-Use `helidon-extensions-messaging-connectors-jms-javax` with a provider that supplies a `javax.jms.ConnectionFactory`.
+Use `helidon-extensions-messaging-connectors-jms-javax` with a JMS 2.0 provider that supplies a `javax.jms.ConnectionFactory`.
 Set the connector `type` to `helidon-jms-javax` and bind incoming or outgoing channels to the provider’s queues or topics.
 
 The runnable examples use Apache Artemis with its JMS 2.0 client. For Oracle WebLogic JMS, the standard Thin T3 client
