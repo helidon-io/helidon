@@ -16,8 +16,10 @@
 
 package io.helidon.http.tests.integration.encoding.gzip;
 
+import java.io.BufferedReader;
 import java.io.ByteArrayOutputStream;
 import java.io.IOException;
+import java.io.InputStreamReader;
 import java.net.Socket;
 import java.nio.charset.StandardCharsets;
 import java.util.concurrent.CompletableFuture;
@@ -41,6 +43,76 @@ class ChunkedGzipRequestTest {
     @Test
     void readsConcatenatedMembersFromSeparateSlicesWithNio() throws Exception {
         readsConcatenatedMembersFromSeparateSlices(true);
+    }
+
+    @Test
+    void reusesConnectionAfterGzipRequestWithTrailers() throws Exception {
+        reusesConnectionAfterGzipRequest(false, true);
+    }
+
+    @Test
+    void reusesConnectionAfterGzipRequestWithTrailersUsingNio() throws Exception {
+        reusesConnectionAfterGzipRequest(true, true);
+    }
+
+    @Test
+    void reusesConnectionAfterGzipRequestWithoutTrailers() throws Exception {
+        reusesConnectionAfterGzipRequest(false, false);
+    }
+
+    @Test
+    void reusesConnectionAfterGzipRequestWithoutTrailersUsingNio() throws Exception {
+        reusesConnectionAfterGzipRequest(true, false);
+    }
+
+    private static void reusesConnectionAfterGzipRequest(boolean useNio, boolean withTrailers) throws Exception {
+        String entity = "A complete gzip request";
+        byte[] member = gzip(entity);
+        var decoded = new CompletableFuture<String>();
+        var server = WebServer.builder()
+                .port(0)
+                .useNio(useNio)
+                .routing(rules -> rules
+                        .post("/", (req, res) -> {
+                            decoded.complete(req.content().as(String.class));
+                            res.send();
+                        })
+                        .get("/next", (req, res) -> res.send("next request")))
+                .build()
+                .start();
+        try (var socket = new Socket("localhost", server.port())) {
+            socket.setSoTimeout(5000);
+            var output = socket.getOutputStream();
+            output.write(("POST / HTTP/1.1\r\nHost: localhost\r\nTransfer-Encoding: chunked\r\n"
+                    + "Content-Encoding: gzip\r\nTrailer: X-Checksum, X-Description\r\n\r\n")
+                                 .getBytes(StandardCharsets.US_ASCII));
+            output.write((Integer.toHexString(member.length) + "\r\n").getBytes(StandardCharsets.US_ASCII));
+            output.write(member);
+            String trailers = withTrailers ? "X-Checksum: checked\r\nX-Description: complete\r\n" : "";
+            output.write(("\r\n0\r\n" + trailers + "\r\n").getBytes(StandardCharsets.US_ASCII));
+            output.flush();
+            var response = new BufferedReader(new InputStreamReader(socket.getInputStream(), StandardCharsets.US_ASCII));
+            assertThat(response.readLine(), is("HTTP/1.1 200 OK"));
+            readResponseHeaders(response);
+            assertThat(decoded.get(5, TimeUnit.SECONDS), is(entity));
+
+            output.write(("GET /next HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
+                                 .getBytes(StandardCharsets.US_ASCII));
+            output.flush();
+            assertThat(response.readLine(), is("HTTP/1.1 200 OK"));
+            readResponseHeaders(response);
+            assertThat(response.readLine(), is("next request"));
+        } finally {
+            server.stop();
+        }
+    }
+
+    private static void readResponseHeaders(BufferedReader response) throws IOException {
+        String line;
+        while ((line = response.readLine()) != null && !line.isEmpty()) {
+            // Read the complete header section before the next response or response body.
+        }
+        assertThat("The response header section must end with an empty line", line, is(""));
     }
 
     private static void readsConcatenatedMembersFromSeparateSlices(boolean useNio) throws Exception {
