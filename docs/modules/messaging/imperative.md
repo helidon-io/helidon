@@ -5,14 +5,8 @@ description: "Build and run a messaging graph in Java"
 
 The imperative API builds and owns a typed messaging graph directly in Java. It uses the
 `helidon-messaging` runtime dependency but does not require messaging code generation.
-Both imperative builders and declarative registrations produce `MessagingConfig` and use the same graph assembly
-and lifecycle. `MessagingGraph.builder()` returns a `MessagingConfig.Builder`, which can also load configuration with
+`MessagingGraph.builder()` returns a `MessagingConfig.Builder`, which can also load configuration with
 `.config(config.get("messaging"))`.
-
-During declarative setup, the configuration provider combines the root configuration, owning Service Registry, and
-consumer and emitter registrations into a typed `MessagingConfig`. `ChannelRegistry` receives that configuration and
-builds the graph with `config.build()`. Delivery and failure handling use typed objects rather than configuration-tree
-lookups.
 
 ## Building and running a graph
 

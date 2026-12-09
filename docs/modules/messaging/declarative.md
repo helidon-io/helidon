@@ -219,7 +219,8 @@ under Helidon control. Their factories and builders are the only construction pa
 
 ## Receiving messages
 
-A receiving method must belong to a concrete Service Registry service. A terminal receiver returns `void`:
+A receiving method must belong to a concrete [Service Registry service](../injection/injection.md).
+A terminal receiver returns `void`:
 
 ```java
 @Service.Singleton
@@ -275,21 +276,35 @@ after all of them succeed. One service cannot declare two receivers for the same
 
 ## Processing messages
 
-Use `@Messaging.SendTo` for a synchronous one-to-one processor:
+Use `@Messaging.SendTo` for a synchronous one-to-one processor. Suppose a message on `orders` has the text header
+`order-id: ORD-123`. The following examples show two alternatives for the same processor.
+
+Return the validated `Order` when only the payload is needed downstream. Helidon wraps it in a new message,
+so the receiver on `validated-orders` gets the order with no headers.
+
+```java
+@Messaging.ReceiveFrom("orders")
+@Messaging.SendTo("validated-orders")
+Order validate(Message<Order> incoming) {
+    return validateOrder(incoming.entity());
+}
+```
+
+To keep the order ID, return a `Message<Order>` and copy the header into it. With the same input, the receiver on
+`validated-orders` now gets the validated order with `order-id: ORD-123`.
 
 ```java
 @Messaging.ReceiveFrom("orders")
 @Messaging.SendTo("validated-orders")
 Message<Order> validate(Message<Order> incoming) {
-    var result = Message.builder(validate(incoming.entity()));
+    var result = Message.builder(validateOrder(incoming.entity()));
     incoming.header("order-id").ifPresent(id -> result.header("order-id", id));
     return result.build();
 }
 ```
 
-A processor can return a payload or a `Message<T>`. A payload is wrapped in a new message without the input headers;
-return a message envelope when headers must be retained or changed. A return type that implements `Message` is always
-treated as an envelope; wrap it in an outer `Message<P>` to produce a message-valued payload `P`. Asynchronous
+A processor return type that implements `Message` is always treated as an envelope. To produce a message-valued
+payload `P`, wrap it in an outer `Message<P>`. Asynchronous
 return types and reactive publishers are not supported.
 
 ## Sending messages
@@ -457,10 +472,13 @@ explicitly redacted and bounded application headers.
 
 ## Configure execution limits
 
-Messaging uses bounded admission rather than a Reactive Streams protocol. Global limits are configured under
-`messaging`; connection-specific values under `messaging.incoming.<channel>.execution` or
-`messaging.outgoing.<channel>.execution` override them. Channel overrides have no defaults: omitted values inherit
-the global settings.
+Each channel processes one delivery at a time. If its handler is busy, `queue-capacity` limits how many additional
+deliveries the channel can accept into its queue. A batch takes one queue slot, but each message in the batch
+counts toward `max-in-flight-messages`. For incoming connectors, that count includes deliveries still awaiting
+transport settlement.
+
+Set defaults under `messaging` and override them for a channel under `messaging.incoming.<channel>.execution` or
+`messaging.outgoing.<channel>.execution`.
 
 ```yaml
 messaging:
@@ -478,6 +496,17 @@ messaging:
       execution:
         queue-capacity: 32
 ```
+
+In this example, channels use no internal queue by default, while `orders` can queue up to 32 deliveries.
+A batch larger than the 1,024-message in-flight limit is rejected immediately with reason `OVERSIZED`.
+When the queue is full or the next batch would exceed the remaining in-flight capacity, a top-level `emit` call
+can wait. Waiting callers and open connector reservations share the per-channel limits of 64 pending admissions
+and 1,024 pending messages. If those limits are exhausted or the dispatcher is too busy to register the caller,
+`emit` throws `MessagingRejectedException` with reason `SATURATED`. A caller that waits five seconds without
+gaining capacity gets `TIMEOUT`. This timeout limits the admission wait, not the handler's execution time.
+
+A handler that emits synchronously to another channel cannot wait for capacity there. If that channel cannot
+start the delivery immediately, the nested call fails with `SATURATED`.
 
 If a logical channel appears in both maps, its incoming configuration supplies the execution overrides. Unconfigured
 fields inherit the root settings; they do not fall back to the outgoing entry. A channel without either connection
