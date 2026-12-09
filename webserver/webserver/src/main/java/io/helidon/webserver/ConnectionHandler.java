@@ -646,6 +646,13 @@ class ConnectionHandler implements InterruptableTask<Void>, ConnectionContext, C
             SSLSocket sslSocket = (SSLSocket) tls.sslContext()
                     .getSocketFactory()
                     .createSocket(channel.socket(), null, false);
+            SSLParameters parameters = tls.sslParameters();
+            if (parameters.getSignatureSchemes() == null) {
+                // Preserve the provider's server policy when the listener leaves signature schemes unset.
+                parameters.setSignatureSchemes(sslSocket.getSSLParameters().getSignatureSchemes());
+            }
+            parameters.setEndpointIdentificationAlgorithm("");
+            sslSocket.setSSLParameters(parameters);
             sslSocket.setHandshakeApplicationProtocolSelector(
                     (sslEngine, list) -> {
                         for (String protocolId : list) {
