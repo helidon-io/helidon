@@ -3,8 +3,65 @@ description: "Configure messaging connectors and implement a transport connector
 -->
 # Messaging Connectors
 
+## Overview
+
+A connector links a named Helidon channel to a messaging system. An incoming connector reads from a broker
+and delivers messages to a channel. An outgoing connector takes messages from a channel and sends them to a broker.
+A single connector instance can serve both directions.
+
+## Connectors
+
 The [Helidon Extensions connector catalog](https://github.com/helidon-io/helidon-extensions/blob/main/extensions/messaging/README.md)
-lists the available messaging connectors and links to each connector’s documentation and runnable examples.
+lists the independently versioned connectors. Import the BOM for the connector you use and add its artifact from
+the `io.helidon.extensions.messaging.connectors` group.
+
+### Kafka
+
+Apache Kafka is “an open-source distributed event streaming platform”. [Apache Kafka](https://kafka.apache.org/)
+
+Use `helidon-extensions-messaging-connectors-kafka` to consume records from Kafka topics or publish records to them.
+Set the connector `type` to `helidon-kafka` and supply the broker addresses in `bootstrap-servers`. Use `topic` to
+select the topic and `group-id` to select the consumer group for an incoming channel.
+
+[Kafka setup and configuration](https://github.com/helidon-io/helidon-extensions/blob/main/extensions/messaging/kafka/modules/kafka/README.md) · [Runnable Kafka examples](https://github.com/helidon-io/helidon-extensions/blob/main/extensions/messaging/kafka/examples/README.md)
+
+### Jakarta JMS
+
+“Jakarta Messaging describes a means for Java applications to create, send, and receive messages via loosely coupled,
+reliable asynchronous communication services.” [Jakarta Messaging 3.1](https://jakarta.ee/specifications/messaging/3.1/)
+
+Use `helidon-extensions-messaging-connectors-jms` with a provider that supplies a `jakarta.jms.ConnectionFactory`.
+Set the connector `type` to `helidon-jms`. The [configuration example](#configure-connectors) uses
+`connection-factory` to select a named factory and binds the channels to JMS queues. The connector also supports topics.
+
+The runnable examples use Apache Artemis. For Oracle WebLogic JMS, the standard Thin T3 client supplied with
+[WebLogic Server 15.1.1](https://docs.oracle.com/en/middleware/standalone/weblogic-server/15.1.1/intro/compatibility.html) uses `jakarta.jms`.
+
+[Jakarta JMS setup and configuration](https://github.com/helidon-io/helidon-extensions/blob/main/extensions/messaging/jms/modules/jms/README.md) · [Runnable Jakarta JMS examples](https://github.com/helidon-io/helidon-extensions/blob/main/extensions/messaging/jms/examples/README.md)
+
+### Javax JMS
+
+“The Java Message Service is a Java API that allows applications to create, send, receive, and read messages.”
+[The Java EE Tutorial: Overview of the JMS API](https://docs.oracle.com/javaee/7/tutorial/jms-concepts001.htm)
+
+Use `helidon-extensions-messaging-connectors-jms-javax` with a provider that supplies a `javax.jms.ConnectionFactory`.
+Set the connector `type` to `helidon-jms-javax` and bind incoming or outgoing channels to the provider’s queues or topics.
+
+The runnable examples use Apache Artemis with its JMS 2.0 client. For Oracle WebLogic JMS, the standard Thin T3 client
+supplied with [WebLogic Server 14.1.2](https://docs.oracle.com/en/middleware/standalone/weblogic-server/15.1.1/intro/compatibility.html) uses `javax.jms`.
+
+[Javax JMS setup and configuration](https://github.com/helidon-io/helidon-extensions/blob/main/extensions/messaging/jms-javax/modules/jms-javax/README.md) · [Runnable Javax JMS examples](https://github.com/helidon-io/helidon-extensions/blob/main/extensions/messaging/jms-javax/examples/README.md)
+
+### Pulsar
+
+“Pulsar is a multi-tenant, high-performance solution for server-to-server messaging.”
+[Apache Pulsar overview](https://pulsar.apache.org/docs/next/concepts-overview/)
+
+Use `helidon-extensions-messaging-connectors-pulsar` to consume from or publish to Pulsar topics. Set the connector
+`type` to `helidon-pulsar` and supply the broker’s `service-url`. Use `topic` to select the topic. An incoming
+channel uses its channel name as the subscription name unless you set `subscription-name`.
+
+[Pulsar setup and configuration](https://github.com/helidon-io/helidon-extensions/blob/main/extensions/messaging/pulsar/modules/pulsar/README.md) · [Runnable Pulsar examples](https://github.com/helidon-io/helidon-extensions/blob/main/extensions/messaging/pulsar/examples/README.md)
 
 ## Configure connectors
 
@@ -59,7 +116,7 @@ The runtime uses typed `execution` and incoming `failure` settings, and passes t
 the connector. The original configuration node is retained for connector setup adapters. The configured connector
 applies its own typed common defaults; the runtime does not merge connector configuration trees or inject a direction.
 The `failure` subtree belongs to an incoming channel and cannot be placed in connector-wide defaults.
-See the selected connector's documentation in the Helidon Extensions repository for its complete configuration.
+See the [guide for your connector](#connectors) for its complete configuration.
 
 ## Create a connector
 

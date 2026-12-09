@@ -64,7 +64,8 @@ normally manages their versions. This example uses YAML:
 Concrete Kafka, JMS, and Pulsar connector implementations are in the
 [Helidon Extensions repository](https://github.com/helidon-io/helidon-extensions) and are consumed separately once
 they are built against this core API. Their artifacts and connector-specific configuration documentation are versioned
-there. The core runtime discovers connector providers through the Service Registry.
+there. See [Connectors](connectors.md#connectors) for the artifact and configuration for each connector.
+The core runtime discovers connector providers through the Service Registry.
 
 ## Code generation
 
@@ -436,8 +437,9 @@ the mapping.
 
 ### Drop
 
-Choose `DROP` when discarding a failed message is acceptable. The runtime logs the failure and settles the failed
-delivery without forwarding it. This example makes one attempt and drops the message if it fails:
+Choose `DROP` when discarding a failed message is acceptable. The runtime logs the failure and marks the failed
+items as settled. After `ConnectorDelivery.await()` returns successfully, the incoming connector can acknowledge
+or commit the delivery to the broker. This example makes one attempt and drops the message if it fails:
 
 ```yaml
 messaging:
