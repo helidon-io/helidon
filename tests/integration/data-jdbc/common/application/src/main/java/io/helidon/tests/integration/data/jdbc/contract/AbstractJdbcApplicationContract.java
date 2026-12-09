@@ -223,30 +223,35 @@ public abstract class AbstractJdbcApplicationContract {
             Callable<ContactView> work = () -> {
                 long id = contacts.insert(name, name + "@example.test");
                 ContactView pending = contacts.oneByName(name);
-                assertThat(pending.id(), is(id));
+                assertThat(name + ": The pending ID must match.", pending.id(), is(id));
                 var up = healthy.call();
-                assertThat(up.status(), is(HealthCheckResponse.Status.UP));
-                assertThat(up.details(), is(Map.of()));
+                assertThat(name + ": The healthy probe must return UP.", up.status(), is(HealthCheckResponse.Status.UP));
+                assertThat(name + ": The healthy probe must omit details.", up.details(), is(Map.of()));
                 var down = failing.call();
-                assertThat(down.status(), is(HealthCheckResponse.Status.DOWN));
-                assertThat(down.details(), is(Map.of()));
+                assertThat(name + ": The failing probe must return DOWN.", down.status(), is(HealthCheckResponse.Status.DOWN));
+                assertThat(name + ": The failing probe must omit details.", down.details(), is(Map.of()));
                 // The caller must still see its pending insert before choosing to commit or roll back.
-                assertThat(contacts.findByName(name), is(Optional.of(pending)));
+                assertThat(name + ": The caller must still see its pending insert.",
+                           contacts.findByName(name), is(Optional.of(pending)));
                 if (rollBack) {
                     throw expectedRollback;
                 }
                 return pending;
             };
             if (rollBack) {
-                TxException failure = assertThrows(TxException.class, () -> Tx.transaction(Tx.Type.REQUIRED, work));
+                TxException failure = assertThrows(TxException.class, () -> Tx.transaction(Tx.Type.REQUIRED, work),
+                                                   name + ": The transaction must roll back.");
                 // An unrelated transaction failure must not satisfy the deliberate rollback assertion.
-                assertThat(failure.getCause(), sameInstance(expectedRollback));
-                assertThat(database.committedByName(name), is(Optional.empty()));
+                assertThat(name + ": The rollback cause must be preserved.", failure.getCause(), sameInstance(expectedRollback));
+                assertThat(name + ": The rolled back insert must remain absent.",
+                           database.committedByName(name), is(Optional.empty()));
             } else {
                 ContactView committed = Tx.transaction(Tx.Type.REQUIRED, work);
-                assertThat(database.committedByName(name), is(Optional.of(committed)));
+                assertThat(name + ": The committed insert must be visible.",
+                           database.committedByName(name), is(Optional.of(committed)));
             }
-            assertThat(contacts.findByName("alpha"), is(Optional.of(baseline)));
+            assertThat(name + ": The baseline contact must be preserved.",
+                       contacts.findByName("alpha"), is(Optional.of(baseline)));
         }
     }
 

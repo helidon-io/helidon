@@ -71,11 +71,11 @@ import io.helidon.webserver.observe.health.HealthObserver;
 
 import com.zaxxer.hikari.HikariConfig;
 import com.zaxxer.hikari.HikariDataSource;
+import com.zaxxer.hikari.pool.HikariPool;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Tag;
 import org.junit.jupiter.api.Test;
-import org.junit.jupiter.api.TestInfo;
 
 import static org.hamcrest.CoreMatchers.containsString;
 import static org.hamcrest.CoreMatchers.is;
@@ -108,12 +108,14 @@ public abstract class AbstractJdbcHealthContract {
     private static final String CONCURRENT_PROBES = "jdbc-health-concurrency";
     private static final String POOL_EXHAUSTION = "jdbc-health-pool-exhaustion";
     private static final long POOL_ACQUISITION_TIMEOUT_MILLIS = 10_000;
+    private static final long EXHAUSTED_POOL_ACQUISITION_TIMEOUT_MILLIS = 500;
 
     private final List<Connection> acquisitions = new CopyOnWriteArrayList<>();
 
     private HikariDataSource pool;
     private DataSource source;
     private JdbcClient client;
+    private boolean shortAcquisitionTimeout;
 
     /**
      * Supplies connection configuration from the running database fixture.
@@ -166,7 +168,7 @@ public abstract class AbstractJdbcHealthContract {
     }
 
     @BeforeEach
-    protected void setUpHealth(TestInfo testInfo) throws Exception {
+    protected void setUpHealth() throws Exception {
         Config connection = databaseConfig().get("data.clients.jdbc").asNodeList().orElseThrow().getFirst().get("connection");
         HikariConfig config = new HikariConfig();
         config.setJdbcUrl(connection.get("url").asString().orElseThrow());
@@ -174,14 +176,17 @@ public abstract class AbstractJdbcHealthContract {
         config.setPassword(connection.get("password").asString().orElseThrow());
         config.setMaximumPoolSize(3);
         config.setMinimumIdle(0);
-        // A cold pool can need time to open its first physical connection. Only exhaustion cases need a short budget.
-        config.setConnectionTimeout(testInfo.getTags().contains(POOL_EXHAUSTION) ? 500 : POOL_ACQUISITION_TIMEOUT_MILLIS);
+        config.setConnectionTimeout(POOL_ACQUISITION_TIMEOUT_MILLIS);
         poolProperties().forEach(config::addDataSourceProperty);
         pool = new HikariDataSource(config);
         source = mock(DataSource.class);
         // Each recording connection delegates provider calls while the real pool and driver own physical resources.
         when(source.getConnection()).thenAnswer(_ -> {
-            Connection leased = recordingConnection(pool.getConnection());
+            // An explicit borrow deadline avoids waiting for Hikari to refresh a changed pool timeout.
+            Connection physical = shortAcquisitionTimeout
+                    ? ((HikariPool) pool.getHikariPoolMXBean()).getConnection(EXHAUSTED_POOL_ACQUISITION_TIMEOUT_MILLIS)
+                    : pool.getConnection();
+            Connection leased = recordingConnection(physical);
             acquisitions.add(leased);
             return leased;
         });
@@ -221,10 +226,14 @@ public abstract class AbstractJdbcHealthContract {
     @Test
     @Tag(POOL_EXHAUSTION)
     protected void poolExhaustionDoesNotBorrowCallerConnectionsAndRecovers() throws Exception {
-        assertThat("Exhausted pool acquisition timeout in milliseconds", pool.getConnectionTimeout(), is(500L));
+        assertThat("Pool setup must use the normal acquisition timeout.", pool.getConnectionTimeout(),
+                   is(POOL_ACQUISITION_TIMEOUT_MILLIS));
         var probe = probe(client, query(), Duration.ofSeconds(2));
         var sourceProbe = probe(source, query(), Duration.ofSeconds(2));
-        try (Connection a = pool.getConnection(); Connection _ = pool.getConnection(); Connection _ = pool.getConnection()) {
+        try (Connection a = pool.getConnection();
+             Connection _ = pool.getConnection();
+             Connection _ = pool.getConnection();
+             var _ = shortProbeAcquisitions()) {
             a.setAutoCommit(false);
             assertThat(probe.getAsBoolean(), is(false));
             assertThat(sourceProbe.getAsBoolean(), is(false));
@@ -368,7 +377,9 @@ public abstract class AbstractJdbcHealthContract {
                 assertThat(brokenSource.getAsBoolean(), is(false));
                 assertThat(acquisitions.size(), is(before + 4));
                 Connection caller = acquisitions.get(before - 1);
-                try (Connection _ = pool.getConnection(); Connection _ = pool.getConnection()) {
+                try (Connection _ = pool.getConnection();
+                     Connection _ = pool.getConnection();
+                     var _ = shortProbeAcquisitions()) {
                     assertThat(healthy.getAsBoolean(), is(false));
                     assertThat(broken.getAsBoolean(), is(false));
                     assertThat(healthySource.getAsBoolean(), is(false));
@@ -1110,6 +1121,13 @@ public abstract class AbstractJdbcHealthContract {
         try (Http1ClientResponse response = http.get(path).request()) {
             assertThat(path, response.status().code(), is(status));
         }
+    }
+
+    private AutoCloseable shortProbeAcquisitions() {
+        assertThat("All pool connections must be held before shortening probe acquisitions.",
+                   pool.getHikariPoolMXBean().getActiveConnections(), is(3));
+        shortAcquisitionTimeout = true;
+        return () -> shortAcquisitionTimeout = false;
     }
 
     private void assertNamedQuery(Http1Client http, String path, String sql) throws SQLException {
