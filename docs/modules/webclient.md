@@ -669,6 +669,9 @@ WebClient.builder()
 
 #### Requiring hybrid post-quantum key exchange
 
+Oracle JDK 27 supports `X25519MLKEM768` with the default SunJSSE provider starting
+with the initial release. See the [Oracle JDK 27 release notes](https://www.oracle.com/java/technologies/javase/27-relnote-issues.html).
+
 With the JDK's SunJSSE provider, enable only TLS 1.3 and offer only
 `X25519MLKEM768`. A full handshake fails if the server cannot use that group.
 Omitting `named-groups` uses the provider defaults, while `named-groups: []` disables group negotiation.
