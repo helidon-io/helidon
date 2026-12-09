@@ -1,0 +1,82 @@
+/*
+ * Copyright (c) 2026 Oracle and/or its affiliates.
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+package io.helidon.webserver.cors;
+
+import io.helidon.http.HeaderNames;
+import io.helidon.http.HttpException;
+import io.helidon.http.Method;
+import io.helidon.http.NotFoundException;
+import io.helidon.webclient.http1.Http1Client;
+import io.helidon.webserver.WebServerConfig;
+import io.helidon.webserver.http.HttpRouting;
+import io.helidon.webserver.testing.junit5.ServerTest;
+import io.helidon.webserver.testing.junit5.SetUpRoute;
+import io.helidon.webserver.testing.junit5.SetUpServer;
+
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.CsvSource;
+
+import static io.helidon.http.Status.create;
+import static org.hamcrest.MatcherAssert.assertThat;
+import static org.hamcrest.Matchers.is;
+
+@ServerTest
+class CorsFilterErrorTest {
+    private final Http1Client client;
+
+    CorsFilterErrorTest(Http1Client client) {
+        this.client = client;
+    }
+
+    @SetUpServer
+    static void server(WebServerConfig.Builder builder) {
+        builder.featuresDiscoverServices(false).addFeature(CorsFeature.create());
+    }
+
+    @SetUpRoute
+    static void routing(HttpRouting.Builder rules) {
+        rules.addFilter((chain, request, _) -> {
+            int code = Integer.parseInt(request.path().path().substring(1));
+            if (code == 404) {
+                throw new NotFoundException("Synthetic missing downstream filter endpoint");
+            }
+            if (code >= 400) {
+                throw new HttpException("Synthetic downstream filter rejection", create(code));
+            }
+            chain.proceed();
+        }).options("/{code}", (request, response) ->
+                response.status(create(Integer.parseInt(request.path().pathParameters().get("code")))).send());
+    }
+
+    @ParameterizedTest
+    @CsvSource({"true, 404, 200", "false, 404, 404", "true, 403, 403", "true, 500, 500",
+                "true, 204, 204", "false, 204, 204"})
+    void preflightFallbackPreservesOtherResponses(boolean preflight, int code, int expected) {
+        var request = client.method(Method.OPTIONS).path("/" + code);
+        if (preflight) {
+            request.header(HeaderNames.ORIGIN, "https://example.com")
+                    .header(HeaderNames.ACCESS_CONTROL_REQUEST_METHOD, "GET");
+        }
+        try (var response = request.request()) {
+            assertThat(response.status().code(), is(expected));
+            if (preflight) {
+                assertThat(response.headers().contains(HeaderNames.ACCESS_CONTROL_ALLOW_ORIGIN), is(true));
+            }
+            response.entity().consume();
+        }
+    }
+}

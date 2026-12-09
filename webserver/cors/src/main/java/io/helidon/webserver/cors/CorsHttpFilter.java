@@ -17,7 +17,6 @@
 package io.helidon.webserver.cors;
 
 import io.helidon.http.Method;
-import io.helidon.http.NotFoundException;
 import io.helidon.http.Status;
 import io.helidon.webserver.http.Filter;
 import io.helidon.webserver.http.FilterChain;
@@ -55,16 +54,16 @@ class CorsHttpFilter implements Filter {
 
     private void optionsMethod(FilterChain chain, RoutingRequest req, RoutingResponse res) {
         if (validator.checkOptions(req, res)) {
-            try {
-                chain.proceed();
-            } catch (NotFoundException ignored) {
-                // assume user code (such as filter) has thrown this - ignore, as this still means we should return pre-flight
-                // in case of a pre-flight check that is not served by any endpoint, we must send the response to options request
-                if (CorsValidator.isPreflight(req)) {
-                    res.status(Status.OK_200)
-                            .send();
-                }
+            if (CorsValidator.isPreflight(req)) {
+                // A validated preflight needs no endpoint. Filters handle downstream failures before
+                // proceed() returns, so select the fallback status at the response boundary instead.
+                res.beforeSend(() -> {
+                    if (res.status().code() == Status.NOT_FOUND_404.code()) {
+                        res.status(Status.OK_200);
+                    }
+                });
             }
+            chain.proceed();
         }
     }
 }

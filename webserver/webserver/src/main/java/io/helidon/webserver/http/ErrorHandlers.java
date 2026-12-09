@@ -23,7 +23,6 @@ import java.util.Optional;
 import java.util.concurrent.Callable;
 
 import io.helidon.common.Api;
-import io.helidon.http.BadRequestException;
 import io.helidon.http.DirectHandler;
 import io.helidon.http.HeaderValues;
 import io.helidon.http.HttpException;
@@ -115,7 +114,7 @@ public final class ErrorHandlers {
         } catch (RuntimeException e) {
             // this handles also all HttpException instances, including BadRequestException, as this was thrown
             // from routing, where we already have a full request and response, so we can handle it in user's error handler
-            // it only re-throws the BadRequestException if there is no user handler for it
+            // the direct handler completes any unmatched request failure before enclosing filters resume
             handleError(ctx, request, response, e);
         } catch (Throwable e) {
             if (e.getCause() instanceof SocketException se) {
@@ -207,10 +206,6 @@ public final class ErrorHandlers {
     }
 
     private void unhandledError(ConnectionContext ctx, ServerRequest request, RoutingResponse response, Throwable e) {
-        if (e instanceof BadRequestException bre) {
-            // maybe there is a direct handler for this exception, falling back to original behavior
-            throw bre;
-        }
         if (e instanceof HttpException httpException) {
             handleRequestException(ctx, request, response, RequestException.builder()
                     .cause(e)
@@ -263,21 +258,23 @@ public final class ErrorHandlers {
         try {
             it.handle(request, response, e);
             response.commit();
-            if (!response.isSent()) {
-                ctx.log(LOGGER, System.Logger.Level.TRACE, "Exception not handled.", e);
-                unhandledError(ctx, request, response, e);
+            if (response.isSent()) {
+                return;
             }
+            ctx.log(LOGGER, System.Logger.Level.TRACE, "Exception not handled.", e);
+        } catch (CloseConnectionException ex) {
+            // A transport failure may have written a partial response. Never attempt a replacement.
+            throw ex;
         } catch (HttpException ex) {
-            if (ex.getClass().equals(e.getClass())) {
-                ctx.log(LOGGER, System.Logger.Level.TRACE, "Failed to handle exception.", ex);
-                unhandledError(ctx, request, response, e);
-            } else {
+            if (!ex.getClass().equals(e.getClass())) {
                 throw ex;
             }
+            ctx.log(LOGGER, System.Logger.Level.TRACE, "Failed to handle exception.", ex);
         } catch (Exception ex) {
             ctx.log(LOGGER, System.Logger.Level.TRACE, "Failed to handle exception.", ex);
-            unhandledError(ctx, request, response, e);
         }
+        // Keep the fallback outside the handler's try/catch so its failure is not dispatched twice.
+        unhandledError(ctx, request, response, e);
     }
 
     private void prepareContentEncoding(ConnectionContext ctx,

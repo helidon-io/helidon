@@ -88,17 +88,12 @@ public final class Filters implements ServerLifecycle {
             return;
         }
 
-        FilterChain chain = new FilterChainImpl(ctx, errorHandlers, filters, request, response, routingExecutor);
+        var chain = new FilterChainImpl(ctx, errorHandlers, filters, request, response, routingExecutor);
         request.path(new FilterRoutedPath(request.prologue().uriPath()));
-        errorHandlers.runWithErrorHandling(ctx, request, response, () -> executeFilters(chain));
+        errorHandlers.runWithErrorHandling(ctx, request, response, chain);
     }
 
-    private Void executeFilters(FilterChain chain) {
-        chain.proceed();
-        return null;
-    }
-
-    private static final class FilterChainImpl implements FilterChain {
+    private static final class FilterChainImpl implements Callable<Void> {
         private final ConnectionContext ctx;
         private final ErrorHandlers errorHandlers;
         private final Iterator<Filter> filters;
@@ -121,16 +116,55 @@ public final class Filters implements ServerLifecycle {
         }
 
         @Override
-        public void proceed() {
+        public Void call() {
+            proceed();
+            return null;
+        }
+
+        /**
+         * Executes downstream work and reports only positive evidence of a successful response commit.
+         * A successful commit seals the response, so enclosing filters can skip redundant commits.
+         *
+         * @return {@code true} only when this invocation established or propagated a successful commit;
+         *         {@code false} when commitment is unknown, including pending-entity early returns and handled failures
+         * @implNote A false result does not establish that the response is uncommitted or resettable. An error handler
+         * might already have committed it. This result only permits omitting a redundant commit when true; it must not
+         * control response reset, work admission, or resource release.
+         */
+        private boolean proceed() {
             if (response.hasEntity()) {
-                return;
+                return false;
             }
             if (filters.hasNext()) {
                 var filter = filters.next();
 
-                // Recoverable failures and buffered commits finish before enclosing filters resume.
-                // Reuse the proceeder as the task rather than allocating another per-filter callback.
-                errorHandlers.runWithErrorHandling(ctx, request, response, new FilterProceeder(this, filter));
+                FilterProceeder proceeder = new FilterProceeder(this);
+                try {
+                    filter.filter(proceeder, request, response);
+                    boolean commitKnown = proceeder.downstreamCommitKnown;
+                    // Successful downstream commit seals the response. Pending or failed work still needs this boundary.
+                    if (!commitKnown && response.hasEntity()) {
+                        response.commit();
+                        commitKnown = true;
+                    }
+                    if (!proceeder.proceeded && !response.isSent()) {
+                        ctx.log(LOGGER,
+                                System.Logger.Level.WARNING,
+                                "A filter neither called proceed() on the filter chain, nor sent a response, nor threw an "
+                                        + "exception. Filter class: %s",
+                                filter.getClass().getName());
+                        throw new HttpException("A filter neither called proceed() on the filter chain, nor sent a response, "
+                                                        + "nor threw an exception. This is invalid filter behavior.",
+                                                Status.INTERNAL_SERVER_ERROR_500);
+                    }
+                    return commitKnown;
+                } catch (RuntimeException | Error e) {
+                    // Keep error policy centralized without a Callable/extra filter reference on the successful hot path.
+                    errorHandlers.runWithErrorHandling(ctx, request, response, () -> {
+                        throw e;
+                    });
+                    return false;
+                }
             } else {
                 errorHandlers.runWithErrorHandling(ctx, request, response, routingExecutor);
                 if (!response.isSent()) {
@@ -139,40 +173,28 @@ public final class Filters implements ServerLifecycle {
                                                     + "asynchronous responses. Please block until a response can be sent.",
                                             Status.INTERNAL_SERVER_ERROR_500);
                 }
+                return true;
             }
         }
     }
 
-    private static class FilterProceeder implements FilterChain, Callable<Void> {
+    private static class FilterProceeder implements FilterChain {
         private final FilterChainImpl realChain;
-        private final Filter filter;
         private boolean proceeded;
+        /**
+         * Positive evidence that a downstream call committed successfully. False is inconclusive, not a response state.
+         * The value is assigned only after downstream processing returns; a thrown failure establishes no new evidence.
+         */
+        private boolean downstreamCommitKnown;
 
-        FilterProceeder(FilterChainImpl realChain, Filter filter) {
+        FilterProceeder(FilterChainImpl realChain) {
             this.realChain = realChain;
-            this.filter = filter;
-        }
-
-        @Override
-        public Void call() {
-            filter.filter(this, realChain.request, realChain.response);
-            if (!proceeded && !realChain.response.isSent()) {
-                realChain.ctx.log(LOGGER,
-                                  System.Logger.Level.WARNING,
-                                  "A filter neither called proceed() on the filter chain, nor sent a response, nor threw an "
-                                          + "exception. Filter class: %s",
-                                  filter.getClass().getName());
-                throw new HttpException("A filter neither called proceed() on the filter chain, nor sent a response, "
-                                                + "nor threw an exception. This is invalid filter behavior.",
-                                        Status.INTERNAL_SERVER_ERROR_500);
-            }
-            return null;
         }
 
         @Override
         public void proceed() {
             proceeded = true;
-            realChain.proceed();
+            downstreamCommitKnown = realChain.proceed();
         }
     }
 

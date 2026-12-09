@@ -46,6 +46,7 @@ import io.helidon.http.Status;
 import io.helidon.http.WritableHeaders;
 import io.helidon.http.media.EntityWriter;
 import io.helidon.http.media.MediaContext;
+import io.helidon.webserver.CloseConnectionException;
 import io.helidon.webserver.ConnectionContext;
 import io.helidon.webserver.ServerConnectionException;
 import io.helidon.webserver.http.ServerResponseBase;
@@ -330,7 +331,8 @@ class Http1ServerResponse extends ServerResponseBase<Http1ServerResponse> implem
 
     @Override
     public boolean reset() {
-        if (isSent || outputStream != null && outputStream.totalBytesWritten() > 0) {
+        if (isSent || outputStream != null
+                && (outputStream.totalBytesWritten() > 0 || outputStream.writeFailure instanceof CloseConnectionException)) {
             return false;
         }
         headers.clear();
@@ -343,7 +345,8 @@ class Http1ServerResponse extends ServerResponseBase<Http1ServerResponse> implem
 
     @Override
     public boolean resetStream() {
-        if (isSent || outputStream != null && outputStream.totalBytesWritten() > 0) {
+        if (isSent || outputStream != null
+                && (outputStream.totalBytesWritten() > 0 || outputStream.writeFailure instanceof CloseConnectionException)) {
             return false;
         }
         streamingEntity = false;
@@ -1242,6 +1245,9 @@ class Http1ServerResponse extends ServerResponseBase<Http1ServerResponse> implem
                         new ServerConnectionException("Failed to close server output stream", e);
                 failedWrite(failure);
                 throw failure;
+            } catch (RuntimeException e) {
+                failedWrite(e);
+                throw e;
             }
         }
 
@@ -1306,7 +1312,12 @@ class Http1ServerResponse extends ServerResponseBase<Http1ServerResponse> implem
                 flush();
                 closingDelegate.flushHeaders();
             } catch (IOException | UncheckedIOException e) {
-                throw new ServerConnectionException("Failed to flush server response headers", e);
+                var failure = new ServerConnectionException("Failed to flush server response headers", e);
+                failedWrite(failure);
+                throw failure;
+            } catch (RuntimeException e) {
+                failedWrite(e);
+                throw e;
             }
         }
     }

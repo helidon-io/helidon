@@ -28,6 +28,7 @@ import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.List;
+import java.util.Map;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.stream.Stream;
@@ -54,7 +55,11 @@ import io.helidon.http.encoding.ContentEncoder;
 import io.helidon.http.encoding.ContentEncodingContext;
 import io.helidon.http.encoding.gzip.GzipEncoding;
 import io.helidon.http.media.MediaContext;
+import io.helidon.http.media.ReadableEntity;
 import io.helidon.webserver.ConnectionContext;
+import io.helidon.webserver.http.DirectHandlers;
+import io.helidon.webserver.http.ErrorHandlers;
+import io.helidon.webserver.http.RoutingRequest;
 import io.helidon.webserver.ListenerConfig;
 import io.helidon.webserver.ListenerContext;
 import io.helidon.webserver.ServerConnectionException;
@@ -1982,13 +1987,19 @@ class Http1ServerResponseTest {
     }
 
     @ParameterizedTest
-    @ValueSource(booleans = {false, true})
-    void failedFirstTransportWriteDoesNotCountUnwrittenBytes(boolean streaming) throws Exception {
+    @ValueSource(strings = {"direct", "buffered", "headers"})
+    void failedFirstTransportWriteDoesNotCountUnwrittenBytes(String mode) throws Exception {
         var writer = mock(DataWriter.class);
-        doThrow(new UncheckedIOException(new IOException("Synthetic disconnected transport")))
-                .when(writer).write(any(BufferData.class));
+        doAnswer(invocation -> {
+            // A socket can accept a prefix before throwing without accepting the complete write.
+            invocation.<BufferData>getArgument(0).skip(1);
+            throw new UncheckedIOException(new IOException("Synthetic disconnected transport"));
+        }).when(writer).write(any(BufferData.class));
         var response = createResponse(writer, Method.GET, ContentEncodingContext.create());
-        if (streaming) {
+        if (mode.equals("headers")) {
+            response.outputStream();
+            assertThrows(ServerConnectionException.class, response::flushHeaders);
+        } else if (mode.equals("buffered")) {
             var output = response.outputStream();
             output.write("buffered".getBytes(StandardCharsets.UTF_8));
             output.close();
@@ -1996,7 +2007,52 @@ class Http1ServerResponseTest {
         } else {
             assertThrows(ServerConnectionException.class, () -> response.send("buffered".getBytes(StandardCharsets.UTF_8)));
         }
-        assertThat("Only bytes accepted by the transport count as written", response.bytesWritten(), is(0L));
+        assertAll(
+                () -> assertThat("Only bytes accepted by the transport count as written", response.bytesWritten(), is(0L)),
+                () -> assertThat("A failed write can have partially reached the socket", response.reset(), is(false)),
+                () -> assertThat("Cannot replace a failed transport stream", response.resetStream(), is(false)),
+                () -> assertThat("Cannot replace a failed transport entity", response.resetEntity(), is(false)));
+    }
+
+    @Test
+    void failedErrorHandlerCommitDoesNotAttemptAReplacementResponse() {
+        var writes = new AtomicInteger();
+        var writer = mock(DataWriter.class);
+        doAnswer(invocation -> {
+            if (writes.incrementAndGet() == 1) {
+                invocation.<BufferData>getArgument(0).skip(1);
+                throw new UncheckedIOException(new IOException("Synthetic partially written response"));
+            }
+            return null;
+        }).when(writer).write(any(BufferData.class));
+        var encoding = ContentEncodingContext.create();
+        var response = createResponse(writer, Method.GET, encoding);
+        var context = mock(ConnectionContext.class);
+        var listener = mock(ListenerContext.class);
+        when(context.listenerContext()).thenReturn(listener);
+        when(listener.config()).thenReturn(WebServer.builder().buildPrototype());
+        when(listener.contentEncodingContext()).thenReturn(encoding);
+        when(listener.directHandlers()).thenReturn(DirectHandlers.create());
+        var request = mock(RoutingRequest.class);
+        var content = mock(ReadableEntity.class);
+        when(content.consumed()).thenReturn(true);
+        when(request.content()).thenReturn(content);
+        when(request.headers()).thenReturn(ServerRequestHeaders.create(WritableHeaders.create()));
+        when(request.prologue()).thenReturn(HttpPrologue.create("HTTP/1.1", "HTTP", "1.1", Method.GET, "/", true));
+        var handlers = ErrorHandlers.create(Map.of(IllegalStateException.class, (_, res, _) -> {
+            try (var output = res.outputStream()) {
+                output.write('x');
+            } catch (IOException e) {
+                throw new UncheckedIOException(e);
+            }
+        }));
+
+        assertThrows(ServerConnectionException.class, () -> handlers.runWithErrorHandling(context, request, response, () -> {
+            throw new IllegalStateException("Synthetic routing failure");
+        }));
+        assertAll(
+                () -> assertThat("Never write a replacement after a partial transport write", writes.get(), is(1)),
+                () -> assertThat("The failed write was not accepted", response.bytesWritten(), is(0L)));
     }
 
     private static Http1ServerResponse createResponse(DataWriter dataWriter,

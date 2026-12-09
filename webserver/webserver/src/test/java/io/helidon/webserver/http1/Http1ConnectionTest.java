@@ -370,8 +370,10 @@ class Http1ConnectionTest {
         assertThat(response, containsString("HTTP/1.1 400 Bad Request\r\n"));
         verify(writer).flush();
         if (observed) {
-            verify(stream).close(StreamOutcome.ERROR);
-            verify((ConnectionObservationContext) ctx).httpTransportOutcome(ConnectionOutcome.ERROR);
+            // A routing bad request now completes through the direct handler before returning to the transport.
+            // Its backend timeout cause must not turn that successfully written 400 into a transport timeout.
+            verify(stream).close(StreamOutcome.COMPLETED);
+            verify((ConnectionObservationContext) ctx).httpTransportOutcome(ConnectionOutcome.REMOTE_CLOSE);
             verify((ConnectionObservationContext) ctx, never()).httpTransportOutcome(ConnectionOutcome.TIMEOUT);
         }
     }
