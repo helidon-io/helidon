@@ -435,6 +435,12 @@ class Http2ServerStream extends Http2SubProtocolWriter implements Runnable, Http
         }
     }
 
+    private static Http2ErrorCode resetCode(CloseConnectionException failure) {
+        return failure.getCause() instanceof Http2Exception h2Exception
+                ? h2Exception.code()
+                : Http2ErrorCode.STREAM_CLOSED;
+    }
+
     private void resetSubProtocol(Http2SubProtocolSelector.SubProtocolHandler handler, Http2RstStream reset) {
         if (handler != null && reset != null) {
             try {
@@ -698,10 +704,7 @@ class Http2ServerStream extends Http2SubProtocolWriter implements Runnable, Http
             connectionFailed = e.getCause() instanceof SocketException;
             throw e;
         } catch (CloseConnectionException e) {
-            Http2ErrorCode errorCode = e.getCause() instanceof Http2Exception h2Exception
-                    ? h2Exception.code()
-                    : Http2ErrorCode.STREAM_CLOSED;
-            Http2RstStream rst = new Http2RstStream(errorCode);
+            Http2RstStream rst = new Http2RstStream(resetCode(e));
             boolean sendReset = claimResetStreamSent();
             if (sendReset) {
                 try {
@@ -1719,7 +1722,10 @@ class Http2ServerStream extends Http2SubProtocolWriter implements Runnable, Http
     private void closeAfterRoutingFailure(Throwable failure) {
         // Do not drain a body after a terminal routing/direct-handler failure.
         try {
-            closeRejectedStream(Http2ErrorCode.INTERNAL, true);
+            Http2ErrorCode errorCode = failure instanceof CloseConnectionException closeConnection
+                    ? resetCode(closeConnection)
+                    : Http2ErrorCode.INTERNAL;
+            closeRejectedStream(errorCode, true);
         } catch (RuntimeException | Error cleanup) {
             if (cleanup != failure) {
                 failure.addSuppressed(cleanup);

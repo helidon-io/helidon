@@ -38,15 +38,19 @@ import io.helidon.http.WritableHeaders;
 import io.helidon.http.http2.ConnectionFlowControl;
 import io.helidon.http.http2.FlowControl;
 import io.helidon.http.http2.Http2ConnectionWriter;
+import io.helidon.http.http2.Http2ErrorCode;
+import io.helidon.http.http2.Http2Exception;
 import io.helidon.http.http2.Http2Headers;
 import io.helidon.http.http2.Http2Flag;
 import io.helidon.http.http2.Http2FrameHeader;
 import io.helidon.http.http2.Http2FrameData;
 import io.helidon.http.http2.Http2FrameTypes;
+import io.helidon.http.http2.Http2RstStream;
 import io.helidon.http.http2.Http2Settings;
 import io.helidon.http.http2.Http2StreamState;
 import io.helidon.http.http2.Http2StreamWriter;
 import io.helidon.http.media.MediaContext;
+import io.helidon.webserver.CloseConnectionException;
 import io.helidon.webserver.ConnectionContext;
 import io.helidon.webserver.ListenerConfig;
 import io.helidon.webserver.ListenerContext;
@@ -75,25 +79,37 @@ class Http2RoutingRejectionTest {
     @CsvSource({"false, false, false", "true, true, false", "false, true, true", "true, false, true"})
     void badRequestCompletesAndCancelsAnUnfinishedUpload(boolean customHandler, boolean fromRoute, boolean remoteEnded)
             throws Exception {
-        checkFailure(customHandler, fromRoute, remoteEnded, "BAD_REQUEST");
+        checkFailure(customHandler, fromRoute, remoteEnded, "BAD_REQUEST", Http2ErrorCode.CANCEL);
     }
 
     @ParameterizedTest
     @ValueSource(strings = {"IO", "DIRECT_HANDLER"})
     void terminalRoutingFailureDoesNotDrainAnUnfinishedUpload(String kind) throws Exception {
-        checkFailure(false, false, false, kind);
+        checkFailure(false, false, false, kind,
+                     kind.equals("IO") ? Http2ErrorCode.INTERNAL : Http2ErrorCode.STREAM_CLOSED);
+    }
+
+    @ParameterizedTest
+    @CsvSource({"PROTOCOL, false, PROTOCOL", "PROTOCOL, true, PROTOCOL",
+                "FLOW_CONTROL, false, FLOW_CONTROL", "FLOW_CONTROL, true, FLOW_CONTROL",
+                "CLOSE, false, STREAM_CLOSED", "CLOSE, true, STREAM_CLOSED"})
+    void terminalRoutingFailurePreservesResetCode(String kind, boolean fromRoute, Http2ErrorCode expectedCode)
+            throws Exception {
+        checkFailure(false, fromRoute, false, kind, expectedCode);
     }
 
     @ParameterizedTest
     @ValueSource(booleans = {false, true})
     void uploadCancellationWaitsForQueuedTerminalResponse(boolean remoteEnded) throws Exception {
-        checkFailure(false, false, remoteEnded, "QUEUED_BAD_REQUEST");
+        checkFailure(false, false, remoteEnded, "QUEUED_BAD_REQUEST", Http2ErrorCode.CANCEL);
     }
 
-    private void checkFailure(boolean customHandler, boolean fromRoute, boolean remoteEnded, String kind) throws Exception {
+    private void checkFailure(boolean customHandler, boolean fromRoute, boolean remoteEnded, String kind,
+                              Http2ErrorCode expectedCode) throws Exception {
         var handlerCalls = new AtomicInteger();
         var responseHeaders = new AtomicReference<Http2Headers>();
         var resets = new AtomicInteger();
+        var resetCode = new AtomicReference<Http2ErrorCode>();
         var sent = new CountDownLatch(1);
         boolean queued = kind.equals("QUEUED_BAD_REQUEST");
         boolean rejected = kind.equals("BAD_REQUEST") || queued;
@@ -120,7 +136,13 @@ class Http2RoutingRejectionTest {
             }).when((Http2ConnectionWriter) writer).writeHeaders(any(), anyInt(), any(), any(Http2FrameData.class),
                     any(FlowControl.Outbound.class), any(Runnable.class));
         }
-        doAnswer(_ -> { resets.incrementAndGet(); return null; }).when(writer).write(any());
+        doAnswer(call -> {
+            Http2FrameData frame = call.getArgument(0);
+            assertThat(frame.header().type(), is(Http2FrameTypes.RST_STREAM.type()));
+            resetCode.set(Http2RstStream.create(frame.data()).errorCode());
+            resets.incrementAndGet();
+            return null;
+        }).when(writer).write(any());
         var listener = mock(ListenerContext.class, RETURNS_DEEP_STUBS);
         when(listener.config()).thenReturn(ListenerConfig.create());
         var directCalls = new AtomicInteger();
@@ -134,9 +156,13 @@ class Http2RoutingRejectionTest {
         when(context.listenerContext()).thenReturn(listener);
         when(context.router()).thenReturn(Router.empty());
         when(context.sniContext()).thenReturn(Optional.empty());
-        RuntimeException failure = kind.equals("IO")
-                ? new UncheckedIOException(new IOException("Synthetic terminal I/O"))
-                : new BadRequestException("Synthetic detail that must remain private by default");
+        RuntimeException failure = switch (kind) {
+        case "IO" -> new UncheckedIOException(new IOException("Synthetic terminal I/O"));
+        case "CLOSE" -> new CloseConnectionException("Synthetic terminal routing failure");
+        case "PROTOCOL", "FLOW_CONTROL" -> new CloseConnectionException("Synthetic HTTP/2 routing failure",
+                new Http2Exception(Http2ErrorCode.valueOf(kind), "Synthetic HTTP/2 failure"));
+        default -> new BadRequestException("Synthetic detail that must remain private by default");
+        };
         var routing = HttpRouting.builder();
         if (customHandler) {
             routing.error(BadRequestException.class, (_, _, _) -> handlerCalls.incrementAndGet());
@@ -193,6 +219,7 @@ class Http2RoutingRejectionTest {
                 terminalResponse.get().run();
             }
             assertThat(resets.get(), is(remoteEnded ? 0 : 1));
+            assertThat(resetCode.get(), is(remoteEnded ? null : expectedCode));
             if (!remoteEnded) {
                 // DATA already in flight after cancellation must be discarded without reopening the stream.
                 stream.data(Http2FrameHeader.create(1, Http2FrameTypes.DATA, Http2Flag.DataFlags.create(0), 1),
