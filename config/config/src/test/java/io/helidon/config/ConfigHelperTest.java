@@ -1,5 +1,5 @@
 /*
- * Copyright (c) 2017, 2020 Oracle and/or its affiliates.
+ * Copyright (c) 2017, 2026 Oracle and/or its affiliates.
  *
  * Licensed under the Apache License, Version 2.0 (the "License");
  * you may not use this file except in compliance with the License.
@@ -17,14 +17,19 @@
 package io.helidon.config;
 
 import java.util.Map;
+import java.util.Optional;
+import java.util.function.Function;
 
 import io.helidon.config.spi.ConfigNode;
 
 import org.junit.jupiter.api.Test;
 
 import static org.hamcrest.CoreMatchers.is;
+import static org.hamcrest.CoreMatchers.sameInstance;
 import static org.hamcrest.MatcherAssert.assertThat;
+import static org.junit.jupiter.api.Assertions.assertThrows;
 
+@SuppressWarnings("removal")
 class ConfigHelperTest {
     @Test
     void testFlattenNodes() {
@@ -47,5 +52,54 @@ class ConfigHelperTest {
                 "object.value", "value2"
         );
         assertThat(map, is(expected));
+    }
+
+    @Test
+    void fullMapRetainsContainersAndOriginalNodes() {
+        ConfigNode.ObjectNode object = ConfigNode.ObjectNode.builder().value("object-value").build();
+        ConfigNode.ListNode list = ConfigNode.ListNode.builder().value("list-value").addObject(object).build();
+        ConfigNode.ObjectNode root = ConfigNode.ObjectNode.builder().value("root-value").addList("list", list).build();
+
+        Map<ConfigKeyImpl, ConfigNode> map = ConfigHelper.createFullKeyToNodeMap(root);
+
+        assertThat(map, is(Map.of(ConfigKeyImpl.of(), root,
+                                 ConfigKeyImpl.of("list"), root.get("list"),
+                                 ConfigKeyImpl.of("list.0"), ((ConfigNode.ListNode) root.get("list")).getFirst())));
+        assertThat(map.get(ConfigKeyImpl.of()), sameInstance(root));
+        assertThat(ConfigHelper.flattenNodes(root), is(Map.of()));
+    }
+
+    @Test
+    void customValueNodesAreIndexedWithoutEnteringTheStringValueMap() {
+        ConfigNode.ValueNode custom = new CustomValue("custom");
+        ConfigNode.ObjectNode root = new ObjectNodeImpl(Map.of("custom", custom), Function.identity());
+
+        assertThat(ConfigHelper.createFullKeyToNodeMap(root).get(ConfigKeyImpl.of("custom")), sameInstance(custom));
+        assertThat(ConfigHelper.flattenNodes(root), is(Map.of()));
+    }
+
+    @Test
+    void duplicateNormalizedKeysAreRejected() {
+        ConfigNode.ValueNode value = ConfigNode.ValueNode.create("value");
+        ConfigNode.ObjectNode root = new ObjectNodeImpl(Map.of("key", value, ".key", value), Function.identity());
+
+        assertThrows(IllegalStateException.class, () -> ConfigHelper.createFullKeyToNodeMap(root));
+        assertThrows(IllegalStateException.class, () -> ConfigHelper.flattenNodes(root));
+    }
+
+    @Test
+    void rootMappingReplacesAnEmptyNamedMember() {
+        ConfigNode.ValueNode value = ConfigNode.ValueNode.create("value");
+        ConfigNode.ObjectNode root = new ObjectNodeImpl(Map.of("", value), Function.identity());
+
+        assertThat(ConfigHelper.createFullKeyToNodeMap(root), is(Map.of(ConfigKeyImpl.of(), root)));
+        assertThat(ConfigHelper.flattenNodes(root), is(Map.of("", "value")));
+    }
+
+    private record CustomValue(String get) implements ConfigNode.ValueNode {
+        @Override
+        public Optional<String> value() {
+            return Optional.of(get);
+        }
     }
 }

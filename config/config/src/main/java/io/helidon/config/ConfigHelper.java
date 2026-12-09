@@ -16,11 +16,10 @@
 
 package io.helidon.config;
 
-import java.util.AbstractMap;
+import java.util.HashMap;
 import java.util.Map;
-import java.util.stream.Collectors;
-import java.util.stream.IntStream;
-import java.util.stream.Stream;
+import java.util.Objects;
+import java.util.function.BiConsumer;
 
 import io.helidon.common.Api;
 import io.helidon.config.spi.ConfigNode;
@@ -41,42 +40,49 @@ public final class ConfigHelper {
      * @return a map of all nodes
      */
     public static Map<String, String> flattenNodes(ConfigNode.ObjectNode objectNode) {
-        return ConfigHelper.flattenNodes(ConfigKeyImpl.of(), objectNode)
-                .filter(e -> e.getValue() instanceof ValueNodeImpl)
-                .collect(Collectors.toMap(
-                        e -> e.getKey().toString(),
-                        e -> ((ValueNodeImpl) e.getValue()).get()
-                ));
-    }
-
-    static Map<ConfigKeyImpl, ConfigNode> createFullKeyToNodeMap(ConfigNode.ObjectNode objectNode) {
-        Map<ConfigKeyImpl, ConfigNode> result;
-
-        Stream<Map.Entry<ConfigKeyImpl, ConfigNode>> flattenNodes = objectNode.entrySet()
-                .stream()
-                .map(node -> flattenNodes(ConfigKeyImpl.of(node.getKey()), node.getValue()))
-                .reduce(Stream.empty(), Stream::concat);
-        result = flattenNodes.collect(Collectors.toMap(Map.Entry::getKey, Map.Entry::getValue));
-        result.put(ConfigKeyImpl.of(), objectNode);
-
+        Map<String, String> result = new HashMap<>();
+        visitNodes(ConfigKeyImpl.of(), objectNode, (key, node) -> {
+            if (node instanceof ValueNodeImpl valueNode) {
+                putUnique(result, key.toString(), valueNode.get());
+            }
+        });
         return result;
     }
 
-    static Stream<Map.Entry<ConfigKeyImpl, ConfigNode>> flattenNodes(ConfigKeyImpl key, ConfigNode node) {
+    static Map<ConfigKeyImpl, ConfigNode> createFullKeyToNodeMap(ConfigNode.ObjectNode objectNode) {
+        Map<ConfigKeyImpl, ConfigNode> result = new HashMap<>();
+        BiConsumer<ConfigKeyImpl, ConfigNode> addNode = (key, node) -> putUnique(result, key, node);
+        for (Map.Entry<String, ConfigNode> entry : objectNode.entrySet()) {
+            visitNodes(ConfigKeyImpl.of(entry.getKey()), entry.getValue(), addNode);
+        }
+        result.put(ConfigKeyImpl.of(), objectNode);
+        return result;
+    }
+
+    private static void visitNodes(ConfigKeyImpl key, ConfigNode node, BiConsumer<ConfigKeyImpl, ConfigNode> visitor) {
+        visitor.accept(key, node);
         switch (node.nodeType()) {
-        case OBJECT:
-            return ((ConfigNode.ObjectNode) node).entrySet().stream()
-                    .map(e -> flattenNodes(key.child(e.getKey()), e.getValue()))
-                    .reduce(Stream.of(new AbstractMap.SimpleEntry<>(key, node)), Stream::concat);
-        case LIST:
-            return IntStream.range(0, ((ConfigNode.ListNode) node).size())
-                    .boxed()
-                    .map(i -> flattenNodes(key.child(Integer.toString(i)), ((ConfigNode.ListNode) node).get(i)))
-                    .reduce(Stream.of(new AbstractMap.SimpleEntry<>(key, node)), Stream::concat);
-        case VALUE:
-            return Stream.of(new AbstractMap.SimpleEntry<>(key, node));
-        default:
-            throw new IllegalArgumentException("Invalid node type.");
+        case OBJECT -> {
+            for (Map.Entry<String, ConfigNode> entry : ((ConfigNode.ObjectNode) node).entrySet()) {
+                visitNodes(key.child(entry.getKey()), entry.getValue(), visitor);
+            }
+        }
+        case LIST -> {
+            ConfigNode.ListNode list = (ConfigNode.ListNode) node;
+            for (int i = 0; i < list.size(); i++) {
+                visitNodes(key.child(Integer.toString(i)), list.get(i), visitor);
+            }
+        }
+        case VALUE -> { }
+        default -> throw new IllegalArgumentException("Invalid node type.");
+        }
+    }
+
+    private static <K, V> void putUnique(Map<K, V> result, K key, V value) {
+        V previous = result.putIfAbsent(key, Objects.requireNonNull(value));
+        if (previous != null) {
+            throw new IllegalStateException("Duplicate key " + key + " (attempted merging values "
+                                                    + previous + " and " + value + ")");
         }
     }
 }
