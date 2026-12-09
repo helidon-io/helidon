@@ -14,6 +14,8 @@ A messaging graph connects named channels to the code that processes their messa
 sends `"hello"` to the `input` channel. A processor converts the payload to uppercase and sends it to the
 `output` channel, where a sink prints `HELLO`.
 
+![Example graph with an emitter, an uppercase processor and a message sink. Sources can be emitters, streams or incoming connectors. Sinks can be Java methods or outgoing connectors.](../../images/messaging/imperative-graph.svg)
+
 ```java
 MessagingChannel<String> input = MessagingChannel.create("input", String.class);
 MessagingChannel<String> output = MessagingChannel.create("output", String.class);
