@@ -61,7 +61,7 @@ public class TcpClientConnection implements ClientConnection {
     private final Consumer<TcpClientConnection> closeConsumer;
 
     private String channelId;
-    private Socket socket;
+    private ClientSocket socket;
     private HelidonSocket helidonSocket;
     private DataReader reader;
     private DataWriter writer;
@@ -114,10 +114,10 @@ public class TcpClientConnection implements ClientConnection {
         Obtain target socket through proxy (if enabled), or connect to target socket
          */
         this.socket = connectionKey.proxy()
-                .tcpSocket(webClient,
-                           targetAddress,
-                           webClient.prototype().socketOptions(),
-                           tls.enabled());
+                .connectSocket(webClient,
+                               targetAddress,
+                               webClient.prototype().socketOptions(),
+                               tls.enabled());
 
         this.channelId = createChannelId(socket);
 
@@ -138,6 +138,7 @@ public class TcpClientConnection implements ClientConnection {
 
 
         if (tls.enabled()) {
+            socket.startTls();
             SSLSocket sslSocket = tls.createSocket(tcpProtocolIds, socket, targetAddress);
             try {
                 sslSocket.startHandshake();
@@ -259,7 +260,7 @@ public class TcpClientConnection implements ClientConnection {
         this.allowExpectContinue = allowExpectContinue;
     }
 
-    Socket socket() {
+    ClientSocket socket() {
         return socket;
     }
 

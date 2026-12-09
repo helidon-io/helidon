@@ -294,7 +294,11 @@ public class Proxy {
                             InetSocketAddress inetSocketAddress,
                             SocketOptions socketOptions,
                             boolean tls) {
-        return type.connect(webClient, this, inetSocketAddress, socketOptions, tls);
+        return connectSocket(webClient, inetSocketAddress, socketOptions, tls);
+    }
+
+    ClientSocket connectSocket(WebClient webClient, InetSocketAddress target, SocketOptions options, boolean tls) {
+        return type.connect(webClient, this, target, options, tls);
     }
 
     /**
@@ -462,11 +466,11 @@ public class Proxy {
         return Optional.of(IP_V6_HOST.matcher(host).matches() || IP_V6_HEX_HOST.matcher(host).matches());
     }
 
-    private static Socket connectToProxy(WebClient webClient,
-                                         InetSocketAddress proxyAddress,
-                                         InetSocketAddress targetAddress,
-                                         Proxy proxy,
-                                         boolean tls) {
+    private static ClientSocket connectToProxy(WebClient webClient,
+                                               InetSocketAddress proxyAddress,
+                                               InetSocketAddress targetAddress,
+                                               Proxy proxy,
+                                               boolean tls) {
 
         WebClientConfig clientConfig = webClient.prototype();
         TcpClientConnection connection = TcpClientConnection.create(webClient,
@@ -515,13 +519,13 @@ public class Proxy {
          */
         NONE {
             @Override
-            Socket connect(WebClient webClient,
-                           Proxy proxy,
-                           InetSocketAddress targetAddress,
-                           SocketOptions socketOptions,
-                           boolean tls) {
+            ClientSocket connect(WebClient webClient,
+                                 Proxy proxy,
+                                 InetSocketAddress targetAddress,
+                                 SocketOptions socketOptions,
+                                 boolean tls) {
                 try {
-                    Socket socket = new Socket();
+                    var socket = new ClientSocket();
                     socketOptions.configureSocket(socket);
                     socket.connect(targetAddress, (int) socketOptions.connectTimeout().toMillis());
                     return socket;
@@ -536,11 +540,11 @@ public class Proxy {
          */
         SYSTEM {
             @Override
-            Socket connect(WebClient webClient,
-                           Proxy proxy,
-                           InetSocketAddress targetAddress,
-                           SocketOptions socketOptions,
-                           boolean tls) {
+            ClientSocket connect(WebClient webClient,
+                                 Proxy proxy,
+                                 InetSocketAddress targetAddress,
+                                 SocketOptions socketOptions,
+                                 boolean tls) {
                 String scheme = tls ? "https" : "http";
                 if (proxy.systemProxySelector == null) {
                     return NONE.connect(webClient, proxy, targetAddress, socketOptions, tls);
@@ -551,7 +555,7 @@ public class Proxy {
                     return NONE.connect(webClient, proxy, targetAddress, socketOptions, tls);
                 }
                 try {
-                    Socket socket = new Socket(proxies.get(0));
+                    var socket = new ClientSocket(proxies.get(0));
                     socketOptions.configureSocket(socket);
                     socket.connect(targetAddress, (int) socketOptions.connectTimeout().toMillis());
                     return socket;
@@ -566,11 +570,11 @@ public class Proxy {
          */
         HTTP {
             @Override
-            Socket connect(WebClient webClient,
-                           Proxy proxy,
-                           InetSocketAddress targetAddress,
-                           SocketOptions socketOptions,
-                           boolean tls) {
+            ClientSocket connect(WebClient webClient,
+                                 Proxy proxy,
+                                 InetSocketAddress targetAddress,
+                                 SocketOptions socketOptions,
+                                 boolean tls) {
                 return proxy.address(targetAddress)
                         .map(proxyAddress -> connectToProxy(webClient,
                                                             proxyAddress,
@@ -581,11 +585,11 @@ public class Proxy {
             }
         };
 
-        abstract Socket connect(WebClient webClient,
-                                Proxy proxy,
-                                InetSocketAddress targetAddress,
-                                SocketOptions socketOptions,
-                                boolean tls);
+        abstract ClientSocket connect(WebClient webClient,
+                                      Proxy proxy,
+                                      InetSocketAddress targetAddress,
+                                      SocketOptions socketOptions,
+                                      boolean tls);
     }
 
     /**

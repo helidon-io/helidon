@@ -54,6 +54,7 @@ public final class TlsNioSocket extends NioSocket {
     private boolean closed;
     private volatile boolean initialHandshakeComplete;
     private volatile boolean inboundClosed;
+    private volatile boolean closeNotifyReceived;
 
     private volatile PeerInfo localPeer;
     private volatile PeerInfo remotePeer;
@@ -152,6 +153,9 @@ public final class TlsNioSocket extends NioSocket {
 
     @Override
     public byte[] get() {
+        if (closeNotifyReceived && engine.getUseClientMode()) {
+            return null;
+        }
         try {
             peerAppData.clear();
 
@@ -268,6 +272,9 @@ public final class TlsNioSocket extends NioSocket {
         SSLEngineResult result;
         SSLEngineResult.Status status;
         if (closed || inboundClosed) {
+            if (engine.getUseClientMode() && !closeNotifyReceived) {
+                throw new SSLException("TLS input closed without receiving close_notify");
+            }
             throw new DataReader.InsufficientDataAvailableException();
         }
         boolean needData;
@@ -287,6 +294,9 @@ public final class TlsNioSocket extends NioSocket {
                     x = read(peerNetData);
                 } while (x == 0);
                 if (x == -1) {
+                    if (engine.getUseClientMode()) {
+                        throw new SSLException("TLS transport closed without receiving close_notify");
+                    }
                     throw new DataReader.InsufficientDataAvailableException();
                 }
                 peerNetData.flip();
@@ -305,6 +315,7 @@ public final class TlsNioSocket extends NioSocket {
                 peerAppData = reallocate(peerAppData, engine.getSession().getApplicationBufferSize(), true);
                 needData = false;
             } else if (status == SSLEngineResult.Status.CLOSED) {
+                closeNotifyReceived = true;
                 // TLS 1.3 close_notify ends the peer's writes. Allow pending local writes to finish.
                 if (initialHandshakeComplete
                         && result.getHandshakeStatus() == SSLEngineResult.HandshakeStatus.NOT_HANDSHAKING
