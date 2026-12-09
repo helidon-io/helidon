@@ -18,10 +18,15 @@ package io.helidon.webserver.http1;
 
 import java.io.ByteArrayOutputStream;
 import java.io.OutputStream;
+import java.net.InetSocketAddress;
 import java.nio.charset.StandardCharsets;
+import java.security.Principal;
+import java.security.cert.Certificate;
 import java.util.Arrays;
 import java.util.Collections;
 import java.util.Map;
+import java.util.List;
+import java.util.Optional;
 import java.util.concurrent.Callable;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.TimeUnit;
@@ -32,6 +37,7 @@ import io.helidon.common.buffers.DataWriter;
 import io.helidon.common.concurrency.limits.LimitAlgorithm;
 import io.helidon.common.context.Context;
 import io.helidon.common.socket.PeerInfo;
+import io.helidon.http.HeaderNames;
 import io.helidon.http.HttpPrologue;
 import io.helidon.http.Method;
 import io.helidon.http.WritableHeaders;
@@ -190,6 +196,55 @@ public class HttpObservationJmhBenchmark {
         }
     }
 
+    /**
+     * Native HTTP/1 exchange for the CORS-package benchmark, including a fresh request and completed response per operation.
+     */
+    public static class CorsExchange extends ExchangeState {
+        private final Filters filters;
+        private final HttpSecurity security = HttpSecurity.create();
+        private final HttpPrologue prologue = HttpPrologue.create("HTTP/1.1", "HTTP", "1.1", Method.OPTIONS, "/", true);
+        private final WritableHeaders<?> headers = WritableHeaders.create()
+                .set(HeaderNames.HOST, "localhost:8080")
+                .set(HeaderNames.ORIGIN, "https://example.com")
+                .set(HeaderNames.ACCESS_CONTROL_REQUEST_METHOD, "GET");
+        private final LimitAlgorithm.Outcome outcome = LimitAlgorithm.Outcome.immediateAcceptance(
+                "benchmark", "unlimited", new LimitAlgorithm.Token() {
+                    @Override
+                    public void success() {
+                    }
+
+                    @Override
+                    public void dropped() {
+                        throw new IllegalStateException("Benchmark request was dropped");
+                    }
+
+                    @Override
+                    public void ignore() {
+                        throw new IllegalStateException("Benchmark request was ignored");
+                    }
+                });
+        private final Callable<Void> route = () -> { response.send(); return null; };
+
+        public CorsExchange(Filter filter) {
+            initialize(0);
+            filters = Filters.create(ErrorHandlers.create(Map.of()), List.of(filter));
+            invoke();
+            if (!response.headers().first(HeaderNames.ACCESS_CONTROL_ALLOW_ORIGIN).orElseThrow()
+                    .equals("https://example.com")) {
+                throw new IllegalStateException("Benchmark did not validate the cross-origin preflight");
+            }
+            verify(0);
+        }
+
+        public long invoke() {
+            request = Http1ServerRequest.create(ctx, security, prologue, headers, 1, outcome);
+            response = response();
+            writer.bytes = 0;
+            filters.filter(ctx, request, response, route);
+            return response.bytesWritten();
+        }
+    }
+
     private static final class ConsumingWriter implements DataWriter {
         private long bytes;
         private ByteArrayOutputStream recording;
@@ -223,6 +278,9 @@ public class HttpObservationJmhBenchmark {
     }
 
     private static final class BenchmarkContext implements ConnectionContext, ListenerContext {
+        private static final PeerInfo LOCAL = new BenchmarkPeer(new InetSocketAddress("127.0.0.1", 8080));
+        private static final PeerInfo REMOTE = new BenchmarkPeer(new InetSocketAddress("127.0.0.1", 12345));
+
         private final Context context = Context.create();
         private final ListenerConfig config;
         private final MediaContext mediaContext = MediaContext.builder()
@@ -303,12 +361,34 @@ public class HttpObservationJmhBenchmark {
 
         @Override
         public PeerInfo remotePeer() {
-            throw new UnsupportedOperationException("Benchmark does not access socket peers");
+            return REMOTE;
         }
 
         @Override
         public PeerInfo localPeer() {
-            throw new UnsupportedOperationException("Benchmark does not access socket peers");
+            return LOCAL;
         }
     }
+    private record BenchmarkPeer(InetSocketAddress address) implements PeerInfo {
+        @Override
+        public String host() {
+            return address.getHostString();
+        }
+
+        @Override
+        public int port() {
+            return address.getPort();
+        }
+
+        @Override
+        public Optional<Principal> tlsPrincipal() {
+            return Optional.empty();
+        }
+
+        @Override
+        public Optional<Certificate[]> tlsCertificates() {
+            return Optional.empty();
+        }
+    }
+
 }

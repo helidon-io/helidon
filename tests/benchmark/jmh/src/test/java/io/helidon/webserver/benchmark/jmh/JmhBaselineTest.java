@@ -240,7 +240,7 @@ class JmhBaselineTest {
         return new HashMap<>(Map.of(baseline.key(), baseline));
     }
 
-    private static RunResult sample(double nanos, double allocation, String filterCount, int threads) {
+    static RunResult sample(double nanos, double allocation, String filterCount, int threads) {
         return sample(nanos, allocation, filterCount, threads, 0);
     }
 

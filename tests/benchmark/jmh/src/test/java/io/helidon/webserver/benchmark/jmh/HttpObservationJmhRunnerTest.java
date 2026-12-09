@@ -18,6 +18,7 @@ package io.helidon.webserver.benchmark.jmh;
 
 import java.io.IOException;
 import java.nio.file.Path;
+import java.util.List;
 
 import io.helidon.common.Errors;
 
@@ -38,9 +39,10 @@ class HttpObservationJmhRunnerTest {
     void run() throws RunnerException, IOException {
         Path baseline = Path.of(System.getProperty("http.observation.jmh.baseline", "http-observation-jmh-baseline.json"));
         boolean reset = Boolean.getBoolean("webserver.jmh.resetBaseline");
-        JunitJmhRunnerTest.requireBaseline(baseline, reset);
+        Path resultFile = Path.of(System.getProperty("http.observation.jmh.result", "target/http-observation-jmh.json"));
+        JunitJmhRunnerTest.requireBaseline(baseline, reset, List.of(resultFile));
         var results = new Runner(new OptionsBuilder()
-                .include(".*HttpObservationJmhBenchmark.*")
+                .include(".*(HttpObservationJmhBenchmark|CorsFilterJmhBenchmark).*")
                 .forks(Integer.getInteger("http.observation.jmh.forks", 3))
                 .threads(Integer.getInteger("http.observation.jmh.threads", 1))
                 .warmupIterations(Integer.getInteger("http.observation.jmh.warmupIterations", 5))
@@ -51,7 +53,7 @@ class HttpObservationJmhRunnerTest {
                 .addProfiler(GCProfiler.class)
                 .shouldFailOnError(true)
                 .resultFormat(ResultFormatType.JSON)
-                .result(System.getProperty("http.observation.jmh.result", "target/http-observation-jmh.json"))
+                .result(resultFile.toString())
                 .build()).run();
         var errors = Errors.collector();
         for (var result : results) {

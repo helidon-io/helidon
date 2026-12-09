@@ -21,6 +21,7 @@ import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.Collection;
+import java.util.List;
 import java.util.stream.Stream;
 
 import io.helidon.common.Errors;
@@ -58,8 +59,11 @@ public class JunitJmhRunnerTest {
     static Stream<Histogram.Benchmark> httpBenchmarks() throws RunnerException, IOException {
         Path baseline = Path.of(System.getProperty("webserver.jmh.baseline", "jmh-baseline.json"));
         boolean reset = Boolean.getBoolean("webserver.jmh.resetBaseline");
-        requireBaseline(baseline, reset);
-        Options defaultOptions = optionsBuilder("./target/benchmark-result.json")
+        Path result = Path.of("target/benchmark-result.json");
+        Path reuseResult = Path.of("target/benchmark-result-http2-reuse.json");
+        Path flowControlResult = Path.of("target/benchmark-result-http2-flow-control.json");
+        requireBaseline(baseline, reset, List.of(result, reuseResult, flowControlResult));
+        Options defaultOptions = optionsBuilder(result.toString())
                 .include(ALL_BENCHMARKS)
                 .exclude(HTTP2_REUSE_BENCHMARK)
                 .exclude(HTTP2_FLOW_CONTROL_BENCHMARK)
@@ -68,12 +72,12 @@ public class JunitJmhRunnerTest {
                 .threads(DEFAULT_THREADS)
                 .build();
 
-        Options http2ReuseOptions = optionsBuilder("./target/benchmark-result-http2-reuse.json")
+        Options http2ReuseOptions = optionsBuilder(reuseResult.toString())
                 .include(HTTP2_REUSE_BENCHMARK)
                 .threads(HTTP2_REUSE_THREADS)
                 .build();
 
-        Options http2FlowControlOptions = optionsBuilder("./target/benchmark-result-http2-flow-control.json")
+        Options http2FlowControlOptions = optionsBuilder(flowControlResult.toString())
                 .include(HTTP2_FLOW_CONTROL_BENCHMARK)
                 .build();
 
@@ -90,6 +94,21 @@ public class JunitJmhRunnerTest {
             throw new IllegalStateException("JMH baseline file is required; establish one explicitly with "
                                                     + "-Dwebserver.jmh.resetBaseline=true");
         }
+    }
+
+    static void requireBaseline(Path file, boolean reset, Collection<Path> resultFiles) throws IOException {
+        var errors = Errors.collector();
+        if (!reset && !Files.isRegularFile(file)) {
+            errors.fatal("JMH baseline file is required; establish one explicitly with webserver.jmh.resetBaseline=true");
+        }
+        Path baseline = canonical(file);
+        for (Path result : resultFiles) {
+            if (baseline.equals(canonical(result))
+                    || (Files.exists(file) && Files.exists(result) && Files.isSameFile(file, result))) {
+                errors.fatal("JMH baseline and result output must refer to different files");
+            }
+        }
+        errors.collect().checkValid();
     }
 
     static Collection<Histogram.Benchmark> comparisons(Path file, Collection<RunResult> results, boolean reset)
@@ -141,6 +160,16 @@ public class JunitJmhRunnerTest {
         if (benchmark.regression()) {
             System.out.println("⚠ Still within the error margin " + errMarginDesc);
         }
+    }
+
+    private static Path canonical(Path file) throws IOException {
+        // Resolve existing symlinks before normalizing '..', including when the output does not exist yet.
+        Path path = file.toAbsolutePath();
+        Path existing = path;
+        while (!Files.exists(existing)) {
+            existing = existing.getParent();
+        }
+        return existing.toRealPath().resolve(existing.relativize(path)).normalize();
     }
 
     private static Margins margins() {

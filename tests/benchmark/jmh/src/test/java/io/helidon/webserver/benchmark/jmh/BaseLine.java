@@ -18,6 +18,7 @@ package io.helidon.webserver.benchmark.jmh;
 import java.io.IOException;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.nio.file.StandardCopyOption;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collection;
@@ -78,8 +79,24 @@ public class BaseLine {
     }
 
     public static void save(Path file, Map<String, BaseLine> baselines) throws IOException {
-        try (var output = Files.newOutputStream(file)) {
-            JSON_B.toJson(baselines.values(), output);
+        Path target = file.toAbsolutePath();
+        Path temporary = Files.createTempFile(target.getParent(), ".jmh-baseline-", ".json");
+        try {
+            try (var output = Files.newOutputStream(temporary)) {
+                JSON_B.toJson(baselines.values(), output);
+            }
+            // Refuse non-atomic replacement rather than risking the last reviewed baseline.
+            Files.move(temporary, target, StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING);
+        } catch (IOException | RuntimeException | Error failure) {
+            try {
+                Files.deleteIfExists(temporary);
+            } catch (IOException | RuntimeException | Error cleanup) {
+                Throwable original = failure;
+                if (cleanup != original) {
+                    failure.addSuppressed(cleanup);
+                }
+            }
+            throw failure;
         }
     }
 
@@ -223,10 +240,10 @@ public class BaseLine {
 
     @JsonbVisibility(FieldAccessStrategy.class)
     public static class PrimaryMetric {
-        private double score;
+        private Double score;
         private String scoreUnit;
-        private double lower;
-        private double upper;
+        private Double lower;
+        private Double upper;
 
         public PrimaryMetric() {
         }
@@ -262,21 +279,26 @@ public class BaseLine {
             return upper;
         }
 
-        private void validate(String name, boolean zeroAllowed, Errors.Collector errors) {
-            if (!Double.isFinite(score)) {
-                errors.fatal(name + " score must be finite");
+        private static void requiredNumber(String field, Double value, Errors.Collector errors) {
+            if (value == null) {
+                errors.fatal(field + " is required");
+            } else if (!Double.isFinite(value)) {
+                errors.fatal(field + " must be finite; collect more measurements");
             }
-            if (zeroAllowed ? score < 0 : score <= 0) {
+        }
+
+        private void validate(String name, boolean zeroAllowed, Errors.Collector errors) {
+            requiredNumber(name + ".score", score, errors);
+            requiredNumber(name + ".lower", lower, errors);
+            requiredNumber(name + ".upper", upper, errors);
+            if (score != null && (zeroAllowed ? score < 0 : score <= 0)) {
                 errors.fatal(name + (zeroAllowed ? " score must be nonnegative" : " score must be positive"));
             }
-            if (!Double.isFinite(lower)) {
-                errors.fatal(name + " confidence lower bound must be finite; collect more measurements");
+            if (score != null && lower != null && lower > score) {
+                errors.fatal(name + " confidence lower bound must not exceed the score");
             }
-            if (!Double.isFinite(upper)) {
-                errors.fatal(name + " confidence upper bound must be finite; collect more measurements");
-            }
-            if (lower > score || upper < score) {
-                errors.fatal(name + " confidence interval must contain the score");
+            if (score != null && upper != null && upper < score) {
+                errors.fatal(name + " confidence upper bound must not be less than the score");
             }
             if (scoreUnit == null || scoreUnit.isBlank()) {
                 errors.fatal(name + " scoreUnit must not be blank");

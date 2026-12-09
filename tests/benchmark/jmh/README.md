@@ -9,6 +9,11 @@ automatically, using a separate baseline. Both use the shared Java `BaseLine` an
 
 Baseline creation or replacement requires `-Dwebserver.jmh.resetBaseline=true`. Verification fails if a baseline is missing,
 incompatible, or lacks any selected method/mode/parameter combination; it never creates or updates a baseline implicitly.
+Baseline and raw-result paths must identify different files; this is checked before JMH opens its outputs, including
+relative paths, symbolic links, and hard links. Explicit baseline replacement writes and closes a sibling temporary file,
+then atomically replaces the retained snapshot. If atomic replacement is unsupported or publication fails, verification
+fails rather than falling back to an unsafe overwrite. Numeric scores and both confidence bounds are required, including
+for zero allocation; omitted numbers are not treated as measured zeroes.
 Legacy baselines must be regenerated explicitly because they lack mode/parameter/configuration/confidence information.
 `webserver.jmh.baseline` selects the general webserver suite's baseline file.
 
@@ -48,7 +53,13 @@ requests/responses and a consuming in-memory writer, excluding sockets, client s
 operations. Setup checks a completed 200 response and the expected entity before measurement. The GC profiler reports
 allocation per operation. These are successful-request hot-path measurements; correctness tests cover failing requests.
 
-After installing the appropriate baseline server artifacts and other prerequisites, establish a baseline explicitly:
+`CorsFilterJmhBenchmark` additionally measures an allowed cross-origin OPTIONS request through the actual CORS filter
+and native HTTP/1 response completion. Each operation creates a fresh request and response, including requested-URI
+processing; setup verifies the allow-origin header and complete 200 response. It shares the in-memory transport fixture,
+without sockets or proxy requests. Accepted preflight classification is retained from validation so the filter does not
+repeat origin/host normalization. The before-send callback remains necessary for the downstream-404 preflight fallback.
+
+After installing the appropriate baseline webserver and CORS artifacts and other prerequisites, establish a baseline explicitly:
 
 ```shell
 mvn -ntp -nsu -f tests/benchmark/jmh/pom.xml -Ptests,jmh \
@@ -57,7 +68,7 @@ mvn -ntp -nsu -f tests/benchmark/jmh/pom.xml -Ptests,jmh \
     -Dwebserver.jmh.resetBaseline=true test
 ```
 
-Install the candidate server artifacts, then run the same benchmark code and dependencies against that baseline:
+Install the candidate webserver and CORS artifacts, then run the same benchmark code and dependencies against that baseline:
 
 ```shell
 mvn -ntp -nsu -f tests/benchmark/jmh/pom.xml -Ptests,jmh \
@@ -65,14 +76,14 @@ mvn -ntp -nsu -f tests/benchmark/jmh/pom.xml -Ptests,jmh \
     -Dhttp.observation.jmh.baseline=/path/to/reviewed-http-baseline.json test
 ```
 
-The second command measures **and checks** timing/allocation for all ten parameter combinations. In a full module test
+The second command measures **and checks** timing/allocation for all eleven cases (four filter counts, six response writes, and one CORS preflight): 22 comparisons. In a full module test
 run with `-Ptests,jmh`, Surefire selects this runner automatically alongside the existing runners; `-Dtest` above merely
 limits the campaign. Missing baselines fail before the campaign starts. Baseline establishment is explicitly identified
 as setup, not regression verification. Keep the baseline outside `target` so `clean` preserves it. The default file is
 `http-observation-jmh-baseline.json` in the benchmark module and is ignored by Git.
 
 Use the same machine, JDK, benchmark bytecode, dependency versions, and measurement settings for both campaigns. Install
-baseline and candidate server artifacts in turn from their respective checkouts, or use isolated Maven repositories;
+baseline and candidate webserver/CORS artifacts in turn from their respective checkouts, or use isolated Maven repositories;
 Maven dependency selection determines which server is measured. Retain the exact artifacts and raw JMH JSON with the
 reviewed result. This runner does not swap artifacts or establish that two separate machines are comparable.
 
