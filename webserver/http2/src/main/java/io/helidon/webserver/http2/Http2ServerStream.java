@@ -1631,13 +1631,7 @@ class Http2ServerStream extends Http2SubProtocolWriter implements Runnable, Http
             } else {
                 decoder = ContentDecoder.NO_OP;
             }
-            LimitAlgorithm.Outcome outcome = requestLimit.tryAcquireOutcome(true);
-            if (ctx.writeTimedOut()) {
-                if (outcome instanceof LimitAlgorithm.Outcome.Accepted accepted) {
-                    accepted.token().dropped();
-                }
-                throw new SocketWriterException(new SocketTimeoutException("Socket write timed out"));
-            }
+            LimitAlgorithm.Outcome outcome = acquireRequestPermit();
             Http2ServerRequest request = Http2ServerRequest.create(ctx,
                                                                    routing.security(),
                                                                    prologue,
@@ -1719,6 +1713,17 @@ class Http2ServerStream extends Http2SubProtocolWriter implements Runnable, Http
         } else {
             handleSubProtocol(selectedSubProtocol);
         }
+    }
+
+    private LimitAlgorithm.Outcome acquireRequestPermit() {
+        LimitAlgorithm.Outcome outcome = requestLimit.tryAcquireOutcome(true);
+        if (ctx.writeTimedOut()) {
+            if (outcome instanceof LimitAlgorithm.Outcome.Accepted accepted) {
+                accepted.token().dropped();
+            }
+            throw new SocketWriterException(new SocketTimeoutException("Socket write timed out"));
+        }
+        return outcome;
     }
 
     private void handleSubProtocol(Http2SubProtocolSelector.SubProtocolHandler selectedSubProtocol) {

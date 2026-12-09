@@ -1126,8 +1126,7 @@ public class Http2Connection implements ServerConnection, InterruptableTask<Void
         if (ctx.writeTimedOut()) {
             throw new CloseConnectionException("Socket write timed out");
         }
-        ctx.executor()
-                .submit(new StreamRunnable(streams, stream, Thread.currentThread()));
+        ctx.executor().submit(new StreamRunnable(streams, stream, Thread.currentThread()));
     }
 
     private boolean validateRequestTrailers(Http2Headers headers,

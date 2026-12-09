@@ -237,19 +237,8 @@ public class Http1Connection implements ServerConnection, InterruptableTask<Void
                 headers.remove(X_HELIDON_CN);
                 ctx.remotePeer().tlsCertificates().flatMap(TlsUtils::parseCn)
                         .ifPresent(name -> headers.set(X_HELIDON_CN, name));
-                // X-Forwarded-For is an IP list, so do not expose UNIX paths that may contain invalid header characters.
                 if (proxyProtocolData != null) {
-                    headers.remove(X_FORWARDED_FOR);
-                    headers.remove(X_FORWARDED_PORT);
-                    ProxyProtocolData.Family family = proxyProtocolData.family();
-                    String sourceAddress = proxyProtocolData.sourceAddress();
-                    if ((family == IPv4 || family == IPv6) && !sourceAddress.isEmpty()) {
-                        headers.set(X_FORWARDED_FOR, sourceAddress);
-                    }
-                    int destPort = proxyProtocolData.destPort();
-                    if (destPort != -1) {
-                        headers.set(X_FORWARDED_PORT, destPort);
-                    }
+                    applyProxyHeaders(headers, proxyProtocolData);
                 }
                 validateRequestTarget(prologue, headers);
                 recvListener.headers(ctx, headers);
@@ -684,6 +673,21 @@ public class Http1Connection implements ServerConnection, InterruptableTask<Void
         }
 
         UriValidator.validateNonIpLiteral(hostString);
+    }
+
+    private static void applyProxyHeaders(WritableHeaders<?> headers, ProxyProtocolData proxyProtocolData) {
+        // X-Forwarded-For is an IP list, so do not expose UNIX paths that may contain invalid header characters.
+        headers.remove(X_FORWARDED_FOR);
+        headers.remove(X_FORWARDED_PORT);
+        ProxyProtocolData.Family family = proxyProtocolData.family();
+        String sourceAddress = proxyProtocolData.sourceAddress();
+        if ((family == IPv4 || family == IPv6) && !sourceAddress.isEmpty()) {
+            headers.set(X_FORWARDED_FOR, sourceAddress);
+        }
+        int destPort = proxyProtocolData.destPort();
+        if (destPort != -1) {
+            headers.set(X_FORWARDED_PORT, destPort);
+        }
     }
 
     private void clearCurrentRequest() {
