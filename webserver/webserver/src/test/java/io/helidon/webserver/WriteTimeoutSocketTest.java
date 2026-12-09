@@ -239,13 +239,17 @@ class WriteTimeoutSocketTest {
         });
         var secondThread = Thread.ofVirtual().unstarted(secondWrite);
         doAnswer(_ -> {
+            finishSecond.countDown();
+            return null;
+        }).when(fixture.abort).run();
+        doAnswer(_ -> {
             if (writes.incrementAndGet() == 1) {
                 fixture.clock.set(1);
                 secondThread.start();
                 assertThat("Second write started", secondStarted.await(5, TimeUnit.SECONDS), is(true));
             } else {
                 secondStarted.countDown();
-                assertThat("Second write released", finishSecond.await(5, TimeUnit.SECONDS), is(true));
+                finishSecond.await();
             }
             return null;
         }).when(fixture.delegate).write(any());
@@ -258,12 +262,12 @@ class WriteTimeoutSocketTest {
 
             fixture.clock.set(11);
             fixture.tasks.get(1).run();
-            finishSecond.countDown();
 
             ExecutionException failure = assertThrows(ExecutionException.class,
                                                       () -> secondWrite.get(5, TimeUnit.SECONDS));
             assertThat(failure.getCause(), instanceOf(SocketWriterException.class));
-            verify(fixture.abort, timeout(5000)).run();
+            assertThat(failure.getCause().getCause(), instanceOf(SocketTimeoutException.class));
+            verify(fixture.abort).run();
         } finally {
             finishSecond.countDown();
             secondThread.join(Duration.ofSeconds(5));
