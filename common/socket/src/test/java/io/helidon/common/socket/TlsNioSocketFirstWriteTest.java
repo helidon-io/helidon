@@ -19,6 +19,7 @@ package io.helidon.common.socket;
 import java.io.InputStream;
 import java.net.InetAddress;
 import java.net.InetSocketAddress;
+import java.nio.ByteBuffer;
 import java.nio.channels.ServerSocketChannel;
 import java.nio.channels.SocketChannel;
 import java.security.KeyStore;
@@ -33,6 +34,7 @@ import java.util.concurrent.TimeUnit;
 import javax.net.ssl.KeyManagerFactory;
 import javax.net.ssl.SSLContext;
 import javax.net.ssl.SSLEngine;
+import javax.net.ssl.SSLEngineResult;
 import javax.net.ssl.SSLParameters;
 import javax.net.ssl.SSLServerSocket;
 import javax.net.ssl.SSLSocket;
@@ -41,13 +43,65 @@ import javax.net.ssl.TrustManagerFactory;
 import io.helidon.common.buffers.BufferData;
 
 import org.junit.jupiter.api.DynamicTest;
+import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.TestFactory;
+import org.junit.jupiter.api.Timeout;
 
 import static org.hamcrest.MatcherAssert.assertThat;
 import static org.hamcrest.Matchers.is;
+import static org.hamcrest.Matchers.nullValue;
 
 class TlsNioSocketFirstWriteTest {
     private static final int TIMEOUT_SECONDS = 10;
+
+    @Test
+    @Timeout(20)
+    void peerTls13HalfClosePreservesPendingResponse() throws Exception {
+        SSLContext context = context();
+        SSLEngine serverEngine = context.createSSLEngine();
+        serverEngine.setEnabledProtocols(new String[] {"TLSv1.3"});
+        SSLEngine clientEngine = context.createSSLEngine();
+        clientEngine.setEnabledProtocols(new String[] {"TLSv1.3"});
+        ExecutorService executor = Executors.newSingleThreadExecutor();
+        try (ServerSocketChannel listener = ServerSocketChannel.open()) {
+            listener.bind(new InetSocketAddress(InetAddress.getLoopbackAddress(), 0));
+            try (SocketChannel clientChannel = SocketChannel.open(listener.getLocalAddress());
+                 SocketChannel serverChannel = listener.accept()) {
+                TlsNioSocket server = TlsNioSocket.server(serverChannel, serverEngine, "server", "listener");
+                TlsNioSocket client = TlsNioSocket.client(clientChannel, clientEngine, "client");
+                byte[] request = {1};
+                Future<byte[]> received = executor.submit(server::get);
+                client.write(BufferData.create(request));
+                assertThat("server receives request after TLS handshake", received.get(TIMEOUT_SECONDS, TimeUnit.SECONDS),
+                           is(request));
+
+                clientEngine.closeOutbound();
+                ByteBuffer closeNotify = ByteBuffer.allocate(clientEngine.getSession().getPacketBufferSize());
+                SSLEngineResult result = clientEngine.wrap(ByteBuffer.allocate(0), closeNotify);
+                assertThat("client closes its TLS write side", result.getStatus(), is(SSLEngineResult.Status.CLOSED));
+                assertThat("client produced close_notify", result.bytesProduced() > 0, is(true));
+                closeNotify.flip();
+                while (closeNotify.hasRemaining()) {
+                    clientChannel.write(closeNotify);
+                }
+
+                assertThat("client closed its write side", server.get(), nullValue());
+                assertThat("subsequent read stays at EOF", server.get(), nullValue());
+                assertThat("half-closed socket cannot be reused", server.isConnected(), is(false));
+                byte[] response = {'e', 'n', 'd'};
+                server.write(BufferData.create(response));
+
+                assertThat("response survives the client's TLS half-close", client.get(), is(response));
+                assertThat("server write side remains open until the response is sent", clientEngine.isInboundDone(), is(false));
+                server.close();
+                client.get();
+                assertThat("server closes TLS after sending the response", clientEngine.isInboundDone(), is(true));
+            }
+        } finally {
+            executor.shutdownNow();
+            assertThat("TLS reader terminated", executor.awaitTermination(TIMEOUT_SECONDS, TimeUnit.SECONDS), is(true));
+        }
+    }
 
     @TestFactory
     List<DynamicTest> firstApplicationWrite() throws Exception {
