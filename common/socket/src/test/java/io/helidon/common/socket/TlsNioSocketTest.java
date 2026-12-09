@@ -39,6 +39,9 @@ import io.helidon.common.buffers.BufferData;
 
 import org.junit.jupiter.api.Test;
 
+import static org.hamcrest.CoreMatchers.is;
+import static org.hamcrest.CoreMatchers.nullValue;
+import static org.hamcrest.MatcherAssert.assertThat;
 import static org.junit.jupiter.api.Assertions.assertArrayEquals;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
@@ -50,6 +53,22 @@ import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.when;
 
 class TlsNioSocketTest {
+
+    @Test
+    void clientReturnsEndOfInputAfterTlsClosure() throws IOException {
+        TlsNioSocket socket = closingClient(new byte[0]);
+
+        assertThat(socket.get(), nullValue());
+        assertThat(socket.get(), nullValue());
+    }
+
+    @Test
+    void clientReturnsFinalApplicationBytesBeforeTlsClosure() throws IOException {
+        TlsNioSocket socket = closingClient(new byte[] {1, 2, 3});
+
+        assertThat(socket.get(), is(new byte[] {1, 2, 3}));
+        assertThat(socket.get(), nullValue());
+    }
 
     @Test
     void closeDoesNotRaceWithInFlightTlsWrite() throws Exception {
@@ -274,6 +293,37 @@ class TlsNioSocketTest {
 
         assertFalse(socket.isConnected());
         assertTrue(channel.blockingModeRestored());
+    }
+
+    private static TlsNioSocket closingClient(byte[] applicationBytes) throws IOException {
+        SocketChannel channel = mock(SocketChannel.class);
+        SSLEngine engine = mock(SSLEngine.class);
+        SSLSession session = mock(SSLSession.class);
+        when(engine.getUseClientMode()).thenReturn(true);
+        when(engine.getSession()).thenReturn(session);
+        when(session.getPacketBufferSize()).thenReturn(32);
+        when(session.getApplicationBufferSize()).thenReturn(32);
+        when(channel.read(any(ByteBuffer.class))).thenAnswer(invocation -> {
+            ByteBuffer buffer = invocation.getArgument(0);
+            buffer.put((byte) 1);
+            return 1;
+        });
+        when(engine.unwrap(any(ByteBuffer.class), any(ByteBuffer.class))).thenAnswer(invocation -> {
+            ByteBuffer input = invocation.getArgument(0);
+            ByteBuffer output = invocation.getArgument(1);
+            input.get();
+            output.put(applicationBytes);
+            return new SSLEngineResult(SSLEngineResult.Status.CLOSED,
+                                       SSLEngineResult.HandshakeStatus.NOT_HANDSHAKING,
+                                       1,
+                                       applicationBytes.length);
+        });
+        when(engine.wrap(any(ByteBuffer.class), any(ByteBuffer.class)))
+                .thenReturn(new SSLEngineResult(SSLEngineResult.Status.CLOSED,
+                                                SSLEngineResult.HandshakeStatus.NOT_HANDSHAKING,
+                                                0,
+                                                0));
+        return TlsNioSocket.client(channel, engine, "client");
     }
 
     private static final class BlockingSocketChannel extends SocketChannel {
