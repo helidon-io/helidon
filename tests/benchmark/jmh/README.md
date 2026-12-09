@@ -36,6 +36,11 @@ such as SunJSSE on Oracle JDK 25.0.5 or JDK 27.
 mvn test -Ptests,jmh -pl :helidon-tests-benchmark-jmh -Dtest=TlsBlockingHandshakeJmhRunnerTest
 ```
 
+`ConnectionKeyJmhTest` compares connection-key hashing, a cache hit with a prebuilt key, and key creation
+followed by a cache hit. Each workload uses enabled TLS with provider-default groups and with the ordered
+`X25519MLKEM768`, `x25519` group policy. The cache uses `ConcurrentHashMap`, matching the source workloads.
+The existing `JunitJmhRunnerTest` campaign discovers these six methods through its `.*JmhTest` include.
+
 ## Troubleshooting
 
 When tests fails repeatedly without any code change, try regenerating baseline file
