@@ -209,7 +209,7 @@ public class Http1Connection implements ServerConnection, InterruptableTask<Void
         this.myThread = Thread.currentThread();
         try {
             ProxyProtocolData proxyProtocolData = ctx.proxyProtocolData().orElse(null);
-            while (canRun) {
+            while (canRun && !ctx.writeTimedOut()) {
                 clearCurrentRequest();
                 currentlyReadingPrologue = true;
                 HttpPrologue prologue = http1prologue.readPrologue();
@@ -253,6 +253,10 @@ public class Http1Connection implements ServerConnection, InterruptableTask<Void
                 }
                 validateRequestTarget(prologue, headers);
                 recvListener.headers(ctx, headers);
+                if (ctx.writeTimedOut()) {
+                    closeStream(StreamOutcome.CANCELLED);
+                    return;
+                }
                 if (canUpgrade && headers.contains(HeaderNames.UPGRADE)) {
                     if (upgradeHasEntity(headers)) {
                         ctx.log(LOGGER, DEBUG, "Protocol upgrade for a request with a payload ignored");
@@ -267,6 +271,9 @@ public class Http1Connection implements ServerConnection, InterruptableTask<Void
                                         throw new IllegalStateException("HTTP routing does not support routed protocol upgrade");
                                     }
                                     LimitAlgorithm.Outcome outcome = limit.tryAcquireOutcome(true);
+                                    if (stopAfterWriteTimeout(outcome)) {
+                                        return;
+                                    }
                                     if (outcome.disposition() != LimitAlgorithm.Outcome.Disposition.ACCEPTED) {
                                         throw tooManyConcurrentRequests(prologue, headers);
                                     }
@@ -340,6 +347,9 @@ public class Http1Connection implements ServerConnection, InterruptableTask<Void
                     }
                 }
                 LimitAlgorithm.Outcome outcome = limit.tryAcquireOutcome(true);
+                if (stopAfterWriteTimeout(outcome)) {
+                    return;
+                }
                 if (outcome.disposition() == LimitAlgorithm.Outcome.Disposition.ACCEPTED) {
                     LimitAlgorithm.Outcome.Accepted accepted = (LimitAlgorithm.Outcome.Accepted) outcome;
                     if (!routeWithPermit(prologue, headers, accepted)) {
@@ -704,6 +714,17 @@ public class Http1Connection implements ServerConnection, InterruptableTask<Void
             }
             throw e;
         }
+    }
+
+    private boolean stopAfterWriteTimeout(LimitAlgorithm.Outcome outcome) {
+        if (!ctx.writeTimedOut()) {
+            return false;
+        }
+        if (outcome instanceof LimitAlgorithm.Outcome.Accepted accepted) {
+            accepted.token().dropped();
+        }
+        closeStream(StreamOutcome.CANCELLED);
+        return true;
     }
 
     private void flushBeforeClose() {

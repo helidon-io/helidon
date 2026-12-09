@@ -125,6 +125,7 @@ class ConnectionHandler implements InterruptableTask<Void>, ConnectionContext, C
     private SniContext sniContext;
     private ConnectionOutcome httpTransportOutcome;
     private volatile boolean handshakeCompleted;
+    private volatile boolean writeTimedOut;
     private volatile HandshakeObservation handshakeObservation = HandshakeObservation.noop();
 
     // Published before handling starts so lifecycle close/interrupt paths do not miss the delegate.
@@ -285,6 +286,11 @@ class ConnectionHandler implements InterruptableTask<Void>, ConnectionContext, C
         } catch (IOException e) {
             LOGGER.log(TRACE, "Failed to abort connection socket", e);
         }
+    }
+
+    @Override
+    public boolean writeTimedOut() {
+        return writeTimedOut;
     }
 
     @Override
@@ -574,20 +580,21 @@ class ConnectionHandler implements InterruptableTask<Void>, ConnectionContext, C
     }
 
     private void recordWriteTimeout() {
-        if (!httpTransportObserved) {
-            return;
-        }
-        closeLock.lock();
-        try {
-            // A close initiator can be recorded before a TLS shutdown write times out.
-            if (httpTransportOutcome == null
-                    || httpTransportOutcome == ConnectionOutcome.LOCAL_CLOSE
-                    || httpTransportOutcome == ConnectionOutcome.REMOTE_CLOSE) {
-                httpTransportOutcome = ConnectionOutcome.TIMEOUT;
+        if (httpTransportObserved) {
+            closeLock.lock();
+            try {
+                // A close initiator can be recorded before a TLS shutdown write times out.
+                if (httpTransportOutcome == null
+                        || httpTransportOutcome == ConnectionOutcome.LOCAL_CLOSE
+                        || httpTransportOutcome == ConnectionOutcome.REMOTE_CLOSE) {
+                    httpTransportOutcome = ConnectionOutcome.TIMEOUT;
+                }
+            } finally {
+                closeLock.unlock();
             }
-        } finally {
-            closeLock.unlock();
         }
+        // Stopping admission can itself cause protocol cleanup to record a close outcome.
+        writeTimedOut = true;
     }
 
     private HelidonSocket createNioSocket(Tls tls, SocketChannel channel, String channelId) throws IOException {

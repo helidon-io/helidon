@@ -103,4 +103,15 @@ public interface ConnectionContext extends SocketContext {
     default void abortSocket() {
         serverSocket().close();
     }
+
+    /**
+     * Whether a socket write has exceeded its deadline. Once a write times out, the connection
+     * can no longer admit new requests, including those already buffered by the protocol reader.
+     *
+     * @return whether a write has timed out
+     */
+    @Api.Internal
+    default boolean writeTimedOut() {
+        return false;
+    }
 }
