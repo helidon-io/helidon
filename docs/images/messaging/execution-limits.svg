@@ -1,0 +1,87 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!--
+    Copyright (c) 2026 Oracle and/or its affiliates.
+
+    Licensed under the Apache License, Version 2.0 (the "License");
+    you may not use this file except in compliance with the License.
+    You may obtain a copy of the License at
+
+        http://www.apache.org/licenses/LICENSE-2.0
+
+    Unless required by applicable law or agreed to in writing, software
+    distributed under the License is distributed on an "AS IS" BASIS,
+    WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+    See the License for the specific language governing permissions and
+    limitations under the License.
+-->
+<svg xmlns="http://www.w3.org/2000/svg" width="800" height="340" viewBox="0 0 800 340"
+     role="img" aria-labelledby="title description">
+  <title id="title">Execution limits act like a valve at the entrance to the orders channel</title>
+  <desc id="description">With capacity available, the open valve admits another order. At 1,024 messages in flight,
+    the valve closes to new orders while the handler continues to drain admitted work. A top-level sender can wait
+    for capacity or its send can fail.</desc>
+  <defs>
+    <linearGradient id="metal" x2="0" y2="1">
+      <stop stop-color="#f2f7f7"/><stop offset=".45" stop-color="#bbcece"/><stop offset="1" stop-color="#91acaf"/>
+    </linearGradient>
+    <linearGradient id="water" x2=".2" y2="1">
+      <stop stop-color="#b5ecf1"/><stop offset="1" stop-color="#69c6d3"/>
+    </linearGradient>
+    <g id="tap" stroke="#315361" stroke-width="2.5" stroke-linejoin="round">
+      <path d="M37 99 H122 Q148 99 148 125 V137 H131 V126 Q131 116 119 116 H37 Z" fill="url(#metal)"/>
+      <rect x="34" y="95" width="9" height="25" rx="2" fill="#91acaf"/>
+      <rect x="128" y="133" width="23" height="7" rx="2" fill="#91acaf"/>
+      <path d="M79 101 V82 H86 V101" fill="#a8bdbe"/>
+      <path d="M69 100 Q82 89 96 100 V115 Q83 124 69 115 Z" fill="url(#metal)"/>
+    </g>
+    <g id="tank">
+      <path d="M64 161 V245 Q64 260 79 260 H213 Q228 260 228 245 V161" fill="#fbfefd"
+            stroke="#426277" stroke-width="4" stroke-linecap="round"/>
+      <path d="M229 229 H256 V240 H229" fill="url(#metal)" stroke="#315361" stroke-width="2"/>
+      <path d="M256 234 H283" fill="none" stroke="#28889d" stroke-width="4"/>
+      <path d="M278 228 L289 234 L278 240 Z" fill="#28889d"/>
+    </g>
+    <style>
+      text { font-family: sans-serif; fill: #18374a; }
+      .heading { font-size: 19px; font-weight: bold; }
+      .label { font-size: 14px; font-weight: bold; }
+      .level { font-size: 15px; font-weight: bold; text-anchor: middle; }
+      .note { font-size: 15px; }
+    </style>
+  </defs>
+
+  <rect width="800" height="340" rx="12" fill="#f3f7f8"/>
+  <path d="M400 20 V320" stroke="#c3d4d8"/>
+  <g>
+    <text class="heading" x="27" y="34">Capacity available</text>
+    <use href="#tap"/>
+    <rect x="57" y="72" width="51" height="11" rx="5.5" fill="#448d84" stroke="#254e51" stroke-width="2.5"/>
+    <text class="label" x="166" y="86">Valve open</text>
+    <path d="M158 82 H128 L110 79" fill="none" stroke="#63818a"/>
+    <use href="#tank"/>
+    <path d="M66 207 Q85 201 104 207 T142 207 T180 207 T226 207 V245 Q226 258 213 258 H79
+             Q66 258 66 245 Z" fill="url(#water)"/>
+    <path d="M134 141 Q136 164 132 202 M142 141 Q140 177 145 203" fill="none"
+          stroke="#50b9cb" stroke-width="4" stroke-linecap="round"/>
+    <text class="level" x="146" y="238">Below limit</text>
+    <text class="label" x="297" y="240">Handler</text>
+    <text class="note" x="27" y="293">The sender can add another order.</text>
+    <text class="note" x="27" y="316">The handler processes one delivery at a time.</text>
+  </g>
+
+  <g transform="translate(400)">
+    <text class="heading" x="27" y="34">In-flight limit reached</text>
+    <use href="#tap"/>
+    <rect x="77" y="58" width="11" height="28" rx="5.5" fill="#d99a54" stroke="#795428" stroke-width="2.5"/>
+    <text class="label" x="166" y="86">Valve closed to new orders</text>
+    <path d="M158 82 H117 L92 71" fill="none" stroke="#63818a"/>
+    <use href="#tank"/>
+    <path d="M66 175 Q85 169 104 175 T142 175 T180 175 T226 175 V245 Q226 258 213 258 H79
+             Q66 258 66 245 Z" fill="url(#water)"/>
+    <text class="level" x="146" y="209">1,024 orders</text>
+    <text class="level" x="146" y="229">in flight</text>
+    <text class="label" x="297" y="240">Handler</text>
+    <text class="note" x="27" y="293">The handler keeps draining admitted work.</text>
+    <text class="note" x="27" y="316">A new send can wait for capacity or fail.</text>
+  </g>
+</svg>
