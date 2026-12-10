@@ -46,6 +46,7 @@ import io.helidon.http.Status;
 import io.helidon.http.WritableHeaders;
 import io.helidon.http.media.EntityWriter;
 import io.helidon.http.media.MediaContext;
+import io.helidon.webserver.CloseConnectionException;
 import io.helidon.webserver.ConnectionContext;
 import io.helidon.webserver.ServerConnectionException;
 import io.helidon.webserver.http.ServerResponseBase;
@@ -298,7 +299,7 @@ class Http1ServerResponse extends ServerResponseBase<Http1ServerResponse> implem
         try {
             dataWriter.writeNow(responseBuffer);
         } catch (RuntimeException e) {
-            throw new ResponseWriteException("Failed to write switching protocols response", e);
+            throw new ServerConnectionException("Failed to write switching protocols response", e);
         }
         bytesWritten = size;
         afterSend();
@@ -465,14 +466,14 @@ class Http1ServerResponse extends ServerResponseBase<Http1ServerResponse> implem
             dataWriter.write(bufferData);
         } catch (RuntimeException e) {
             // The writer can make partial progress or queue the buffer before throwing.
-            throw new ResponseWriteException(message, e);
+            throw new ServerConnectionException(message, e);
         }
         return size;
     }
 
     private boolean canReset() {
         return !isSent && (outputStream == null
-                || (outputStream.totalBytesWritten() == 0 && !(outputStream.writeFailure instanceof ResponseWriteException)));
+                || (outputStream.totalBytesWritten() == 0 && !(outputStream.writeFailure instanceof CloseConnectionException)));
     }
 
     private BufferData responseBuffer(byte[] bytes, int position, int length, boolean headRequest) {
@@ -1242,14 +1243,14 @@ class Http1ServerResponse extends ServerResponseBase<Http1ServerResponse> implem
             }
             try {
                 delegate.close();
-            } catch (ResponseWriteException e) {
-                failedWrite(e);
-                throw e;
             } catch (IOException | UncheckedIOException | SocketWriterException e) {
                 ServerConnectionException failure =
                         new ServerConnectionException("Failed to close server output stream", e);
                 failedWrite(failure);
                 throw failure;
+            } catch (RuntimeException e) {
+                failedWrite(e);
+                throw e;
             }
         }
 
@@ -1310,17 +1311,19 @@ class Http1ServerResponse extends ServerResponseBase<Http1ServerResponse> implem
         }
 
         void flushHeaders() {
-            if (writeFailure instanceof ResponseWriteException failure) {
-                throw failure;
+            if (writeFailure != null) {
+                throw writeFailure;
             }
             try {
                 flush();
                 closingDelegate.flushHeaders();
-            } catch (ResponseWriteException e) {
+            } catch (IOException | UncheckedIOException e) {
+                var failure = new ServerConnectionException("Failed to flush server response headers", e);
+                failedWrite(failure);
+                throw failure;
+            } catch (RuntimeException e) {
                 failedWrite(e);
                 throw e;
-            } catch (IOException | UncheckedIOException e) {
-                throw new ServerConnectionException("Failed to flush server response headers", e);
             }
         }
     }
@@ -1401,12 +1404,6 @@ class Http1ServerResponse extends ServerResponseBase<Http1ServerResponse> implem
                 responseOutputStream.failedWrite(e);
                 throw e;
             }
-        }
-    }
-
-    private static final class ResponseWriteException extends ServerConnectionException {
-        private ResponseWriteException(String message, Throwable cause) {
-            super(message, cause);
         }
     }
 }

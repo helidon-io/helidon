@@ -114,6 +114,9 @@ public final class ErrorHandlers {
                 handleError(ctx, request, response, exception, errorHandler);
             }
         } catch (RuntimeException e) {
+            if (e instanceof UncheckedIOException failure) {
+                throwIfResponsePublished(response, failure);
+            }
             // this handles also all HttpException instances, including BadRequestException, as this was thrown
             // from routing, where we already have a full request and response, so we can handle it in user's error handler
             // it only re-throws the BadRequestException if there is no user handler for it
@@ -143,6 +146,12 @@ public final class ErrorHandlers {
                 return Optional.empty();
             }
             throwableClass = (Class<? extends Throwable>) throwableClass.getSuperclass();
+        }
+    }
+
+    private static void throwIfResponsePublished(RoutingResponse response, Throwable failure) {
+        if (response.isSent() || response.bytesWritten() > 0) {
+            throw new ServerConnectionException("Failure after response publication", failure);
         }
     }
 
@@ -189,15 +198,21 @@ public final class ErrorHandlers {
             }
         }
         prepareContentEncoding(ctx, request, response);
-        ctx.listenerContext()
-                .directHandlers()
-                .handle(ctx.listenerContext(),
-                        e,
-                        DirectTransportRequest.create(request.prologue(), request.headers()),
-                        response,
-                        keepAlive);
-
-        response.commit();
+        try {
+            ctx.listenerContext()
+                    .directHandlers()
+                    .handle(ctx.listenerContext(),
+                            e,
+                            DirectTransportRequest.create(request.prologue(), request.headers()),
+                            response,
+                            keepAlive);
+            response.commit();
+        } catch (CloseConnectionException failure) {
+            throw failure;
+        } catch (RuntimeException | Error failure) {
+            throwIfResponsePublished(response, failure);
+            throw failure;
+        }
     }
 
     @SuppressWarnings("unchecked")
@@ -264,28 +279,26 @@ public final class ErrorHandlers {
         try {
             it.handle(request, response, e);
             response.commit();
-            if (!response.isSent()) {
-                ctx.log(LOGGER, System.Logger.Level.TRACE, "Exception not handled.", e);
-                unhandledError(ctx, request, response, e);
+            if (response.isSent()) {
+                return;
             }
+            ctx.log(LOGGER, System.Logger.Level.TRACE, "Exception not handled.", e);
         } catch (CloseConnectionException ex) {
             // A failed transport write may have published part of the response.
             throw ex;
         } catch (HttpException ex) {
-            if (ex.getClass().equals(e.getClass())) {
-                ctx.log(LOGGER, System.Logger.Level.TRACE, "Failed to handle exception.", ex);
-                unhandledError(ctx, request, response, e);
-            } else {
+            if (!ex.getClass().equals(e.getClass())) {
                 throw ex;
             }
+            ctx.log(LOGGER, System.Logger.Level.TRACE, "Failed to handle exception.", ex);
         } catch (Exception ex) {
-            if (ex instanceof UncheckedIOException && (response.isSent() || response.bytesWritten() > 0)) {
-                // The original routing error might go to the transport fallback, which would write a second response.
-                throw new ServerConnectionException("I/O failure after response publication", ex);
+            if (ex instanceof UncheckedIOException failure) {
+                throwIfResponsePublished(response, failure);
             }
             ctx.log(LOGGER, System.Logger.Level.TRACE, "Failed to handle exception.", ex);
-            unhandledError(ctx, request, response, e);
         }
+        // A failure in the fallback must escape this handler.
+        unhandledError(ctx, request, response, e);
     }
 
     private void prepareContentEncoding(ConnectionContext ctx,
