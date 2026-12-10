@@ -331,7 +331,8 @@ class ThreadPoolTest {
         var first = new Task();
         var second = new Task();
         List<Callable<Runnable>> removals = List.of(queue::poll, () -> queue.poll(1, SECONDS), queue::take);
-        try (var executor = Executors.newSingleThreadExecutor()) {
+        var executor = Executors.newSingleThreadExecutor();
+        try {
             for (int i = 0; i < 10_000; i++) {
                 for (var remove : removals) {
                     assertThat(queue.offer(first), is(true));
@@ -345,6 +346,9 @@ class ThreadPoolTest {
                     assertThat(queue.poll(), sameInstance(second));
                 }
             }
+        } finally {
+            executor.shutdownNow();
+            assertThat("Queue consumer terminated", executor.awaitTermination(MAX_WAIT_SECONDS, SECONDS), is(true));
         }
     }
 
