@@ -1275,7 +1275,7 @@ class Http2ServerStream extends Http2SubProtocolWriter implements Runnable, Http
             resetCompletionLock.unlock();
         }
         if (completion != RejectionCompletion.NONE) {
-            completeRejectedStream(Http2ErrorCode.CANCEL, completion == RejectionCompletion.CANCEL_UPLOAD, false, false);
+            completeEarlyResponse(completion == RejectionCompletion.CANCEL_UPLOAD);
         }
     }
 
@@ -1366,11 +1366,16 @@ class Http2ServerStream extends Http2SubProtocolWriter implements Runnable, Http
                                           boolean trackedPublication) {
         publishCloseFromLocal();
         if (rejectedStreamCompleted.compareAndSet(false, true)) {
-            completeRejectedStream(Http2ErrorCode.CANCEL, resetRequestBody, false, false);
+            completeEarlyResponse(resetRequestBody);
         }
         if (trackedPublication) {
             streamAdmissionGate.completePublication();
         }
+    }
+
+    private void completeEarlyResponse(boolean resetRequestBody) {
+        // RFC 9113, Section 8.1: stop the upload without invalidating the already completed HTTP response.
+        completeRejectedStream(Http2ErrorCode.NO_ERROR, resetRequestBody, false, false);
     }
 
     private void completeRejectedStream(Http2ErrorCode resetCode,
@@ -1526,6 +1531,9 @@ class Http2ServerStream extends Http2SubProtocolWriter implements Runnable, Http
         try {
             closeIgnoredInboundDataFromRemote();
             remoteCompleteAfterReset = true;
+            if (transportObservation != null) {
+                transportObservation.remoteEnd();
+            }
             if (resetStreamSent) {
                 locallyResetStreamTracker.remoteComplete(this.streamId);
             }
@@ -1773,7 +1781,7 @@ class Http2ServerStream extends Http2SubProtocolWriter implements Runnable, Http
             resetCompletionLock.unlock();
         }
         if (completeNow) {
-            completeRejectedStream(Http2ErrorCode.CANCEL, resetRequestBody, false, false);
+            completeEarlyResponse(resetRequestBody);
         }
     }
 

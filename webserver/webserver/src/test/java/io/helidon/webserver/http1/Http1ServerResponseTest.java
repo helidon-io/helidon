@@ -2014,6 +2014,30 @@ class Http1ServerResponseTest {
                 () -> assertThat("Cannot replace a failed transport entity", response.resetEntity(), is(false)));
     }
 
+    @ParameterizedTest
+    @ValueSource(strings = {"buffered", "headers"})
+    void runtimeFailureAfterWriterAdmissionPreventsReplacement(String mode) throws Exception {
+        var writer = mock(DataWriter.class);
+        doAnswer(invocation -> {
+            invocation.<BufferData>getArgument(0).skip(1);
+            throw new IllegalStateException("Synthetic interrupted writer flush after admission");
+        }).when(writer).write(any(BufferData.class));
+        var response = createResponse(writer, Method.GET, ContentEncodingContext.create());
+        var output = response.outputStream();
+        if (mode.equals("buffered")) {
+            output.write('x');
+            output.close();
+            assertThrows(RuntimeException.class, response::commit);
+        } else {
+            assertThrows(RuntimeException.class, response::flushHeaders);
+        }
+        assertAll(
+                () -> assertThat(response.bytesWritten(), is(0L)),
+                () -> assertThat(response.reset(), is(false)),
+                () -> assertThat(response.resetStream(), is(false)),
+                () -> assertThat(response.resetEntity(), is(false)));
+    }
+
     @Test
     void failedErrorHandlerCommitDoesNotAttemptAReplacementResponse() {
         var writes = new AtomicInteger();

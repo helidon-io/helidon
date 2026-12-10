@@ -100,6 +100,11 @@ public class DirectHandlers {
         DirectHandler handler = handler(httpException.eventType());
         DirectHandler.TransportResponse response;
         if (httpException.eventType() == EventType.BAD_REQUEST && listenerContext != null) {
+            if (LOGGER.isLoggable(System.Logger.Level.DEBUG)
+                    && (httpException.safeMessage() || listenerContext.config().errorHandling().logAllMessages())) {
+                // Expected request diagnostics must not consume the server error-log allowance.
+                LOGGER.log(System.Logger.Level.DEBUG, httpException);
+            }
             // Routing bad requests follow the same disclosure policy as protocol rejections.
             String message = null;
             if (listenerContext.config().errorHandling().includeEntity()) {

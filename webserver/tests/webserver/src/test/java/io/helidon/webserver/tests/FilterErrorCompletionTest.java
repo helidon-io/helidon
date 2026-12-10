@@ -25,6 +25,9 @@ import java.util.concurrent.atomic.AtomicInteger;
 
 import io.helidon.http.BadRequestException;
 import io.helidon.http.DirectHandler;
+import io.helidon.http.ForbiddenException;
+import io.helidon.http.HttpException;
+import io.helidon.http.NotFoundException;
 import io.helidon.http.Status;
 import io.helidon.webclient.http1.Http1Client;
 import io.helidon.webserver.CloseConnectionException;
@@ -40,6 +43,103 @@ import static org.hamcrest.MatcherAssert.assertThat;
 import static org.hamcrest.Matchers.is;
 
 class FilterErrorCompletionTest {
+    @Test
+    void genericHandlerCanHandleAReplacementFailureType() {
+        var calls = new AtomicInteger();
+        var server = WebServer.builder().port(-1).routing(routing -> routing
+                .error(HttpException.class, (_, response, failure) -> {
+                    calls.incrementAndGet();
+                    if (failure instanceof ForbiddenException) {
+                        throw new NotFoundException("Synthetic generic handler replacement");
+                    }
+                    response.status(Status.NOT_FOUND_404).send("generic replacement");
+                }).get("/", (_, _) -> {
+                    throw new ForbiddenException("Synthetic original failure");
+                }))
+                .build().start();
+        try {
+            try (var response = Http1Client.builder().baseUri("http://localhost:" + server.port()).build().get().request()) {
+                assertThat(response.status(), is(Status.NOT_FOUND_404));
+                assertThat(response.entity().as(String.class), is("generic replacement"));
+            }
+            assertThat(calls.get(), is(2));
+        } finally {
+            server.stop();
+        }
+    }
+
+    @Test
+    void replacementHandlerCycleDoesNotRepeatHandlers() throws Exception {
+        var first = new AtomicInteger();
+        var second = new AtomicInteger();
+        var server = WebServer.builder().port(-1).routing(routing -> routing
+                .error(ForbiddenException.class, (_, _, _) -> {
+                    first.incrementAndGet();
+                    throw new NotFoundException("Synthetic first replacement");
+                }).error(NotFoundException.class, (_, _, _) -> {
+                    second.incrementAndGet();
+                    throw new ForbiddenException("Synthetic cyclic replacement");
+                }).get("/", (_, _) -> {
+                    throw new ForbiddenException("Synthetic original failure");
+                }))
+                .build().start();
+        try {
+            try (var response = Http1Client.builder().baseUri("http://localhost:" + server.port()).build().get().request()) {
+                assertThat(response.status(), is(Status.FORBIDDEN_403));
+                response.entity().consume();
+            }
+            assertThat(first.get(), is(1));
+            assertThat(second.get(), is(1));
+        } finally {
+            server.stop();
+        }
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void replacementHttpExceptionCompletesBeforeEnclosingFilterReturns(boolean replacementHandler) throws Exception {
+        var observedStatus = new AtomicInteger();
+        var observedBytes = new AtomicInteger();
+        var finished = new CountDownLatch(1);
+        var calls = new AtomicInteger();
+        var server = WebServer.builder().port(-1).routing(routing -> {
+            routing.error(ForbiddenException.class, (_, _, _) -> {
+                calls.incrementAndGet();
+                throw new NotFoundException("Synthetic replacement exception");
+            });
+            if (replacementHandler) {
+                routing.error(NotFoundException.class, (_, response, _) -> response.status(404).send("replacement"));
+            }
+            routing.addFilter((chain, _, response) -> {
+                try {
+                    chain.proceed();
+                } finally {
+                    observedStatus.set(response.status().code());
+                    observedBytes.set((int) response.bytesWritten());
+                    finished.countDown();
+                }
+            }).addFilter((_, _, _) -> {
+                throw new ForbiddenException("Synthetic original rejection");
+            });
+        }).build().start();
+        try {
+            try (var response = Http1Client.builder().baseUri("http://127.0.0.1:" + server.port()).build().get().request()) {
+                assertThat(response.status(), is(Status.NOT_FOUND_404));
+                if (replacementHandler) {
+                    assertThat(response.entity().as(String.class), is("replacement"));
+                } else {
+                    response.entity().consume();
+                }
+            }
+            assertThat(finished.await(5, TimeUnit.SECONDS), is(true));
+            assertThat(observedStatus.get(), is(404));
+            assertThat(observedBytes.get() > 0, is(true));
+            assertThat(calls.get(), is(1));
+        } finally {
+            server.stop();
+        }
+    }
+
     @ParameterizedTest
     @CsvSource({"false, false, false", "false, true, false", "true, false, false", "true, true, false",
                 "false, false, true", "false, true, true", "true, false, true", "true, true, true"})

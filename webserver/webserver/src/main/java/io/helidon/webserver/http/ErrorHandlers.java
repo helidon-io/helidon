@@ -18,6 +18,7 @@ package io.helidon.webserver.http;
 
 import java.io.UncheckedIOException;
 import java.net.SocketException;
+import java.util.Collections;
 import java.util.IdentityHashMap;
 import java.util.Map;
 import java.util.Optional;
@@ -83,11 +84,12 @@ public final class ErrorHandlers {
             if (response.hasEntity()) {
                 response.commit();
             }
-        } catch (CloseConnectionException | UncheckedIOException e) {
-            // these errors must "bubble up"
+        } catch (CloseConnectionException e) {
             throw e;
+        } catch (UncheckedIOException e) {
+            throw ioFailure(response, e);
         } catch (RequestException e) {
-            handleRequestException(ctx, request, response, e);
+            handleRequestException(ctx, request, response, e, e);
         } catch (InternalServerException e) {
             // this is the place error handling must be done
             // check if error handler exists for cause - if so, use it
@@ -145,10 +147,19 @@ public final class ErrorHandlers {
         }
     }
 
+    private static RuntimeException ioFailure(RoutingResponse response, UncheckedIOException failure) {
+        // Application I/O before a response retains transport fallback handling. Once a response has
+        // been sent, prevent the protocol fallback from attempting a second final response.
+        return response.isSent() || response.bytesWritten() > 0
+                ? new ServerConnectionException("I/O failure after response publication", failure)
+                : failure;
+    }
+
     private void handleRequestException(ConnectionContext ctx,
                                         ServerRequest request,
                                         RoutingResponse response,
-                                        RequestException e) {
+                                        RequestException e,
+                                        Throwable origin) {
         if (!response.resetEntity()) {
             if (e.status().code() == Status.INTERNAL_SERVER_ERROR_500.code()) {
                 ctx.listenerContext().logError(LOGGER, System.Logger.Level.WARNING,
@@ -189,6 +200,9 @@ public final class ErrorHandlers {
         }
         prepareContentEncoding(ctx, request, response);
         try {
+            if (response instanceof ServerResponseBase<?> base) {
+                base.unhandledError(origin);
+            }
             ctx.listenerContext()
                     .directHandlers()
                     .handle(ctx.listenerContext(),
@@ -201,8 +215,10 @@ public final class ErrorHandlers {
                 // Once the rejection is sent, the transport may discard an unfinished upload.
                 request.reset();
             }
-        } catch (CloseConnectionException | UncheckedIOException failure) {
+        } catch (CloseConnectionException failure) {
             throw failure;
+        } catch (UncheckedIOException failure) {
+            throw ioFailure(response, failure);
         } catch (RuntimeException | Error failure) {
             // Direct-handler failures cannot be redispatched through enclosing filter boundaries.
             throw new CloseConnectionException("Direct error handler failed to complete the response", failure);
@@ -228,7 +244,7 @@ public final class ErrorHandlers {
                     .setKeepAlive(httpException.keepAlive())
                     .request(DirectTransportRequest.create(request.prologue(), request.headers()))
                     .update(it -> httpException.headers().forEach(it::header))
-                    .build());
+                    .build(), e);
         } else {
             // to be handled by error handler
             handleRequestException(ctx, request, response, RequestException.builder()
@@ -239,50 +255,63 @@ public final class ErrorHandlers {
                                      .errorHandling()
                                      .includeEntity() ? e.getMessage() : "Internal Server Error")
                     .request(DirectTransportRequest.create(request.prologue(), request.headers()))
-                    .build());
+                    .build(), e);
         }
     }
 
+    @SuppressWarnings("unchecked")
     private void handleError(ConnectionContext ctx,
                              RoutingRequest request,
                              RoutingResponse response,
                              Throwable e,
                              ErrorHandler<Throwable> it) {
-        if (!response.resetEntity()) {
-            if (!(e instanceof HttpException httpException)
-                    || httpException.status().code() == Status.INTERNAL_SERVER_ERROR_500.code()) {
-                ctx.listenerContext().logError(LOGGER,
-                                              System.Logger.Level.WARNING,
-                                              "Unable to reset response for error handler, at least part of entity already "
-                                                      + "written. Error handler cannot be invoked.", e);
-            } else {
-                ctx.log(LOGGER,
-                        System.Logger.Level.WARNING,
-                        "Unable to reset response for error handler, at least part of entity already written. "
-                                + "Error handler cannot be invoked.",
-                        e);
+        var attempted = Collections.newSetFromMap(new IdentityHashMap<Class<?>, Boolean>());
+        // Replacement exceptions stay within this boundary; dispatch each failure type at most once.
+        while (attempted.add(e.getClass())) {
+            if (!response.resetEntity()) {
+                if (!(e instanceof HttpException httpException)
+                        || httpException.status().code() == Status.INTERNAL_SERVER_ERROR_500.code()) {
+                    ctx.listenerContext().logError(LOGGER,
+                                                  System.Logger.Level.WARNING,
+                                                  "Unable to reset response for error handler, at least part of entity already "
+                                                          + "written. Error handler cannot be invoked.", e);
+                } else {
+                    ctx.log(LOGGER,
+                            System.Logger.Level.WARNING,
+                            "Unable to reset response for error handler, at least part of entity already written. "
+                                    + "Error handler cannot be invoked.",
+                            e);
+                }
+                throw new CloseConnectionException(
+                        "Cannot send response of a simple handler, status and headers already written", e);
             }
-            throw new CloseConnectionException(
-                    "Cannot send response of a simple handler, status and headers already written", e);
-        }
-        prepareContentEncoding(ctx, request, response);
-        try {
-            it.handle(request, response, e);
-            response.commit();
-            if (response.isSent()) {
-                return;
-            }
-            ctx.log(LOGGER, System.Logger.Level.TRACE, "Exception not handled.", e);
-        } catch (CloseConnectionException | UncheckedIOException ex) {
-            // A transport failure may have written a partial response. Never attempt a replacement.
-            throw ex;
-        } catch (HttpException ex) {
-            if (!ex.getClass().equals(e.getClass())) {
+            prepareContentEncoding(ctx, request, response);
+            try {
+                it.handle(request, response, e);
+                response.commit();
+                if (response.isSent()) {
+                    return;
+                }
+                ctx.log(LOGGER, System.Logger.Level.TRACE, "Exception not handled.", e);
+            } catch (CloseConnectionException ex) {
                 throw ex;
+            } catch (UncheckedIOException ex) {
+                throw ioFailure(response, ex);
+            } catch (HttpException ex) {
+                if (!ex.getClass().equals(e.getClass())) {
+                    e = ex;
+                    ErrorHandler<?> replacement = errorHandler(ex.getClass()).orElse(null);
+                    it = (ErrorHandler<Throwable>) replacement;
+                    if (it == null) {
+                        break;
+                    }
+                    continue;
+                }
+                ctx.log(LOGGER, System.Logger.Level.TRACE, "Failed to handle exception.", ex);
+            } catch (Exception ex) {
+                ctx.log(LOGGER, System.Logger.Level.TRACE, "Failed to handle exception.", ex);
             }
-            ctx.log(LOGGER, System.Logger.Level.TRACE, "Failed to handle exception.", ex);
-        } catch (Exception ex) {
-            ctx.log(LOGGER, System.Logger.Level.TRACE, "Failed to handle exception.", ex);
+            break;
         }
         // Keep the fallback outside the handler's try/catch so its failure is not dispatched twice.
         unhandledError(ctx, request, response, e);

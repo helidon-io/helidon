@@ -468,7 +468,7 @@ class Http1ServerResponse extends ServerResponseBase<Http1ServerResponse> implem
         try {
             dataWriter.write(bufferData);
             return size;
-        } catch (SocketWriterException | UncheckedIOException e) {
+        } catch (RuntimeException e) {
             throw new ServerConnectionException(message, e);
         }
     }

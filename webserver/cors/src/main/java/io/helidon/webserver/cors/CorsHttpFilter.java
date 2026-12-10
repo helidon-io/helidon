@@ -16,12 +16,16 @@
 
 package io.helidon.webserver.cors;
 
+import java.util.Objects;
+
 import io.helidon.http.Method;
+import io.helidon.http.NotFoundException;
 import io.helidon.http.Status;
 import io.helidon.webserver.http.Filter;
 import io.helidon.webserver.http.FilterChain;
 import io.helidon.webserver.http.RoutingRequest;
 import io.helidon.webserver.http.RoutingResponse;
+import io.helidon.webserver.http.ServerResponseBase.ErrorAwareBeforeSend;
 
 class CorsHttpFilter implements Filter {
     private final CorsValidator validator;
@@ -56,15 +60,37 @@ class CorsHttpFilter implements Filter {
         var result = validator.checkOptions(req, res);
         if (result.shouldContinue()) {
             if (result.preflight()) {
-                // A validated preflight needs no endpoint. Filters handle downstream failures before
-                // proceed() returns, so select the fallback status at the response boundary instead.
-                res.beforeSend(() -> {
-                    if (res.status().code() == Status.NOT_FOUND_404.code()) {
-                        res.status(Status.OK_200);
-                    }
-                });
+                // A validated preflight needs no endpoint. Convert the unhandled missing-endpoint
+                // fallback at send time, preserving deliberate application and error-handler responses.
+                res.beforeSend(new PreflightFallback(res));
             }
             chain.proceed();
+        }
+    }
+
+    private static final class PreflightFallback implements ErrorAwareBeforeSend {
+        private final RoutingResponse response;
+        private boolean missingEndpoint;
+
+        private PreflightFallback(RoutingResponse response) {
+            this.response = response;
+        }
+
+        @Override
+        public void run() {
+            if (missingEndpoint && response.status().code() == Status.NOT_FOUND_404.code()) {
+                response.status(Status.OK_200);
+            }
+        }
+
+        @Override
+        public void unhandledError(Throwable failure) {
+            missingEndpoint = Objects.requireNonNull(failure) instanceof NotFoundException;
+        }
+
+        @Override
+        public void resetError() {
+            missingEndpoint = false;
         }
     }
 }

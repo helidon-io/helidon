@@ -347,7 +347,7 @@ class ConcurrentStreamsLimitTest {
 
             assertErrorResponse(h2conn, 1, Status.UNSUPPORTED_MEDIA_TYPE_415);
             Http2RstStream rstStream = h2conn.assertRstStream(1, TIMEOUT);
-            assertThat(rstStream.errorCode(), is(Http2ErrorCode.CANCEL));
+            assertThat(rstStream.errorCode(), is(Http2ErrorCode.NO_ERROR));
 
             h2conn.request(3, POST, BLOCKING_PATH, WritableHeaders.create(), BufferData.create(new byte[0]));
             assertThat("Replacement stream did not start",
@@ -390,7 +390,7 @@ class ConcurrentStreamsLimitTest {
 
             assertErrorResponse(h2conn, 1, Status.UNSUPPORTED_MEDIA_TYPE_415);
             Http2RstStream rstStream = h2conn.assertRstStream(1, TIMEOUT);
-            assertThat(rstStream.errorCode(), is(Http2ErrorCode.CANCEL));
+            assertThat(rstStream.errorCode(), is(Http2ErrorCode.NO_ERROR));
 
             h2conn.request(3, POST, BLOCKING_PATH, WritableHeaders.create(), BufferData.create(new byte[0]));
             assertThat("Replacement stream did not start",
@@ -464,7 +464,7 @@ class ConcurrentStreamsLimitTest {
 
                 assertErrorResponse(h2conn, streamId, Status.UNSUPPORTED_MEDIA_TYPE_415);
                 Http2RstStream rstStream = h2conn.assertRstStream(streamId, TIMEOUT);
-                assertThat(rstStream.errorCode(), is(Http2ErrorCode.CANCEL));
+                assertThat(rstStream.errorCode(), is(Http2ErrorCode.NO_ERROR));
             }
             writeRejectedRequestHeaders(h2conn, 129);
             if (assertResetOverflowOrRejectedStream(h2conn, 129)) {
@@ -492,7 +492,7 @@ class ConcurrentStreamsLimitTest {
 
                 assertErrorResponse(h2conn, streamId, Status.UNSUPPORTED_MEDIA_TYPE_415);
                 Http2RstStream rstStream = h2conn.assertRstStream(streamId, TIMEOUT);
-                assertThat(rstStream.errorCode(), is(Http2ErrorCode.CANCEL));
+                assertThat(rstStream.errorCode(), is(Http2ErrorCode.NO_ERROR));
             }
             writeRejectedRequestHeaders(h2conn, 129);
             if (assertResetOverflowOrRejectedStream(h2conn, 129)) {
@@ -530,7 +530,7 @@ class ConcurrentStreamsLimitTest {
 
             assertErrorResponse(h2conn, 1, Status.UNSUPPORTED_MEDIA_TYPE_415);
             Http2RstStream rstStream = h2conn.assertRstStream(1, TIMEOUT);
-            assertThat(rstStream.errorCode(), is(Http2ErrorCode.CANCEL));
+            assertThat(rstStream.errorCode(), is(Http2ErrorCode.NO_ERROR));
 
             Http2Headers trailers = Http2Headers.create(WritableHeaders.create()
                                                                         .add(HeaderNames.create("x-trailer"), "done"));
@@ -577,7 +577,7 @@ class ConcurrentStreamsLimitTest {
 
             assertErrorResponse(h2conn, 1, Status.UNSUPPORTED_MEDIA_TYPE_415);
             Http2RstStream rstStream = h2conn.assertRstStream(1, TIMEOUT);
-            assertThat(rstStream.errorCode(), is(Http2ErrorCode.CANCEL));
+            assertThat(rstStream.errorCode(), is(Http2ErrorCode.NO_ERROR));
 
             Http2Headers trailers = Http2Headers.create(WritableHeaders.create()
                                                                         .add(HeaderNames.create("x-hpack-proof"), "done"));
@@ -618,7 +618,7 @@ class ConcurrentStreamsLimitTest {
 
             assertErrorResponse(h2conn, 1, Status.UNSUPPORTED_MEDIA_TYPE_415);
             Http2RstStream rstStream = h2conn.assertRstStream(1, TIMEOUT);
-            assertThat(rstStream.errorCode(), is(Http2ErrorCode.CANCEL));
+            assertThat(rstStream.errorCode(), is(Http2ErrorCode.NO_ERROR));
 
             byte[] headerBlock = new byte[20];
             Arrays.fill(headerBlock, (byte) 0x90);
@@ -641,7 +641,7 @@ class ConcurrentStreamsLimitTest {
 
             assertErrorResponse(h2conn, 1, Status.UNSUPPORTED_MEDIA_TYPE_415);
             Http2RstStream rstStream = h2conn.assertRstStream(1, TIMEOUT);
-            assertThat(rstStream.errorCode(), is(Http2ErrorCode.CANCEL));
+            assertThat(rstStream.errorCode(), is(Http2ErrorCode.NO_ERROR));
 
             for (int i = 0; i < 65; i++) {
                 Http2Headers trailers = Http2Headers.create(WritableHeaders.create()
@@ -674,7 +674,7 @@ class ConcurrentStreamsLimitTest {
 
             assertErrorResponse(h2conn, 1, Status.UNSUPPORTED_MEDIA_TYPE_415);
             Http2RstStream rstStream = h2conn.assertRstStream(1, TIMEOUT);
-            assertThat(rstStream.errorCode(), is(Http2ErrorCode.CANCEL));
+            assertThat(rstStream.errorCode(), is(Http2ErrorCode.NO_ERROR));
 
             Http2Headers trailers = Http2Headers.create(WritableHeaders.create()
                                                                         .add(HeaderNames.create("x-trailer"), "done"));
@@ -714,7 +714,7 @@ class ConcurrentStreamsLimitTest {
 
             assertErrorResponse(h2conn, 1, Status.UNSUPPORTED_MEDIA_TYPE_415);
             Http2RstStream rstStream = h2conn.assertRstStream(1, TIMEOUT);
-            assertThat(rstStream.errorCode(), is(Http2ErrorCode.CANCEL));
+            assertThat(rstStream.errorCode(), is(Http2ErrorCode.NO_ERROR));
 
             Http2Config defaultConfig = Http2Config.builder().build();
             int frameSize = defaultConfig.maxFrameSize();
@@ -754,7 +754,7 @@ class ConcurrentStreamsLimitTest {
 
             assertErrorResponse(h2conn, 1, Status.UNSUPPORTED_MEDIA_TYPE_415);
             Http2RstStream rstStream = h2conn.assertRstStream(1, TIMEOUT);
-            assertThat(rstStream.errorCode(), is(Http2ErrorCode.CANCEL));
+            assertThat(rstStream.errorCode(), is(Http2ErrorCode.NO_ERROR));
 
             Http2Headers trailers = Http2Headers.create(WritableHeaders.create()
                                                                         .add(HeaderNames.create("x-trailer"), "done"));
@@ -799,7 +799,7 @@ class ConcurrentStreamsLimitTest {
                 return;
             } else if (frame.header().type() == Http2FrameType.RST_STREAM) {
                 Http2RstStream rstStream = Http2RstStream.create(frame.data());
-                assertThat(rstStream.errorCode(), is(Http2ErrorCode.CANCEL));
+                assertThat(rstStream.errorCode(), is(Http2ErrorCode.NO_ERROR));
                 return;
             } else {
                 fail("Unexpected HTTP/2 frame " + frame.header().type() + " for stream " + frame.header().streamId());
@@ -855,7 +855,7 @@ class ConcurrentStreamsLimitTest {
             }
             if (frame.header().type() == Http2FrameType.RST_STREAM) {
                 Http2RstStream rstStream = Http2RstStream.create(frame.data());
-                assertThat(rstStream.errorCode(), is(Http2ErrorCode.CANCEL));
+                assertThat(rstStream.errorCode(), is(Http2ErrorCode.NO_ERROR));
                 return false;
             }
         }

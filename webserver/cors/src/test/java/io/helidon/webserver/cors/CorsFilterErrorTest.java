@@ -21,9 +21,10 @@ import java.net.URI;
 import io.helidon.http.HeaderNames;
 import io.helidon.http.HttpException;
 import io.helidon.http.Method;
-import io.helidon.http.Status;
 import io.helidon.http.NotFoundException;
+import io.helidon.http.Status;
 import io.helidon.webclient.http1.Http1Client;
+import io.helidon.webserver.WebServer;
 import io.helidon.webserver.WebServerConfig;
 import io.helidon.webserver.http.HttpRouting;
 import io.helidon.webserver.testing.junit5.ServerTest;
@@ -55,7 +56,12 @@ class CorsFilterErrorTest {
 
     @SetUpRoute
     static void routing(HttpRouting.Builder rules) {
-        rules.addFilter((chain, request, _) -> {
+        rules.addFilter((chain, request, response) -> {
+            response.beforeSend(() -> response.headers().set(HeaderNames.create("x-existing-listener"), "present"));
+            if (request.path().path().startsWith("/explicit/")) {
+                chain.proceed();
+                return;
+            }
             int code = Integer.parseInt(request.path().path().substring(1));
             if (code == 404) {
                 throw new NotFoundException("Synthetic missing downstream filter endpoint");
@@ -64,8 +70,45 @@ class CorsFilterErrorTest {
                 throw new HttpException("Synthetic downstream filter rejection", create(code));
             }
             chain.proceed();
-        }).options("/{code}", (request, response) ->
+        }).options("/explicit/{code}", (request, response) ->
+                response.status(create(Integer.parseInt(request.path().pathParameters().get("code")))).send())
+                .options("/{code}", (request, response) ->
                 response.status(create(Integer.parseInt(request.path().pathParameters().get("code")))).send());
+    }
+
+    @Test
+    void registeredNotFoundHandlerPreservesItsDeliberateResponse() {
+        var server = WebServer.builder().port(-1).featuresDiscoverServices(false).addFeature(CorsFeature.create())
+                .routing(routing -> routing
+                        .error(NotFoundException.class, (_, response, _) -> response.status(404).send("deliberate"))
+                        .options("/", (_, _) -> {
+                            throw new NotFoundException("Synthetic handled endpoint failure");
+                        }))
+                .build().start();
+        try {
+            var local = Http1Client.builder().baseUri("http://localhost:" + server.port()).build();
+            try (var response = local.method(Method.OPTIONS)
+                    .header(HeaderNames.ORIGIN, "https://example.com")
+                    .header(HeaderNames.ACCESS_CONTROL_REQUEST_METHOD, "GET").request()) {
+                assertThat(response.status(), is(Status.NOT_FOUND_404));
+                assertThat(response.entity().as(String.class), is("deliberate"));
+            }
+        } finally {
+            server.stop();
+        }
+    }
+
+    @ParameterizedTest
+    @CsvSource({"404", "403", "200"})
+    void explicitPreflightResponseStatusIsPreserved(int status) {
+        try (var response = client.method(Method.OPTIONS).path("/explicit/" + status)
+                .header(HeaderNames.ORIGIN, "https://example.com")
+                .header(HeaderNames.ACCESS_CONTROL_REQUEST_METHOD, "GET").request()) {
+            assertThat(response.status().code(), is(status));
+            assertThat(response.headers().first(HeaderNames.create("x-existing-listener")).orElseThrow(), is("present"));
+            assertThat(response.headers().contains(HeaderNames.ACCESS_CONTROL_ALLOW_ORIGIN), is(true));
+            response.entity().consume();
+        }
     }
 
     @ParameterizedTest
@@ -79,12 +122,14 @@ class CorsFilterErrorTest {
         }
         try (var response = request.request()) {
             assertThat(response.status().code(), is(expected));
+            assertThat(response.headers().first(HeaderNames.create("x-existing-listener")).orElseThrow(), is("present"));
             if (preflight) {
                 assertThat(response.headers().contains(HeaderNames.ACCESS_CONTROL_ALLOW_ORIGIN), is(true));
             }
             response.entity().consume();
         }
     }
+
     @Test
     void sameOriginOptionsWithPreflightHeadersRetainsNotFound() {
         try (var response = client.method(Method.OPTIONS).path("/404")

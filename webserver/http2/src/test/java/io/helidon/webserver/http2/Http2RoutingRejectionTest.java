@@ -31,7 +31,12 @@ import io.helidon.common.concurrency.limits.Limit;
 import io.helidon.common.concurrency.limits.LimitAlgorithm;
 import io.helidon.http.BadRequestException;
 import io.helidon.http.DirectHandler;
+import io.helidon.http.HttpException;
 import io.helidon.http.HttpPrologue;
+import io.helidon.http.HttpTransportObserver.ConnectionObservation;
+import io.helidon.http.HttpTransportObserver.Direction;
+import io.helidon.http.HttpTransportObserver.Initiator;
+import io.helidon.http.HttpTransportObserver.StreamOutcome;
 import io.helidon.http.Method;
 import io.helidon.http.Status;
 import io.helidon.http.WritableHeaders;
@@ -40,11 +45,11 @@ import io.helidon.http.http2.FlowControl;
 import io.helidon.http.http2.Http2ConnectionWriter;
 import io.helidon.http.http2.Http2ErrorCode;
 import io.helidon.http.http2.Http2Exception;
-import io.helidon.http.http2.Http2Headers;
 import io.helidon.http.http2.Http2Flag;
-import io.helidon.http.http2.Http2FrameHeader;
 import io.helidon.http.http2.Http2FrameData;
+import io.helidon.http.http2.Http2FrameHeader;
 import io.helidon.http.http2.Http2FrameTypes;
+import io.helidon.http.http2.Http2Headers;
 import io.helidon.http.http2.Http2RstStream;
 import io.helidon.http.http2.Http2Settings;
 import io.helidon.http.http2.Http2StreamState;
@@ -64,9 +69,9 @@ import org.junit.jupiter.params.provider.ValueSource;
 
 import static org.hamcrest.MatcherAssert.assertThat;
 import static org.hamcrest.Matchers.is;
-import static org.hamcrest.Matchers.nullValue;
-import static org.hamcrest.Matchers.notNullValue;
 import static org.hamcrest.Matchers.not;
+import static org.hamcrest.Matchers.notNullValue;
+import static org.hamcrest.Matchers.nullValue;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyInt;
 import static org.mockito.Mockito.RETURNS_DEEP_STUBS;
@@ -79,7 +84,7 @@ class Http2RoutingRejectionTest {
     @CsvSource({"false, false, false", "true, true, false", "false, true, true", "true, false, true"})
     void badRequestCompletesAndCancelsAnUnfinishedUpload(boolean customHandler, boolean fromRoute, boolean remoteEnded)
             throws Exception {
-        checkFailure(customHandler, fromRoute, remoteEnded, "BAD_REQUEST", Http2ErrorCode.CANCEL);
+        checkFailure(customHandler, fromRoute, remoteEnded, "BAD_REQUEST", Http2ErrorCode.NO_ERROR);
     }
 
     @ParameterizedTest
@@ -101,7 +106,19 @@ class Http2RoutingRejectionTest {
     @ParameterizedTest
     @ValueSource(booleans = {false, true})
     void uploadCancellationWaitsForQueuedTerminalResponse(boolean remoteEnded) throws Exception {
-        checkFailure(false, false, remoteEnded, "QUEUED_BAD_REQUEST", Http2ErrorCode.CANCEL);
+        checkFailure(false, false, remoteEnded, "QUEUED_BAD_REQUEST", Http2ErrorCode.NO_ERROR);
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void peerEndBeforeQueuedRejectionPublicationClosesObservation(boolean dataEnd) throws Exception {
+        checkFailure(false, false, false, dataEnd ? "QUEUED_DATA_END" : "QUEUED_HEADERS_END", Http2ErrorCode.NO_ERROR);
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void ordinaryHttpBadRequestPreservesTheCompletedResponse(boolean fromRoute) throws Exception {
+        checkFailure(false, fromRoute, false, "HTTP_BAD_REQUEST", Http2ErrorCode.NO_ERROR);
     }
 
     private void checkFailure(boolean customHandler, boolean fromRoute, boolean remoteEnded, String kind,
@@ -111,8 +128,9 @@ class Http2RoutingRejectionTest {
         var resets = new AtomicInteger();
         var resetCode = new AtomicReference<Http2ErrorCode>();
         var sent = new CountDownLatch(1);
-        boolean queued = kind.equals("QUEUED_BAD_REQUEST");
-        boolean rejected = kind.equals("BAD_REQUEST") || queued;
+        boolean queued = kind.startsWith("QUEUED_");
+        boolean peerEnds = kind.equals("QUEUED_DATA_END") || kind.equals("QUEUED_HEADERS_END");
+        boolean rejected = kind.equals("BAD_REQUEST") || kind.equals("HTTP_BAD_REQUEST") || queued;
         var terminalResponse = new AtomicReference<Runnable>();
         Http2StreamWriter writer = queued ? mock(Http2ConnectionWriter.class) : mock(Http2StreamWriter.class);
         doAnswer(call -> {
@@ -158,6 +176,7 @@ class Http2RoutingRejectionTest {
         when(context.sniContext()).thenReturn(Optional.empty());
         RuntimeException failure = switch (kind) {
         case "IO" -> new UncheckedIOException(new IOException("Synthetic terminal I/O"));
+        case "HTTP_BAD_REQUEST" -> new HttpException("Synthetic routing HTTP bad request", Status.BAD_REQUEST_400);
         case "CLOSE" -> new CloseConnectionException("Synthetic terminal routing failure");
         case "PROTOCOL", "FLOW_CONTROL" -> new CloseConnectionException("Synthetic HTTP/2 routing failure",
                 new Http2Exception(Http2ErrorCode.valueOf(kind), "Synthetic HTTP/2 failure"));
@@ -192,6 +211,14 @@ class Http2RoutingRejectionTest {
         when(limit.tryAcquireOutcome(true)).thenReturn(LimitAlgorithm.Outcome.immediateAcceptance(
                 "test", "test", mock(LimitAlgorithm.Token.class)));
         stream.requestLimit(limit);
+        var observation = mock(ConnectionObservation.class);
+        var completions = new AtomicInteger();
+        var outcome = new AtomicReference<StreamOutcome>();
+        when(observation.streamOpened(Direction.BIDIRECTIONAL, Initiator.REMOTE)).thenReturn(result -> {
+            outcome.set(result);
+            completions.incrementAndGet();
+        });
+        stream.observe(new Http2TransportObservation(observation), remoteEnded);
         streams.put(new Http2Connection.StreamContext(1, config.initialWindowSize(), stream));
         stream.prologue(HttpPrologue.create("HTTP/2", "HTTP", "2", Method.GET, "/", true));
         var headers = Http2Headers.create(WritableHeaders.create()
@@ -216,11 +243,24 @@ class Http2RoutingRejectionTest {
                 assertThat("An upload reset must follow the final response write", resets.get(), is(0));
                 assertThat(stream.streamState(), not(is(Http2StreamState.CLOSED)));
                 assertThat(terminalResponse.get(), notNullValue());
+                if (peerEnds) {
+                    if (kind.equals("QUEUED_DATA_END")) {
+                        stream.data(Http2FrameHeader.create(0, Http2FrameTypes.DATA,
+                                Http2Flag.DataFlags.create(Http2Flag.END_OF_STREAM), 1), BufferData.empty(), true);
+                    } else {
+                        stream.closeFromRemote();
+                    }
+                    assertThat(completions.get(), is(0));
+                }
                 terminalResponse.get().run();
+                if (peerEnds) {
+                    assertThat(completions.get(), is(1));
+                    assertThat(outcome.get(), is(StreamOutcome.COMPLETED));
+                }
             }
-            assertThat(resets.get(), is(remoteEnded ? 0 : 1));
-            assertThat(resetCode.get(), is(remoteEnded ? null : expectedCode));
-            if (!remoteEnded) {
+            assertThat(resets.get(), is(remoteEnded || peerEnds ? 0 : 1));
+            assertThat(resetCode.get(), is(remoteEnded || peerEnds ? null : expectedCode));
+            if (!remoteEnded && !peerEnds) {
                 // DATA already in flight after cancellation must be discarded without reopening the stream.
                 stream.data(Http2FrameHeader.create(1, Http2FrameTypes.DATA, Http2Flag.DataFlags.create(0), 1),
                             BufferData.create(new byte[1]), false);

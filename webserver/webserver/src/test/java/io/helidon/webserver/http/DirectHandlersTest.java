@@ -17,18 +17,31 @@
 package io.helidon.webserver.http;
 
 import java.util.concurrent.atomic.AtomicReference;
+import java.util.logging.Level;
+import java.util.logging.Logger;
 
+import io.helidon.common.testing.junit5.InMemoryLoggingHandler;
 import io.helidon.http.DirectHandler;
 import io.helidon.http.Header;
 import io.helidon.http.HeaderNames;
 import io.helidon.http.HeaderValues;
+import io.helidon.http.HttpPrologue;
 import io.helidon.http.Method;
 import io.helidon.http.RequestException;
+import io.helidon.http.ServerRequestHeaders;
 import io.helidon.http.ServerResponseHeaders;
 import io.helidon.http.Status;
+import io.helidon.http.WritableHeaders;
+import io.helidon.webserver.ErrorHandling;
+import io.helidon.webserver.ListenerConfig;
+import io.helidon.webserver.ListenerContext;
 
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.parallel.ResourceLock;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.CsvSource;
 
+import static org.hamcrest.CoreMatchers.containsString;
 import static org.hamcrest.CoreMatchers.is;
 import static org.hamcrest.MatcherAssert.assertThat;
 import static org.hamcrest.Matchers.containsInAnyOrder;
@@ -41,6 +54,39 @@ import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
 class DirectHandlersTest {
+
+    @ParameterizedTest
+    @CsvSource({"false, false, false", "true, false, false", "false, true, false", "true, true, false",
+                "false, false, true", "true, false, true", "false, true, true", "true, true, true"})
+    @ResourceLock("webserver-error-loggers")
+    void badRequestDiagnosticsRespectMessagePolicy(boolean safe, boolean logAll, boolean debug) {
+        var logger = Logger.getLogger(DirectHandlers.class.getName());
+        var previous = logger.getLevel();
+        try (var logs = InMemoryLoggingHandler.create(logger)) {
+            logger.setLevel(debug ? Level.FINE : Level.WARNING);
+            logs.setLevel(Level.ALL);
+            var listener = mock(ListenerContext.class);
+            when(listener.config()).thenReturn(ListenerConfig.builder()
+                    .errorHandling(ErrorHandling.builder().logAllMessages(logAll).build()).build());
+            var request = DirectTransportRequest.create(
+                    HttpPrologue.create("HTTP/1.1", "HTTP", "1.1", Method.GET, "/", true),
+                    ServerRequestHeaders.create(WritableHeaders.create()));
+            var failure = RequestException.builder().type(DirectHandler.EventType.BAD_REQUEST)
+                    .status(Status.BAD_REQUEST_400).safeMessage(safe).request(request)
+                    .message("Synthetic request diagnostic").build();
+            var response = mock(ServerResponse.class);
+            when(response.headers()).thenReturn(ServerResponseHeaders.create());
+            DirectHandlers.create().handle(listener, failure, request, response, true);
+            assertThat(logs.logRecords().size(), is(debug && (safe || logAll) ? 1 : 0));
+            if (debug && (safe || logAll)) {
+                assertThat(logs.logRecords().getFirst().getMessage(), containsString(failure.getMessage()));
+            }
+            verify(listener, never()).logError(any(System.Logger.class), any(System.Logger.Level.class),
+                    any(String.class), any(Throwable.class));
+        } finally {
+            logger.setLevel(previous);
+        }
+    }
 
     @Test
     void mergesVaryHeaders() {

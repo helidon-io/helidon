@@ -50,6 +50,7 @@ import io.helidon.http.media.EntityWriter;
 import io.helidon.http.media.InstanceWriter;
 import io.helidon.http.media.MediaContext;
 import io.helidon.http.media.UnsupportedTypeException;
+import io.helidon.webserver.CloseConnectionException;
 import io.helidon.webserver.ConnectionContext;
 import io.helidon.webserver.ServerConnectionException;
 import io.helidon.webserver.http.spi.Sink;
@@ -150,6 +151,13 @@ public abstract class ServerResponseBase<T extends ServerResponseBase<T>> implem
         return status;
     }
 
+    void unhandledError(Throwable failure) {
+        Objects.requireNonNull(failure);
+        if (responseBeforeSend instanceof ErrorAwareBeforeSend listener) {
+            listener.unhandledError(failure);
+        }
+    }
+
     @Override
     public void send() {
         send(BufferData.EMPTY_BYTES);
@@ -174,10 +182,7 @@ public abstract class ServerResponseBase<T extends ServerResponseBase<T>> implem
     public ServerResponse beforeSend(Runnable listener) {
         Objects.requireNonNull(listener);
         Runnable current = responseBeforeSend;
-        responseBeforeSend = current == null ? listener : () -> {
-            current.run();
-            listener.run();
-        };
+        responseBeforeSend = current == null ? listener : new BeforeSendListeners(current, listener);
         beforeSend.add(listener);
         return (T) this;
     }
@@ -300,6 +305,13 @@ public abstract class ServerResponseBase<T extends ServerResponseBase<T>> implem
         headers.remove(HeaderNames.ETAG);
         headers.remove(HeaderNames.LAST_MODIFIED);
         headers.remove(HeaderNames.ACCEPT_RANGES);
+        if (responseBeforeSend instanceof ErrorAwareBeforeSend listener) {
+            try {
+                listener.resetError();
+            } catch (RuntimeException | Error failure) {
+                throw new CloseConnectionException("Failed to reset response error policy", failure);
+            }
+        }
         beforeSend.clear();
         if (responseBeforeSend != null) {
             beforeSend.add(responseBeforeSend);
@@ -707,6 +719,26 @@ public abstract class ServerResponseBase<T extends ServerResponseBase<T>> implem
         send(baos.toByteArray());
     }
 
+    /**
+     * Internal response-scoped before-send policy which distinguishes a default routing fallback from an application
+     * response. Error notifications follow a successful entity reset and precede the default handler writing its response.
+     * A subsequent entity reset clears the notification before another response is prepared.
+     */
+    @Api.Internal
+    public interface ErrorAwareBeforeSend extends Runnable {
+        /**
+         * Observe the original failure for the default routing fallback.
+         *
+         * @param failure unhandled failure, never null
+         */
+        void unhandledError(Throwable failure);
+
+        /**
+         * Clear error state when the unsent response entity is replaced.
+         */
+        void resetError();
+    }
+
     private static final class DeferredContentEncoderOutputStream extends OutputStream {
         private final Function<OutputStream, OutputStream> encoder;
         private final OutputStream outputStream;
@@ -817,6 +849,43 @@ public abstract class ServerResponseBase<T extends ServerResponseBase<T>> implem
                 encodingDiscarded.run();
             }
             delegate.close();
+        }
+    }
+
+    private static final class BeforeSendListeners implements ErrorAwareBeforeSend {
+        private final Runnable first;
+        private final Runnable second;
+
+        private BeforeSendListeners(Runnable first, Runnable second) {
+            this.first = first;
+            this.second = second;
+        }
+
+        @Override
+        public void run() {
+            first.run();
+            second.run();
+        }
+
+        @Override
+        public void unhandledError(Throwable failure) {
+            Objects.requireNonNull(failure);
+            if (first instanceof ErrorAwareBeforeSend listener) {
+                listener.unhandledError(failure);
+            }
+            if (second instanceof ErrorAwareBeforeSend listener) {
+                listener.unhandledError(failure);
+            }
+        }
+
+        @Override
+        public void resetError() {
+            if (first instanceof ErrorAwareBeforeSend listener) {
+                listener.resetError();
+            }
+            if (second instanceof ErrorAwareBeforeSend listener) {
+                listener.resetError();
+            }
         }
     }
 }

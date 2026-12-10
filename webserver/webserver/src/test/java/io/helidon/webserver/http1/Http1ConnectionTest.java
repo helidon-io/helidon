@@ -16,6 +16,7 @@
 
 package io.helidon.webserver.http1;
 
+import java.io.IOException;
 import java.io.UncheckedIOException;
 import java.net.SocketException;
 import java.net.SocketTimeoutException;
@@ -93,6 +94,7 @@ import static org.mockito.Mockito.doReturn;
 import static org.mockito.Mockito.doThrow;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.never;
+import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.verifyNoMoreInteractions;
 import static org.mockito.Mockito.verifyZeroInteractions;
@@ -694,6 +696,57 @@ class Http1ConnectionTest {
         verify(observed.streamObservation()).close(io.helidon.http.HttpTransportObserver.StreamOutcome.ERROR);
         verify(observed.context()).httpTransportOutcome(
                 io.helidon.http.HttpTransportObserver.ConnectionOutcome.ERROR);
+    }
+
+    @ParameterizedTest
+    @CsvSource({"false, false", "false, true", "true, false", "true, true"})
+    void terminalIoAfterCompletedResponseCannotSendAnotherResponse(boolean observed, boolean errorHandler) throws Exception {
+        var failure = new UncheckedIOException(new IOException("Synthetic terminal I/O after response"));
+        var writer = mock(DataWriter.class);
+        var router = Router.builder().addRouting(HttpRouting.builder()
+                .addFilter((chain, _, _) -> {
+                    chain.proceed();
+                    throw failure;
+                }).error(BadRequestException.class, (_, response, _) -> {
+                    response.send("original");
+                    throw failure;
+                }).get("/", (_, response) -> {
+                    if (errorHandler) {
+                        throw new BadRequestException("Synthetic handled request failure");
+                    }
+                    response.send("original");
+                })).build();
+        var connection = observed
+                ? observedConnection(DataReader.create(() -> CONNECTION_CLOSE_REQUEST), writer, router).connection()
+                : createConnection(DataReader.create(() -> CONNECTION_CLOSE_REQUEST), writer, DirectHandlers.create(), router);
+        var escaped = new AtomicReference<RuntimeException>();
+        try {
+            connection.handle(FixedLimit.create());
+        } catch (RuntimeException e) {
+            escaped.set(e);
+        }
+        assertAll(
+                () -> assertThat(escaped.get(), instanceOf(CloseConnectionException.class)),
+                () -> verify(writer, times(1)).write(any(BufferData.class)));
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void applicationIoBeforeResponseRetainsInternalErrorResponse(boolean observed) throws Exception {
+        var writer = mock(DataWriter.class);
+        var router = Router.builder().addRouting(HttpRouting.builder().get("/", (_, _) -> {
+            throw new UncheckedIOException(new IOException("Synthetic outbound application I/O failure"));
+        })).build();
+        var connection = observed
+                ? observedConnection(DataReader.create(() -> CONNECTION_CLOSE_REQUEST), writer, router).connection()
+                : createConnection(DataReader.create(() -> CONNECTION_CLOSE_REQUEST), writer, DirectHandlers.create(), router);
+
+        connection.handle(FixedLimit.create());
+
+        var responseBuffer = ArgumentCaptor.forClass(BufferData.class);
+        verify(writer, times(1)).write(responseBuffer.capture());
+        var response = new String(responseBuffer.getValue().readBytes(), StandardCharsets.ISO_8859_1);
+        assertThat(response, containsString("HTTP/1.1 500 Internal Server Error\r\n"));
     }
 
     private static Http1Connection createConnection(DataWriter dataWriter) {
