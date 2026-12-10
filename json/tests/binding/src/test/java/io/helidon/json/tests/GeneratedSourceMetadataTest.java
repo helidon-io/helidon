@@ -19,6 +19,7 @@ package io.helidon.json.tests;
 import java.io.IOException;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.util.ArrayList;
 import java.util.List;
 
 import io.helidon.codegen.api.stability.ApiStabilityProcessor;
@@ -32,10 +33,14 @@ import io.helidon.json.binding.Json;
 import io.helidon.service.registry.Service;
 
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.CsvSource;
+import org.junit.jupiter.params.provider.ValueSource;
 
 import static org.hamcrest.CoreMatchers.is;
 import static org.hamcrest.MatcherAssert.assertThat;
 import static org.hamcrest.Matchers.containsString;
+import static org.hamcrest.Matchers.lessThan;
 import static org.hamcrest.Matchers.not;
 import static org.hamcrest.Matchers.startsWith;
 
@@ -103,6 +108,911 @@ class GeneratedSourceMetadataTest {
         assertGeneratedSourceMetadata(generatedSource(result, "Container_BindingFactory.java"),
                                       GENERATOR,
                                       PACKAGE_NAME + ".Container<T>");
+    }
+
+    @Test
+    void namesPropertyCasesWithJsonNames() throws IOException {
+        var result = compile("NamedProperties.java", """
+                package io.helidon.json.tests.generated;
+
+                import io.helidon.json.binding.Json;
+
+                @SuppressWarnings("helidon:api:preview")
+                @Json.Entity
+                public record NamedProperties(String project, @Json.Property("wireName") int value) {
+                }
+                """);
+
+        assertCompilationSuccess(result);
+        String content = Files.readString(generatedSource(result, "NamedProperties__GeneratedConverter.java"));
+        assertOrdinalCases(content, 2,
+                          List.of("PROJECT", "WIRE_NAME"),
+                          List.of("case PROJECT -> {", "case WIRE_NAME -> {"));
+        assertThat(content.replace("\r\n", "\n"),
+                   containsString("                case PROJECT -> {\n                    project_ ="));
+        assertThat(content.replace("\r\n", "\n"),
+                   containsString("                case WIRE_NAME -> {\n                    wireName_ ="));
+    }
+
+    @Test
+    void normalizesPropertyNamesInCaseConstants() throws IOException {
+        var result = compile("UnusualNames.java", """
+                package io.helidon.json.tests.generated;
+
+                import io.helidon.json.binding.Json;
+
+                @SuppressWarnings("helidon:api:preview")
+                @Json.Entity
+                public class UnusualNames {
+                    private String newline;
+                    private String unicode;
+                    private String markers;
+                    private String quoted;
+
+                    @Json.Property("line\\r\\nbreak")
+                    public void setNewline(String value) {
+                        newline = value;
+                    }
+
+                    @Json.Property("unicode\\\\u000a")
+                    public void setUnicode(String value) {
+                        unicode = value;
+                    }
+
+                    @Json.Property("comment*/tail//suffix")
+                    public void setMarkers(String value) {
+                        markers = value;
+                    }
+
+                    @Json.Property("quote\\\"\\\\slash")
+                    public void setQuoted(String value) {
+                        quoted = value;
+                    }
+                }
+                """);
+
+        assertCompilationSuccess(result);
+        String content = Files.readString(generatedSource(result, "UnusualNames__GeneratedConverter.java"));
+        assertOrdinalCases(content, 1,
+                          List.of("LINE__BREAK", "UNICODE_U000A", "COMMENT__TAIL__SUFFIX", "QUOTE__SLASH"),
+                          List.of("case LINE__BREAK -> { // \"line\\r\\nbreak\"",
+                                  "case UNICODE_U000A -> { // \"unicode\\\\u000a\"",
+                                  "case COMMENT__TAIL__SUFFIX -> { // \"comment*/tail//suffix\"",
+                                  "case QUOTE__SLASH -> { // \"quote\\\"\\\\slash\""));
+    }
+
+    @Test
+    void disambiguatesNormalizedPropertyConstants() throws IOException {
+        var result = compile("NormalizedProperties.java", """
+                package io.helidon.json.tests.generated;
+
+                import io.helidon.json.binding.Json;
+
+                @SuppressWarnings("helidon:api:preview")
+                @Json.Entity
+                public record NormalizedProperties(@Json.Property("my-key") String dashed,
+                                                   @Json.Property("my_key") String underscored,
+                                                   @Json.Property("") String empty,
+                                                   @Json.Property("_") String underscore,
+                                                   @Json.Property("name") String plain) {
+                }
+                """);
+
+        assertCompilationSuccess(result);
+        String content = Files.readString(generatedSource(result, "NormalizedProperties__GeneratedConverter.java"));
+        assertOrdinalCases(content, 2,
+                          List.of("MY_KEY", "MY_KEY_1", "NAME", "NAME_1", "NAME_2"),
+                          List.of("case MY_KEY -> { // \"my-key\"",
+                                  "case MY_KEY_1 -> { // \"my_key\"",
+                                  "case NAME -> { // \"\"",
+                                  "case NAME_1 -> { // \"_\"",
+                                  "case NAME_2 -> { // \"name\""));
+        assertThat(content.replace("\r\n", "\n"),
+                   containsString("                case MY_KEY -> { // \"my-key\"\n                    my_key_ ="));
+    }
+
+    @Test
+    void propertyConstantsShareTheGeneratedFieldNamespace() throws IOException {
+        var result = compile("ReservedProperties.java", """
+                package io.helidon.json.tests.generated;
+
+                import io.helidon.common.GenericType;
+                import io.helidon.json.JsonParser;
+                import io.helidon.json.binding.Json;
+                import io.helidon.json.binding.JsonDeserializer;
+
+                @SuppressWarnings("helidon:api:preview")
+                @Json.Entity
+                public record ReservedProperties(String propertyNames,
+                                                 String firstDeserializer,
+                                                 @Json.Deserializer(CustomDeserializer.class) String first,
+                                                 String firstKey) {
+                    public static class CustomDeserializer implements JsonDeserializer<String> {
+                        @Override
+                        public String deserialize(JsonParser parser) {
+                            return parser.readString();
+                        }
+
+                        @Override
+                        public GenericType<String> type() {
+                            return GenericType.create(String.class);
+                        }
+                    }
+                }
+                """);
+
+        assertCompilationSuccess(result);
+        String content = Files.readString(generatedSource(result, "ReservedProperties__GeneratedConverter.java"));
+        assertOrdinalCases(content, 2,
+                          List.of("PROPERTY_NAMES_1", "FIRST_DESERIALIZER", "FIRST", "FIRST_KEY_1"),
+                          List.of("case PROPERTY_NAMES_1 -> { // \"propertyNames\"",
+                                  "case FIRST_DESERIALIZER -> {",
+                                  "case FIRST -> {",
+                                  "case FIRST_KEY_1 -> { // \"firstKey\""));
+        assertThat(content, containsString("JsonStringMatcher PROPERTY_NAMES ="));
+        assertThat(content, containsString("JsonKey FIRST_KEY = JsonKey.create(\"first\")"));
+        assertThat(content, containsString("CustomDeserializer FIRST_DESERIALIZER_1 ="));
+        assertThat(content, containsString("FIRST_DESERIALIZER_1.deserialize(parser)"));
+    }
+
+    @Test
+    void compilesMediumAsciiPropertySets() {
+        var result = compile("Order.java", """
+                package io.helidon.json.tests.generated;
+
+                import io.helidon.json.binding.Json;
+
+                @SuppressWarnings("helidon:api:preview")
+                @Json.Entity
+                public record Order(int ts, int kind, int traceId, int durationNanos, int host, int severity,
+                                    int operationName, int eventTimestamp, int bytes, int parentSpanId, int resourceId,
+                                    int sequence, int elapsedMillis, int retries, int errorCode, int httpStatus, int path,
+                                    int method, int route, int requestBytes, int responseBytes, int startedAt,
+                                    int sampled, int serviceName, int serviceVersion, int zone, int endpoint,
+                                    int protocol, int attempt, int spanId, int clientRegion, int correlationId) {
+                }
+
+                @SuppressWarnings("helidon:api:preview")
+                @Json.Entity
+                record ByteCodes(int addressCode, int billingRate, int customerRef, int deliveryZone, int eventTime,
+                                 int feeAmount, int grossTotal, int hotelCode, int itemCount, int jobNumber,
+                                 int ledgerRef, int marketCode, int netAmount, int orderDate, int partNumber, int quoteTotal) {
+                }
+
+                @SuppressWarnings("helidon:api:preview")
+                @Json.Entity
+                record Shared(int shipmentId, int shipmentDate, int shipmentTotal, int shipmentTax, int shipmentRate,
+                              int shipmentCode, int lineCount, int amount, int currency, int region, int createdAt,
+                              int updatedAt, int status, int postalCode, int accountNumber, int unitPrice) {
+                }
+                """);
+
+        assertCompilationSuccess(result);
+    }
+
+    @Test
+    void projectedNamesCanShareAPackageWithATypeNamedLong() {
+        var result = compile("Projected.java", """
+                package io.helidon.json.tests.generated;
+
+                import io.helidon.json.binding.Json;
+
+                @SuppressWarnings("helidon:api:preview")
+                @Json.Entity
+                public record Projected(int a, int ab, int prefix00aa, int prefix00ab, int prefix01aa, int prefix01ab,
+                                        int prefix02aa, int prefix02ab, int prefix03aa, int prefix03ab, int prefix04aa,
+                                        int prefix04ab) {
+                }
+
+                @SuppressWarnings("helidon:api:preview")
+                @Json.Entity
+                record Scattered(int aaaaa, int caaaa, int acaaa, int aacaa, int aaaca, int aaaac,
+                                 int ccaaa, int cacaa, int caaca, int caaac, int accaa, int acaca) {
+                }
+
+                class Long {
+                }
+                """);
+
+        assertCompilationSuccess(result);
+    }
+
+    @Test
+    void compilesOverlappingShortFieldNames() {
+        var result = compile("ShortMetrics.java", """
+                package io.helidon.json.tests.generated;
+
+                import io.helidon.json.binding.Json;
+
+                @SuppressWarnings("helidon:api:preview")
+                @Json.Entity
+                public record ShortMetrics(int max, int idMax, int count, int in, int minId, int countA, int minMs, int inMs,
+                                           int valMs, int cpuMax, int min, int unitA, @Json.Property("") int empty,
+                                           int offPeak, int off) {
+                }
+
+                @SuppressWarnings("helidon:api:preview")
+                @Json.Entity
+                record TooManyBits(@Json.Property("") int empty, int px0, int px1, int px2, int px3, int px4, int px5, int px6,
+                                   int paaaaaa, int pcaaaaa, int peaaaaa, int piaaaaa, int pqaaaaa,
+                                   @Json.Property("pAaaaaa") int upper, int pacaaaa, int paeaaaa) {
+                }
+
+                @SuppressWarnings("helidon:api:preview")
+                @Json.Entity
+                record Direct(int max, int idMax, int count, int in, int minId, int countA, int minMs, int inMs,
+                              int valMs, int cpuMax, int min, int unitA) {
+                }
+
+                class Long {
+                }
+                """);
+
+        assertCompilationSuccess(result);
+    }
+
+    @Test
+    void propertyLoopVariableDoesNotShadowTheCreatorType() throws IOException {
+        var result = compile("property.java", """
+                package io.helidon.json.tests.generated;
+
+                import io.helidon.json.binding.Json;
+
+                @SuppressWarnings("helidon:api:preview")
+                @Json.Entity
+                public class property {
+                    private final int id;
+
+                    private property(int id) {
+                        this.id = id;
+                    }
+
+                    @Json.Creator
+                    public static property create(int id) {
+                        return new property(id);
+                    }
+
+                    public int getId() {
+                        return id;
+                    }
+                }
+                """);
+
+        assertCompilationSuccess(result);
+        String content = Files.readString(generatedSource(result, "property__GeneratedConverter.java"));
+        assertThat(content, containsString("for (int property = parser.readProperty(PROPERTY_NAMES);"));
+        assertThat(content, containsString("property.create("));
+    }
+
+    @Test
+    void compilesPartiallyFilledNumberedFieldRanges() {
+        var result = compile("Counters.java", """
+                package io.helidon.json.tests.generated;
+
+                import io.helidon.json.binding.Json;
+
+                @SuppressWarnings("helidon:api:preview")
+                @Json.Entity
+                public record Counters(int id, int stat00k, int stat01k, int stat02k, int stat03k, int stat04k, int stat05k,
+                                       int stat06k, int stat07k, int stat08k, int stat09k, int stat10k, int stat11k,
+                                       int stat12k, int stat13k, int stat14k, int stat15k, int stat16k) {
+                }
+                """);
+
+        assertCompilationSuccess(result);
+    }
+
+    @Test
+    void compilesLongSharedWirePrefixes() {
+        var result = compile("LongFields.java", """
+                package io.helidon.json.tests.generated;
+
+                import io.helidon.json.binding.Json;
+
+                @SuppressWarnings("helidon:api:preview")
+                @Json.Entity
+                public record LongFields(@Json.Property("shipping.destination.address.postalCode") int code,
+                                         @Json.Property("shipping.destination.address.streetAddress") int street) {
+                }
+                """);
+
+        assertCompilationSuccess(result);
+    }
+
+    @Test
+    void compilesWideAndMixedIntegerCreators() {
+        List<String> components = new ArrayList<>();
+        for (int i = 0; i < 63; i++) {
+            components.add("int p" + i);
+        }
+        var result = compile("WideCounters.java", """
+                package io.helidon.json.tests.generated;
+
+                import io.helidon.json.binding.Json;
+
+                @SuppressWarnings("helidon:api:preview")
+                @Json.Entity
+                public record WideCounters(%1$s, int last) {
+                }
+
+                @SuppressWarnings("helidon:api:preview")
+                @Json.Entity
+                record SmallerCounters(%1$s) {
+                }
+
+                @SuppressWarnings("helidon:api:preview")
+                @Json.Entity
+                record MixedCounters(%1$s, long last) {
+                }
+                """.formatted(String.join(", ", components)));
+
+        assertCompilationSuccess(result);
+    }
+
+    @Test
+    void compilesOverlappingNamesAlongsideATypeNamedJsonStringMatcher() {
+        var result = compile("Prefixes.java", """
+                package io.helidon.json.tests.generated;
+
+                import io.helidon.json.binding.Json;
+
+                @SuppressWarnings("helidon:api:preview")
+                public class Prefixes {
+                    @Json.Entity
+                    public record Different(int id, int idExtra, int name, int status, int userId, int revision, int requestId,
+                                            int displayName, int age, int active, int verified, int priority) {
+                    }
+
+                    @Json.Entity
+                    public record SingleByte(int account, int balance, int city, int date, int email, int fee, int groupId,
+                                             int host, int id, int job, int kind, int label, int mode, int note, int owner) {
+                    }
+
+                    @Json.Entity
+                    public record Shared(int id, int user, int userId, int unit, int unitId, int qty, int cost, int total) {
+                    }
+
+                    @Json.Entity
+                    public record FourBytes(int abc, int abcExtra, int other) {
+                    }
+
+                    @Json.Entity
+                    public record EmptyFirst(@Json.Property("") int empty, int alpha, int beta) {
+                    }
+
+                    @Json.Entity
+                    public record OneCharacter(int a, int aExtra, int beta) {
+                    }
+                }
+
+                @SuppressWarnings("helidon:api:preview")
+                @Json.Entity
+                record JsonStringMatcher(int id, int displayName, int active) {
+                }
+                """);
+
+        assertCompilationSuccess(result);
+    }
+
+    @Test
+    void propertyConstantsDoNotShadowCreatorTypes() throws IOException {
+        var result = compile("URL.java", """
+                package io.helidon.json.tests.generated;
+
+                import io.helidon.json.binding.Json;
+
+                @SuppressWarnings("helidon:api:preview")
+                @Json.Entity
+                public class URL {
+                    private final String url;
+
+                    private URL(String url) {
+                        this.url = url;
+                    }
+
+                    @Json.Creator
+                    public static URL create(String url) {
+                        return new URL(url);
+                    }
+
+                    public String getUrl() {
+                        return url;
+                    }
+
+                    @Json.Entity
+                    public static class Data {
+                        private final String url;
+
+                        private Data(String url) {
+                            this.url = url;
+                        }
+
+                        @Json.Creator
+                        public static Data create(String url) {
+                            return new Data(url);
+                        }
+
+                        public String getUrl() {
+                            return url;
+                        }
+                    }
+                }
+                """);
+
+        assertCompilationSuccess(result);
+        for (String file : List.of("URL__GeneratedConverter.java", "URL_Data__GeneratedConverter.java")) {
+            String content = Files.readString(generatedSource(result, file));
+            assertOrdinalCases(content, 1, List.of("URL_1"), List.of("case URL_1 -> { // \"url\""));
+        }
+    }
+
+    @Test
+    void sharesNamedAliasCasesBetweenDiscriminatorPositions() throws IOException {
+        var result = compile("NamedAliases.java", """
+                package io.helidon.json.tests.generated;
+
+                import io.helidon.json.binding.Json;
+
+                @SuppressWarnings("helidon:api:preview")
+                public class NamedAliases {
+                    @Json.Entity
+                    @Json.Subtype(value = Sample.class, alias = "sample")
+                    public interface Parent {
+                    }
+
+                    @Json.Entity
+                    public record Sample(String value) implements Parent {
+                    }
+                }
+                """);
+
+        assertCompilationSuccess(result);
+        String content = Files.readString(generatedSource(result, "NamedAliases_Parent__GeneratedPolyConverter.java"));
+        assertOrdinalCases(content, 1,
+                          List.of("SAMPLE"),
+                          List.of("case SAMPLE -> {"));
+    }
+
+    @Test
+    void disambiguatesAliasConstantsAndCommentsOriginalNames() throws IOException {
+        var result = compile("NormalizedAliases.java", """
+                package io.helidon.json.tests.generated;
+
+                import io.helidon.json.binding.Json;
+
+                @SuppressWarnings("helidon:api:preview")
+                public class NormalizedAliases {
+                    @Json.Entity
+                    @Json.Subtype(value = Dashed.class, alias = "my-key")
+                    @Json.Subtype(value = Underscored.class, alias = "my_key")
+                    @Json.Subtype(value = Reserved.class, alias = "polymorphicAliases")
+                    @Json.Subtype(value = Markers.class, alias = "comment*/tail//suffix")
+                    public interface Parent {
+                    }
+
+                    @Json.Entity
+                    public record Dashed(String value) implements Parent {
+                    }
+
+                    @Json.Entity
+                    public record Underscored(String value) implements Parent {
+                    }
+
+                    @Json.Entity
+                    public record Reserved(String value) implements Parent {
+                    }
+
+                    @Json.Entity
+                    public record Markers(String value) implements Parent {
+                    }
+                }
+                """);
+
+        assertCompilationSuccess(result);
+        String content = Files.readString(generatedSource(result, "NormalizedAliases_Parent__GeneratedPolyConverter.java"));
+        assertOrdinalCases(content, 1,
+                          List.of("MY_KEY", "MY_KEY_1", "POLYMORPHIC_ALIASES_1", "COMMENT__TAIL__SUFFIX"),
+                          List.of("case MY_KEY -> { // \"my-key\"",
+                                  "case MY_KEY_1 -> { // \"my_key\"",
+                                  "case POLYMORPHIC_ALIASES_1 -> { // \"polymorphicAliases\"",
+                                  "case COMMENT__TAIL__SUFFIX -> { // \"comment*/tail//suffix\""));
+        assertThat(content, containsString("JsonStringMatcher POLYMORPHIC_ALIASES ="));
+    }
+
+    @Test
+    void appendsNamedMetadataCasesAfterDataProperties() throws IOException {
+        var result = compile("MetadataProperties.java", """
+                package io.helidon.json.tests.generated;
+
+                import io.helidon.json.binding.Json;
+
+                @SuppressWarnings("helidon:api:preview")
+                @Json.Entity
+                @Json.Polymorphic(key = "my-key")
+                @Json.Subtype(value = MetadataProperties.class, alias = "sample")
+                interface MetadataParent {
+                }
+
+                @SuppressWarnings("helidon:api:preview")
+                @Json.Entity
+                public record MetadataProperties(@Json.Property("my_key") String value, int count) implements MetadataParent {
+                }
+                """);
+
+        assertCompilationSuccess(result);
+        String content = Files.readString(generatedSource(result, "MetadataProperties__GeneratedConverter.java"));
+        assertOrdinalCases(content, 1,
+                          List.of("MY_KEY", "COUNT", "MY_KEY_1"),
+                          List.of("case MY_KEY -> {", "case COUNT -> {", "case MY_KEY_1 -> { // \"my-key\""));
+        assertThat(content.replace("\r\n", "\n"),
+                   containsString("case MY_KEY_1 -> { // \"my-key\"\n                    parser.skip();\n"));
+        assertThat(content, not(containsString("_ALIASES")));
+    }
+
+    @Test
+    void ordersSerializationChecksBySubtypeSpecificity() throws IOException {
+        var result = compile("OrderedTypes.java", """
+                package io.helidon.json.tests.generated;
+
+                import io.helidon.json.binding.Json;
+
+                @SuppressWarnings("helidon:api:preview")
+                public class OrderedTypes {
+                    @Json.Entity
+                    @Json.Subtype(value = Cat.class, alias = "cat")
+                    @Json.Subtype(value = BrownCat.class, alias = "brown")
+                    public static class Animal {
+                        public String name;
+                    }
+
+                    @Json.Entity
+                    public static class Cat extends Animal {
+                        public int lives;
+                    }
+
+                    @Json.Entity
+                    public static class BrownCat extends Cat {
+                        public String shade;
+                    }
+                }
+                """);
+
+        assertCompilationSuccess(result);
+        String content = Files.readString(generatedSource(result, "OrderedTypes_Animal__GeneratedPolyConverter.java"));
+        String leafCheck = "instance instanceof OrderedTypes.BrownCat";
+        String parentCheck = "instance instanceof OrderedTypes.Cat";
+        assertThat(content, containsString(leafCheck));
+        assertThat(content, containsString(parentCheck));
+        assertThat(content.indexOf(leafCheck), lessThan(content.indexOf(parentCheck)));
+    }
+
+    @Test
+    void rejectsConflictingDiscriminatorKeysInAStagedHierarchy() {
+        for (String alias : List.of("brown", "cat")) {
+            var result = compile("ConflictingTypes.java", """
+                    package io.helidon.json.tests.generated;
+
+                    import io.helidon.json.binding.Json;
+
+                    @SuppressWarnings("helidon:api:preview")
+                    public class ConflictingTypes {
+                        @Json.Entity
+                        @Json.Polymorphic(key = "kind")
+                        @Json.Subtype(value = Cat.class, alias = "cat")
+                        public static class Animal {
+                            public String name;
+                        }
+
+                        @Json.Entity
+                        @Json.Polymorphic(key = "kind")
+                        @Json.Subtype(value = BrownCat.class, alias = "%s")
+                        public static class Cat extends Animal {
+                            public int lives;
+                        }
+
+                        @Json.Entity
+                        public static class BrownCat extends Cat {
+                            public String shade;
+                        }
+                    }
+                    """.formatted(alias));
+
+            assertThat(result.success(), is(false));
+            assertThat(String.join(System.lineSeparator(), result.diagnostics()),
+                       containsString("Conflicting polymorphic discriminator key"));
+        }
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {
+            "@Json.Polymorphic(String.class) public final class Leaf {}",
+            "@Json.Polymorphic(String.class) public record Leaf() {}",
+            "@Json.Subtype(Leaf.class) public record Leaf() {}",
+            "@Json.Polymorphic(Leaf.class) @Json.Subtype(Leaf.class) public final class Leaf {}",
+            "@Json.Subtypes({@Json.Subtype(String.class), @Json.Subtype(Integer.class)}) public final class Leaf {}"
+    })
+    void rejectsSubtypeMappingsDeclaredOnFinalTypes(String declaration) {
+        var result = compile("Leaf.java", """
+                package io.helidon.json.tests.generated;
+
+                import io.helidon.json.binding.Json;
+
+                @SuppressWarnings("helidon:api:preview")
+                @Json.Entity
+                %s
+                """.formatted(declaration));
+
+        assertThat(result.success(), is(false));
+        assertThat(String.join(System.lineSeparator(), result.diagnostics()),
+                   containsString("Final type " + PACKAGE_NAME + ".Leaf"
+                                          + " cannot declare named subtypes or a different default subtype"));
+    }
+
+    @ParameterizedTest
+    @CsvSource(delimiter = '|', value = {
+            "public String kind; | kind",
+            "@Json.Property(\"kind\") public String category; | category",
+            "@Json.Property(\"kind\") public String getCategory() { return null; } | getCategory()"
+    })
+    void rejectsSerializedPropertiesSharingTheSubtypeDiscriminator(String member, String accessor) {
+        var result = compilePayment("kind", member);
+        assertThat(result.success(), is(false));
+        assertThat(String.join(System.lineSeparator(), result.diagnostics()),
+                   containsString("Payment uses JSON name \"kind\" for both subtype selection and property " + accessor));
+    }
+
+    @ParameterizedTest
+    @CsvSource(delimiter = '|', value = {
+            "String kind | kind | kind()",
+            "@Json.Property(\"network\") String category | network | category()"
+    })
+    void rejectsPropertiesSharingAnAncestorDiscriminator(String component, String key, String accessor) {
+        var result = compile("Payment.java", """
+                package io.helidon.json.tests.generated;
+
+                import io.helidon.json.binding.Json;
+
+                @SuppressWarnings("helidon:api:preview")
+                @Json.Entity
+                @Json.Polymorphic(key = "kind")
+                @Json.Subtype(value = CardPayment.class, alias = "card")
+                public interface Payment {
+                }
+
+                @SuppressWarnings("helidon:api:preview")
+                @Json.Entity
+                @Json.Polymorphic(key = "network")
+                @Json.Subtype(value = Network.class, alias = "credit")
+                interface CardPayment extends Payment {
+                }
+
+                @SuppressWarnings("helidon:api:preview")
+                @Json.Entity
+                @Json.Polymorphic(CreditCard.class)
+                interface Network extends CardPayment {
+                }
+
+                @SuppressWarnings("helidon:api:preview")
+                @Json.Entity
+                record CreditCard(%s) implements Network {
+                }
+                """.formatted(component));
+
+        assertThat(result.success(), is(false));
+        assertThat(String.join(System.lineSeparator(), result.diagnostics()),
+                   containsString("CreditCard uses JSON name \"" + key + "\" for both subtype selection and property "
+                                          + accessor));
+    }
+
+    @Test
+    void allowsPropertiesThatDoNotWriteTheSubtypeDiscriminator() {
+        assertCompilationSuccess(compilePayment("kind", "@Json.Property(\"category\") public String kind;"));
+        assertCompilationSuccess(compilePayment("@type", "public String kind;"));
+        assertCompilationSuccess(compilePayment("kind", "@Json.Ignore public String kind;"));
+        assertCompilationSuccess(compilePayment("kind", "public void setKind(String kind) {}"));
+    }
+
+    @Test
+    void defaultWithANamedSubtypeNeedsADistinctDiscriminator() {
+        String source = """
+                package io.helidon.json.tests.generated;
+
+                import io.helidon.json.binding.Json;
+
+                @SuppressWarnings("helidon:api:preview")
+                @Json.Entity
+                @Json.Subtype(value = Middle.class, alias = "middle")
+                public interface Root {
+                }
+
+                @SuppressWarnings("helidon:api:preview")
+                @Json.Entity
+                @Json.Polymorphic(value = Leaf.class%s)
+                @Json.Subtype(value = Other.class, alias = "other")
+                interface Middle extends Root {
+                }
+
+                @SuppressWarnings("helidon:api:preview")
+                @Json.Entity
+                record Leaf(String name) implements Middle {
+                }
+
+                @SuppressWarnings("helidon:api:preview")
+                @Json.Entity
+                record Other(String name) implements Middle {
+                }
+                """;
+        var conflict = compile("Root.java", source.formatted(""));
+        assertThat(conflict.success(), is(false));
+        assertThat(String.join(System.lineSeparator(), conflict.diagnostics()),
+                   containsString("Conflicting polymorphic discriminator key"));
+        assertCompilationSuccess(compile("Root.java", source.formatted(", key = \"kind\"")));
+    }
+
+    @Test
+    void rejectsConflictingDiscriminatorKeysThroughAGenericParent() {
+        var result = compile("GenericConflictingTypes.java", """
+                package io.helidon.json.tests.generated;
+
+                import io.helidon.json.binding.Json;
+
+                @SuppressWarnings("helidon:api:preview")
+                public class GenericConflictingTypes {
+                    @Json.Entity
+                    @Json.Subtype(value = Cat.class, alias = "cat")
+                    public static class Animal {
+                    }
+
+                    @Json.Entity
+                    @Json.Subtype(value = BrownCat.class, alias = "brown")
+                    public static class Cat<T> extends Animal {
+                        public T value;
+                    }
+
+                    @Json.Entity
+                    public static class BrownCat extends Cat<String> {
+                    }
+                }
+                """);
+
+        assertThat(result.success(), is(false));
+        assertThat(String.join(System.lineSeparator(), result.diagnostics()),
+                   containsString("Conflicting polymorphic discriminator key"));
+    }
+
+    @Test
+    void rejectsConflictingDiscriminatorKeysWithAnUnannotatedLeaf() {
+        var result = compile("UnannotatedLeafTypes.java", """
+                package io.helidon.json.tests.generated;
+
+                import io.helidon.json.binding.Json;
+
+                @SuppressWarnings("helidon:api:preview")
+                public class UnannotatedLeafTypes {
+                    @Json.Entity
+                    @Json.Subtype(value = Cat.class, alias = "cat")
+                    public static class Animal {
+                    }
+
+                    @Json.Entity
+                    @Json.Subtype(value = BrownCat.class, alias = "brown")
+                    public static class Cat extends Animal {
+                    }
+
+                    public static class BrownCat extends Cat {
+                    }
+                }
+                """);
+
+        assertThat(result.success(), is(false));
+        assertThat(String.join(System.lineSeparator(), result.diagnostics()),
+                   containsString("Conflicting polymorphic discriminator key"));
+    }
+
+    @Test
+    void rejectsConflictingAliasesFromIndependentParents() {
+        var result = compile("ConflictingParentTypes.java", """
+                package io.helidon.json.tests.generated;
+
+                import io.helidon.json.binding.Json;
+
+                @SuppressWarnings("helidon:api:preview")
+                public class ConflictingParentTypes {
+                    @Json.Entity
+                    @Json.Subtype(value = Leaf.class, alias = "left")
+                    public interface Left {
+                    }
+
+                    @Json.Entity
+                    @Json.Subtype(value = Leaf.class, alias = "right")
+                    public interface Right {
+                    }
+
+                    @Json.Entity
+                    public record Leaf(String value) implements Left, Right {
+                    }
+                }
+                """);
+
+        assertThat(result.success(), is(false));
+        assertThat(String.join(System.lineSeparator(), result.diagnostics()),
+                   containsString("Conflicting polymorphic discriminator key"));
+    }
+
+    @Test
+    void allowsMatchingDiscriminatorMetadataThroughADiamond() throws IOException {
+        var result = compile("DiamondTypes.java", """
+                package io.helidon.json.tests.generated;
+
+                import io.helidon.json.binding.Json;
+
+                @SuppressWarnings("helidon:api:preview")
+                public class DiamondTypes {
+                    @Json.Entity
+                    @Json.Polymorphic(key = "kind")
+                    @Json.Subtype(value = Leaf.class, alias = "leaf")
+                    public interface Root {
+                    }
+
+                    public interface Left extends Root {
+                    }
+
+                    public interface Right extends Root {
+                    }
+
+                    @Json.Entity
+                    public record Leaf(String value) implements Left, Right {
+                    }
+                }
+                """);
+
+        assertCompilationSuccess(result);
+        String content = Files.readString(generatedSource(result, "DiamondTypes_Leaf__GeneratedConverter.java"));
+        assertThat(content.lines().filter(line -> line.contains("generator.write(\"kind\", \"leaf\")")).count(), is(1L));
+    }
+
+    private static void assertOrdinalCases(String content, int expectedSwitches, List<String> names, List<String> cases) {
+        List<String> dispatchCases = new ArrayList<>();
+        int switchIndent = -1;
+        int checked = 0;
+        for (String line : content.lines().toList()) {
+            String text = line.strip();
+            int indent = line.length() - line.stripLeading().length();
+            if (text.endsWith("switch (property) {") || text.endsWith("switch (alias) {")) {
+                dispatchCases.clear();
+                switchIndent = indent;
+            } else if (indent == switchIndent && text.startsWith("}")) {
+                assertThat(dispatchCases, is(cases));
+                checked++;
+                switchIndent = -1;
+            } else if (switchIndent >= 0 && text.startsWith("case ")) {
+                dispatchCases.add(text);
+            }
+        }
+        assertThat(checked, is(expectedSwitches));
+        for (int index = 0; index < names.size(); index++) {
+            assertThat(content, containsString("private static final int " + names.get(index) + " = " + index + ";"));
+        }
+    }
+
+    private static TestCompiler.Result compilePayment(String discriminator, String member) {
+        return compile("Payment.java", """
+                package io.helidon.json.tests.generated;
+
+                import io.helidon.json.binding.Json;
+
+                @SuppressWarnings("helidon:api:preview")
+                @Json.Entity
+                @Json.Polymorphic(key = "%s")
+                @Json.Subtype(value = Card.class, alias = "card")
+                public class Payment {
+                    %s
+                }
+
+                // Only generate Payment's converter so the diagnostic comes from its own writer.
+                class Card extends Payment {
+                }
+                """.formatted(discriminator, member));
     }
 
     private static TestCompiler.Result compile(String sourceName, String source) {

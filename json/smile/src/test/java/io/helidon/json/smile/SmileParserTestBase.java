@@ -21,6 +21,7 @@ import java.math.BigDecimal;
 import java.math.BigInteger;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.List;
 
 import io.helidon.json.JsonArray;
@@ -956,6 +957,7 @@ abstract class SmileParserTestBase {
             gen.write(true);
             gen.writeNull();
             gen.write("ok");
+            gen.write(false);
             gen.writeArrayEnd();
         });
 
@@ -969,6 +971,9 @@ abstract class SmileParserTestBase {
         assertThat(parser.nextToken(), is((byte) ','));
         assertThat(parser.nextToken(), is((byte) '"'));
         assertThat(parser.readString(), is("ok"));
+        assertThat(parser.nextToken(), is((byte) ','));
+        assertThat(parser.nextToken(), is((byte) 'f'));
+        parser.skip();
         assertThat(parser.nextToken(), is((byte) ']'));
     }
 
@@ -1593,6 +1598,84 @@ abstract class SmileParserTestBase {
         byte[] smileData = new byte[] {0x3A, 0x29, 0x0A, 0x03, (byte) 0xFA, 0x30, (byte) 0xFE};
         JsonParser parser = createParser(smileData);
         assertThrows(JsonException.class, parser::readJsonObject);
+    }
+
+    @Test
+    void skipBinaryPreservesReplayAndFollowingValue() throws Exception {
+        for (boolean raw : List.of(false, true)) {
+            SmileConfig config = SmileConfig.builder().rawBinaryEnabled(raw).build();
+            for (int size : List.of(0, 1, 6, 7, 8, 128, 8192)) {
+                byte[] expected = new byte[size];
+                for (int i = 0; i < size; i++) {
+                    expected[i] = (byte) i;
+                }
+                byte[] bytes = generateSmileBytes(config, generator -> generator.writeArrayStart()
+                        .writeBinary(expected)
+                        .write(42)
+                        .writeArrayEnd());
+                JsonParser parser = createParser(bytes);
+                parser.nextToken();
+                parser.mark();
+                parser.skip();
+                assertThat(parser.nextToken(), is((byte) ','));
+                parser.nextToken();
+                assertThat(parser.readInt(), is(42));
+                parser.resetToMark();
+                assertThat(parser.readBinary(), is(expected));
+                assertThat(parser.nextToken(), is((byte) ','));
+            }
+        }
+    }
+
+    @Test
+    void skippedSevenBitBinaryRejectsHighBitAtEveryPayloadPosition() {
+        // The length prefix declares eight decoded bytes, which occupy ten 7-bit bytes on the wire.
+        byte[] document = {SmileConstants.TOKEN_START_ARRAY, SmileConstants.TOKEN_BINARY_7BIT, (byte) 0x88,
+                           0, 0, 0, 0, 0, 0, 0, 0, 0, 0, SmileConstants.TOKEN_END_ARRAY};
+        for (int i = 3; i < document.length - 1; i++) {
+            byte[] malformed = document.clone();
+            malformed[i] = SmileConstants.TOKEN_END_ARRAY;
+            JsonParser parser = createParser(malformed);
+            parser.nextToken();
+            JsonException exception = assertThrows(JsonException.class, parser::skip);
+            assertThat(exception.getMessage(), containsString("Invalid 7-bit binary payload"));
+        }
+    }
+
+    @Test
+    void skipBinaryRejectsTruncationAndDisabledRawEncoding() throws Exception {
+        for (boolean raw : List.of(false, true)) {
+            SmileConfig config = SmileConfig.builder().rawBinaryEnabled(raw).build();
+            byte[] bytes = generateSmileBytes(config, generator -> generator.writeBinary(new byte[16]));
+            byte[] truncated = Arrays.copyOf(bytes, bytes.length - 1);
+            assertThrows(JsonException.class, () -> createParser(truncated).skip());
+            if (raw) {
+                bytes[3] &= (byte) ~SmileConstants.HEADER_FEATURE_RAW_BINARY;
+                assertThrows(JsonException.class, () -> createParser(bytes).skip());
+            }
+        }
+    }
+
+    @Test
+    void rejectsUnsupportedBinaryLengthBeforeTheTerminalByte() {
+        for (byte token : new byte[] {SmileConstants.TOKEN_BINARY_7BIT, SmileConstants.TOKEN_BINARY_RAW}) {
+            // This prefix already requires at least Integer.MAX_VALUE + 1 bytes, irrespective of the terminal byte.
+            byte[] prefix = {0x3A, 0x29, 0x0A, SmileConstants.HEADER_FEATURE_RAW_BINARY, token, 0x10, 0, 0, 0};
+            JsonException skipped = assertThrows(JsonException.class, () -> createParser(prefix).skip());
+            JsonException read = assertThrows(JsonException.class, () -> createParser(prefix).readBinary());
+            assertThat(skipped.getMessage(), containsString("Invalid binary value length"));
+            assertThat(read.getMessage(), containsString("Invalid binary value length"));
+        }
+    }
+
+    @Test
+    void maximumSupportedBinaryLengthStillRequiresItsPayload() {
+        for (byte token : new byte[] {SmileConstants.TOKEN_BINARY_7BIT, SmileConstants.TOKEN_BINARY_RAW}) {
+            byte[] header = {0x3A, 0x29, 0x0A, SmileConstants.HEADER_FEATURE_RAW_BINARY, token,
+                    0x0F, 0x7F, 0x7F, 0x7F, (byte) 0xBF};
+            JsonException exception = assertThrows(JsonException.class, () -> createParser(header).skip());
+            assertThat(exception.getMessage(), containsString("Unexpected end of binary value"));
+        }
     }
 
     private static byte[] nestedArrays(int depth) {
