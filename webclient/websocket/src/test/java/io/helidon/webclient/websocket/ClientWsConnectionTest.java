@@ -376,6 +376,12 @@ class ClientWsConnectionTest {
     }
 
     @Test
+    void rejectsExplicitNoStatusCodeFromPeer() {
+        byte[] frame = {(byte) 0x88, 2, 0x03, (byte) 0xed};
+        checkPeerClose(frame, WsCloseCodes.PROTOCOL_ERROR, WsCloseCodes.PROTOCOL_ERROR);
+    }
+
+    @Test
     void rejectsEmptyPeerCloseWithExtendedLength() {
         byte[] shortLength = {(byte) 0x88, 126, 0, 0};
         byte[] longLength = {(byte) 0x88, 127, 0, 0, 0, 0, 0, 0, 0, 0};

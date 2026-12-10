@@ -368,10 +368,14 @@ public class ClientWsConnection implements WsSession, Runnable {
             if (!frame.fin()) {
                 throw new WsCloseException("Close frame must be final", WsCloseCodes.PROTOCOL_ERROR);
             }
+            int status = WsCloseCodes.NO_STATUS_CODE;
+            if (payload.available() > 0) {
+                status = payload.readInt16();
+                if (status == WsCloseCodes.NO_STATUS_CODE) {
+                    throw new WsCloseException("Peer sent reserved close code 1005", WsCloseCodes.PROTOCOL_ERROR);
+                }
+            }
             closeInitiated(ConnectionOutcome.REMOTE_CLOSE);
-            int status = payload.available() == 0
-                    ? WsCloseCodes.NO_STATUS_CODE
-                    : payload.readInt16();
             String reason;
             if (payload.available() > 0) {
                 reason = payload.readString(payload.available(), StandardCharsets.UTF_8);
