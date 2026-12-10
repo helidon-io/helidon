@@ -27,9 +27,12 @@ import java.time.Duration;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.List;
+import java.util.NoSuchElementException;
 import java.util.OptionalLong;
 import java.util.concurrent.ConcurrentLinkedQueue;
 import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
@@ -1040,6 +1043,227 @@ class JdbcBatchTest {
         assertThat(result.entries().get(0).updateCount(), is(OptionalLong.of(0)));
         assertThat(result.entries().get(1).status(), is(JdbcClient.BatchResult.Status.SUCCESS_NO_INFO));
         assertThat(result.totalUpdateCount(), is(OptionalLong.empty()));
+    }
+
+    /**
+     * Driver buffers can be reused before the next submission and overwritten again during cleanup.
+     */
+    @Test
+    void reusedCountArraysProduceStableImmutableResults() throws Exception {
+        for (boolean cleanupFailure : List.of(false, true)) {
+            setup();
+            String scenario = "Reused driver counts with cleanupFailure=" + cleanupFailure + ".";
+            int[] counts = new int[2];
+            AtomicInteger submissions = new AtomicInteger();
+            when(prepared.executeBatch()).thenAnswer(_ -> {
+                boolean first = submissions.getAndIncrement() == 0;
+                counts[0] = first ? 1 : 0;
+                counts[1] = first ? 2 : Integer.MAX_VALUE;
+                return counts;
+            });
+            doAnswer(_ -> {
+                Arrays.fill(counts, Statement.EXECUTE_FAILED);
+                if (cleanupFailure) {
+                    throw new SQLException("The cleanup failed with SECRET details.");
+                }
+                return null;
+            }).when(prepared).close();
+            Supplier<JdbcClient.BatchResult> execute = () -> client.create("INSERT INTO T VALUES (?)")
+                    .executeBatch(List.of(1, 2, 3, 4), 2, (bindings, value) -> bindings.bind(1, value));
+            JdbcClient.BatchResult result = cleanupFailure
+                    ? assertThrows(JdbcBatchException.class, execute::get, scenario).result() : execute.get();
+            List<Long> expected = List.of(1L, 2L, 0L, (long) Integer.MAX_VALUE);
+            assertThat(scenario, result.entries().stream().map(entry -> entry.updateCount().orElseThrow()).toList(),
+                       is(expected));
+            assertThat(scenario, result.totalUpdateCount(), is(OptionalLong.of(3L + Integer.MAX_VALUE)));
+            var entry = result.entries().getFirst();
+            assertThrows(UnsupportedOperationException.class, () -> result.entries().set(0, entry), scenario);
+            assertThrows(UnsupportedOperationException.class, () -> result.entries().add(entry), scenario);
+            assertThrows(UnsupportedOperationException.class, () -> result.entries().remove(0), scenario);
+            var iterator = result.entries().iterator();
+            iterator.next();
+            assertThrows(UnsupportedOperationException.class, iterator::remove, scenario);
+
+            var readers = Executors.newFixedThreadPool(2, Thread.ofVirtual().factory());
+            var first = readers.submit(() -> result.entries().stream()
+                    .map(value -> value.updateCount().orElseThrow()).toList());
+            var second = readers.submit(() -> result.entries().stream()
+                    .map(value -> value.updateCount().orElseThrow()).toList());
+            try {
+                assertThat(scenario, first.get(5, TimeUnit.SECONDS), is(expected));
+                assertThat(scenario, second.get(5, TimeUnit.SECONDS), is(expected));
+            } finally {
+                first.cancel(true);
+                second.cancel(true);
+                readers.shutdownNow();
+                assertThat(scenario + " Detached result readers must terminate.",
+                           readers.awaitTermination(5, TimeUnit.SECONDS), is(true));
+            }
+            verify(prepared).close();
+            verify(connection).close();
+            verify(connection, never()).commit();
+            verify(connection, never()).rollback();
+        }
+    }
+
+    /**
+     * First access from competing readers safely publishes immutable entries after successful or failing cleanup.
+     */
+    @Test
+    void concurrentFirstEntryReadsRetainDetachedCounts() throws Exception {
+        for (boolean cleanupFailure : List.of(false, true)) {
+            setup();
+            String scenario = "Concurrent first reads with cleanupFailure=" + cleanupFailure + ".";
+            when(prepared.executeBatch()).thenReturn(new int[] {0, Integer.MAX_VALUE});
+            if (cleanupFailure) {
+                doThrow(new SQLException("The cleanup failed with SECRET details.")).when(prepared).close();
+            }
+            Supplier<JdbcClient.BatchResult> execute = () -> client.create("INSERT INTO T VALUES (?)")
+                    .executeBatch(List.of(1, 2), (bindings, value) -> bindings.bind(1, value));
+            JdbcClient.BatchResult result = cleanupFailure
+                    ? assertThrows(JdbcBatchException.class, execute::get, scenario).result() : execute.get();
+            CountDownLatch ready = new CountDownLatch(2);
+            CountDownLatch start = new CountDownLatch(1);
+            var readers = Executors.newFixedThreadPool(2, Thread.ofVirtual().factory());
+            List<Future<List<Long>>> futures = new ArrayList<>();
+            Throwable primary = null;
+            try {
+                for (int index = 0; index < 2; index++) {
+                    futures.add(readers.submit(() -> {
+                        ready.countDown();
+                        assertThat(scenario + " Readers must be released.", start.await(5, TimeUnit.SECONDS), is(true));
+                        return result.entries().stream().map(entry -> entry.updateCount().orElseThrow()).toList();
+                    }));
+                }
+                assertThat(scenario + " Both readers must be ready.", ready.await(5, TimeUnit.SECONDS), is(true));
+                start.countDown();
+                for (var future : futures) {
+                    assertThat(scenario, future.get(5, TimeUnit.SECONDS), is(List.of(0L, (long) Integer.MAX_VALUE)));
+                }
+                assertThrows(UnsupportedOperationException.class, () -> result.entries().clear(), scenario);
+                assertThat(scenario, result.totalUpdateCount(), is(OptionalLong.of(Integer.MAX_VALUE)));
+            } catch (Exception | Error failure) {
+                primary = failure;
+                throw failure;
+            } finally {
+                start.countDown();
+                futures.forEach(future -> future.cancel(true));
+                readers.shutdownNow();
+                try {
+                    assertThat(scenario + " Readers must terminate.", readers.awaitTermination(5, TimeUnit.SECONDS), is(true));
+                } catch (InterruptedException | AssertionError cleanup) {
+                    if (cleanup instanceof InterruptedException) {
+                        Thread.currentThread().interrupt();
+                    }
+                    if (primary == null) {
+                        throw cleanup;
+                    }
+                    primary.addSuppressed(cleanup);
+                }
+            }
+            verify(prepared).close();
+            verify(connection).close();
+            verify(connection, never()).commit();
+            verify(connection, never()).rollback();
+        }
+    }
+
+    /**
+     * Freezing transfers the captured buffer once and prevents later writes to a detached result.
+     */
+    @Test
+    void freezingIsIdempotentAndRejectsFurtherRecording() {
+        JdbcBatchResult.Accumulator accumulator = new JdbcBatchResult.Accumulator(3);
+        int[] counts = {0, Integer.MAX_VALUE};
+        assertThat(accumulator.record(0, 2, counts), is(true));
+        Arrays.fill(counts, Statement.EXECUTE_FAILED);
+        JdbcClient.BatchResult result = accumulator.result();
+        assertThat(accumulator.result(), sameInstance(result));
+        assertThrows(IllegalStateException.class, () -> accumulator.record(2, 1, new int[] {1}));
+        assertThat(result.entries().stream().map(JdbcClient.BatchResult.Entry::status).toList(),
+                   is(List.of(JdbcClient.BatchResult.Status.EXACT_COUNT, JdbcClient.BatchResult.Status.EXACT_COUNT,
+                              JdbcClient.BatchResult.Status.NOT_REPORTED)));
+        assertThat(result.entries().getFirst().updateCount(), is(OptionalLong.of(0)));
+        assertThat(result.entries().get(1).updateCount(), is(OptionalLong.of(Integer.MAX_VALUE)));
+        assertThat(result.totalUpdateCount(), is(OptionalLong.empty()));
+        assertThrows(UnsupportedOperationException.class, () -> result.entries().clear());
+        verifyZeroInteractions(source);
+    }
+
+    /**
+     * Independent cursors preserve ordering, exhaustion, and immutability for complete and partial results.
+     */
+    @Test
+    void detachedEntryIteratorsPreserveListSemantics() throws Exception {
+        for (boolean partial : List.of(false, true)) {
+            setup();
+            String scenario = "Detached iteration with partial=" + partial + ".";
+            if (partial) {
+                when(prepared.executeBatch()).thenThrow(new BatchUpdateException("SECRET", "23000", 42,
+                        new int[] {0, Statement.EXECUTE_FAILED}));
+            } else {
+                when(prepared.executeBatch()).thenReturn(new int[] {0, Statement.SUCCESS_NO_INFO, 2});
+            }
+            Supplier<JdbcClient.BatchResult> execute = () -> client.create("INSERT INTO T VALUES (?)")
+                    .executeBatch(List.of(1, 2, 3), (bindings, value) -> bindings.bind(1, value));
+            JdbcClient.BatchResult result = partial
+                    ? assertThrows(JdbcBatchException.class, execute::get, scenario).result() : execute.get();
+            var first = result.entries().iterator();
+            var second = result.entries().iterator();
+            assertThat(scenario, first.hasNext(), is(true));
+            assertThat(scenario, first.next(), is(result.entries().getFirst()));
+            assertThat(scenario, second.next(), is(result.entries().getFirst()));
+            assertThrows(UnsupportedOperationException.class, first::remove, scenario);
+            List<JdbcClient.BatchResult.Entry> remaining = new ArrayList<>();
+            first.forEachRemaining(remaining::add);
+            assertThat(scenario, remaining, is(result.entries().subList(1, 3)));
+            assertThat(scenario, first.hasNext(), is(false));
+            assertThrows(NoSuchElementException.class, first::next, scenario);
+            assertThat(scenario, second.next(), is(result.entries().get(1)));
+            assertThat(scenario, second.next(), is(result.entries().getLast()));
+            assertThat(scenario, second.hasNext(), is(false));
+            assertThrows(NoSuchElementException.class, second::next, scenario);
+            verify(prepared).close();
+            verify(connection).close();
+            verify(connection, never()).commit();
+            verify(connection, never()).rollback();
+        }
+        setup();
+        var empty = client.create("INSERT INTO T VALUES (?)")
+                .executeBatch(List.of(), (bindings, value) -> bindings.bind(1, value)).entries().iterator();
+        assertThat(empty.hasNext(), is(false));
+        assertThrows(NoSuchElementException.class, empty::next);
+        assertThrows(UnsupportedOperationException.class, empty::remove);
+        verifyZeroInteractions(source);
+    }
+
+    /**
+     * Invalid excess driver counts do not remove an exact total from the attributable outcomes.
+     */
+    @Test
+    void excessFinalCountsRetainExactAttributableTotals() throws Exception {
+        for (boolean exceptional : List.of(false, true)) {
+            setup();
+            String scenario = "Excess final counts with exceptional=" + exceptional + ".";
+            var execution = when(prepared.executeBatch()).thenReturn(new int[] {0, Integer.MAX_VALUE});
+            if (exceptional) {
+                execution.thenThrow(new BatchUpdateException("SECRET", "23000", 42, new int[] {2, 3, 999}));
+            } else {
+                execution.thenReturn(new int[] {2, 3, 999});
+            }
+            JdbcBatchException failure = assertThrows(JdbcBatchException.class,
+                    () -> client.create("INSERT INTO T VALUES (?)").executeBatch(List.of(1, 2, 3, 4), 2,
+                            (bindings, value) -> bindings.bind(1, value)), scenario);
+            assertThat(scenario, failure.result().entries().stream().map(entry -> entry.updateCount().orElseThrow()).toList(),
+                       is(List.of(0L, (long) Integer.MAX_VALUE, 2L, 3L)));
+            assertThat(scenario, failure.result().totalUpdateCount(), is(OptionalLong.of(5L + Integer.MAX_VALUE)));
+            assertSanitized(failure);
+            verify(prepared, times(2)).executeBatch();
+            verify(prepared).close();
+            verify(connection).close();
+            verify(connection, never()).commit();
+            verify(connection, never()).rollback();
+        }
     }
 
     @Test
