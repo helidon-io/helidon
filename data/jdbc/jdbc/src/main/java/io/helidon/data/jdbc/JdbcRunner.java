@@ -83,7 +83,7 @@ final class JdbcRunner {
     /**
      * Executes captured bindings with the existing connection ownership and cleanup rules.
      *
-     * @param operation The operation supplies literal SQL and preparation rules.
+     * @param operation The operation supplies the SQL and preparation rules.
      * @param items Each item contains a complete binding snapshot.
      * @param batchSize The maximum number of parameter sets in one JDBC submission.
      * @return The result contains detached execution evidence.
@@ -94,7 +94,7 @@ final class JdbcRunner {
             return evidence.result();
         }
         try {
-            // Assemble outcomes after cleanup to avoid rebuilding them when cleanup fails.
+            // Keep the captured counts available until cleanup finishes, then freeze the result once.
             return run(operation, BATCH, scope -> {
                 for (int offset = 0; offset < items.size();) {
                     int size = Math.min(batchSize, items.size() - offset);
@@ -341,7 +341,7 @@ final class JdbcRunner {
      * @param statement statement to close second
      * @param lease connection lease to close last
      * @param previousFailure earlier operation or cleanup failure
-     * @param fatalCleanup A true value gives fatal cleanup errors precedence over earlier infrastructure failures.
+     * @param fatalCleanup When true, a fatal cleanup error takes precedence over an earlier nonfatal failure.
      * @return first failure, or {@code null}
      */
     private static Throwable closeAll(JdbcOperation operation,
@@ -681,7 +681,7 @@ final class JdbcRunner {
      * A zero maximum leaves the driver row limit unchanged.
      *
      * @param maxRows A positive value limits rows exposed by the statement. Zero leaves the row limit unchanged.
-     * @param fatalCleanup A true value gives fatal cleanup errors precedence over earlier infrastructure failures.
+     * @param fatalCleanup When true, a fatal cleanup error takes precedence over an earlier nonfatal failure.
      */
     private record ExecutionOptions(int maxRows, boolean fatalCleanup) {
 

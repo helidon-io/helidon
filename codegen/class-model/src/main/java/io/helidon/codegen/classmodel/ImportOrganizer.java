@@ -33,6 +33,7 @@ class ImportOrganizer {
     private final Set<String> imports;
     private final Set<String> noImport;
     private final Set<String> forcedFullImports;
+    private final Set<String> qualifiedTypes;
     private final Map<String, String> identifiedInnerClasses;
 
     private ImportOrganizer(Builder builder) {
@@ -46,6 +47,7 @@ class ImportOrganizer {
                 .map(Type::fqTypeName)
                 .collect(Collectors.toSet());
         this.forcedFullImports = Set.copyOf(builder.forcedFullImports);
+        this.qualifiedTypes = Set.copyOf(builder.qualifiedTypes);
         this.identifiedInnerClasses = Map.copyOf(builder.identifiedInnerClasses);
     }
 
@@ -54,23 +56,27 @@ class ImportOrganizer {
     }
 
     String typeName(Type type, boolean includedImport) {
+        String referenceName = type.fqTypeName();
         if (type instanceof TypeArgument) {
-            return type.fqTypeName();
+            return referenceName;
         }
         Type checkedType = type.declaringClass().orElse(type);
         String fullTypeName = checkedType.fqTypeName();
 
+        if (requiresQualification(qualifiedTypes, referenceName, fullTypeName)) {
+            return referenceName;
+        }
         if (!includedImport) {
             return fullTypeName;
         }
 
         String simpleTypeName = checkedType.simpleTypeName();
         if (forcedFullImports.contains(fullTypeName)) {
-            return type.fqTypeName();
+            return referenceName;
         } else if (noImport.contains(fullTypeName) || imports.contains(fullTypeName)) {
-            return identifiedInnerClasses.getOrDefault(type.fqTypeName(), simpleTypeName);
+            return identifiedInnerClasses.getOrDefault(referenceName, simpleTypeName);
         }
-        return identifiedInnerClasses.getOrDefault(type.fqTypeName(), type.fqTypeName());
+        return identifiedInnerClasses.getOrDefault(referenceName, referenceName);
     }
 
     void writeImports(ModelWriter writer) {
@@ -105,10 +111,15 @@ class ImportOrganizer {
                 .toList();
     }
 
+    private static boolean requiresQualification(Set<String> qualifiedTypes, String referenceName, String importName) {
+        return qualifiedTypes.contains(referenceName) || qualifiedTypes.contains(importName);
+    }
+
     static final class Builder implements io.helidon.common.Builder<Builder, ImportOrganizer> {
 
         private final Set<Type> imports = new HashSet<>();
         private final Set<Type> staticImports = new HashSet<>();
+        private final Set<String> qualifiedTypes = new HashSet<>();
 
         /**
          * Class imports.
@@ -171,6 +182,10 @@ class ImportOrganizer {
             return this;
         }
 
+        void qualifyType(TypeName type) {
+            qualifiedTypes.add(Type.fromTypeName(type.genericTypeName()).fqTypeName());
+        }
+
         Builder addStaticImport(String type) {
             return addStaticImport(TypeName.create(type));
         }
@@ -228,15 +243,17 @@ class ImportOrganizer {
                 //If processed type is inner class, we will be importing parent class (top level parent)
                 Type typeToProcess = type.declaringClass().orElse(type);
                 String fqTypeName = typeToProcess.fqTypeName();
-                String typePackage = typeToProcess.packageName();
-                String typeSimpleName = typeToProcess.simpleTypeName();
+                String referenceName = type.fqTypeName();
 
-                if (alreadyIncludedInnerClasses.contains(type.fqTypeName())) {
+                if (alreadyIncludedInnerClasses.contains(referenceName)
+                        || requiresQualification(qualifiedTypes, referenceName, fqTypeName)) {
                     continue;
                 }
 
+                String typePackage = typeToProcess.packageName();
+                String typeSimpleName = typeToProcess.simpleTypeName();
                 if (type.innerClass()) {
-                    identifiedInnerClasses.put(type.fqTypeName(), type.typeName().classNameWithEnclosingNames());
+                    identifiedInnerClasses.put(referenceName, type.typeName().classNameWithEnclosingNames());
                 }
 
                 if (typePackage.equals("java.lang")) {

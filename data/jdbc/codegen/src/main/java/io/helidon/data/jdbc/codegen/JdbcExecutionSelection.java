@@ -29,9 +29,10 @@ enum JdbcExecutionSelection {
     BATCH;
 
     /**
-     * Resolves the execution choice after inherited types and controls have been resolved.
-     * An omitted annotation or value selects {@link #AUTO}. An exact {@code JdbcClient.BatchResult}
-     * return type selects {@link #BATCH} under AUTO unless mapping or generated keys select another operation.
+     * Selects execution using the resolved method signature and annotations.
+     * If the annotation or its value is omitted, {@link #AUTO} applies. Under {@code AUTO},
+     * an exact {@code JdbcClient.BatchResult} return type selects {@link #BATCH} unless a row mapper or
+     * generated keys select another operation.
      *
      * @param method The method supplies resolved types and effective annotations.
      * @return The result is the explicit choice or the normalized AUTO selection.

@@ -82,6 +82,17 @@ final class JdbcMethodGenerator {
             plans.add(plan);
         }
 
+        Set<String> qualifiedPackagePrefixes = new HashSet<>();
+        if (plans.stream().anyMatch(plan -> plan.operation() == JdbcMethodPlan.Operation.BATCH)) {
+            Set<String> memberTypes = JdbcTypeHierarchy.inheritedMemberTypeNames(repositoryInfo.interfaceInfo());
+            for (TypeName type : JdbcBatchGenerator.ADAPTER_TYPES) {
+                if (memberTypes.contains(type.className())) {
+                    classModel.qualifyType(type);
+                    qualifiedPackagePrefixes.add(type.packageName().split("\\.", 2)[0]);
+                }
+            }
+        }
+
         int nullableBindCount = 0;
         for (JdbcMethodPlan plan : plans) {
             if (plan.operation() == JdbcMethodPlan.Operation.BATCH) {
@@ -136,7 +147,7 @@ final class JdbcMethodGenerator {
                     plan.mapperFieldName(firstPlan.mapperFieldName());
                 }
             }
-            classModel.addMethod(method -> generateMethod(plan, method, bindParameterMethodName));
+            classModel.addMethod(method -> generateMethod(plan, method, bindParameterMethodName, qualifiedPackagePrefixes));
         }
         if (bindParameterMethodName != null) {
             classModel.addMethod(method -> generateBindParameter(method, bindParameterMethodName));
@@ -218,10 +229,12 @@ final class JdbcMethodGenerator {
      * @param plan method plan
      * @param method generated method
      * @param bindParameterMethodName shared nullable-bind helper, or {@code null} to emit the branch inline
+     * @param qualifiedPackagePrefixes package prefixes used to qualify types hidden by repository members
      */
     private static void generateMethod(JdbcMethodPlan plan,
                                        Method.Builder method,
-                                       String bindParameterMethodName) {
+                                       String bindParameterMethodName,
+                                       Set<String> qualifiedPackagePrefixes) {
         method.name(plan.method().elementName())
                 .returnType(plan.method().typeName())
                 .addAnnotation(Annotation.create(Override.class));
@@ -229,7 +242,7 @@ final class JdbcMethodGenerator {
                 .forEach(typeParameter -> method.addGenericArgument(TypeArgument.create(typeParameter)));
         // Repository parameters can obscure generated fields and type qualifiers. Override parameter names are not part of
         // the Java method signature, so rename only colliding implementation parameters and retain their bind mapping.
-        Set<String> reservedParameterNames = new HashSet<>();
+        Set<String> reservedParameterNames = new HashSet<>(qualifiedPackagePrefixes);
         reservedParameterNames.add(JdbcCodegenConstants.JDBC_CLIENT_NAME);
         reservedParameterNames.add(plan.sqlFieldName());
         reservedParameterNames.add(JdbcCodegenConstants.OPTIONAL_VALUE_PARAMETER_NAME);
@@ -238,8 +251,8 @@ final class JdbcMethodGenerator {
             reservedParameterNames.add(plan.mapperFieldName());
         }
         if (plan.operation() == JdbcMethodPlan.Operation.BATCH) {
-            reservedParameterNames.add("Objects");
-            reservedParameterNames.add("IntStream");
+            reservedParameterNames.add(JdbcCodegenTypes.OBJECTS.className());
+            reservedParameterNames.add(JdbcCodegenTypes.INT_STREAM.className());
             reservedParameterNames.add(JdbcCodegenTypes.JDBC_TYPE.className());
             reservedParameterNames.add(JdbcCodegenTypes.GENERATED_JDBC_DATA.className());
         }

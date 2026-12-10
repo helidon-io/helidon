@@ -65,8 +65,8 @@ mvn test -Ptests,jmh -pl :helidon-data-jdbc,:helidon-tests-benchmark-jmh -am \
 ## JDBC batch capture
 
 [`JdbcBatchCaptureJmhBenchmark`](src/main/java/io/helidon/data/jdbc/JdbcBatchCaptureJmhBenchmark.java)
-measures complete batch capture before connection acquisition. Each invocation constructs the bindings and retains all
-captured items until it returns. Application buffers and named SQL metadata are prepared in trial setup.
+measures batch capture before connection acquisition. Each invocation holds the complete set of captured bindings until
+it returns. Trial setup prepares application buffers and named SQL metadata.
 
 | Method | Workload |
 | --- | --- |
@@ -103,9 +103,9 @@ java -cp "$JDBC_BATCH_CLASSPATH" org.openjdk.jmh.Main \
     -prof gc -rf json -rff tests/benchmark/jmh/target/jdbc-batch-capture.json
 ```
 
-Override inputs with options such as `-p rowCount=1,32,128`. For a quick smoke check, select only `indexedBinary` in the
-method filter and use `-p rowCount=1 -p repetitions=1 -p payloadBytes=64 -f 1 -wi 1 -w 100ms -i 1 -r 100ms`.
-Smoke results establish that the benchmark runs and are unsuitable for performance comparisons.
+Override inputs with options such as `-p rowCount=1,32,128`. To check that the harness runs, select only `indexedBinary`
+and use `-p rowCount=1 -p repetitions=1 -p payloadBytes=64 -f 1 -wi 1 -w 100ms -i 1 -r 100ms`.
+Use full runs for performance comparisons.
 
 For comparisons, use identical benchmark source, JDKs, JVM settings, parameters, forks, and iteration settings across
 revisions. Rebuild and install the JDBC runtime in each checkout before building its benchmark. Save each revision's JSON
@@ -113,30 +113,27 @@ under a separate result name and compare matching configurations, including the 
 controls. The legacy baseline file, reset option, and automatic regression checks described elsewhere in this README do
 not apply to these direct JMH runs.
 
-Average time is reported in microseconds per complete capture invocation. The GC profiler's `gc.alloc.rate.norm` reports
-allocated bytes per invocation. Divide either value by `rowCount` for the corresponding per item value. Allocation does
-not establish retained or peak heap usage. These measurements exclude JDBC execution, driver buffering, transaction
-completion, and database throughput. They also do not measure the effect of `@Jdbc.BatchSize`, which limits submissions
-after complete capture.
+JMH reports average microseconds per capture. The GC profiler's `gc.alloc.rate.norm` reports bytes allocated per capture.
+Divide either number by `rowCount` for the cost per item. The benchmark ends at capture, so it excludes submission sizing,
+JDBC execution, driver buffering, and transaction completion. Use separate measurements for retained or peak heap usage.
 
 ## JDBC batch results
 
-`JdbcBatchResultJmhBenchmark` measures actual generated `void` and `BatchResult` methods through the public batch terminal.
-It covers literal and configured SQL with 0, 1, 32, 129, 4096, and 4097 items. Every item supplies a 48 character string and
-a constant integer through two markers. A `batchSize` of zero selects the original unsized overload. A value of 128 selects
-a method annotated with `@Jdbc.BatchSize(128)`. Zero is a benchmark selector and is never passed to the sized terminal.
+`JdbcBatchResultJmhBenchmark` measures generated `void` and `BatchResult` methods that call `Statement.executeBatch`.
+It covers literal and configured SQL with 0, 1, 32, 129, 4096, and 4097 items. Each item binds a string of 48 characters
+and a constant integer. Set `batchSize` to zero to select the overload without a size, or to 128 to select the generated
+method annotated with `@Jdbc.BatchSize(128)`.
 
-The `discarded` method retains the generated void behavior. Its return value observes a checksum of JDBC bindings without
-forcing the discarded result to escape. The `inspected` control reads the total and every entry. The `totalOnly` and
-`firstEntry` controls exercise selective result access. The `repeatedEntries` control reads every entry twice and obtains
-the view on every indexed access. The `evidence` control isolates count accumulation and result freezing from capture and
-JDBC dispatch. It creates a fresh accumulator on every invocation, including when result freezing is memoized.
+`discarded` calls the generated `void` method and returns a checksum of JDBC bindings, so the benchmark can observe the
+work while the batch result stays unused. `inspected` reads the total and every entry. `totalOnly` reads just the total,
+and `firstEntry` reads the first entry when present. `repeatedEntries` reads every entry twice and calls `entries()` on
+every indexed read. `evidence` creates a fresh accumulator on each invocation to measure how it records counts and freezes
+the result, without capture or JDBC dispatch.
 
 The JDBC doubles report zero for the first logical item and one for every later item. They reuse and overwrite a full
-submission buffer and prepare any short final buffer outside measurement. Setup checks every count and its global position.
-The doubles run without a database or transaction coordinator. Their proxy dispatch and binding costs are included in the
-execution measurements. These results measure provider overhead and do not establish database throughput, driver memory
-use, or transaction costs.
+submission buffer and prepare any short final buffer outside measurement. Setup checks each count and its input position.
+The execution measurements include proxy dispatch and binding costs. Use a separate database workload to measure throughput,
+driver memory use, or transaction costs.
 
 Build the matching runtime, generators, and benchmark from the repository root.
 
@@ -158,14 +155,14 @@ with the same JDK, payloads, parameters, JVM settings, and measurement options. 
 Record source revisions or content hashes for every runtime variant and the unchanged benchmark. When the harness changes,
 remeasure the baseline with that harness. Preserve existing local corrections when preparing a comparison baseline.
 
-Divide microseconds per invocation and `gc.alloc.rate.norm` bytes per invocation by `rowCount` for per item values. For empty
-batches, report costs per invocation. Report variation and inspect individual forks, extending unstable cases. Allocated
-bytes do not establish retained or peak heap usage. Deferred entry views perform work when entries are read, so compare
-the reading controls as well as discarded results. A volatile cached view can add a cost to repeated access.
+Divide microseconds per invocation and `gc.alloc.rate.norm` bytes per invocation by `rowCount` to report the cost per item.
+Report costs per invocation for empty batches. Check variation across forks and extend runs when results are unstable.
+Compare the reading controls as well as `discarded` to see whether a change shifts work to `entries()` or indexed reads.
+Use separate measurements for retained or peak heap usage.
 
-Run focused controls for empty batches and short final submissions with `-p rowCount=0,129,4097`. Smoke the complete matrix
-with `-f 0 -wi 0 -i 1 -r 20ms` before measuring variants. That smoke run checks workload execution and supplies no performance
-evidence. Measure additional reading controls on small and bulk inputs:
+Run controls for empty batches and short final submissions with `-p rowCount=0,129,4097`. Before measuring variants,
+check that every workload runs with `-f 0 -wi 0 -i 1 -r 20ms`. Use the full measurement settings to compare performance.
+Measure the reading controls on small and bulk inputs:
 
 ```shell
 java -cp "$JDBC_BATCH_RESULT_CLASSPATH" org.openjdk.jmh.Main \

@@ -15,16 +15,19 @@
  */
 package io.helidon.data.jdbc.codegen;
 
+import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Optional;
 import java.util.Set;
+import java.util.stream.Stream;
 
 import io.helidon.codegen.CodegenException;
 import io.helidon.codegen.RoundContext;
 import io.helidon.codegen.TypeHierarchy;
 import io.helidon.codegen.TypeHierarchyResolver;
+import io.helidon.common.types.AccessModifier;
 import io.helidon.common.types.Annotation;
 import io.helidon.common.types.ElementKind;
 import io.helidon.common.types.ElementSignature;
@@ -94,6 +97,29 @@ final class JdbcTypeHierarchy {
             result.add(method);
         }
         return List.copyOf(result);
+    }
+
+    static Set<String> inheritedMemberTypeNames(TypeInfo repository) {
+        Set<TypeName> visited = new HashSet<>();
+        Set<String> names = new HashSet<>();
+        ArrayDeque<TypeInfo> interfaces = new ArrayDeque<>();
+        interfaces.add(repository);
+        while (!interfaces.isEmpty()) {
+            TypeInfo current = interfaces.removeFirst();
+            if (!visited.add(current.typeName().genericTypeName())) {
+                continue;
+            }
+            Stream.concat(current.elementInfo().stream(), current.otherElementInfo().stream())
+                    .filter(element -> element.accessModifier() != AccessModifier.PRIVATE)
+                    .filter(element -> switch (element.kind()) {
+                        case CLASS, INTERFACE, ENUM, ANNOTATION_TYPE, RECORD -> true;
+                        default -> false;
+                    })
+                    .map(TypedElementInfo::elementName)
+                    .forEach(names::add);
+            interfaces.addAll(current.interfaceTypeInfo());
+        }
+        return names;
     }
 
     private static void validateBatchSizeTargets(TypeInfo type, Set<TypeName> visited) {

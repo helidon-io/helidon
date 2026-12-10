@@ -19,6 +19,7 @@ import java.io.IOException;
 import java.io.Writer;
 import java.util.List;
 import java.util.Map;
+import java.util.Objects;
 import java.util.Optional;
 import java.util.Set;
 import java.util.function.Consumer;
@@ -221,6 +222,20 @@ public final class ClassModel extends ClassBase {
                 throw new IllegalArgumentException("Outer class cannot be private!");
             }
             return super.accessModifier(accessModifier);
+        }
+
+        /**
+         * Writes modeled references to the supplied type with its fully qualified name, even when another reference
+         * requests an import. Qualifying a top-level type also qualifies modeled references to its nested types.
+         *
+         * @param type The generated class uses the fully qualified name of this type.
+         * @return This builder supports further configuration.
+         * @throws NullPointerException The supplied type is null.
+         */
+        public Builder qualifyType(TypeName type) {
+            Objects.requireNonNull(type);
+            importOrganizer().qualifyType(type);
+            return this;
         }
 
         /**

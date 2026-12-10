@@ -255,7 +255,7 @@ final class JdbcStatement implements JdbcClient.Statement {
         ensureMutable();
         for (JdbcOperation.Bind bind : binds) {
             if (bind != null) {
-                throw new IllegalArgumentException("The statement already has bindings and cannot be used for batch execution. "
+                throw new IllegalArgumentException("The statement already has parameter bindings. "
                         + "Use a fresh statement for the batch.");
             }
         }
