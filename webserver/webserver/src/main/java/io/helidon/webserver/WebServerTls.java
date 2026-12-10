@@ -29,6 +29,7 @@ import java.util.concurrent.TimeUnit;
 import java.util.function.Supplier;
 
 import javax.net.ssl.SSLContext;
+import javax.net.ssl.SSLEngine;
 import javax.net.ssl.SSLParameters;
 
 import io.helidon.common.pki.KeyConfig;
@@ -168,14 +169,18 @@ public final class WebServerTls {
         return cipherSuite;
     }
 
-    boolean namedGroupsConfigured() {
-        return namedGroups != null;
-    }
-
-    void configure(SSLParameters parameters) {
+    void configure(SSLEngine engine) {
+        if (namedGroups == null && cipherSuite.isEmpty()) {
+            return;
+        }
+        SSLParameters parameters = engine.getSSLParameters();
+        if (!cipherSuite.isEmpty()) {
+            parameters.setUseCipherSuitesOrder(true);
+        }
         if (namedGroups != null) {
             NamedGroups.configure(parameters, namedGroups);
         }
+        engine.setSSLParameters(parameters);
     }
 
     /**

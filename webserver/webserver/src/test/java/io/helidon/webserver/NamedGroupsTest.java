@@ -183,27 +183,30 @@ class NamedGroupsTest {
     }
 
     @ParameterizedTest
-    @CsvSource({"TLS_AES_256_GCM_SHA384, TLS_AES_128_GCM_SHA256",
-                "TLS_AES_128_GCM_SHA256, TLS_AES_256_GCM_SHA384"})
-    void serverCipherSuiteOrder(String first, String second) throws Exception {
+    @CsvSource({"TLS_AES_256_GCM_SHA384, TLS_AES_128_GCM_SHA256, true",
+                "TLS_AES_128_GCM_SHA256, TLS_AES_256_GCM_SHA384, true",
+                "TLS_AES_256_GCM_SHA384, TLS_AES_128_GCM_SHA256, false",
+                "TLS_AES_128_GCM_SHA256, TLS_AES_256_GCM_SHA384, false"})
+    void serverCipherSuiteOrder(String first, String second, boolean configureServerOrder) throws Exception {
         KeyConfig key = KeyConfig.pemBuilder()
                 .key(Resource.create("ssl/key.pkcs8.pem"))
                 .certChain(Resource.create("ssl/named-groups-certificate.pem"))
                 .build();
-        WebServer server = createServer(WebServerTls.builder()
-                                                .privateKey(key)
-                                                .enabledProtocols("TLSv1.3")
-                                                .allowedCipherSuite(List.of(first, second))
-                                                .build());
+        SSLContext supplied = ClientCipherOrderContext.wrap(WebServerTls.builder().privateKey(key).build().sslContext());
+        WebServerTls.Builder tls = WebServerTls.builder().sslContext(supplied).enabledProtocols("TLSv1.3");
+        if (configureServerOrder) {
+            tls.allowedCipherSuite(List.of(first, second));
+        }
+        WebServer server = createServer(tls.build());
         SSLContext client = trustedContext(key.certChain().get(0));
         try {
             server.start().await(TIMEOUT);
             try (SSLSocket socket = (SSLSocket) client.getSocketFactory().createSocket("localhost", server.port())) {
                 socket.setSoTimeout((int) TIMEOUT.toMillis());
                 socket.setEnabledProtocols(new String[] {"TLSv1.3"});
-                socket.setEnabledCipherSuites(new String[] {"TLS_AES_128_GCM_SHA256", "TLS_AES_256_GCM_SHA384"});
+                socket.setEnabledCipherSuites(new String[] {second, first});
                 socket.startHandshake();
-                assertThat(socket.getSession().getCipherSuite(), is(first));
+                assertThat(socket.getSession().getCipherSuite(), is(configureServerOrder ? first : second));
             }
         } finally {
             server.shutdown().await(TIMEOUT);

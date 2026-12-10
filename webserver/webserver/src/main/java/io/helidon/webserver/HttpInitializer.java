@@ -31,7 +31,6 @@ import java.util.logging.Logger;
 
 import javax.net.ssl.SSLContext;
 import javax.net.ssl.SSLEngine;
-import javax.net.ssl.SSLParameters;
 import javax.net.ssl.SSLPeerUnverifiedException;
 
 import io.helidon.webserver.ReferenceHoldingQueue.IndirectReference;
@@ -185,11 +184,7 @@ class HttpInitializer extends ChannelInitializer<SocketChannel> {
         if (context != null) {
             SslHandler sslHandler = context.sslContext().newHandler(ch.alloc());
             sslEngine = sslHandler.engine();
-            if (context.tls().namedGroupsConfigured()) {
-                SSLParameters parameters = sslEngine.getSSLParameters();
-                context.tls().configure(parameters);
-                sslEngine.setSSLParameters(parameters);
-            }
+            context.tls().configure(sslEngine);
             p.addLast(sslHandler);
             sslHandler.handshakeFuture().addListener(future -> obtainClientCN(future, ch, sslHandler));
         }
