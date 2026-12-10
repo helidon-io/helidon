@@ -166,6 +166,10 @@ public final class WebServerTls {
         return cipherSuite;
     }
 
+    boolean namedGroupsConfigured() {
+        return namedGroups != null;
+    }
+
     void configure(SSLParameters parameters) {
         if (namedGroups != null) {
             NamedGroups.configure(parameters, namedGroups);

@@ -139,6 +139,10 @@ public class WebClientTls {
         return enabledProtocols;
     }
 
+    boolean namedGroupsConfigured() {
+        return namedGroups != null;
+    }
+
     void configure(SSLParameters parameters) {
         if (namedGroups != null) {
             NamedGroups.configure(parameters, namedGroups);

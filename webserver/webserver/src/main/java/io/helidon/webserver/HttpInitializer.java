@@ -182,9 +182,11 @@ class HttpInitializer extends ChannelInitializer<SocketChannel> {
         if (context != null) {
             SslHandler sslHandler = context.sslContext().newHandler(ch.alloc());
             sslEngine = sslHandler.engine();
-            SSLParameters parameters = sslEngine.getSSLParameters();
-            context.tls().configure(parameters);
-            sslEngine.setSSLParameters(parameters);
+            if (context.tls().namedGroupsConfigured()) {
+                SSLParameters parameters = sslEngine.getSSLParameters();
+                context.tls().configure(parameters);
+                sslEngine.setSSLParameters(parameters);
+            }
             p.addLast(sslHandler);
             sslHandler.handshakeFuture().addListener(future -> obtainClientCN(future, ch, sslHandler));
         }
