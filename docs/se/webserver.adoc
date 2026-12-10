@@ -1011,6 +1011,10 @@ announces hybrid TLS key exchange for JDK 17 and JDK 21 in H1 2027.
 That schedule identifies planned support. A specific released update and its per-connection named-group API
 must be verified before using this configuration on those releases.
 
+For this example, place your server's PEM-encoded PKCS#8 private key at `ssl/key.pkcs8.pem`
+and its matching PEM certificate chain at `ssl/named-groups-certificate.pem` on the server application's classpath,
+or change the paths below to match your resources. The server certificate must identify the hostname the client uses.
+
 [source,yaml]
 ----
 server:

@@ -267,6 +267,10 @@ announces hybrid TLS key exchange for JDK 17 and JDK 21 in H1 2027.
 That schedule identifies planned support. A specific released update and its per-connection named-group API
 must be verified before using this configuration on those releases.
 
+Place the CA certificate that the client trusts for this server at `ssl/named-groups-certificate.pem`
+on the client application's classpath, or change the path below. For a self-signed server certificate,
+use that certificate as the trust anchor.
+
 [source,yaml]
 ----
 webclient:
