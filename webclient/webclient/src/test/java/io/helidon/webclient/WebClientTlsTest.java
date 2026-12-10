@@ -65,7 +65,7 @@ public class WebClientTlsTest {
         tls.configure(parameters);
         assertThat(parameters.getClass().getMethod("getNamedGroups").invoke(parameters),
                    is(new String[] {"secp256r1", "x25519"}));
-        assertThat(parameters.getProtocols(), is(new String[] {"TLSv1.3"}));
+        assertThat(tls.enabledProtocols(), is(List.of("TLSv1.3")));
         assertThat(tls, not(WebClientTls.builder().namedGroups(List.of("x25519", "secp256r1"))
                                    .enabledProtocols(List.of("TLSv1.3")).build()));
         assertThat(WebClientTls.builder().build(), not(WebClientTls.builder().namedGroups(List.of()).build()));

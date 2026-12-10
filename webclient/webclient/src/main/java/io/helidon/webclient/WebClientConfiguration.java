@@ -158,6 +158,9 @@ class WebClientConfiguration {
                 SslContextBuilder sslContextBuilder = SslContextBuilder
                         .forClient()
                         .sslProvider(SslProvider.JDK);
+                if (!webClientTls.enabledProtocols().isEmpty()) {
+                    sslContextBuilder.protocols(webClientTls.enabledProtocols().toArray(new String[0]));
+                }
                 if (webClientTls.certificates().size() > 0) {
                     sslContextBuilder.trustManager(webClientTls.certificates().toArray(new X509Certificate[0]));
                 }
@@ -183,10 +186,11 @@ class WebClientConfiguration {
 
     private SslContext nettySslFromJavaNet(SSLContext javaNetContext) {
         Set<String> allowedCipherSuite = webClientTls.allowedCipherSuite();
+        List<String> enabledProtocols = webClientTls.enabledProtocols();
         return new JdkSslContext(
                 javaNetContext, true, allowedCipherSuite.isEmpty() ? null : allowedCipherSuite,
                 IdentityCipherSuiteFilter.INSTANCE, null,
-                ClientAuth.OPTIONAL, null, false);
+                ClientAuth.OPTIONAL, enabledProtocols.isEmpty() ? null : enabledProtocols.toArray(new String[0]), false);
     }
 
     /**

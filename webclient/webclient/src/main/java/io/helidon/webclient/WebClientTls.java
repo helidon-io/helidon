@@ -135,12 +135,13 @@ public class WebClientTls {
         return allowedCipherSuite;
     }
 
+    List<String> enabledProtocols() {
+        return enabledProtocols;
+    }
+
     void configure(SSLParameters parameters) {
         if (namedGroups != null) {
             NamedGroups.configure(parameters, namedGroups);
-        }
-        if (!enabledProtocols.isEmpty()) {
-            parameters.setProtocols(enabledProtocols.toArray(new String[0]));
         }
     }
 
