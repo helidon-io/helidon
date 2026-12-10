@@ -24,9 +24,12 @@ import java.security.cert.X509Certificate;
 import java.util.Queue;
 import java.util.concurrent.ConcurrentLinkedQueue;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.locks.Lock;
+import java.util.concurrent.locks.ReentrantLock;
 import java.util.logging.Level;
 import java.util.logging.Logger;
 
+import javax.net.ssl.SSLContext;
 import javax.net.ssl.SSLEngine;
 import javax.net.ssl.SSLParameters;
 import javax.net.ssl.SSLPeerUnverifiedException;
@@ -63,6 +66,7 @@ class HttpInitializer extends ChannelInitializer<SocketChannel> {
     private final SocketConfiguration soConfig;
     private final Router router;
     private final AtomicBoolean clearLock = new AtomicBoolean();
+    private final Lock tlsUpdateLock = new ReentrantLock();
     private volatile TlsContext tlsContext;
 
     /**
@@ -134,10 +138,28 @@ class HttpInitializer extends ChannelInitializer<SocketChannel> {
     }
 
     void updateSslContext(SslContext context, WebServerTls tls) {
-        if (tlsContext == null) {
-            throw new IllegalStateException("Current TLS context is not set, update not allowed");
+        tlsUpdateLock.lock();
+        try {
+            if (tlsContext == null) {
+                throw new IllegalStateException("Current TLS context is not set, update not allowed");
+            }
+            tlsContext = new TlsContext(context, tls);
+        } finally {
+            tlsUpdateLock.unlock();
         }
-        tlsContext = new TlsContext(context, tls);
+    }
+
+    void refreshSslContext(SSLContext context) {
+        tlsUpdateLock.lock();
+        try {
+            TlsContext current = tlsContext;
+            if (current == null) {
+                throw new IllegalStateException("Current TLS context is not set, update not allowed");
+            }
+            tlsContext = new TlsContext(NettyWebServer.createSslContext(current.tls(), context), current.tls());
+        } finally {
+            tlsUpdateLock.unlock();
+        }
     }
 
     boolean hasTls() {

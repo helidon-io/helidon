@@ -15,6 +15,8 @@
  */
 package io.helidon.webserver;
 
+import java.security.KeyStore;
+import java.security.cert.X509Certificate;
 import java.time.Duration;
 import java.util.Arrays;
 import java.util.List;
@@ -22,16 +24,21 @@ import java.util.Map;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.TimeUnit;
 
-import javax.net.ssl.SSLException;
 import javax.net.ssl.SSLContext;
+import javax.net.ssl.SSLException;
 import javax.net.ssl.SSLParameters;
+import javax.net.ssl.SSLSocket;
+import javax.net.ssl.TrustManagerFactory;
 
 import io.helidon.common.configurable.Resource;
 import io.helidon.common.pki.KeyConfig;
+import io.helidon.common.pki.NamedGroups;
 import io.helidon.config.Config;
 import io.helidon.config.ConfigSources;
 import io.helidon.webclient.WebClient;
 import io.helidon.webclient.WebClientTls;
+import io.helidon.webserver.spi.FakeReloadableTlsManager;
+import io.helidon.webserver.spi.FakeTlsManagerProvider;
 
 import org.junit.jupiter.api.Test;
 
@@ -50,15 +57,28 @@ class NamedGroupsTest {
     }
 
     @Test
-    void classicalGroupsAndTlsReload() throws Exception {
+    @SuppressWarnings("deprecation")
+    void namedGroupsAndTlsReload() throws Exception {
         assumeTrue(supportsNamedGroups(), "Runtime lacks SSLParameters.setNamedGroups");
-        WebServer server = start(serverTls("x25519"));
+        String updatedGroup = supportsHybridTls() ? "X25519MLKEM768" : "secp256r1";
+        FakeReloadableTlsManager manager = (FakeReloadableTlsManager)
+                new FakeTlsManagerProvider().create(Config.empty(), "named-groups");
+        WebServer server = start(serverTls("x25519", manager));
         try {
             assertThat(request(server, client("x25519")), is("named groups"));
-            assertRejected(server, client("secp256r1"));
-            server.updateTls(serverTls("secp256r1"));
-            assertThat(request(server, client("secp256r1")), is("named groups"));
+            assertRejected(server, client(updatedGroup));
+            server.updateTls(serverTls(updatedGroup));
+            assertThat(request(server, client(updatedGroup)), is("named groups"));
             assertRejected(server, client("x25519"));
+            KeyConfig rotatedKey = KeyConfig.pemBuilder()
+                    .key(Resource.create("ssl/key.pkcs8.pem"))
+                    .certChain(Resource.create("ssl/named-groups-certificate.pem"))
+                    .build();
+            SSLContext rotatedContext = WebServerTls.builder().privateKey(rotatedKey).build().sslContext();
+            manager.subscribers().forEach(subscriber -> subscriber.accept(rotatedContext));
+            assertThat(request(server, client(updatedGroup)), is("named groups"));
+            assertRejected(server, client("x25519"));
+            assertCertificate(server, updatedGroup, rotatedKey.certChain().get(0));
         } finally {
             server.shutdown().await(TIMEOUT);
         }
@@ -117,12 +137,36 @@ class NamedGroupsTest {
     }
 
     private static WebServerTls serverTls(String group) {
+        return serverTls(group, new ConfiguredTlsManager());
+    }
+
+    private static WebServerTls serverTls(String group, TlsManager manager) {
         Config config = Config.just(ConfigSources.create(Map.of("protocols.0", "TLSv1.3", "named-groups.0", group)));
-        return WebServerTls.builder().config(config)
+        return WebServerTls.builder().config(config).tlsManager(manager)
                 .privateKey(KeyConfig.pemBuilder()
                                     .key(Resource.create("ssl/key.pkcs8.pem"))
                                     .certChain(Resource.create("ssl/certificate.pem")))
                 .build();
+    }
+
+    private static void assertCertificate(WebServer server, String group, X509Certificate certificate) throws Exception {
+        KeyStore trust = KeyStore.getInstance(KeyStore.getDefaultType());
+        trust.load(null, null);
+        trust.setCertificateEntry("rotated", certificate);
+        TrustManagerFactory trustManager = TrustManagerFactory.getInstance(TrustManagerFactory.getDefaultAlgorithm());
+        trustManager.init(trust);
+        SSLContext context = SSLContext.getInstance("TLS", "SunJSSE");
+        context.init(null, trustManager.getTrustManagers(), null);
+        try (SSLSocket socket = (SSLSocket) context.getSocketFactory().createSocket("localhost", server.port())) {
+            socket.setSoTimeout((int) TIMEOUT.toMillis());
+            SSLParameters parameters = socket.getSSLParameters();
+            parameters.setProtocols(new String[] {"TLSv1.3"});
+            NamedGroups.configure(parameters, List.of(group));
+            socket.setSSLParameters(parameters);
+            socket.startHandshake();
+            assertThat(socket.getSession().getProtocol(), is("TLSv1.3"));
+            assertThat(socket.getSession().getPeerCertificates()[0], is(certificate));
+        }
     }
 
     private static WebClient client(String group) {
