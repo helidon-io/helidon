@@ -79,7 +79,7 @@ mvn -ntp -f tests/benchmark/jmh/pom.xml -DskipTests package dependency:build-cla
 Run the callable benchmarks with the GC profiler to record time per call and bytes allocated per call:
 
 ```shell
-java -cp "tests/benchmark/jmh/target/classes:$(cat tests/benchmark/jmh/target/jmh-classpath.txt)" org.openjdk.jmh.Main '.*JdbcCallableJmhBenchmark\.(registerOutputs|execute|lookupOutputs|snapshotOutputs)$' -t 1 -prof gc -rf json -rff tests/benchmark/jmh/target/jdbc-callable-jmh-result.json -foe true -jvmArgs '-Xms256m -Xmx256m'
+java -cp "tests/benchmark/jmh/target/classes:$(cat tests/benchmark/jmh/target/jmh-classpath.txt)" org.openjdk.jmh.Main '.*JdbcCallableJmhBenchmark\.(registerOutputs|execute|lookupOutputs|lookupInoutOutputs|snapshotOutputs)$' -t 1 -prof gc -rf json -rff tests/benchmark/jmh/target/jdbc-callable-jmh-result.json -foe true -jvmArgs '-Xms256m -Xmx256m'
 ```
 
 The defaults use two forks, three one-second warmup iterations, and five one-second measurement iterations.
@@ -88,17 +88,28 @@ Save the JSON results before another run. Use identical benchmark sources, JDKs,
 and thread counts when comparing revisions. Compare each method at the same output count and inspect
 `gc.alloc.rate.norm` alongside its timing.
 
+`lookupInoutOutputs` binds each integer input and reads every registered output before cleanup.
+Use this workload to compare INOUT binding with equivalent completion and ownership on both runtimes.
+
 ## JDBC row mapping
 
-The row benchmarks materialize a direct callable result, a query result, and generated keys using the same integer
-column mapper. Each operation uses a prepared SQL definition and includes statement execution and resource cleanup.
-Each path runs with 1 and 128 rows from the JDBC stub. Use the Maven command above to build the benchmark and its classpath.
+`JdbcRowMappingJmhBenchmark` compares ordinary SELECT and generated-key mapping using APIs common to the pre-CALL
+and current runtimes. It covers indexed mapping and three-column label-based mapping with 1 and 128 rows.
+Each operation includes statement execution, materialization, and cleanup against JDBC stubs.
+Use the Maven command above to build the benchmark and its classpath.
 
 ```shell
-java -cp "tests/benchmark/jmh/target/classes:$(cat tests/benchmark/jmh/target/jmh-classpath.txt)" org.openjdk.jmh.Main '.*JdbcCallableJmhBenchmark\.map(CallableRows|QueryRows|GeneratedKeys)$' -t 1 -prof gc -rf json -rff tests/benchmark/jmh/target/jdbc-row-mapping-jmh-result.json -foe true -jvmArgs '-Xms256m -Xmx256m'
+java -cp "tests/benchmark/jmh/target/classes:$(cat tests/benchmark/jmh/target/jmh-classpath.txt)" org.openjdk.jmh.Main '.*JdbcRowMappingJmhBenchmark\.(select|generatedKeys)$' -t 1 -prof gc -rf json -rff tests/benchmark/jmh/target/jdbc-row-mapping-jmh-result.json -foe true -jvmArgs '-Xms256m -Xmx256m'
 ```
 
 To compare runtime revisions, use the same compiled benchmark and change only the JDBC runtime jar in the classpath.
+Record the source revisions and artifact hashes for both runtimes. Compare each mapping style at the same row count.
+Run callable mapping separately against the candidate runtime because the pre-CALL runtime has no Statement.call API:
+
+```shell
+java -cp "tests/benchmark/jmh/target/classes:$(cat tests/benchmark/jmh/target/jmh-classpath.txt)" org.openjdk.jmh.Main '.*JdbcCallableJmhBenchmark\.mapCallableRows$' -t 1 -prof gc -rf json -rff tests/benchmark/jmh/target/jdbc-callable-rows-jmh-result.json -foe true -jvmArgs '-Xms256m -Xmx256m'
+```
+
 Compare time per operation, its confidence interval, and allocated bytes per operation at each row count. Subtract
 the 1-row score from the 128-row score and divide by 127 to estimate the cost per additional row. This estimate includes
 JDBC stub dispatch and result materialization. Use the full run for comparisons.

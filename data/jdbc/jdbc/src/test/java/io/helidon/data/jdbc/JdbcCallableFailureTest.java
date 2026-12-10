@@ -17,6 +17,7 @@ package io.helidon.data.jdbc;
 
 import java.io.PrintWriter;
 import java.io.StringWriter;
+import java.sql.Blob;
 import java.sql.CallableStatement;
 import java.sql.Connection;
 import java.sql.JDBCType;
@@ -56,6 +57,87 @@ import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
 class JdbcCallableFailureTest {
+    @Test
+    void retainsDiscardFailures() throws Exception {
+        for (boolean transactional : List.of(false, true)) {
+            for (String phase : List.of("retrieve", "release")) {
+                String description = "The discard failure uses transactional=" + transactional + " and phase=" + phase + ".";
+                try (Fixture fixture = new Fixture(false, transactional)) {
+                    SQLException driver = new SQLException("confidential-discard-canary", "HY000", 1234);
+                    if (phase.equals("retrieve")) {
+                        when(fixture.callable.getObject(1)).thenThrow(driver);
+                    } else {
+                        Blob blob = mock(Blob.class);
+                        when(fixture.callable.getObject(1)).thenReturn(blob);
+                        doThrow(driver).when(blob).free();
+                    }
+                    DataException failure = assertThrows(DataException.class, () -> fixture.statement("{call routine(?)}")
+                            .call().out("value", 1, JDBCType.BLOB).execute(), description);
+                    StringWriter text = new StringWriter();
+                    failure.printStackTrace(new PrintWriter(text));
+                    assertThat(description, text.toString(), not(containsString("confidential-discard-canary")));
+                    fixture.complete(true, description);
+                }
+            }
+        }
+    }
+
+    @Test
+    void commitsDiscardedNullCursor() throws Exception {
+        for (boolean selected : List.of(false, true)) {
+            String description = "The discarded NULL cursor is selected=" + selected + ".";
+            try (Fixture fixture = new Fixture(false, true)) {
+                when(fixture.callable.getObject(1, ResultSet.class)).thenReturn(null);
+                fixture.statement("{call routine(?)}").call().out("rows", 1, JDBCType.REF_CURSOR).consume(result -> {
+                    result.skipRemainingResults();
+                    if (selected) {
+                        result.cursor("rows", row -> row.get(1, Integer.class));
+                    }
+                });
+                verify(fixture.callable, times(1).description(description)).getObject(1, ResultSet.class);
+                fixture.complete(false, description);
+            }
+        }
+    }
+
+    @Test
+    void preservesFatalDiscardFailure() throws Exception {
+        for (boolean transactional : List.of(false, true)) {
+            String description = "The fatal discard failure uses transactional=" + transactional + ".";
+            try (Fixture fixture = new Fixture(false, transactional)) {
+                Blob blob = mock(Blob.class);
+                Error fatal = new AssertionError("The discarded resource failed fatally.");
+                when(fixture.callable.getObject(1)).thenReturn(blob);
+                doThrow(fatal).when(blob).free();
+                doThrow(new SQLException("confidential-close-canary")).when(fixture.callable).close();
+                Error observed = assertThrows(Error.class, () -> fixture.statement("{call routine(?)}")
+                        .call().out("value", 1, JDBCType.BLOB).execute(), description);
+                assertThat(description, observed, sameInstance(fatal));
+                assertThat(description, observed.getSuppressed().length, is(1));
+                assertThat(description, render(observed), not(containsString("confidential-close-canary")));
+                fixture.complete(true, description);
+            }
+        }
+    }
+
+    @Test
+    void preservesEscapingFailureWithoutReadingUnusedOutputs() throws Exception {
+        for (boolean transactional : List.of(false, true)) {
+            String description = "The escaping failure uses transactional=" + transactional + ".";
+            try (Fixture fixture = new Fixture(false, transactional)) {
+                IllegalArgumentException expected = new IllegalArgumentException("The application failed.");
+                IllegalArgumentException observed = assertThrows(IllegalArgumentException.class,
+                        () -> fixture.statement("{call routine(?)}").call().out("value", 1, JDBCType.INTEGER)
+                                .consume(_ -> {
+                                    throw expected;
+                                }), description);
+                assertThat(description, observed, sameInstance(expected));
+                verify(fixture.callable, never().description(description)).getObject(1);
+                fixture.complete(true, description);
+            }
+        }
+    }
+
     /**
      * Caught metadata failures remain fatal to every materialized callable row shape and require rollback.
      */
@@ -268,7 +350,7 @@ class JdbcCallableFailureTest {
                     if (setup.equals("register")) {
                         doThrow(original).when(fixture.callable).registerOutParameter(1, JDBCType.INTEGER.getVendorTypeNumber());
                     } else {
-                        doThrow(original).when(fixture.callable).setInt(1, 1);
+                        doThrow(original).when(fixture.callable).setObject(1, 1, JDBCType.INTEGER.getVendorTypeNumber());
                     }
                 }
                 Error observed = assertThrows(Error.class, () -> fixture.statement("{call routine(?)}").bind(1, 1)
@@ -450,7 +532,7 @@ class JdbcCallableFailureTest {
             when(callable.execute()).thenReturn(!cursor);
             when(callable.getLargeUpdateCount()).thenReturn(-1L);
             when(callable.getResultSet()).thenReturn(result);
-            when(callable.getObject(1)).thenReturn(result);
+            when(callable.getObject(1, ResultSet.class)).thenReturn(result);
             when(result.getMetaData()).thenReturn(metadata);
             when(metadata.getColumnCount()).thenReturn(1);
             when(metadata.getColumnLabel(1)).thenReturn("VALUE");

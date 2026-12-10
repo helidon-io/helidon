@@ -21,7 +21,6 @@ import java.util.HashSet;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
-import java.util.Objects;
 import java.util.Set;
 import java.util.function.UnaryOperator;
 
@@ -34,8 +33,11 @@ final class JdbcCallableGenerator {
     }
 
     static void terminal(JdbcMethodPlan plan, Method.Builder method, String statement, Map<String, String> parameters,
-                         UnaryOperator<TypeName> renderType) {
+                         UnaryOperator<TypeName> renderType, JdbcGeneratedSupport support) {
         JdbcCallablePlan call = plan.callable();
+        TypeName nullCheckOwner = support.nullChecks();
+        TypeName jdbcTypeOwner = support.jdbcTypes();
+        TypeName callResultKindOwner = support.callResultKinds();
         Set<String> names = new HashSet<>(parameters.values());
         names.add(statement);
         String callName = unique("__helidonCall", names);
@@ -53,7 +55,7 @@ final class JdbcCallableGenerator {
                     method.addContent(String.valueOf(output.index())).addContent(", ");
                 }
             }
-            method.addContent(JdbcCodegenTypes.JDBC_TYPE).addContent(".").addContent(output.type());
+            method.addContent(jdbcTypeOwner).addContent(".").addContent(output.type());
             if (!output.typeName().isEmpty()) {
                 method.addContent(", ").addContentLiteral(output.typeName());
             } else if (output.scale() >= 0) {
@@ -74,13 +76,13 @@ final class JdbcCallableGenerator {
         } else {
             method.addContent("return ").addContent(callName).addContent(".map(").addContent(result)
                     .addContentLine(" -> {");
-            method.addContent(Objects.class).addContent(".requireNonNull(").addContent(result)
+            method.addContent(nullCheckOwner).addContent(".requireNonNull(").addContent(result)
                     .addContentLine(", \"The callable result must not be null.\");");
             if (!call.outputs().isEmpty()) {
                 method.addContent(result).addContentLine(".skipRemainingResults();");
                 if (call.aggregate()) {
                     Map<JdbcCallablePlan.Output, String> locals = new LinkedHashMap<>();
-                    // Capture scalars before selecting any cursors, preserving constructor order through locals.
+                    // Read scalars before cursors. Locals preserve record constructor order.
                     List<JdbcCallablePlan.Output> ordered = new ArrayList<>(call.components());
                     ordered.sort(Comparator.comparing(output -> output.type().equals("REF_CURSOR")));
                     for (JdbcCallablePlan.Output output : ordered) {
@@ -88,7 +90,7 @@ final class JdbcCallableGenerator {
                         locals.put(output, local);
                         method.addContent(renderType.apply(output.valueType())).addContent(" ").addContent(local)
                                 .addContent(" = ");
-                        output(method, output, output.valueType(), result, row);
+                        output(method, output, output.valueType(), result, row, nullCheckOwner);
                         method.addContentLine(";");
                     }
                     JdbcRecordMapperGenerator.addConstructor(method, plan.method().typeName());
@@ -101,21 +103,21 @@ final class JdbcCallableGenerator {
                     method.addContentLine(");");
                 } else {
                     method.addContent("return ");
-                    output(method, call.outputs().getFirst(), plan.method().typeName(), result, row);
+                    output(method, call.outputs().getFirst(), plan.method().typeName(), result, row, nullCheckOwner);
                     method.addContentLine(";");
                 }
             } else {
                 method.addContent("while (").addContent(result).addContent(".resultKind() == ")
-                        .addContent(JdbcCodegenTypes.JDBC_CLIENT).addContentLine(".CallResultKind.UPDATE_COUNT) {")
+                        .addContent(callResultKindOwner).addContentLine(".UPDATE_COUNT) {")
                         .addContent(result).addContentLine(".next();").addContentLine("}");
                 method.addContent("if (").addContent(result).addContent(".resultKind() != ")
-                        .addContent(JdbcCodegenTypes.JDBC_CLIENT).addContentLine(".CallResultKind.ROWS) {")
+                        .addContent(callResultKindOwner).addContentLine(".ROWS) {")
                         .addContent("throw new ").addContent(JdbcCodegenTypes.DATA_EXCEPTION)
                         .addContentLine("(\"The callable statement returned no direct rows.\");")
                         .addContentLine("}").addContent("return ").addContent(result).addContent(".rows(");
                 boolean nullable = plan.returnShape() == JdbcMethodPlan.ReturnShape.OPTIONAL
                         && plan.mappingKind() == JdbcMethodPlan.MappingKind.SCALAR;
-                mapper(method, plan, row, nullable);
+                mapper(method, plan, row, nullable, nullCheckOwner);
                 method.addContent(")");
                 cardinality(method, plan.method().typeName());
                 if (nullable) {
@@ -128,7 +130,7 @@ final class JdbcCallableGenerator {
     }
 
     private static void output(Method.Builder method, JdbcCallablePlan.Output output, TypeName type,
-                               String result, String row) {
+                               String result, String row, TypeName nullCheckOwner) {
         if (!output.type().equals("REF_CURSOR")) {
             boolean optional = type.isOptional();
             TypeName scalar = optional ? type.typeArguments().getFirst() : type;
@@ -142,7 +144,7 @@ final class JdbcCallableGenerator {
                 && output.mapping().mappingKind() == JdbcMethodPlan.MappingKind.SCALAR;
         method.addContent(result).addContent(optionalList ? ".optionalCursor(" : ".cursor(")
                 .addContentLiteral(output.name()).addContent(", ");
-        mapper(method, output.mapping(), row, nullable);
+        mapper(method, output.mapping(), row, nullable, nullCheckOwner);
         method.addContent(")");
         if (optionalList) {
             method.addContent(".map(").addContent(row).addContent(" -> ").addContent(row).addContent(".list())");
@@ -155,9 +157,10 @@ final class JdbcCallableGenerator {
         }
     }
 
-    private static void mapper(Method.Builder method, JdbcMethodPlan plan, String row, boolean nullable) {
+    private static void mapper(Method.Builder method, JdbcMethodPlan plan, String row, boolean nullable,
+                               TypeName nullCheckOwner) {
         if (plan.mappingKind() == JdbcMethodPlan.MappingKind.SCALAR) {
-            method.addContent(row).addContent(" -> ").addContent(Objects.class).addContent(".requireNonNull(")
+            method.addContent(row).addContent(" -> ").addContent(nullCheckOwner).addContent(".requireNonNull(")
                     .addContent(row).addContent(", \"The current row must not be null.\")")
                     .addContent(nullable ? ".optional(1, " : ".get(1, ")
                     .addContent(plan.mappedType().boxed()).addContent(".class)");

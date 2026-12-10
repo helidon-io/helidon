@@ -64,6 +64,51 @@ class JdbcCallableGenerationTest {
     }
 
     @Test
+    void compilesCommentedCallableReturns() {
+        for (String prefix : List.of("/* routine ? :hidden */ ", "-- routine ? :hidden\\n")) {
+            for (boolean configured : List.of(false, true)) {
+                String sql = prefix + "{? = call routine(:input)}";
+                if (configured) {
+                    sql = "${application.call:" + sql + "}";
+                }
+                TestCompiler.Result result = compile("""
+                        @Jdbc.Statement("%s")
+                        @Jdbc.OutParameter
+                        int value(int input);
+                        """.formatted(sql));
+                assertThat(sql + ": " + result.diagnostics(), result.success(), is(true));
+                TestCompiler.Result invalid = compile("""
+                        @Jdbc.Statement("%s")
+                        @Jdbc.OutParameter("output")
+                        int value(int input);
+                        """.formatted(sql.replace("? = call", ":output = call")));
+                assertThat(sql, invalid.diagnostics().toString(), containsString("return must use a positional marker"));
+            }
+        }
+    }
+
+    @Test
+    void compilesOrdinaryRecordProjections() {
+        for (int width : List.of(1, 32, 128)) {
+            StringBuilder components = new StringBuilder();
+            for (int index = 0; index < width; index++) {
+                if (index > 0) {
+                    components.append(", ");
+                }
+                components.append("int value").append(index);
+            }
+            StringBuilder methods = new StringBuilder();
+            for (int index = 0; index < 4; index++) {
+                methods.append("@Jdbc.Statement(\"SELECT * FROM ITEMS\") List<Projection> query")
+                        .append(index).append("();\n");
+            }
+            methods.append("record Projection(").append(components).append(") { }");
+            TestCompiler.Result result = compile(methods.toString());
+            assertThat("width=" + width + ": " + result.diagnostics(), result.success(), is(true));
+        }
+    }
+
+    @Test
     void rejectsNamedReturnSlots() {
         for (String sql : List.of("{:total = call routine()}", "${application.sql.call:{ :total=CALL routine()}}")) {
             TestCompiler.Result result = compile("""
@@ -92,6 +137,155 @@ class JdbcCallableGenerationTest {
             assertThat(generated, containsString("this." + field + " = GeneratedJdbcData.prepareStatement(jdbcClient, data__sql, "
                                                         + "List.of(\"return\", \"input\"), true)"));
         }
+    }
+
+    @Test
+    void compilesInheritedQualifierCollisions() {
+        for (boolean configured : List.of(false, true)) {
+            String sql = configured ? "${application.call:{? = call routine(:value)}}" : "{? = call routine(:value)}";
+            for (String collision : List.of("both", "objects", "jdbc")) {
+                String source = collisionSource(sql);
+                if (collision.equals("objects")) {
+                    source = source.replace("interface JDBCType { }", "");
+                } else if (collision.equals("jdbc")) {
+                    source = source.replace("interface Objects { }", "");
+                }
+                TestCompiler.Result result = compiler().addSource("example/Repository.java", source).build().compile();
+                assertThat(collision + "/configured=" + configured + ": " + result.diagnostics(), result.success(), is(true));
+            }
+        }
+    }
+
+    @Test
+    void compilesInheritedDirectResultQualifiers() {
+        for (String sql : List.of("{call routine()}", "${application.direct:{call routine()}}")) {
+            for (String shape : List.of("int", "Optional<Integer>", "List<Integer>")) {
+                TestCompiler.Result result = compiler().addSource("example/Repository.java", """
+                        package example;
+                        import io.helidon.data.Data;
+                        import io.helidon.data.jdbc.Jdbc;
+                        import java.util.List;
+                        import java.util.Optional;
+                        interface Names {
+                            Object io = new Object();
+                            interface JdbcClient { }
+                        }
+                        @Data.Repository @Data.Provider("jdbc")
+                        public interface Repository extends Names {
+                            @Jdbc.Statement("%s") @Jdbc.Execution(Jdbc.ExecutionType.CALL)
+                            %s direct();
+                        }
+                        """.formatted(sql, shape)).build().compile();
+                assertThat(shape + " with " + sql + ": " + result.diagnostics(), result.success(), is(true));
+            }
+        }
+    }
+
+    @Test
+    void omitsResultKindSupportForOtherTerminals() {
+        for (String declaration : List.of(
+                "@Jdbc.Statement(\"{call routine()}\") void discard();",
+                "@Jdbc.Statement(\"{call routine()}\") void consume("
+                        + "Consumer<io.helidon.data.jdbc.JdbcClient.CallResult> action);",
+                "@Jdbc.Statement(\"{call routine()}\") io.helidon.data.jdbc.JdbcClient.OutParameters snapshot();",
+                "@Jdbc.Statement(\"{call routine(:value)}\") @Jdbc.OutParameter(\"value\") int output();")) {
+            TestCompiler.Result result = compiler().addSource("example/Repository.java", """
+                    package example;
+                    import io.helidon.data.Data;
+                    import io.helidon.data.jdbc.Jdbc;
+                    import java.util.function.Consumer;
+                    interface Names {
+                        Object io = new Object();
+                        interface JdbcClient { }
+                    }
+                    @Data.Repository @Data.Provider("jdbc")
+                    public interface Repository extends Names {
+                        @Jdbc.Execution(Jdbc.ExecutionType.CALL)
+                        %s
+                    }
+                    """.formatted(declaration)).build().compile();
+            assertThat(declaration + ": " + result.diagnostics(), result.success(), is(true));
+            assertThat(declaration, Files.exists(result.sourceOutput().resolve("example/Repository__JdbcSupport.java")),
+                       is(false));
+        }
+    }
+
+    @Test
+    void omitsUnneededSupport() {
+        String source = collisionSource("{? = call routine(:value)}");
+        for (String nonCollision : List.of(source.replace("Object java = new Object();", ""),
+                                           source.replace("interface Objects { }", "").replace("interface JDBCType { }", ""))) {
+            TestCompiler.Result result = compiler().addSource("example/Repository.java", nonCollision).build().compile();
+            assertThat(nonCollision + ": " + result.diagnostics(), result.success(), is(true));
+            assertThat(nonCollision, Files.exists(
+                    result.sourceOutput().resolve("example/Repository__JdbcSupport.java")), is(false));
+        }
+    }
+
+    @Test
+    void allocatesSupportNamesAcrossRounds() throws IOException {
+        String source = collisionSource("${application.call:{? = call routine(:Repository__JdbcSupport6)}}")
+                .replace("interface Names {", """
+                        interface Names {
+                            Object io = new Object();
+                            interface JdbcClient { }
+                        """)
+                .replace("interface Methods {", """
+                        interface Methods {
+                            @Jdbc.Statement("{call routine()}") @Jdbc.Execution(Jdbc.ExecutionType.CALL)
+                            int direct();
+                        """)
+                .replace("Object INTEGER = new Object();", """
+                        Object INTEGER = new Object();
+                        Object Repository__JdbcSupport = new Object();
+                        """)
+                .replace("int scalar(Integer value);", """
+                        <Repository__JdbcSupport3> int scalar(
+                                @Data.Param("Repository__JdbcSupport6") Integer Repository__JdbcSupport4);
+                        @Jdbc.Statement("SELECT VALUE FROM ITEMS") GeneratedRow generated();
+                        """)
+                + "class Repository__JdbcSupport2 { }";
+        TestCompiler.Result result = compiler().processors(List.of(new GeneratedTypesProcessor(source), new AptProcessor()))
+                .addSource("example/Trigger.java", "package example; final class Trigger { }").build().compile();
+        assertThat(result.diagnostics().toString(), result.success(), is(true));
+        String support = Files.readString(result.sourceOutput().resolve("example/Repository__JdbcSupport7.java"));
+        assertThat(support, containsString("class Repository__JdbcSupport7"));
+        assertThat(support, containsString("JDBCType INTEGER = JDBCType.INTEGER"));
+        assertThat(support, containsString("Objects.requireNonNull(value, message)"));
+        assertThat(support, containsString("JdbcClient.CallResultKind UPDATE_COUNT = JdbcClient.CallResultKind.UPDATE_COUNT"));
+        assertThat(support, containsString("JdbcClient.CallResultKind ROWS = JdbcClient.CallResultKind.ROWS"));
+    }
+
+    @Test
+    void compilesMultipleRepositoriesAndCovariantMapper() {
+        String source = collisionSource("{? = call routine(:value)}")
+                .replace("interface Methods {", """
+                        interface Methods {
+                            @Jdbc.Statement("{call routine(:rows)}")
+                            @Jdbc.OutParameter(value = "rows", type = JDBCType.REF_CURSOR)
+                            @Jdbc.RowMapper(PublicMapper.class)
+                            PublicMapper.Value custom();
+                        """)
+                + "@Data.Repository @Data.Provider(\"jdbc\") interface OtherRepository extends Names, Methods { }";
+        TestCompiler.Result result = compiler().addSource("example/Repository.java", source)
+                .addSource("example/PublicMapper.java", """
+                        package example;
+                        import java.util.Objects;
+                        import io.helidon.data.jdbc.JdbcClient;
+                        import io.helidon.service.registry.Service;
+                        @Service.Singleton
+                        public class PublicMapper implements JdbcClient.RowMapper<PublicMapper.Value> {
+                            public PrivateValue map(JdbcClient.Row row) {
+                                Objects.requireNonNull(row, "The current row must not be null.");
+                                return new PrivateValue(row.get(1, Integer.class));
+                            }
+                            public interface Value { int value(); }
+                            private record PrivateValue(int value) implements Value { }
+                        }
+                        """).build().compile();
+        assertThat(result.diagnostics().toString(), result.success(), is(true));
+        assertThat(Files.exists(result.sourceOutput().resolve("example/Repository__JdbcSupport.java")), is(true));
+        assertThat(Files.exists(result.sourceOutput().resolve("example/OtherRepository__JdbcSupport.java")), is(true));
     }
 
     @Test
@@ -1043,6 +1237,41 @@ import javax.lang.model.element.TypeElement;
         assertThat(result.diagnostics().toString(), containsString("incompatible named SQL"));
     }
 
+    private static String collisionSource(String sql) {
+        return """
+                package example;
+                import io.helidon.data.Data;
+                import io.helidon.data.jdbc.Jdbc;
+                import io.helidon.data.jdbc.JdbcClient;
+                import java.sql.JDBCType;
+                import java.util.List;
+                import java.util.function.Consumer;
+                interface Names {
+                    interface Objects { }
+                    interface JDBCType { }
+                    Object java = new Object();
+                    Object INTEGER = new Object();
+                    default void requireNonNull(Object value, String message) {
+                        throw new AssertionError("The application null check must not run.");
+                    }
+                }
+                interface Methods {
+                    @Jdbc.Statement("%s") @Jdbc.OutParameter
+                    int scalar(Integer value);
+                    @Jdbc.Statement("{call routine()}") @Jdbc.Execution(Jdbc.ExecutionType.CALL)
+                    void consume(Consumer<JdbcClient.CallResult> callback);
+                    @Jdbc.Statement("{call routine(:rows)}")
+                    @Jdbc.OutParameter(value = "rows", type = JDBCType.REF_CURSOR)
+                    List<Integer> rows();
+                    @Jdbc.Statement("SELECT VALUE FROM ITEMS")
+                    List<Row> query();
+                    record Row(int value) { }
+                }
+                @Data.Repository @Data.Provider("jdbc")
+                public interface Repository extends Names, Methods { }
+                """.formatted(sql);
+    }
+
     private static TestCompiler.Result compile(String declarations) {
         return compiler().addSource("Repository.java", """
                 package example;
@@ -1067,7 +1296,16 @@ import javax.lang.model.element.TypeElement;
                                       RepositoryCodegenProvider.class, JdbcRepositoryGeneratorProvider.class));
     }
     private static final class GeneratedTypesProcessor extends AbstractProcessor {
+        private final String repositorySource;
         private boolean written;
+
+        private GeneratedTypesProcessor() {
+            this(null);
+        }
+
+        private GeneratedTypesProcessor(String repositorySource) {
+            this.repositorySource = repositorySource;
+        }
 
         @Override
         public Set<String> getSupportedAnnotationTypes() {
@@ -1085,6 +1323,10 @@ import javax.lang.model.element.TypeElement;
                 return false;
             }
             written = true;
+            if (repositorySource != null) {
+                write("example.Repository", repositorySource);
+            }
+            write("example.Repository__JdbcSupport5", "package example; final class Repository__JdbcSupport5 { }");
             write("example.GeneratedRow", """
                     package example;
                     public record GeneratedRow(int value) {

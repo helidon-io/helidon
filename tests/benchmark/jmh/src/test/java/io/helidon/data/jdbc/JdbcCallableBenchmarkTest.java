@@ -38,6 +38,8 @@ class JdbcCallableBenchmarkTest {
             state.setup();
             benchmark.registerOutputs(state);
             benchmark.execute(state);
+            assertThat("INOUT lookup with " + count + " outputs",
+                       benchmark.lookupInoutOutputs(state), is(count * (count + 1) / 2));
             assertThat("Scoped lookup with " + count + " outputs", benchmark.lookupOutputs(state), is(count * (count + 1) / 2));
             JdbcClient.OutParameters outputs = benchmark.snapshotOutputs(state);
             for (int index = 0; index < count; index++) {

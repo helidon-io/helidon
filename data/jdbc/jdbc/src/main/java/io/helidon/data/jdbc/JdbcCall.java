@@ -58,7 +58,8 @@ final class JdbcCall implements JdbcClient.Call {
         Objects.requireNonNull(name, "The output name must not be null.");
         Objects.requireNonNull(type, "The output type must not be null.");
         if (scale < 0 || (type != JDBCType.NUMERIC && type != JDBCType.DECIMAL)) {
-            throw new IllegalArgumentException("An output scale must be nonnegative and requires NUMERIC or DECIMAL.");
+            throw new IllegalArgumentException(
+                    "An output scale must be nonnegative and can be used only with NUMERIC or DECIMAL.");
         }
         return register(new JdbcCallOutput(name, index, type, "", scale));
     }

@@ -259,18 +259,18 @@ interface OrderRepository {
 
 Helidon infers `VARCHAR` from `String` and `DECIMAL` from `Optional<BigDecimal>`.
 
-Repository methods with ordinary OUT or INOUT declarations require named argument
-markers. Replacing the status statement with `{call READ_STATUS(?, ?)}` is rejected
-when the repository is activated, before the client acquires a connection, even though its marker
-count matches. Java input order and output annotation order do not identify which
-positional markers are ordinary OUT or INOUT arguments.
+Repository methods with OUT or INOUT declarations other than a leading return require
+named argument markers. Replacing the status statement with `{call READ_STATUS(?, ?)}`
+fails at repository activation, before the client acquires a connection, even though
+the marker count matches. Java input order and output annotation order do not identify
+which positional markers are OUT or INOUT arguments.
 
 Both JDBC escape forms may invoke procedures or functions when supported by the driver.
 The application selects suitable SQL and driver connection settings. Helidon validates
 parameter structure and preserves the escape form, without classifying the database
 routine or retrying a rejected call through another form.
 
-The total method has one unnamed output for its leading callable return. Its input can
+The `total` method has one unnamed output for its leading callable return. Its input can
 use either a named marker or a positional marker. For example, the same repository
 accepts this configuration:
 
@@ -288,7 +288,7 @@ The leading return must be the only declared output. Its special `?` may precede
 IN arguments, but ordinary named and positional arguments cannot be mixed.
 Effective `@Data.Param` aliases continue to require named arguments.
 
-For imperative calls, `client` is the `orders` client and `config` is the root Config.
+For imperative calls, `client` is the `orders` client and `config` is the root `Config`.
 The examples use `JDBCType` from `java.sql` and `BigDecimal` from `java.math`:
 
 ```java
@@ -309,7 +309,7 @@ once, with `"return"` first when a leading return is present.
 `out(name, type)` resolves a named SQL marker or a name supplied through that list.
 Bind an INOUT value and register its output using the same name. An OUT slot needs no
 input binding. These logical registrations require a prepared definition.
-Existing indexed `out(name, index, type)` registrations remain supported.
+Use `out(name, index, type)` to register an output by its JDBC position.
 
 The leading callable return has a separate registration:
 

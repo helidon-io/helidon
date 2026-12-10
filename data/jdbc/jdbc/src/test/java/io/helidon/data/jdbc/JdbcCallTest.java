@@ -18,7 +18,10 @@ package io.helidon.data.jdbc;
 import java.io.PrintWriter;
 import java.io.StringWriter;
 import java.math.BigDecimal;
+import java.sql.Array;
+import java.sql.Blob;
 import java.sql.CallableStatement;
+import java.sql.Clob;
 import java.sql.Connection;
 import java.sql.Date;
 import java.sql.JDBCType;
@@ -26,6 +29,7 @@ import java.sql.ResultSet;
 import java.sql.ResultSetMetaData;
 import java.sql.SQLException;
 import java.sql.SQLFeatureNotSupportedException;
+import java.sql.SQLXML;
 import java.sql.Statement;
 import java.sql.Timestamp;
 import java.time.LocalDate;
@@ -52,6 +56,7 @@ import io.helidon.transaction.TxException;
 
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
+import org.mockito.ArgumentCaptor;
 import org.mockito.InOrder;
 
 import static org.hamcrest.CoreMatchers.containsString;
@@ -154,7 +159,7 @@ class JdbcCallTest {
                     order.verify(statement).close();
                     order.verify(connection).close();
                     verify(statement, never()).getInt(anyInt());
-                    verify(statement, never()).getObject(anyInt());
+                    verify(statement, times(leading ? 1 : 0).description(sql)).getObject(1);
                 }
             }
         }
@@ -303,7 +308,7 @@ class JdbcCallTest {
         JdbcClient.OutParameters result = client.create("{call routine(?, ?)}").bind(1, 7).bind(2, "input")
                 .call().out("value", 1, JDBCType.INTEGER).outputs();
         assertThat(result.get("value", int.class), is(42));
-        verify(statement).setInt(1, 7);
+        verify(statement).setObject(1, 7, JDBCType.INTEGER.getVendorTypeNumber());
         verify(statement).setString(2, "input");
         verify(statement).registerOutParameter(1, JDBCType.INTEGER.getVendorTypeNumber());
     }
@@ -314,6 +319,116 @@ class JdbcCallTest {
         GeneratedJdbcData.bindNull(stage, 1, JDBCType.INTEGER);
         stage.call().execute();
         verify(statement).setNull(1, JDBCType.INTEGER.getVendorTypeNumber());
+    }
+
+    @Test
+    void bindsRegisteredInoutTypes() throws Exception {
+        JdbcClient.Statement stage = client.prepare("{call routine(:text, :missing, :decimal, :binary, :input)}")
+                .get().bind("text", "input").bind("decimal", new BigDecimal("12.345"))
+                .bind("binary", new byte[] {1, 2}).bind("input", "ordinary");
+        GeneratedJdbcData.bindNull(stage, "missing", JDBCType.VARCHAR);
+        stage.call().out("binary", JDBCType.BINARY).out("decimal", JDBCType.NUMERIC, 1)
+                .out("missing", JDBCType.CHAR).out("text", JDBCType.CHAR).execute();
+        InOrder order = inOrder(statement);
+        order.verify(statement).registerOutParameter(4, JDBCType.BINARY.getVendorTypeNumber());
+        order.verify(statement).registerOutParameter(3, JDBCType.NUMERIC.getVendorTypeNumber(), 1);
+        order.verify(statement).registerOutParameter(2, JDBCType.CHAR.getVendorTypeNumber());
+        order.verify(statement).registerOutParameter(1, JDBCType.CHAR.getVendorTypeNumber());
+        order.verify(statement).setObject(1, "input", JDBCType.CHAR.getVendorTypeNumber());
+        order.verify(statement).setNull(2, JDBCType.CHAR.getVendorTypeNumber());
+        order.verify(statement).setObject(3, new BigDecimal("12.345"), JDBCType.NUMERIC.getVendorTypeNumber(), 3);
+        ArgumentCaptor<byte[]> binary = ArgumentCaptor.forClass(byte[].class);
+        order.verify(statement).setObject(eq(4), binary.capture(), eq(JDBCType.BINARY.getVendorTypeNumber()));
+        assertThat(binary.getValue(), is(new byte[] {1, 2}));
+        order.verify(statement).setString(5, "ordinary");
+        order.verify(statement).execute();
+    }
+
+    @Test
+    void completesDiscardedOutputsBeforeClosing() throws Exception {
+        ResultSet cursor = mock(ResultSet.class);
+        when(statement.getObject(2, ResultSet.class)).thenReturn(cursor);
+        client.create("{call routine(?, ?)}").call().out("value", 1, JDBCType.INTEGER)
+                .out("cursor", 2, JDBCType.REF_CURSOR).execute();
+        InOrder order = inOrder(statement, cursor, connection);
+        order.verify(statement).execute();
+        order.verify(statement).getObject(1);
+        order.verify(statement).getObject(2, ResultSet.class);
+        order.verify(cursor).close();
+        order.verify(statement).close();
+        order.verify(connection).close();
+        verify(connection, never()).commit();
+        verify(connection, never()).setAutoCommit(anyBoolean());
+    }
+
+    @Test
+    void releasesDiscardedResources() throws Exception {
+        for (JDBCType type : List.of(JDBCType.BLOB, JDBCType.CLOB, JDBCType.NCLOB, JDBCType.SQLXML, JDBCType.ARRAY,
+                                     JDBCType.STRUCT, JDBCType.NULL)) {
+            setup();
+            Object value = switch (type) {
+            case BLOB -> mock(Blob.class);
+            case CLOB, NCLOB -> mock(Clob.class);
+            case SQLXML -> mock(SQLXML.class);
+            case ARRAY -> mock(Array.class);
+            case NULL -> null;
+            default -> "opaque";
+            };
+            when(statement.getObject(1)).thenReturn(value);
+            client.create("{call routine(?)}").call().out("value", 1, type).execute();
+            verify(statement, times(1).description(type.name())).getObject(1);
+            if (value instanceof Blob blob) {
+                verify(blob, times(1).description(type.name())).free();
+            } else if (value instanceof Clob clob) {
+                verify(clob, times(1).description(type.name())).free();
+            } else if (value instanceof SQLXML xml) {
+                verify(xml, times(1).description(type.name())).free();
+            } else if (value instanceof Array array) {
+                verify(array, times(1).description(type.name())).free();
+            }
+            verify(statement, times(1).description(type.name())).close();
+            verify(connection, times(1).description(type.name())).close();
+        }
+    }
+
+    @Test
+    void completesPartiallyReadOutputs() throws Exception {
+        when(statement.getInt(1)).thenReturn(42);
+        ResultSet cursor = mock(ResultSet.class);
+        when(statement.getObject(3, ResultSet.class)).thenReturn(cursor);
+        client.create("{call routine(?, ?, ?)}").call().out("read", 1, JDBCType.INTEGER)
+                .out("discarded", 2, JDBCType.INTEGER).out("cursor", 3, JDBCType.REF_CURSOR).consume(result -> {
+                    assertThat(result.get("read", Integer.class), is(42));
+                    result.cursor("cursor", _ -> 1);
+                });
+        verify(statement, never()).getObject(1);
+        verify(statement).getObject(2);
+        verify(statement).getObject(3, ResultSet.class);
+        verify(cursor).close();
+    }
+
+    @Test
+    void closesSelectedOptionalCursorWithoutRetrievingAgain() throws Exception {
+        ResultSet cursor = mock(ResultSet.class);
+        when(statement.getObject(1, ResultSet.class)).thenReturn(cursor);
+        client.create("{call routine(?)}").call().out("cursor", 1, JDBCType.REF_CURSOR).consume(result ->
+                assertThat(result.optionalCursor("cursor", _ -> 1), not(Optional.empty())));
+        verify(statement, times(1)).getObject(1, ResultSet.class);
+        verify(cursor, times(1)).close();
+    }
+
+    @Test
+    void retrievesCommentedReturn() throws Exception {
+        when(statement.getInt(1)).thenReturn(42);
+        for (String prefix : List.of("/* routine ? :ignored */ ", "-- routine ? :ignored\n", " /* one */ -- two\n ")) {
+            String sql = prefix + "{? = call routine(?)}";
+            JdbcClient.Statement stage = client.create(sql);
+            assertThrows(IllegalArgumentException.class, () -> stage.bind(1, 7), prefix);
+            JdbcClient.OutParameters output = stage.bind(2, 7).call().returns(JDBCType.INTEGER).outputs();
+            assertThrows(IllegalArgumentException.class,
+                         () -> client.prepare(prefix + "{:output = call routine()}"), prefix);
+            assertThat(prefix, output.get("return", Integer.class), is(42));
+        }
     }
 
     @Test
@@ -489,13 +604,13 @@ class JdbcCallTest {
     void cursorSelectionIsLazyAndSequential() throws Exception {
         ResultSet cursor = mock(ResultSet.class);
         ResultSetMetaData metadata = mock(ResultSetMetaData.class);
-        when(statement.getObject(1)).thenReturn(cursor);
+        when(statement.getObject(1, ResultSet.class)).thenReturn(cursor);
         when(cursor.getMetaData()).thenReturn(metadata);
         client.create("{call routine(?, ?)}").call().out("cursor", 1, JDBCType.REF_CURSOR)
                 .out("scalar", 2, JDBCType.INTEGER).consume(result -> {
                     JdbcClient.Rows<Integer> selected = result.cursor("cursor", _ -> 1);
                     try {
-                        verify(statement, never()).getObject(1);
+                        verify(statement, never()).getObject(1, ResultSet.class);
                     } catch (SQLException failure) {
                         throw new AssertionError(failure);
                     }
@@ -508,10 +623,15 @@ class JdbcCallTest {
     }
 
     @Test
-    void rejectsWrongCursorObjectAndNullCallbackReturn() throws Exception {
-        when(statement.getObject(1)).thenReturn("not a cursor");
-        assertThrows(DataException.class, () -> client.create("{call routine(?)}").call()
+    void rejectsUnsupportedCursorConversionAndNullCallbackReturn() throws Exception {
+        when(statement.getObject(1, ResultSet.class))
+                .thenThrow(new SQLFeatureNotSupportedException("confidential-cursor-canary", "0A000"));
+        DataException failure = assertThrows(DataException.class, () -> client.create("{call routine(?)}").call()
                 .out("cursor", 1, JDBCType.REF_CURSOR).consume(result -> result.optionalCursor("cursor", _ -> 1)));
+        StringWriter diagnostic = new StringWriter();
+        failure.printStackTrace(new PrintWriter(diagnostic));
+        assertThat(diagnostic.toString(), not(containsString("confidential-cursor-canary")));
+        assertThat(diagnostic.toString(), containsString("0A000"));
         assertThrows(DataException.class, () -> client.create("{call routine()}").call().map(_ -> null));
     }
 
@@ -820,8 +940,8 @@ class JdbcCallTest {
         ResultSetMetaData metadata = mock(ResultSetMetaData.class);
         when(first.getMetaData()).thenReturn(metadata);
         when(second.getMetaData()).thenReturn(metadata);
-        when(statement.getObject(1)).thenReturn(first);
-        when(statement.getObject(2)).thenReturn(second);
+        when(statement.getObject(1, ResultSet.class)).thenReturn(first);
+        when(statement.getObject(2, ResultSet.class)).thenReturn(second);
         client.create("{call routine(?, ?)}").call().out("first", 1, JDBCType.REF_CURSOR)
                 .out("second", 2, JDBCType.REF_CURSOR).consume(result -> {
                     JdbcClient.Rows<Integer> selected = result.cursor("first", _ -> 1);
@@ -840,8 +960,8 @@ class JdbcCallTest {
                     assertThat(selected.list(), is(List.of()));
                     assertThat(result.cursor("second", _ -> 2).list(), is(List.of()));
                 });
-        verify(statement).getObject(1);
-        verify(statement).getObject(2);
+        verify(statement).getObject(1, ResultSet.class);
+        verify(statement).getObject(2, ResultSet.class);
         verify(first).close();
         verify(second).close();
     }
@@ -872,13 +992,13 @@ class JdbcCallTest {
         order.verify(statement).registerOutParameter(1, JDBCType.STRUCT.getVendorTypeNumber(), "APP.TYPE");
         order.verify(statement).registerOutParameter(2, JDBCType.DECIMAL.getVendorTypeNumber(), 2);
         order.verify(statement).registerOutParameter(3, JDBCType.VARCHAR.getVendorTypeNumber());
-        order.verify(statement).setString(3, "input");
+        order.verify(statement).setObject(3, "input", JDBCType.VARCHAR.getVendorTypeNumber());
         order.verify(statement).execute();
         order.verify(statement).close();
     }
 
     /**
-     * Callable setup and read failures retain sanitized diagnostics and attempt every acquired resource.
+     * Callable setup and read failures retain sanitized diagnostics and attempt to close every acquired resource.
      */
     @Test
     void sanitizesFailuresAcrossEveryJdbcBoundary() throws Exception {
@@ -890,7 +1010,7 @@ class JdbcCallTest {
             case "acquire" -> when(source.getConnection()).thenThrow(driver);
             case "prepare" -> when(connection.prepareCall(anyString())).thenThrow(driver);
             case "register" -> doThrow(driver).when(statement).registerOutParameter(1, JDBCType.INTEGER.getVendorTypeNumber());
-            case "bind" -> doThrow(driver).when(statement).setInt(1, 7);
+            case "bind" -> doThrow(driver).when(statement).setObject(1, 7, JDBCType.INTEGER.getVendorTypeNumber());
             case "execute" -> when(statement.execute()).thenThrow(driver);
             case "read" -> when(statement.getInt(1)).thenThrow(driver);
             case "close" -> doThrow(driver).when(statement).close();
@@ -937,7 +1057,7 @@ class JdbcCallTest {
                     .out("seed", JDBCType.INTEGER).out("output", JDBCType.INTEGER).outputs();
             assertThat(values.get("seed", Integer.class), is(42));
             assertThat(values.get("output", Integer.class), is(41));
-            verify(statement).setInt(2, 2);
+            verify(statement, times(1).description(sql)).setObject(2, 2, JDBCType.INTEGER.getVendorTypeNumber());
             verify(statement).setInt(3, 7);
             verify(statement).registerOutParameter(1, JDBCType.INTEGER.getVendorTypeNumber());
             verify(statement).registerOutParameter(2, JDBCType.INTEGER.getVendorTypeNumber());

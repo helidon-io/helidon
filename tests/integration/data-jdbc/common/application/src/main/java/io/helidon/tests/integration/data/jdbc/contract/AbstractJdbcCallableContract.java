@@ -70,22 +70,30 @@ import static org.hamcrest.CoreMatchers.is;
 import static org.hamcrest.CoreMatchers.not;
 import static org.hamcrest.CoreMatchers.sameInstance;
 import static org.hamcrest.MatcherAssert.assertThat;
+import static org.hamcrest.Matchers.comparesEqualTo;
+import static org.hamcrest.Matchers.greaterThan;
 import static org.junit.jupiter.api.Assertions.assertAll;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.verify;
 
-public abstract class AbstractJdbcCallableContract {
+public abstract class AbstractJdbcCallableContract extends AbstractJdbcCallableBindingContract {
     private ServiceRegistryManager manager;
     private JdbcClient client;
     private Config connectionConfig;
 
     protected abstract Config configuration();
 
-    protected abstract String vendor();
+    @Override
+    protected JdbcClient client() {
+        return client;
+    }
 
-    protected abstract boolean generated();
+    @Override
+    protected CallableRoutineRepository callableRepository() {
+        return manager.registry().get(CallableRoutineRepository.class);
+    }
 
     @BeforeEach
     protected void start() throws Exception {
@@ -394,6 +402,89 @@ public abstract class AbstractJdbcCallableContract {
     }
 
     @Test
+    protected void executesInheritedQualifierCollisions() {
+        if (!generated()) {
+            return;
+        }
+        var repository = manager.registry().get(CallableRoutineRepository.Collision.class);
+        if (!vendor().equals("mysql")) {
+            assertThrows(DataException.class, repository::noDirect);
+        }
+        assertThat(repository.scalar(41), is(Optional.of(42)));
+        assertThat(repository.scalar(null), is(Optional.empty()));
+        assertThat(repository.configured(41), is(Optional.of(42)));
+        assertThat(repository.configured(null), is(Optional.empty()));
+        repository.consume(41, result -> assertThat(result.get("return", Integer.class), is(42)));
+        assertThat(repository.aggregate(41, 0, "before"), is(new CallableRoutineRepository.Values(42, "done")));
+        assertThat(repository.count(null), is(0));
+        if (!vendor().equals("mysql")) {
+            Tx.transaction(() -> assertThat(repository.cursor(1), is(List.of(42))));
+        }
+        IllegalStateException expected = new IllegalStateException("The callable callback must roll back the write.");
+        TxException failure = assertThrows(TxException.class, () -> Tx.transaction(() -> {
+            assertThat(repository.write("collision-rollback"), is(1));
+            if (vendor().equals("mysql")) {
+                assertThat(repository.direct(), is(42));
+            }
+            repository.consume(41, _ -> {
+                throw expected;
+            });
+        }));
+        assertThat(failure.getCause(), sameInstance(expected));
+        assertThat(countRows("collision-rollback"), is(0));
+        assertThat(repository.scalar(41), is(Optional.of(42)));
+    }
+
+    @Test
+    protected void completesDiscardedWritesAndReleasesReservation() {
+        String routine = switch (vendor()) {
+        case "oracle" -> "CREATE OR REPLACE PROCEDURE sp_write_output(p_input IN VARCHAR2, value IN OUT INTEGER) AS BEGIN "
+                + "INSERT INTO TX_MATRIX(DATA_VALUE) VALUES (p_input); value := value + 1; END;";
+        case "pgsql" -> "CREATE OR REPLACE PROCEDURE sp_write_output(p_input VARCHAR, INOUT value INTEGER) "
+                + "LANGUAGE plpgsql AS $$ BEGIN INSERT INTO TX_MATRIX(DATA_VALUE) VALUES (p_input); value := value + 1; END $$";
+        case "mysql" -> "CREATE PROCEDURE sp_write_output(IN p_input VARCHAR(40), INOUT value INTEGER) BEGIN "
+                + "INSERT INTO TX_MATRIX(DATA_VALUE) VALUES (p_input); SET value = value + 1; END";
+        default -> throw new IllegalArgumentException("The test vendor is unknown.");
+        };
+        if (vendor().equals("mysql")) {
+            client.create("DROP PROCEDURE IF EXISTS sp_write_output").execute();
+        }
+        client.create(routine).execute();
+        for (boolean callback : List.of(false, true)) {
+            String value = "discard-" + callback;
+            String description = "The discarded output uses callback=" + callback + ".";
+            Runnable write = () -> {
+                if (generated()) {
+                    CallableRoutineRepository repository = manager.registry().get(CallableRoutineRepository.class);
+                    if (callback) {
+                        repository.consumeWrite(value, 0, _ -> { });
+                    } else {
+                        repository.discardWrite(value, 0);
+                    }
+                } else {
+                    JdbcClient.Call call = client.create("{call sp_write_output(?, ?)}").bind(1, value).bind(2, 0)
+                            .call().out("value", 2, JDBCType.INTEGER);
+                    if (callback) {
+                        call.consume(_ -> { });
+                    } else {
+                        call.execute();
+                    }
+                }
+            };
+            write.run();
+            assertThat(description + " The completed write is visible from another connection.", countRows(value), is(1));
+            IllegalStateException rollback = new IllegalStateException("The transaction must roll back the callable write.");
+            TxException failure = assertThrows(TxException.class, () -> Tx.transaction(() -> {
+                write.run();
+                assertThat(description + " The transaction can use the released reservation.", countRows(value), is(2));
+                throw rollback;
+            }), description);
+            assertThat(description, failure.getCause(), sameInstance(rollback));
+            assertThat(description + " Another connection sees only the committed write.", countRows(value), is(1));
+        }
+    }
+
+    @Test
     protected void executesConfiguredCallsFromNamedAndPermittedPositionalYaml() {
         for (String variant : List.of("named", "positional", "reordered")) {
             Config sql = restartConfiguredCalls(variant);
@@ -598,7 +689,8 @@ public abstract class AbstractJdbcCallableContract {
                 });
                 return Boolean.TRUE;
             }));
-            assertThat(client.create("SELECT COUNT(*) FROM TX_MATRIX").map(Integer.class).one() > 0, is(true));
+            assertThat("variant=" + variant + " after rollback", client.create("SELECT COUNT(*) FROM TX_MATRIX")
+                               .map(Integer.class).one(), greaterThan(0));
         }
     }
 
@@ -844,7 +936,7 @@ public abstract class AbstractJdbcCallableContract {
             assertThat(repository.inferredNullable(41), is(Optional.of(42)));
             assertThat(repository.inferredInout(2, 40), is(Optional.of(repository.inout(2, 40))));
             assertThat(repository.inferredInout(2, null), is(Optional.empty()));
-            assertThat(repository.inferredDecimal(41).compareTo(new BigDecimal("42.25")), is(0));
+            assertThat(repository.inferredDecimal(41), comparesEqualTo(new BigDecimal("42.25")));
             assertThat(repository.inferredAggregate(41, null, null),
                        is(new CallableRoutineRepository.InferredValues(42, "done")));
         } else {
@@ -853,7 +945,7 @@ public abstract class AbstractJdbcCallableContract {
             assertThat(statement.call().out("value", 2, JDBCType.INTEGER).outputs().optional("value", Integer.class),
                        is(Optional.empty()));
             assertThat(client.create("{? = call sp_decimal(?)}").bind(2, 41).call().out("return", 1, JDBCType.DECIMAL, 2)
-                               .outputs().get("return", BigDecimal.class).compareTo(new BigDecimal("42.25")), is(0));
+                               .outputs().get("return", BigDecimal.class), comparesEqualTo(new BigDecimal("42.25")));
         }
         assertThat(client.create("SELECT COUNT(*) FROM TX_MATRIX").map(Integer.class).one(), is(1));
     }
@@ -1534,6 +1626,11 @@ public abstract class AbstractJdbcCallableContract {
         })));
     }
 
+    @Override
+    protected Config restartConfiguredCalls(String variant) {
+        return restartConfiguredCalls(variant, false);
+    }
+
     private int invokeEscapeForm(String sql, String source, Config configured,
                                  boolean function, boolean leading, boolean discard) {
         if (generated()) {
@@ -1857,10 +1954,6 @@ public abstract class AbstractJdbcCallableContract {
         return result.cursor("return", mapper);
     }
 
-    private Config restartConfiguredCalls(String variant) {
-        return restartConfiguredCalls(variant, false);
-    }
-
     private Config restartConfiguredCalls(String variant, boolean functionsOnly) {
         manager.shutdown();
         TestConfigFactory.reset();
@@ -1872,11 +1965,15 @@ public abstract class AbstractJdbcCallableContract {
         // Generated repositories keep procedure outputs named while switching only permitted inputs to positional SQL.
         String resource = switch (variant) {
         case "positional" -> generated() ? "positional-inputs" : variant;
+        case "typed" -> "named";
         case "reordered" -> "named";
         default -> variant;
         };
         Config sql = Config.just(ConfigSources.classpath("configured-statements/callable/" + resource + "/application.yaml"));
         values.putAll(sql.asMap().get());
+        if (variant.equals("typed")) {
+            values.put("application.calls.typed", "{call sp_typed(:value, :selected)}");
+        }
         if (variant.equals("reordered")) {
             values.put("application.calls.values", "{call sp_values_reordered(:other, :value, :input)}");
         }

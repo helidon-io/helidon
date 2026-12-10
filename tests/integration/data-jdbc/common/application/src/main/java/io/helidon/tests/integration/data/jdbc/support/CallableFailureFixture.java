@@ -41,6 +41,7 @@ import com.zaxxer.hikari.HikariDataSource;
 import static org.mockito.AdditionalAnswers.delegatesTo;
 import static org.mockito.ArgumentMatchers.anyInt;
 import static org.mockito.ArgumentMatchers.anyString;
+import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.doAnswer;
 import static org.mockito.Mockito.mock;
 
@@ -88,9 +89,9 @@ public final class CallableFailureFixture implements AutoCloseable {
                     doAnswer(_ -> rows(statement.getResultSet())).when(wrappedStatement).getResultSet();
                     doAnswer(getter -> {
                         int index = getter.getArgument(0);
-                        Object value = statement.getObject(index);
-                        return value instanceof ResultSet resultSet ? rows(resultSet) : value;
-                    }).when(wrappedStatement).getObject(anyInt());
+                        ResultSet value = statement.getObject(index, ResultSet.class);
+                        return value == null ? null : rows(value);
+                    }).when(wrappedStatement).getObject(anyInt(), eq(ResultSet.class));
                     doAnswer(_ -> {
                         statement.close();
                         Error failure = cleanupFailure.getAndSet(null);

@@ -11,9 +11,9 @@ Both programming models use JDBC `CallableStatement`. SQL syntax, available outp
 types, and cursor support depend on the database and driver. The examples below use
 Oracle and run against the schema owned by the configured database user.
 
-Helidon supports two JDBC escape forms. It does not determine whether the target
-routine is a database procedure or function. The application supplies the SQL and
-driver connection settings that its database requires.
+Helidon supports two JDBC escape forms. The application selects the form and driver
+connection settings required by its database. Helidon does not classify the target
+routine as a procedure or function.
 
 | Escape form | Parameter positions |
 | --- | --- |
@@ -37,8 +37,8 @@ Use the runtime dependencies described in [Maven Coordinates](data-jdbc.md#maven
 and the compiler setup in [Annotation Processing](declarative.md#annotation-processing),
 with an Oracle JDBC driver instead of the MySQL driver. Configure an `orders` client
 connected to the example schema as described in [Configuration](data-jdbc.md#configuration).
-Calls use the same client configuration as queries and updates; no additional Helidon callable
-settings are required.
+Calls use the same client configuration as queries and updates and require no additional
+Helidon callable settings.
 
 Create these tables and rows once, outside an application data transaction:
 
@@ -166,9 +166,9 @@ The method argument and output declaration name the same marker:
 int incrementChecks(int checks);
 ```
 
-`repository.incrementChecks(3)` returns `4`. Helidon binds the initial value and
-registers the same position as an `INTEGER` output. The Java argument itself is not
-modified; the method return provides the new value.
+`repository.incrementChecks(3)` returns `4`. Helidon uses the registered `INTEGER`
+type to bind the initial value and register the output at the same position. The
+method returns the new value without modifying the Java argument.
 
 The imperative API also binds and registers the same position:
 
@@ -184,10 +184,15 @@ int updatedChecks = client.create("{call INCREMENT_CHECKS(?)}")
 For declarative calls, an SQL-bound argument supplies an IN value. A declared output
 without a matching input is OUT. An input and output with the same effective name form
 INOUT. The effective input name comes from `@Data.Param` when present, or the Java
-argument name otherwise. Output markers must occur exactly once. Ordinary declarative OUT and INOUT
-arguments require named SQL markers, including when SQL comes from configuration.
+argument name otherwise. Output markers must occur exactly once. Declarative OUT and
+INOUT arguments other than a leading return require named SQL markers, including when
+SQL comes from configuration.
 Imperative calls retain explicit positional registration. Helidon validates that the
 input type is compatible with the output registration.
+
+INOUT binding uses the registered JDBC type for both nonnull values and typed SQL
+`NULL`. For decimal inputs, Helidon preserves the input value's fractional scale.
+The `scale` option applies to output registration and does not round the input.
 
 ## REF_CURSOR Results
 
@@ -395,7 +400,7 @@ MaterializedOrderStatus readStatus(long orderId, int checks);
 
 `orderId` is IN, `status` and `details` are OUT, and `checks` is INOUT because the method
 argument matches its output marker. The component types infer `VARCHAR`, `INTEGER`,
-and `REF_CURSOR`. The output annotations supply registrations; the record supplies
+and `REF_CURSOR`. The output annotations supply registrations, and the record supplies
 the Java types and constructor order.
 
 ```java
@@ -542,9 +547,9 @@ inspect application objects to remove borrowed resources.
 
 ### Output Type Inference
 
-For one automatically mapped method output, Helidon derives an omitted JDBC type from
-the resolved return type. For an automatic output record, it derives each registration
-from the component matched by the method output name. `Optional<T>` uses the underlying
+For one automatically mapped method output, Helidon infers an omitted JDBC type from
+the resolved return type. For an automatic output record, it infers each registration
+from the component with the matching output name. `Optional<T>` uses the underlying
 scalar type; supported cursor shapes infer `REF_CURSOR` as shown above. Inference
 happens during compilation and does not inspect routine metadata, callback bodies, or
 input values.
@@ -580,9 +585,9 @@ The optional `scale` applies only to
 | One method-level output | Maps that scalar or cursor to the method return type. |
 | No output declarations and a mapped return | Maps the first direct result set after any initial update counts. |
 
-A callable method accepts at most one fully typed callback parameter. That parameter
-is a control argument, not an SQL input. Multiple method-level outputs return through
-a scalar snapshot, a callback, or an automatic record aggregate.
+A callable method accepts at most one callback parameter with explicit generic types.
+The callback is a control argument rather than an SQL input. Multiple method-level
+outputs return through a scalar snapshot, a callback, or an automatic record aggregate.
 SQL inputs must be supported scalar types. Reference arguments can be null and are
 bound as typed SQL `NULL`; imperative `bind` arguments must be nonnull.
 
@@ -639,7 +644,9 @@ JDBC `ResultSet`, and its `CallResult`, row stages, and row views must not escap
 Call `next()` to close the current direct result and advance. Select a row stage only
 once, and finish its terminal before advancing. `skipRemainingResults()` discards
 unneeded direct events until `END`. When a callback finishes successfully, Helidon
-discards any remaining direct events and releases its resources.
+discards remaining direct events, retrieves unread registered outputs, and releases
+any JDBC resources they return before closing the statement. Discarded outputs are
+not mapped to application values or captured in a scalar snapshot.
 
 Routine support for direct results and update counts varies by driver. A `REF_CURSOR`
 OUT parameter is a separate output channel, not a direct `ROWS` event. Consume direct
@@ -724,7 +731,7 @@ MySQL Connector/J does not support
 them; Data JDBC does not substitute direct results for an unsupported cursor output.
 
 Unsupported registrations, retrievals, or conversions fail rather than returning empty
-results. A driver-reported `SQLException` becomes a Data `DataException`. Database
+results. A driver-reported `SQLException` becomes a Helidon `DataException`. Database
 routines, call syntax, and driver capabilities must match the deployed database.
 Creating or replacing the routines remains schema setup, separate from application
 data transactions.

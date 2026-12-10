@@ -503,47 +503,56 @@ class JdbcCallableInferenceTest {
     @Test
     void diagnosesSourceComponentDeclarationsAfterMethodTargetPropagation() {
         for (String type : List.of("Legacy", "List<Legacy>", "Optional<Legacy>")) {
-            TestCompiler.Result result = compile("""
-                    record Legacy(@Jdbc.OutParameter int value) { }
-                    @Jdbc.Statement("{call routine(:value)}")
-                    """ + type + " value();");
-            assertThat(result.diagnostics().toString(), result.success(), is(false));
-            assertThat(result.diagnostics().toString(), containsString("Move output declarations"));
+            for (String sql : List.of("{call routine(:value)}", "SELECT value FROM ITEMS")) {
+                TestCompiler.Result result = compile("""
+                        record Legacy(@Jdbc.OutParameter int value) { }
+                        @Jdbc.Statement("%s")
+                        %s value();
+                        """.formatted(sql, type));
+                String description = type + " with " + sql + ": " + result.diagnostics();
+                assertThat(description, result.success(), is(false));
+                assertThat(description, result.diagnostics().toString(), containsString("Move output declarations"));
+            }
         }
     }
 
     @Test
     void diagnosesLegacyCompiledComponentDeclarations() {
         for (String declaration : List.of("@Jdbc.OutParameter", "@Jdbc.OutParameterDeclarations({@Jdbc.OutParameter})")) {
-            TestCompiler.Result library = TestCompiler.builder().currentRelease().printDiagnostics(false)
-                    .addSource("io/helidon/data/jdbc/Jdbc.java", """
-                            package io.helidon.data.jdbc;
-                            import java.lang.annotation.*;
-                            public class Jdbc {
-                                @Target(ElementType.METHOD) @Retention(RetentionPolicy.CLASS)
-                                public @interface Statement { String value(); }
-                                @Target(ElementType.RECORD_COMPONENT) @Retention(RetentionPolicy.CLASS)
-                                public @interface OutParameter { }
-                                @Target(ElementType.RECORD_COMPONENT) @Retention(RetentionPolicy.CLASS)
-                                public @interface OutParameterDeclarations { OutParameter[] value(); }
-                            }
-                            """).addSource("example/Legacy.java", """
-                            package example;
-                            import io.helidon.data.jdbc.Jdbc;
-                            public record Legacy(""" + declaration + " int value) { }").build().compile();
-            assertThat(library.diagnostics().toString(), library.success(), is(true));
-            TestCompiler.Result result = compiler().addClasspathEntry(library.classOutput())
-                    .addSource("example/Repository.java", """
-                            package example;
-                            import io.helidon.data.Data;
-                            import io.helidon.data.jdbc.Jdbc;
-                            @Data.Repository @Data.Provider("jdbc")
-                            public interface Repository {
-                                @Jdbc.Statement("{call routine(:value)}") Legacy value();
-                            }
-                            """).build().compile();
-            assertThat(result.diagnostics().toString(), result.success(), is(false));
-            assertThat(result.diagnostics().toString(), containsString("Move output declarations"));
+            for (String target : List.of("RECORD_COMPONENT", "METHOD")) {
+                TestCompiler.Result library = TestCompiler.builder().currentRelease().printDiagnostics(false)
+                        .addSource("io/helidon/data/jdbc/Jdbc.java", """
+                                package io.helidon.data.jdbc;
+                                import java.lang.annotation.*;
+                                public class Jdbc {
+                                    @Target(ElementType.METHOD) @Retention(RetentionPolicy.CLASS)
+                                    public @interface Statement { String value(); }
+                                    @Target(ElementType.%s) @Retention(RetentionPolicy.CLASS)
+                                    public @interface OutParameter { }
+                                    @Target(ElementType.%s) @Retention(RetentionPolicy.CLASS)
+                                    public @interface OutParameterDeclarations { OutParameter[] value(); }
+                                }
+                                """.formatted(target, target)).addSource("example/Legacy.java", """
+                                package example;
+                                import io.helidon.data.jdbc.Jdbc;
+                                public record Legacy(""" + declaration + " int value) { }").build().compile();
+                assertThat(declaration + "/" + target + ": " + library.diagnostics(), library.success(), is(true));
+                for (String sql : List.of("{call routine(:value)}", "SELECT value FROM ITEMS")) {
+                    TestCompiler.Result result = compiler().addClasspathEntry(library.classOutput())
+                            .addSource("example/Repository.java", """
+                                    package example;
+                                    import io.helidon.data.Data;
+                                    import io.helidon.data.jdbc.Jdbc;
+                                    @Data.Repository @Data.Provider("jdbc")
+                                    public interface Repository {
+                                        @Jdbc.Statement("%s") Legacy value();
+                                    }
+                                    """.formatted(sql)).build().compile();
+                    String description = declaration + "/" + target + "/" + sql + ": " + result.diagnostics();
+                    assertThat(description, result.success(), is(false));
+                    assertThat(description, result.diagnostics().toString(), containsString("Move output declarations"));
+                }
+            }
         }
     }
 

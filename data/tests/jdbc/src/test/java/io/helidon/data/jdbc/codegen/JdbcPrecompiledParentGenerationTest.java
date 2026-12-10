@@ -410,6 +410,59 @@ class JdbcPrecompiledParentGenerationTest {
         assertThat(String.join("\n", result.diagnostics()), containsString("Declare @Data.Param"));
     }
 
+    @Test
+    void compilesCrossPackageInheritedQualifierCollisions() {
+        TestCompiler.Result parent = TestCompiler.builder().currentRelease().printDiagnostics(false)
+                .addClasspath(List.of(Config.class, OptionalValue.class, RuntimeType.class, Data.class, JdbcClient.class))
+                .addSource("parent/Parent.java", """
+                        package parent;
+                        import static java.sql.JDBCType.REF_CURSOR;
+                        import io.helidon.data.Data;
+                        import io.helidon.data.jdbc.Jdbc;
+                        import io.helidon.data.jdbc.JdbcClient;
+                        import java.util.List;
+                        import java.util.function.Consumer;
+                        public interface Parent<T> {
+                            Object java = new Object();
+                            Object INTEGER = new Object();
+                            @Jdbc.Statement("${application.call:{? = call routine(:value)}}")
+                            @Jdbc.OutParameter
+                            T scalar(@Data.Param("value") T input);
+                            @Jdbc.Statement("${application.direct:{call routine()}}")
+                            @Jdbc.Execution(Jdbc.ExecutionType.CALL)
+                            T direct();
+                            @Jdbc.Statement("{call routine(:rows)}")
+                            @Jdbc.OutParameter(value = "rows", type = REF_CURSOR)
+                            List<Row<T>> rows();
+                            @Jdbc.Statement("{call routine()}") @Jdbc.Execution(Jdbc.ExecutionType.CALL)
+                            void consume(Consumer<JdbcClient.CallResult> callback);
+                            default <V> V requireNonNull(V value, String message) {
+                                throw new AssertionError("The application null check must not run.");
+                            }
+                            interface Objects { }
+                            interface JDBCType { }
+                            interface Names {
+                                Object io = new Object();
+                                interface JdbcClient { }
+                            }
+                            record Row<V>(V value) { }
+                        }
+                        """).build().compile();
+        assertThat(parent.diagnostics().toString(), parent.success(), is(true));
+        TestCompiler.Result child = TestCompiler.builder().currentRelease().printDiagnostics(false)
+                .addProcessor(AptProcessor::new)
+                .addClasspath(List.of(Config.class, OptionalValue.class, RuntimeType.class, Data.class, JdbcClient.class,
+                                      Service.class, Tx.class, Generated.class, TypeName.class, DataGeneratorProvider.class,
+                                      RepositoryCodegenProvider.class, JdbcRepositoryGeneratorProvider.class))
+                .addClasspathEntry(parent.classOutput()).addSource("child/Child.java", """
+                        package child;
+                        import io.helidon.data.Data;
+                        @Data.Repository @Data.Provider("jdbc")
+                        public interface Child extends parent.Parent<Integer>, parent.Parent.Names { }
+                        """).build().compile();
+        assertThat(child.diagnostics().toString(), child.success(), is(true));
+    }
+
     private static TestCompiler.Result compileInherited(String parentBody, boolean preserveNames, String childDeclaration) {
         TestCompiler.Builder parentCompiler = TestCompiler.builder().currentRelease().printDiagnostics(false)
                 .addClasspath(List.of(Config.class, OptionalValue.class, RuntimeType.class, Data.class, JdbcClient.class))
