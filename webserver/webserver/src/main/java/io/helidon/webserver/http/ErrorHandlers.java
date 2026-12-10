@@ -16,6 +16,7 @@
 
 package io.helidon.webserver.http;
 
+import java.io.UncheckedIOException;
 import java.net.SocketException;
 import java.util.IdentityHashMap;
 import java.util.Map;
@@ -267,6 +268,9 @@ public final class ErrorHandlers {
                 ctx.log(LOGGER, System.Logger.Level.TRACE, "Exception not handled.", e);
                 unhandledError(ctx, request, response, e);
             }
+        } catch (CloseConnectionException ex) {
+            // A failed transport write may have published part of the response.
+            throw ex;
         } catch (HttpException ex) {
             if (ex.getClass().equals(e.getClass())) {
                 ctx.log(LOGGER, System.Logger.Level.TRACE, "Failed to handle exception.", ex);
@@ -275,6 +279,10 @@ public final class ErrorHandlers {
                 throw ex;
             }
         } catch (Exception ex) {
+            if (ex instanceof UncheckedIOException && (response.isSent() || response.bytesWritten() > 0)) {
+                // The original routing error might go to the transport fallback, which would write a second response.
+                throw new ServerConnectionException("I/O failure after response publication", ex);
+            }
             ctx.log(LOGGER, System.Logger.Level.TRACE, "Failed to handle exception.", ex);
             unhandledError(ctx, request, response, e);
         }
