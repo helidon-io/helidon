@@ -213,7 +213,7 @@ public final class WebServerTls {
 
         @Override
         public WebServerTls build() {
-            if (namedGroups != null) {
+            if (namedGroups != null && !Boolean.FALSE.equals(explicitEnabled)) {
                 NamedGroups.configure(new SSLParameters(), namedGroups);
             }
             boolean enabled;

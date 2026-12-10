@@ -59,6 +59,18 @@ class NamedGroupsTest {
     }
 
     @Test
+    void disabledTlsOnUnsupportedRuntime() {
+        assumeTrue(!supportsNamedGroups(), "Runtime supports SSLParameters.setNamedGroups");
+        Config config = Config.just(ConfigSources.create(Map.of("enabled", "false", "named-groups.0", "x25519")));
+        WebServerTls.Builder builder = WebServerTls.builder().config(config);
+        assertThat(builder.build().enabled(), is(false));
+
+        builder.enabled(true);
+        IllegalStateException error = assertThrows(IllegalStateException.class, builder::build);
+        assertThat(error.getMessage(), is("TLS named-groups configuration requires SSLParameters.setNamedGroups support"));
+    }
+
+    @Test
     @SuppressWarnings("deprecation")
     void namedGroupsAndTlsReload() throws Exception {
         assumeTrue(supportsNamedGroups(), "Runtime lacks SSLParameters.setNamedGroups");
