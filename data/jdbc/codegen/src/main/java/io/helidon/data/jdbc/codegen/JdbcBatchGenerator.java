@@ -44,6 +44,7 @@ final class JdbcBatchGenerator {
         String bindings = unique(names, "bindings");
         String row = unique(names, "row");
         String index = unique(names, "index");
+        String rowType = TypeNames.OBJECT.resolvedName() + "[]";
         List<String> iterators = new ArrayList<>();
         List<String> elements = new ArrayList<>();
         List<String> available = new ArrayList<>();
@@ -64,11 +65,18 @@ final class JdbcBatchGenerator {
                     .addContent(String.valueOf(plan.parameterPlan().parameterCount())).addContentLine(");");
         }
         // Iterator failures must occur after the terminal has claimed the statement stage.
-        method.addContent(Iterable.class).addContent("<Object[]> " + rows + " = () -> {\n");
+        method.addContent(Iterable.class).addContent("<" + rowType + "> " + rows + " = () -> {\n");
         for (int i = 0; i < batch.sources().size(); i++) {
             JdbcBatchPlan.Source source = batch.sources().get(i);
             String parameter = parameterNames.get(source.parameter().elementName());
-            method.addContent("var " + iterators.get(i) + " = ");
+            method.addContent(Iterator.class).addContent("<");
+            if (source.element().primitive()) {
+                // An inherited application type can hide a boxed type absent from the method signature.
+                method.addContent(source.element().boxed().resolvedName());
+            } else {
+                method.addContent(source.element());
+            }
+            method.addContent("> " + iterators.get(i) + " = ");
             if (source.array()) {
                 method.addContent(IntStream.class).addContent(".range(0, " + parameter + ".length)")
                         .addContent(".mapToObj(" + index + " -> " + parameter + "[" + index + "]).iterator()");
@@ -82,7 +90,7 @@ final class JdbcBatchGenerator {
                         .addContentLine(", \"The batch iterator must not be null.\");");
             }
         }
-        method.addContent("return new ").addContent(Iterator.class).addContentLine("<Object[]>() {")
+        method.addContent("return new ").addContent(Iterator.class).addContentLine("<" + rowType + ">() {")
                 .addContentLine("public boolean hasNext() {");
         for (int i = 0; i < iterators.size(); i++) {
             method.addContentLine("boolean " + available.get(i) + " = " + iterators.get(i) + ".hasNext();");
@@ -95,7 +103,7 @@ final class JdbcBatchGenerator {
         }
         method.addContentLine("return " + available.getFirst() + ";")
                 .addContentLine("}")
-                .addContentLine("public Object[] next() {")
+                .addContentLine("public " + rowType + " next() {")
                 .addContentLine("if (!hasNext()) {")
                 .addContent("throw new ").addContent(NoSuchElementException.class).addContentLine("();")
                 .addContentLine("}");
@@ -111,7 +119,7 @@ final class JdbcBatchGenerator {
             }
             method.addContentLine(";");
         }
-        method.addContentLine("return new Object[] {");
+        method.addContentLine("return new " + rowType + " {");
         for (JdbcBatchPlan.Value value : batch.values()) {
             String expression = value.sourceIndex() < 0 ? parameterNames.get(value.parameter().elementName())
                     : elements.get(value.sourceIndex()) + (value.component() == null ? "" : "." + value.component() + "()");

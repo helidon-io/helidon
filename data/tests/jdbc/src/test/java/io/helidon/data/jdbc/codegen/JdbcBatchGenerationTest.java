@@ -1582,6 +1582,122 @@ class JdbcBatchGenerationTest {
         assertThat(String.join("\n", result.diagnostics()), result.success(), is(true));
     }
 
+    /**
+     * Source adapters must not expose the private covariant return type of an application iterator factory.
+     */
+    @Test
+    void compilesSourcesWithPrivateIteratorTypes() {
+        for (boolean configured : List.of(false, true)) {
+            String sql = configured ? "${app.insert:INSERT INTO T VALUES (?)}" : "INSERT INTO T VALUES (?)";
+            TestCompiler.Result result = compile("BatchRepository.java", """
+                    package example;
+                    import java.util.Iterator;
+                    import java.util.NoSuchElementException;
+                    import io.helidon.data.Data;
+                    import io.helidon.data.jdbc.Jdbc;
+                    import io.helidon.data.jdbc.JdbcClient;
+                    interface Parent<T> {
+                        record Integer(String value) { }
+                        @Jdbc.Statement("%1$s")
+                        JdbcClient.BatchResult inherited(BatchRepository.Values<T> values);
+                    }
+                    @Data.Repository @Data.Provider("jdbc")
+                    interface BatchRepository extends Parent<String> {
+                        record Item(String name) { }
+                        @Jdbc.Statement("%1$s")
+                        JdbcClient.BatchResult records(Values<Item> values);
+                        @Jdbc.Statement("%1$s")
+                        JdbcClient.BatchResult primitives(int[] values);
+                        final class Values<T> implements Iterable<T> {
+                            public Cursor<T> iterator() { return new Cursor<>(); }
+                            private static final class Cursor<T> implements Iterator<T> {
+                                public boolean hasNext() { return false; }
+                                public T next() { throw new NoSuchElementException(); }
+                            }
+                        }
+                    }
+                    """.formatted(sql));
+            assertThat("Private iterator compilation with configured=" + configured + ".\n" + result.diagnostics(),
+                       result.success(), is(true));
+        }
+    }
+
+    /**
+     * An inherited application record must not replace the platform type used for captured row arrays.
+     */
+    @Test
+    void compilesInheritedRecordsNamedObject() {
+        for (boolean configured : List.of(false, true)) {
+            String sql = configured ? "${app.insert:INSERT INTO T VALUES (?, ?)}" : "INSERT INTO T VALUES (?, ?)";
+            TestCompiler.Result result = compile("BatchRepository.java", """
+                    package example;
+                    import java.util.Iterator;
+                    import io.helidon.data.Data;
+                    import io.helidon.data.jdbc.Jdbc;
+                    import io.helidon.data.jdbc.JdbcClient;
+                    interface Parent {
+                        record Object(String name, Integer id) { }
+                        @Jdbc.Statement("%1$s")
+                        JdbcClient.BatchResult inherited(Iterable<Object> values);
+                    }
+                    @Data.Repository @Data.Provider("jdbc")
+                    interface BatchRepository extends Parent {
+                        @Jdbc.Statement("%1$s")
+                        @Jdbc.Execution(Jdbc.ExecutionType.BATCH)
+                        void iterator(Iterator<Object> values);
+                        @Jdbc.Statement("%1$s")
+                        @Jdbc.BatchSize(2)
+                        JdbcClient.BatchResult array(Object... values);
+                    }
+                    """.formatted(sql));
+            assertThat("Object record compilation with configured=" + configured + ".\n" + result.diagnostics(),
+                       result.success(), is(true));
+        }
+    }
+
+    /**
+     * Classfile contracts retain the concrete source element type without exposing their private cursors.
+     */
+    @Test
+    void compilesPrivateIteratorsFromBinaryContracts() {
+        for (boolean configured : List.of(false, true)) {
+            String sql = configured ? "${app.insert:INSERT INTO T VALUES (?)}" : "INSERT INTO T VALUES (?)";
+            TestCompiler.Result parent = compile("Parent.java", """
+                    package example;
+                    import java.util.Iterator;
+                    import java.util.NoSuchElementException;
+                    import io.helidon.data.jdbc.Jdbc;
+                    import io.helidon.data.jdbc.JdbcClient;
+                    public interface Parent<T> {
+                        record Object(String name) { }
+                        record Integer(String value) { }
+                        @Jdbc.Statement("%1$s")
+                        JdbcClient.BatchResult inherited(Values<T> values);
+                        @Jdbc.Statement("%1$s")
+                        JdbcClient.BatchResult records(Values<Object> values);
+                        @Jdbc.Statement("%1$s")
+                        JdbcClient.BatchResult primitives(int[] values);
+                        final class Values<T> implements Iterable<T> {
+                            public Cursor<T> iterator() { return new Cursor<>(); }
+                            private static final class Cursor<T> implements Iterator<T> {
+                                public boolean hasNext() { return false; }
+                                public T next() { throw new NoSuchElementException(); }
+                            }
+                        }
+                    }
+                    """.formatted(sql));
+            String scenario = "Binary source compilation with configured=" + configured + ".";
+            assertThat(scenario + "\n" + parent.diagnostics(), parent.success(), is(true));
+            TestCompiler.Result child = compile("BatchRepository.java", """
+                    package example;
+                    import io.helidon.data.Data;
+                    @Data.Repository @Data.Provider("jdbc")
+                    interface BatchRepository extends Parent<String> { }
+                    """, parent.classOutput());
+            assertThat(scenario + "\n" + child.diagnostics(), child.success(), is(true));
+        }
+    }
+
     private static String batchTypeNameCollisions(boolean configured) {
         String single = "INSERT INTO T VALUES (?)";
         String pair = "INSERT INTO T VALUES (?, ?)";
@@ -1627,7 +1743,7 @@ class JdbcBatchGenerationTest {
                 """.formatted(single, pair, record, aliases);
     }
 
-    private static TestCompiler.Result compile(String fileName, String source) {
+    private static TestCompiler.Result compile(String fileName, String source, Path... classpath) {
         return TestCompiler.builder()
                 .currentRelease()
                 .printDiagnostics(false)
@@ -1644,6 +1760,7 @@ class JdbcBatchGenerationTest {
                                       DataGeneratorProvider.class,
                                       RepositoryCodegenProvider.class,
                                       JdbcRepositoryGeneratorProvider.class))
+                .addClasspathEntries(List.of(classpath))
                 .addSource(fileName, source)
                 .build()
                 .compile();

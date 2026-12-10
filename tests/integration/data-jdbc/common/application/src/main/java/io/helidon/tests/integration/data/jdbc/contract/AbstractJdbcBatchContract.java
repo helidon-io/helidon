@@ -445,6 +445,14 @@ public abstract class AbstractJdbcBatchContract {
     @Test
     protected final void executesSuccessEmptyAndConstraintFailureWithLaterReuse() {
         assertThat(insert(List.of(), null).entries().size(), is(0));
+        transactions.transaction(Tx.Type.REQUIRED, () -> {
+            JdbcClient.BatchResult empty = insert(List.of(), null);
+            assertThat(empty.entries().size(), is(0));
+            assertThat(empty.totalUpdateCount(), is(OptionalLong.of(0)));
+            return insert(List.of("batch-empty-commit"), null);
+        });
+        assertThat(fixture.committedByName("batch-empty-commit").map(contact -> contact.name()),
+                   is(Optional.of("batch-empty-commit")));
         JdbcClient.BatchResult result = insert(List.of("batch-one", "batch-two"), null);
         assertThat(result.entries().size(), is(2));
         assertThat(fixture.committedByName("batch-one").orElseThrow().email(), is(Optional.empty()));
