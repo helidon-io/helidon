@@ -49,8 +49,9 @@ import static org.hamcrest.Matchers.is;
 @ServerTest
 class InvalidTrailersTest {
     private static final Duration TIMEOUT = Duration.ofSeconds(10);
-    // POST / with http scheme and authority a.
-    private static final byte[] REQUEST = {(byte) 0x83, (byte) 0x84, (byte) 0x86, 0x01, 0x01, 'a'};
+    // POST / with http scheme, authority a, and expect: 100-continue using static name index 35.
+    private static final byte[] REQUEST = {(byte) 0x83, (byte) 0x84, (byte) 0x86, 0x01, 0x01, 'a',
+                                           0x0f, 0x14, 0x0c, '1', '0', '0', '-', 'c', 'o', 'n', 't', 'i', 'n', 'u', 'e'};
 
     @SetUpRoute
     static void routing(HttpRouting.Builder router) {
@@ -62,7 +63,7 @@ class InvalidTrailersTest {
             }
             try {
                 res.send(req.headers().value(HeaderNames.create("x-sync")).orElse("missing"));
-            } catch (CloseConnectionException ignored) {
+            } catch (CloseConnectionException | IllegalStateException ignored) {
                 // Sending completes the route even if its stream has already been reset.
             }
         });
@@ -77,7 +78,7 @@ class InvalidTrailersTest {
     @ValueSource(booleans = {false, true})
     void pseudoHeaderTrailerIsRejectedWithoutDesynchronizingConnection(boolean literalName, Http2TestClient client) {
         try (Http2TestConnection connection = client.createConnection()) {
-            writeHeaders(connection, 1, REQUEST, false);
+            startRequest(connection);
 
             // :method: GET with a literal or indexed name, followed by an incrementally indexed entry.
             byte[] trailers = literalName
@@ -86,9 +87,6 @@ class InvalidTrailersTest {
                     : new byte[] {0x02, 0x03, 'G', 'E', 'T',
                                   0x40, 0x06, 'x', '-', 's', 'y', 'n', 'c', 0x02, 'o', 'k'};
             writeHeaders(connection, 1, trailers, true);
-            connection.assertSettings(TIMEOUT);
-            connection.assertWindowsUpdate(0, TIMEOUT);
-            connection.assertSettings(TIMEOUT);
             assertThat(connection.assertRstStream(1, TIMEOUT).errorCode(), is(Http2ErrorCode.PROTOCOL));
 
             // The first dynamic index must still refer to the entry after the invalid field.
@@ -102,13 +100,19 @@ class InvalidTrailersTest {
     @Test
     void ordinaryTrailersAreAccepted(Http2TestClient client) {
         try (Http2TestConnection connection = client.createConnection()) {
-            writeHeaders(connection, 1, REQUEST, false);
+            startRequest(connection);
             writeHeaders(connection, 1, new byte[] {0x00, 0x01, 'x', 0x01, 'y'}, true);
-            connection.assertSettings(TIMEOUT);
-            connection.assertWindowsUpdate(0, TIMEOUT);
-            connection.assertSettings(TIMEOUT);
             assertResponse(connection, 1, "missing");
         }
+    }
+
+    private static void startRequest(Http2TestConnection connection) {
+        writeHeaders(connection, 1, REQUEST, false);
+        connection.assertSettings(TIMEOUT);
+        connection.assertWindowsUpdate(0, TIMEOUT);
+        connection.assertSettings(TIMEOUT);
+        // The server sends 100 Continue when the route starts consuming the request body.
+        assertThat(connection.assertHeaders(1, TIMEOUT).status(), is(Status.CONTINUE_100));
     }
 
     private static void writeHeaders(Http2TestConnection connection, int streamId, byte[] block, boolean endStream) {
