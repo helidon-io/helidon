@@ -17,22 +17,30 @@ package io.helidon.data.jdbc.codegen;
 
 import java.util.ArrayList;
 import java.util.IdentityHashMap;
-import java.util.Iterator;
 import java.util.List;
 import java.util.Map;
-import java.util.NoSuchElementException;
-import java.util.Objects;
 import java.util.Set;
-import java.util.stream.IntStream;
 
 import io.helidon.codegen.classmodel.Method;
+import io.helidon.common.types.TypeName;
 import io.helidon.common.types.TypeNames;
 import io.helidon.common.types.TypedElementInfo;
 
 /**
- * Emits source adapters that align inputs during capture through the public batch terminal.
+ * Generates adapters that advance batch sources together and pass their values to {@code executeBatch}.
  */
 final class JdbcBatchGenerator {
+    static final List<TypeName> ADAPTER_TYPES = List.of(
+            JdbcCodegenTypes.ITERABLE,
+            JdbcCodegenTypes.ITERATOR,
+            JdbcCodegenTypes.INT_STREAM,
+            JdbcCodegenTypes.OBJECTS,
+            JdbcCodegenTypes.ILLEGAL_ARGUMENT_EXCEPTION,
+            JdbcCodegenTypes.NO_SUCH_ELEMENT_EXCEPTION,
+            JdbcCodegenTypes.JDBC_CLIENT,
+            JdbcCodegenTypes.GENERATED_JDBC_DATA,
+            JdbcCodegenTypes.JDBC_TYPE);
+
     private JdbcBatchGenerator() {
     }
 
@@ -49,7 +57,7 @@ final class JdbcBatchGenerator {
         List<String> elements = new ArrayList<>();
         List<String> available = new ArrayList<>();
         for (JdbcBatchPlan.Source source : batch.sources()) {
-            method.addContent(Objects.class).addContent(".requireNonNull(")
+            method.addContent(JdbcCodegenTypes.OBJECTS).addContent(".requireNonNull(")
                     .addContent(parameterNames.get(source.parameter().elementName()))
                     .addContentLine(", \"The batch source must not be null.\");");
             iterators.add(unique(names, "iterator"));
@@ -64,40 +72,41 @@ final class JdbcBatchGenerator {
                     .addContent(JdbcCodegenConstants.JDBC_CLIENT_NAME).addContent(", " + plan.sqlFieldName() + ", ")
                     .addContent(String.valueOf(plan.parameterPlan().parameterCount())).addContentLine(");");
         }
-        // Iterator failures must occur after the terminal has claimed the statement stage.
-        method.addContent(Iterable.class).addContent("<" + rowType + "> " + rows + " = () -> {\n");
+        // Open the iterators inside the adapter so a failure consumes the statement like any other capture failure.
+        method.addContent(JdbcCodegenTypes.ITERABLE).addContent("<" + rowType + "> " + rows + " = () -> {\n");
         for (int i = 0; i < batch.sources().size(); i++) {
             JdbcBatchPlan.Source source = batch.sources().get(i);
             String parameter = parameterNames.get(source.parameter().elementName());
-            method.addContent(Iterator.class).addContent("<");
+            // An inherited member type can hide the simple name Iterator even when the import is available.
+            method.addContent(JdbcCodegenTypes.ITERATOR.resolvedName()).addContent("<");
             if (source.element().primitive()) {
-                // An inherited application type can hide a boxed type absent from the method signature.
+                // Qualify boxed element types so inherited member types cannot hide them.
                 method.addContent(source.element().boxed().resolvedName());
             } else {
                 method.addContent(source.element());
             }
             method.addContent("> " + iterators.get(i) + " = ");
             if (source.array()) {
-                method.addContent(IntStream.class).addContent(".range(0, " + parameter + ".length)")
+                method.addContent(JdbcCodegenTypes.INT_STREAM).addContent(".range(0, " + parameter + ".length)")
                         .addContent(".mapToObj(" + index + " -> " + parameter + "[" + index + "]).iterator()");
             } else {
                 method.addContent(parameter + (source.iterable() ? ".iterator()" : ""));
             }
             method.addContentLine(";");
-            // An application supplied Iterable can return a null iterator.
             if (source.iterable()) {
-                method.addContent(Objects.class).addContent(".requireNonNull(" + iterators.get(i))
+                method.addContent(JdbcCodegenTypes.OBJECTS).addContent(".requireNonNull(" + iterators.get(i))
                         .addContentLine(", \"The batch iterator must not be null.\");");
             }
         }
-        method.addContent("return new ").addContent(Iterator.class).addContentLine("<" + rowType + ">() {")
+        method.addContent("return new ").addContent(JdbcCodegenTypes.ITERATOR.resolvedName())
+                .addContentLine("<" + rowType + ">() {")
                 .addContentLine("public boolean hasNext() {");
         for (int i = 0; i < iterators.size(); i++) {
             method.addContentLine("boolean " + available.get(i) + " = " + iterators.get(i) + ".hasNext();");
         }
         for (int i = 1; i < iterators.size(); i++) {
             method.addContentLine("if (" + available.getFirst() + " != " + available.get(i) + ") {")
-                    .addContent("throw new ").addContent(IllegalArgumentException.class)
+                    .addContent("throw new ").addContent(JdbcCodegenTypes.ILLEGAL_ARGUMENT_EXCEPTION)
                     .addContentLine("(\"Batch sources must have equal lengths.\");")
                     .addContentLine("}");
         }
@@ -105,13 +114,13 @@ final class JdbcBatchGenerator {
                 .addContentLine("}")
                 .addContentLine("public " + rowType + " next() {")
                 .addContentLine("if (!hasNext()) {")
-                .addContent("throw new ").addContent(NoSuchElementException.class).addContentLine("();")
+                .addContent("throw new ").addContent(JdbcCodegenTypes.NO_SUCH_ELEMENT_EXCEPTION).addContentLine("();")
                 .addContentLine("}");
         for (int i = 0; i < iterators.size(); i++) {
             boolean record = !JdbcScalarTypes.isScalar(batch.sources().get(i).element());
             method.addContent("var " + elements.get(i) + " = ");
             if (record) {
-                method.addContent(Objects.class).addContent(".requireNonNull(");
+                method.addContent(JdbcCodegenTypes.OBJECTS).addContent(".requireNonNull(");
             }
             method.addContent(iterators.get(i) + ".next()");
             if (record) {
@@ -134,9 +143,9 @@ final class JdbcBatchGenerator {
         method.addContentLine(statement + ".executeBatch(" + rows + ", "
                 + (batch.batchSize() == 0 ? "" : batch.batchSize() + ", ")
                 + "(" + bindings + ", " + row + ") -> {");
-        method.addContent(Objects.class).addContent(".requireNonNull(" + bindings)
+        method.addContent(JdbcCodegenTypes.OBJECTS).addContent(".requireNonNull(" + bindings)
                 .addContentLine(", \"The batch bindings must not be null.\");")
-                .addContent(Objects.class).addContent(".requireNonNull(" + row)
+                .addContent(JdbcCodegenTypes.OBJECTS).addContent(".requireNonNull(" + row)
                 .addContentLine(", \"The batch item must not be null.\");");
         Map<TypedElementInfo, Integer> slots = new IdentityHashMap<>();
         for (int i = 0; i < batch.values().size(); i++) {

@@ -1698,6 +1698,182 @@ class JdbcBatchGenerationTest {
         }
     }
 
+    @Test
+    void compilesInheritedRecordsNamedIterator() {
+        for (boolean configured : List.of(false, true)) {
+            String sql = configured ? "${app.insert:INSERT INTO T VALUES (?)}" : "INSERT INTO T VALUES (?)";
+            TestCompiler.Result result = compile("BatchRepository.java", """
+                    package example;
+                    import io.helidon.data.Data;
+                    import io.helidon.data.jdbc.Jdbc;
+                    import io.helidon.data.jdbc.JdbcClient;
+                    interface Parent<T> {
+                        record Iterator(int id) { }
+                        @Jdbc.Statement("%1$s")
+                        JdbcClient.BatchResult inherited(Iterable<T> values);
+                    }
+                    @Data.Repository @Data.Provider("jdbc")
+                    interface BatchRepository extends Parent<String> {
+                        record Item(String name) { }
+                        @Jdbc.Statement("%1$s")
+                        @Jdbc.Execution(Jdbc.ExecutionType.BATCH)
+                        void iterator(java.util.Iterator<String> values);
+                        @Jdbc.Statement("%1$s")
+                        JdbcClient.BatchResult records(Iterable<Item> values);
+                        @Jdbc.Statement("%1$s")
+                        JdbcClient.BatchResult primitives(int[] values);
+                        @Jdbc.Statement("%1$s")
+                        JdbcClient.BatchResult array(String[] values);
+                        @Jdbc.Statement("%1$s")
+                        @Jdbc.BatchSize(2)
+                        JdbcClient.BatchResult varargs(String... values);
+                    }
+                    """.formatted(sql));
+            assertThat("Iterator record compilation with configured=" + configured + ".\n" + result.diagnostics(),
+                       result.success(), is(true));
+        }
+    }
+
+    @Test
+    void compilesIteratorSignaturesWithIndependentImports() {
+        for (boolean configured : List.of(false, true)) {
+            String sql = configured ? "${app.insert:INSERT INTO T VALUES (?)}" : "INSERT INTO T VALUES (?)";
+            String pairSql = configured ? "${app.pair:INSERT INTO T VALUES (?, ?)}" : "INSERT INTO T VALUES (?, ?)";
+            var cases = List.of(
+                    Map.entry("Direct iterator first", """
+                            @Jdbc.Statement("%s")
+                            JdbcClient.BatchResult insert(java.util.Iterator<String> first,
+                                                          Names<java.util.Iterator<String>> second);
+                            """.formatted(pairSql)),
+                    Map.entry("Nested iterator first", """
+                            @Jdbc.Statement("%s")
+                            JdbcClient.BatchResult insert(Names<java.util.Iterator<String>> first,
+                                                          java.util.Iterator<String> second);
+                            """.formatted(pairSql)),
+                    Map.entry("Iterator in a separate method", """
+                            @Jdbc.Statement("%1$s")
+                            JdbcClient.BatchResult insert(java.util.Iterator<String> values);
+                            @Jdbc.Statement("%1$s")
+                            JdbcClient.BatchResult insertNames(Names<java.util.Iterator<String>> values);
+                            """.formatted(sql)));
+            for (var scenario : cases) {
+                TestCompiler.Result result = compile("BatchRepository.java", """
+                        package example;
+                        import io.helidon.data.Data;
+                        import io.helidon.data.jdbc.Jdbc;
+                        import io.helidon.data.jdbc.JdbcClient;
+                        interface Parent {
+                            record Iterator(int id) { }
+                        }
+                        interface Names<T> extends Iterable<String> { }
+                        @Data.Repository @Data.Provider("jdbc")
+                        interface BatchRepository extends Parent {
+                        %s
+                        }
+                        """.formatted(scenario.getValue().indent(4)));
+                String sqlKind = configured ? "configured SQL" : "literal SQL";
+                assertThat(scenario.getKey() + " must compile with " + sqlKind + ".\n" + result.diagnostics(),
+                           result.success(), is(true));
+            }
+        }
+    }
+
+    @Test
+    void compilesArrayWithInheritedIterableRecord() {
+        for (boolean configured : List.of(false, true)) {
+            String sql = configured ? "${app.insert:INSERT INTO T VALUES (?)}" : "INSERT INTO T VALUES (?)";
+            TestCompiler.Result result = compile("BatchRepository.java", """
+                    package example;
+                    import io.helidon.data.Data;
+                    import io.helidon.data.jdbc.Jdbc;
+                    import io.helidon.data.jdbc.JdbcClient;
+                    interface Parent {
+                        record Iterable(int id) { }
+                    }
+                    @Data.Repository @Data.Provider("jdbc")
+                    interface BatchRepository extends Parent {
+                        @Jdbc.Statement("%s")
+                        JdbcClient.BatchResult insert(int[] values);
+                    }
+                    """.formatted(sql));
+            String sqlKind = configured ? "configured SQL" : "literal SQL";
+            assertThat("The array batch must compile with " + sqlKind + ".\n" + result.diagnostics(),
+                       result.success(), is(true));
+        }
+    }
+
+    @Test
+    void compilesBatchWithInheritedAdapterTypeNames() throws IOException {
+        for (boolean configured : List.of(false, true)) {
+            String sql = configured ? "${app.insert:INSERT INTO T VALUES (:java, :io)}" : "INSERT INTO T VALUES (:java, :io)";
+            TestCompiler.Result result = compile("BatchRepository.java", """
+                    package example;
+                    import io.helidon.data.Data;
+                    import io.helidon.data.jdbc.Jdbc;
+                    interface Parent {
+                        record Objects(int id) { }
+                        record IntStream(int id) { }
+                        record IllegalArgumentException(int id) { }
+                        record NoSuchElementException(int id) { }
+                        record JdbcClient(int id) { }
+                        record GeneratedJdbcData(int id) { }
+                        record JDBCType(int id) { }
+                    }
+                    @Data.Repository @Data.Provider("jdbc")
+                    interface BatchRepository extends Parent {
+                        @Jdbc.Statement("%s")
+                        io.helidon.data.jdbc.JdbcClient.BatchResult insert(int[] java, Iterable<String> io);
+                        @Jdbc.Statement("UPDATE T SET NAME = :java WHERE LABEL = :io")
+                        @Jdbc.Execution(Jdbc.ExecutionType.UPDATE)
+                        int update(String java, String io);
+                    }
+                    """.formatted(sql));
+            String sqlKind = configured ? "configured SQL" : "literal SQL";
+            assertThat("The batch adapter types must resolve with " + sqlKind + ".\n" + result.diagnostics(),
+                       result.success(), is(true));
+            if (configured) {
+                String source = Files.readString(result.sourceOutput().resolve("example/BatchRepository__Jdbc.java"));
+                assertThat("Configured batch array bind name", source, containsString(".bind(\"java\","));
+                assertThat("Configured batch nullable bind name", source, containsString(".bindNull(\"io\","));
+            }
+        }
+    }
+
+    @Test
+    void compilesBatchTypeCollisionsFromBinaryContracts() {
+        for (boolean configured : List.of(false, true)) {
+            String sql = configured ? "${app.insert:INSERT INTO T VALUES (?)}" : "INSERT INTO T VALUES (?)";
+            String pairSql = configured ? "${app.pair:INSERT INTO T VALUES (?, ?)}" : "INSERT INTO T VALUES (?, ?)";
+            TestCompiler.Result parent = compile("Parent.java", """
+                    package example;
+                    import io.helidon.data.jdbc.Jdbc;
+                    import io.helidon.data.jdbc.JdbcClient;
+                    public interface Parent<T> {
+                        record Iterator(int id) { }
+                        record Iterable(int id) { }
+                        interface Names<S> extends java.lang.Iterable<String> { }
+                        @Jdbc.Statement("%1$s")
+                        JdbcClient.BatchResult inherited(java.lang.Iterable<T> values);
+                        @Jdbc.Statement("%1$s")
+                        JdbcClient.BatchResult array(int[] values);
+                        @Jdbc.Statement("%2$s")
+                        JdbcClient.BatchResult insert(java.util.Iterator<T> first, Names<java.util.Iterator<String>> second);
+                    }
+                    """.formatted(sql, pairSql));
+            String scenario = configured ? "configured SQL" : "literal SQL";
+            assertThat("The parent contract must compile with " + scenario + ".\n" + parent.diagnostics(),
+                       parent.success(), is(true));
+            TestCompiler.Result child = compile("BatchRepository.java", """
+                    package example;
+                    import io.helidon.data.Data;
+                    @Data.Repository @Data.Provider("jdbc")
+                    interface BatchRepository extends Parent<String> { }
+                    """, parent.classOutput());
+            assertThat("The generated override must compile with " + scenario + ".\n" + child.diagnostics(),
+                       child.success(), is(true));
+        }
+    }
+
     private static String batchTypeNameCollisions(boolean configured) {
         String single = "INSERT INTO T VALUES (?)";
         String pair = "INSERT INTO T VALUES (?, ?)";

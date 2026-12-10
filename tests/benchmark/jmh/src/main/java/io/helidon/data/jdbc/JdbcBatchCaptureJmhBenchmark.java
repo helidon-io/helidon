@@ -96,7 +96,7 @@ public class JdbcBatchCaptureJmhBenchmark {
     }
 
     /**
-     * Establishes the control for scalar inputs that need no mutable snapshot.
+     * Binds the same immutable string at each payload position.
      *
      * @param input The state supplies the payloads and marker counts.
      * @return The list retains every captured row.
@@ -122,7 +122,7 @@ public class JdbcBatchCaptureJmhBenchmark {
     }
 
     /**
-     * Captures a new value after a mutation near the end of each binary input.
+     * Reuses the same array, changing its last byte before each bind when the array is nonempty.
      *
      * @param input The state supplies the payloads and marker counts.
      * @return The list retains every captured row.

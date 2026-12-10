@@ -15,7 +15,11 @@
  */
 package io.helidon.data.jdbc.codegen;
 
+import java.util.Iterator;
 import java.util.List;
+import java.util.NoSuchElementException;
+import java.util.Objects;
+import java.util.stream.IntStream;
 
 import io.helidon.common.types.TypeName;
 
@@ -45,6 +49,12 @@ final class JdbcCodegenTypes {
     static final TypeName SERVICE_SINGLETON = TypeName.create("io.helidon.service.registry.Service.Singleton");
     static final TypeName SERVICE_NAMED = TypeName.create("io.helidon.service.registry.Service.Named");
     static final TypeName JDBC_TYPE = TypeName.create("java.sql.JDBCType");
+    static final TypeName ITERABLE = TypeName.create(Iterable.class);
+    static final TypeName ITERATOR = TypeName.create(Iterator.class);
+    static final TypeName INT_STREAM = TypeName.create(IntStream.class);
+    static final TypeName OBJECTS = TypeName.create(Objects.class);
+    static final TypeName ILLEGAL_ARGUMENT_EXCEPTION = TypeName.create(IllegalArgumentException.class);
+    static final TypeName NO_SUCH_ELEMENT_EXCEPTION = TypeName.create(NoSuchElementException.class);
     static final TypeName TX_MANDATORY = TypeName.create("io.helidon.transaction.Tx.Mandatory");
     static final TypeName TX_NEW = TypeName.create("io.helidon.transaction.Tx.New");
     static final TypeName TX_NEVER = TypeName.create("io.helidon.transaction.Tx.Never");

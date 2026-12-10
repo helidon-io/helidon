@@ -27,6 +27,7 @@ import java.time.Duration;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.List;
+import java.util.Map;
 import java.util.NoSuchElementException;
 import java.util.OptionalLong;
 import java.util.concurrent.ConcurrentLinkedQueue;
@@ -200,17 +201,22 @@ class JdbcBatchTest {
     void failedBinaryCaptureExpiresItsViewBeforeAcquisition() throws Exception {
         for (boolean reusable : List.of(false, true)) {
             setup();
+            String scenario = reusable ? "The reusable statement" : "The fresh statement";
             JdbcClient.BatchBindings[] escaped = new JdbcClient.BatchBindings[1];
             IllegalStateException expected = new IllegalStateException("The application rejected binary capture.");
             JdbcClient.Statement statement = stage(reusable, "INSERT INTO T VALUES (?, ?)");
-            assertThat(assertThrows(IllegalStateException.class, () -> statement.executeBatch(List.of(new byte[] {1}),
+            IllegalStateException failure = assertThrows(IllegalStateException.class,
+                    () -> statement.executeBatch(List.of(new byte[] {1}),
                     1, (bindings, value) -> {
                         escaped[0] = bindings;
                         bindings.bind(1, value).bind(2, value);
                         throw expected;
-                    })), sameInstance(expected));
-            assertThrows(IllegalStateException.class, () -> escaped[0].bind(1, new byte[] {2}));
-            assertThrows(IllegalStateException.class, () -> statement.executeBatch(List.of(), 1, (_, _) -> { }));
+                    }), scenario + " must propagate the binary capture failure.");
+            assertThat(scenario + " must preserve the binary capture exception.", failure, sameInstance(expected));
+            assertThrows(IllegalStateException.class, () -> escaped[0].bind(1, new byte[] {2}),
+                         scenario + " must expire the failed binary capture view.");
+            assertThrows(IllegalStateException.class, () -> statement.executeBatch(List.of(), 1, (_, _) -> { }),
+                         scenario + " must consume the terminal after binary capture fails.");
             verifyZeroInteractions(source, connection, prepared);
         }
     }
@@ -251,21 +257,30 @@ class JdbcBatchTest {
 
     @Test
     void reusableDefinitionsConsumeEmptyBatchWithoutAcquisition() {
-        JdbcClient.BatchBinder<Integer> binder = (_, _) -> {
-            throw new AssertionError("Empty batches must not invoke the binder.");
-        };
-        List<JdbcClient.Statement> stages = List.of(
-                client.prepare("INSERT INTO T VALUES (?)").get(),
-                client.prepare("INSERT INTO T VALUES (:value)").get(),
-                client.prepare("INSERT INTO T VALUES (?)", List.of("value")).get(),
-                client.prepare("INSERT INTO T VALUES (:value)", List.of("value")).get(),
-                client.prepare("DELETE FROM T").get());
-        for (JdbcClient.Statement stage : stages) {
-            assertThrows(NullPointerException.class, () -> stage.executeBatch(null, null));
-            assertThrows(NullPointerException.class, () -> stage.executeBatch(List.of(), null));
-            assertThat(stage.executeBatch(List.of(), binder).totalUpdateCount(), is(OptionalLong.of(0)));
-            assertThrows(IllegalStateException.class, () -> stage.executeBatch(List.of(), binder));
-            assertThrows(IllegalStateException.class, () -> stage.map(String.class));
+        List<Map.Entry<String, JdbcClient.Statement>> definitions = List.of(
+                Map.entry("The positional definition", client.prepare("INSERT INTO T VALUES (?)").get()),
+                Map.entry("The named definition", client.prepare("INSERT INTO T VALUES (:value)").get()),
+                Map.entry("The positional definition with ordered names",
+                          client.prepare("INSERT INTO T VALUES (?)", List.of("value")).get()),
+                Map.entry("The named definition with ordered names",
+                          client.prepare("INSERT INTO T VALUES (:value)", List.of("value")).get()),
+                Map.entry("The marker free definition", client.prepare("DELETE FROM T").get()));
+        for (Map.Entry<String, JdbcClient.Statement> definition : definitions) {
+            String scenario = definition.getKey();
+            JdbcClient.Statement stage = definition.getValue();
+            JdbcClient.BatchBinder<Integer> binder = (_, _) -> {
+                throw new AssertionError(scenario + " must not invoke the binder for an empty batch.");
+            };
+            assertThrows(NullPointerException.class, () -> stage.executeBatch(null, null),
+                         scenario + " must reject a null source and binder.");
+            assertThrows(NullPointerException.class, () -> stage.executeBatch(List.of(), null),
+                         scenario + " must reject a null binder for an empty batch.");
+            assertThat(scenario + " must report an exact zero total for an empty batch.",
+                       stage.executeBatch(List.of(), binder).totalUpdateCount(), is(OptionalLong.of(0)));
+            assertThrows(IllegalStateException.class, () -> stage.executeBatch(List.of(), binder),
+                         scenario + " must consume the batch terminal after an empty batch.");
+            assertThrows(IllegalStateException.class, () -> stage.map(String.class),
+                         scenario + " must prevent mapping after an empty batch.");
         }
         verifyZeroInteractions(source, connection, prepared);
     }

@@ -43,7 +43,7 @@ import org.openjdk.jmh.annotations.Warmup;
 
 /**
  * Measures generated batch execution and result construction with controlled JDBC counts.
- * JDBC doubles are created during setup and contribute the same dispatch cost to each revision.
+ * Setup creates JDBC doubles. The execution measurements include their dispatch and binding costs.
  */
 @BenchmarkMode(Mode.AverageTime)
 @OutputTimeUnit(TimeUnit.MICROSECONDS)
@@ -52,7 +52,7 @@ import org.openjdk.jmh.annotations.Warmup;
 @Fork(3)
 public class JdbcBatchResultJmhBenchmark {
     /**
-     * Executes an actual generated void method without inspecting its discarded result.
+     * Calls a generated {@code void} batch method and observes its JDBC bindings.
      *
      * @param input The state supplies the repository and captured values.
      * @return The checksum makes JDBC binding observable.
@@ -78,7 +78,7 @@ public class JdbcBatchResultJmhBenchmark {
     }
 
     /**
-     * Executes the equivalent result method and reads every detached outcome.
+     * Calls the matching result method and reads the total and every entry.
      *
      * @param input The state supplies the repository and captured values.
      * @return The checksum includes the detached counts and JDBC bindings.
@@ -96,7 +96,7 @@ public class JdbcBatchResultJmhBenchmark {
     }
 
     /**
-     * Reads the total without creating individual entries.
+     * Reads only the total update count.
      *
      * @param input The state supplies the repository and captured values.
      * @return The checksum includes the total and JDBC bindings.
@@ -124,7 +124,7 @@ public class JdbcBatchResultJmhBenchmark {
     }
 
     /**
-     * Reads every entry twice and obtains the view for each indexed read.
+     * Reads every entry twice and calls {@code entries()} for each indexed read.
      *
      * @param input The state supplies the repository and captured values.
      * @return The checksum includes the repeated counts and JDBC bindings.
@@ -145,10 +145,10 @@ public class JdbcBatchResultJmhBenchmark {
     }
 
     /**
-     * Isolates accumulation and result freezing from capture and JDBC dispatch.
+     * Records counts in a fresh accumulator and freezes the result.
      *
      * @param input The state supplies exact counts.
-     * @return The detached result escapes to the JMH consumer.
+     * @return JMH consumes the detached result.
      * @throws NullPointerException The input is null.
      */
     @Benchmark
@@ -162,7 +162,7 @@ public class JdbcBatchResultJmhBenchmark {
     }
 
     /**
-     * Keeps void and result methods on the same generated public execution path.
+     * Pairs generated {@code void} and result methods that call the same JDBC batch terminal.
      */
     @Data.Repository
     @Data.Provider("jdbc")
@@ -201,7 +201,7 @@ public class JdbcBatchResultJmhBenchmark {
     }
 
     /**
-     * Supplies thread confined repositories and JDBC doubles without a database server.
+     * Gives each benchmark thread its own repositories and JDBC doubles.
      */
     @State(Scope.Thread)
     // JMH assigns the public parameter fields before invoking setup.

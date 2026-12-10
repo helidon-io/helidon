@@ -60,8 +60,8 @@ final class JdbcBatchResult implements JdbcClient.BatchResult {
     }
 
     /**
-     * Retains global evidence without copying the full result between submissions.
-     * Freezing publishes the buffer and prevents further writes on this execution thread.
+     * Copies driver counts into one buffer indexed by position in the full batch.
+     * Freezing hands the buffer to the immutable result and prevents further writes.
      */
     static final class Accumulator {
         private final int[] counts;
@@ -101,7 +101,7 @@ final class JdbcBatchResult implements JdbcClient.BatchResult {
     }
 
     /**
-     * Creates entries only when a caller reads the detached count snapshot.
+     * Creates an entry on demand from the captured count at its input position.
      */
     private static final class Entries extends AbstractList<Entry> implements RandomAccess {
         private final int[] counts;

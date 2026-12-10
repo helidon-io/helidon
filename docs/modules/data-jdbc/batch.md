@@ -3,14 +3,13 @@ description: "Execute prepared DML batches and inspect individual outcomes"
 -->
 # Batch Processing
 
-Use a batch when several items supply values for the same `INSERT`, `UPDATE`, or
-`DELETE` statement. Helidon captures a complete parameter set for each item before
-JDBC execution. Generated repositories and imperative applications use the same
-execution path. `BatchResult` provides immutable outcomes in input order.
+Use a batch to run the same `INSERT`, `UPDATE`, or `DELETE` statement for several
+items. Helidon captures every parameter set before acquiring JDBC resources, then
+reuses one prepared statement. `BatchResult` provides immutable outcomes in input order.
 
-Batching reuses one prepared statement. It creates no transaction and does not
-guarantee one network exchange. When the work fits one set-based SQL statement,
-that statement may be simpler.
+Batching leaves transaction boundaries to the caller. The driver determines how many
+network exchanges a submission requires. If one set-based SQL statement can do the
+work, consider using it directly.
 
 The examples use a CONTACT table with application-supplied identifiers. Client setup
 and repository generation follow the existing [configuration](data-jdbc.md#configuration)
@@ -18,11 +17,10 @@ and [annotation processing](declarative.md#annotation-processing) guidance.
 
 ## Declarative Repositories
 
-With the default `AUTO` execution, a method returning exactly `JdbcClient.BatchResult`
-selects batching unless row mapping or generated keys select another operation.
-Omitting `@Jdbc.Execution` has the same effect as selecting `AUTO`. Explicit execution
-choices retain their meaning. Batch SQL can be literal or loaded from application
-configuration. Every batch method requires at least one source that supplies a bound value.
+Omit `@Jdbc.Execution` or use `AUTO` to infer batching from an exact
+`JdbcClient.BatchResult` return type, provided that the method requests neither row
+mapping nor generated keys. To batch a `void` method, select `BATCH` explicitly.
+Use literal or configured SQL and include at least one source that supplies a bound value.
 
 ```java
 import io.helidon.common.Api;
@@ -63,19 +61,18 @@ becomes typed SQL NULL using the JDBC type for `String`.
 identifier, reused at both `:ids` positions. `updateStatus` uses positional binding,
 repeating `status` for every identifier.
 
-Return `JdbcClient.BatchResult` to inspect per-item statuses and update counts, and
-the exact total when available. The only other supported batch return type is `void`,
-which discards a successful result and requires explicit `BATCH` selection. Failures
-still expose available outcomes through `JdbcBatchException`. Batch methods cannot
-return counts directly as `int`, `long`, `int[]`, or `long[]`.
+Return `JdbcClient.BatchResult` to inspect item statuses, counts, and the exact total
+when available. Use `void` to discard a successful result. In both cases,
+`JdbcBatchException` preserves the available outcomes on JDBC failure. Batch methods
+cannot return counts directly as `int`, `long`, `int[]`, or `long[]`.
 
 `BATCH` cannot be combined with `@Jdbc.GeneratedKeys` or `@Jdbc.RowMapper`. These
 combinations fail compilation. Flat-record sources supply input bindings and do not
 enable result mapping. Use ordinary [generated-key operations](declarative.md#return-generated-keys)
 or [query result mapping](declarative.md#result-mapping) when those outputs are required.
 
-Collections, wrapped results such as `Optional<JdbcClient.BatchResult>`, and subtypes
-of `BatchResult` do not independently select batching. See
+Input containers, wrapped results such as `Optional<JdbcClient.BatchResult>`, and
+subtypes of `BatchResult` do not select batching. See
 [Execution Types](declarative.md#execution-types) for the shared selection rules.
 
 ### SQL From Configuration
@@ -94,10 +91,10 @@ Markers may repeat or appear in a different order. See
 [SQL In Configuration](configured-statements.md#declarative-repositories) for lookup
 rules and optional defaults.
 
-Known defaults are checked during compilation. Deployment SQL is resolved and validated
-when the repository is activated, before source traversal or batch JDBC acquisition,
-including for empty input. Activation can be lazy, and client or data source activation
-can happen first. The resolved SQL remains fixed for that repository instance; see
+Helidon validates inline defaults at compilation. It resolves and validates deployment
+SQL when the repository activates, before source traversal or batch JDBC acquisition,
+even for empty input. Activation can be lazy, and the client or data source can activate
+first. The repository instance keeps the resolved SQL. See
 [Lifetime and Configuration Changes](configured-statements.md#lifetime-and-configuration-changes).
 
 ## Imperative Applications
@@ -139,10 +136,9 @@ JdbcClient.BatchResult result = jdbcClient.create("""
         });
 ```
 
-The source, binder, and items must not be `null`. The binder can read application items
-and surrounding constants. `bind` requires a [supported scalar](declarative.md#supported-scalar-types)
-that is not `null`. `bindNull` supplies SQL NULL and requires an explicit `JDBCType`
-argument that is not `null`.
+Supply a non-null source, binder, and item values. Use `bind` for a non-null
+[supported scalar](declarative.md#supported-scalar-types) and `bindNull` with an
+explicit `JDBCType` for SQL `NULL`.
 
 Prepared definitions also support batching. Here, `config` is the application root
 `Config`, and `contacts` is the list above. The key `application.contacts.update-status`
@@ -175,9 +171,9 @@ shared preparation and input-name rules.
 
 ## Sources and Parameter Binding
 
-Each declarative batch item combines one element from every source and the ordinary
-scalar constants. Sources contribute values to repeated executions. They do not
-expand an SQL `IN` list within one execution.
+Each declarative batch item combines one element from each source with any scalar
+constants. To use an SQL `IN` list, supply a separate parameter and marker for each
+value in that list.
 
 | Input | Behavior |
 | --- | --- |
@@ -198,23 +194,20 @@ accessor is evaluated once per item, even when a marker repeats. Raw or unresolv
 source types, wildcard elements, multidimensional arrays, nested records, arbitrary
 beans, and stream or publisher sources are unsupported.
 
-Named scalar inputs use their explicit or inherited `@Data.Param` alias, falling back
-to the resolved Java name. Flat records use component names without a record prefix.
-A record source cannot declare `@Data.Param`. Named SQL requires a known, unique name
-for every scalar input. Collisions between components or scalar inputs make named SQL
-ambiguous. Literal SQL and known defaults are checked at compilation; deployment SQL
-is checked at repository activation. A configured method without aliases can still
-use positional SQL when names collide or Java names were not retained.
+Named binding uses each scalar input's explicit or inherited `@Data.Param` alias,
+or its resolved Java name when it has no alias. Record components use their own names
+without a prefix. `@Data.Param` applies only to scalar sources and constants.
 
-A configured method using `@Data.Param` must provide known, unique names for every
-input. A declaration that cannot support named SQL fails compilation.
+Named SQL needs a known, unique name for every input. If any input uses an alias,
+both defaults and deployment SQL must use named markers, and a declaration with missing
+or duplicate names fails compilation. A configured method without aliases can use
+positional SQL when names collide or Java parameter names are unavailable.
 
 Positional SQL binds parameters in declaration order and record components in component
 order, allowing record sources with duplicate component names. Every bindable input
 must be used, and the marker count must match the expanded scalar values. Repeated
-named markers reuse the captured value at each physical position. Named and positional
-markers cannot be mixed. `@Data.Param` requires named SQL in both defaults and
-deployment replacements.
+named markers reuse the captured value at each physical position. Use one marker
+style per statement.
 
 See [Statement Parameters](declarative.md#statement-parameters) for alias syntax,
 inheritance, Java parameter name requirements, and SQL NULL predicates, and
@@ -222,18 +215,17 @@ inheritance, Java parameter name requirements, and SQL NULL predicates, and
 
 ## Capture and Binding Lifetime
 
-Helidon checks the source, binder, and statement state before traversing the source.
-The statement becomes unavailable for another execution before capture begins.
-All bindings are validated before JDBC resources are acquired.
+Helidon checks the source, binder, and statement state before claiming the
+statement. It then captures and validates all bindings before acquiring JDBC resources.
 
 Each callback must assign every physical position exactly once. A named assignment can
 fill several positions. Assigning a position by both name and index is a duplicate.
 A duplicate assignment, unknown name, out-of-range position, or unsupported value
-throws `IllegalArgumentException`. Leaving any SQL parameter position unbound throws
-`IllegalStateException`. A statement with existing ordinary bindings is rejected with
-`IllegalArgumentException` before traversal and remains usable for ordinary execution.
-Once capture starts, the statement cannot execute again, including after source or
-binder failure. Previously selected row or generated-key stages cannot execute afterward.
+throws `IllegalArgumentException`. An unbound position throws `IllegalStateException`.
+If the statement already has ordinary bindings, `executeBatch` throws
+`IllegalArgumentException` and leaves it available for ordinary execution. Starting
+capture consumes the statement and any row or generated-key stages selected from it,
+even if the source or binder fails.
 Create a fresh statement through the same client or prepared definition for later operations.
 
 The binding view is valid only during its callback on the calling thread. It expires
@@ -241,10 +233,9 @@ when the callback returns or throws. Later use or use from another thread throws
 `IllegalStateException`. Null reference arguments are rejected first. Do not retain
 the view or use it for asynchronous work.
 
-Capture copies mutable byte arrays and SQL `Date`, `Time`, and `Timestamp` values when
-bound, preserving timestamp nanoseconds. It copies bound values rather than the whole
-application object graph. The application remains responsible for concurrent source
-mutation.
+Capture copies byte arrays and SQL `Date`, `Time`, and `Timestamp` values at bind time,
+preserving timestamp nanoseconds. The application must coordinate concurrent changes
+to its inputs.
 
 `bindNull` captures a JDBC type without calling the driver. The type must support SQL
 NULL without a database type name. `NULL`, `REF_CURSOR`, `ARRAY`, `DISTINCT`,
@@ -257,25 +248,21 @@ transaction still follows its own lifecycle.
 
 ## Outcomes and Partial Failures
 
-`JdbcClient.BatchResult` contains execution statuses and update counts. It does not
-contain generated identifiers or mapped result rows.
-
 `BatchResult.entries()` is an immutable list with one entry per captured item in
-encounter order. Each zero-based `itemIndex()` identifies an input position across
-all submissions, not a database identifier. Results retain neither the original items
-nor JDBC resources and can be retained after execution.
+input order. Each zero-based `itemIndex()` identifies the item's position in the
+full input, across all submissions. The result can outlive the inputs and JDBC resources.
 
 | Status | `updateCount()` | Meaning |
 | --- | --- | --- |
 | `EXACT_COUNT` | Present, including zero | The driver reported an exact nonnegative affected-row count. |
 | `SUCCESS_NO_INFO` | Empty | The driver reported success without an exact count. |
 | `EXECUTE_FAILED` | Empty | The driver explicitly reported item failure. |
-| `NOT_REPORTED` | Empty | The outcome of this item is unknown. It does not establish whether the item was attempted, skipped, committed, or rolled back. |
+| `NOT_REPORTED` | Empty | The available counts leave this item's execution outcome unknown. |
 
 Successful returns contain only `EXACT_COUNT` and `SUCCESS_NO_INFO` entries.
 `totalUpdateCount()` is present only when every count is exact and the sum fits in a
-`long`. It never returns a partial sum. Empty input has exact total zero. JDBC integer
-counts are widened to `long`, which does not extend the range supplied by the driver.
+`long`. Empty input has an exact total of zero. Helidon widens the driver's `int`
+counts to `long`.
 
 A `JdbcBatchException` preserves available outcomes in `result()`. For example, with
 an existing `ContactBatchRepository repository` and the `contacts` list above:
@@ -296,15 +283,13 @@ try {
 }
 ```
 
-Runtime failures during JDBC acquisition, preparation, binding, execution, or cleanup,
-and invalid driver counts, produce a sanitized `JdbcBatchException`, a subtype of
-`DataException`. Its result has an entry for every captured item, with missing evidence
-represented by `NOT_REPORTED`. Drivers can stop at a failure or report later successes
-within the failing submission. A failure stops further submissions. Earlier outcomes
-and attributable counts from the failing submission remain available, while items
-from later, unsubmitted groups have status `NOT_REPORTED`. A setup failure before the
-first submission has no item-level evidence. A cleanup failure after successful
-execution can carry only successful entries.
+`JdbcBatchException` extends `DataException`. Helidon throws it for runtime failures
+during JDBC acquisition, preparation, binding, execution, or cleanup, and for invalid
+driver counts. The result contains one entry per captured item. It preserves earlier
+outcomes and any attributable counts from the failing submission, including counts
+for items that succeeded after the driver encountered a failure. Helidon stops further
+submissions and marks items with no reliable counts `NOT_REPORTED`. If cleanup fails
+after successful execution, the exception still contains the successful entries.
 
 The exception preserves supported SQLSTATE and vendor-code diagnostics while excluding
 SQL, bound values, credentials, and raw driver messages. Source traversal and application
@@ -312,9 +297,9 @@ binder failures propagate unchanged before batch JDBC work and are not automatic
 redacted. An `Error` follows the existing cleanup and exception precedence rules. See
 [Errors and JDBC Warnings](data-jdbc.md#errors-and-jdbc-warnings) for shared diagnostic rules.
 
-A transaction boundary can wrap a batch failure in `TxException`. Inspect its cause
-chain to find the batch result while preserving the original failure. Execution
-outcomes never establish commit or rollback.
+A transaction boundary can wrap a batch failure in `TxException`. Follow the cause
+chain to find the batch result. Check the transaction outcome before treating a
+reported success as committed.
 
 ## Transactions and Cleanup
 
@@ -361,10 +346,9 @@ declaration replaces `updateStatus` in the repository above and uses the same im
 void updateStatus(String status, long... identifiers);
 ```
 
-The annotation applies to literal and configured SQL. The method must resolve to
-`BATCH` through the usual execution selection rules. The annotation does not select
-`BATCH` itself. A missing or nonpositive value, or use on a method that does not
-resolve to `BATCH`, fails compilation.
+Use `@Jdbc.BatchSize` on a method that already resolves to `BATCH`, with either
+literal or configured SQL. Omitting the value, supplying a nonpositive value, or
+annotating a method that resolves to another execution type fails compilation.
 
 Imperative applications pass the size to `executeBatch(items, batchSize, binder)`.
 Here, `jdbcClient` is an existing client:
@@ -393,11 +377,10 @@ indices zero through four. Submission boundaries do not create transaction bound
 or change transaction completion ownership. Empty input still performs no batch JDBC
 work.
 
-Inputs must be finite and bounded by the application. An iterator does not make JDBC
-execution lazy: Helidon captures and validates all bindings before acquiring JDBC
-resources and retains them, along with copied mutable values, for the invocation.
-An explicit size does not bound capture memory. The driver can retain additional
-batch storage, and detached outcomes require space proportional to the number of items.
+Supply finite, bounded inputs. Helidon holds all captured bindings and copied mutable
+values in memory for the invocation, even with an iterator or an explicit submission
+size. The driver may use additional storage. Detached outcomes also take space
+proportional to the number of items.
 
 Partition large inputs explicitly and use a fresh statement for each partition. Each
 invocation has its own result indices and failure boundary. Earlier partitions may
@@ -405,13 +388,8 @@ already be committed when a later one fails outside a transaction. An explicit
 surrounding transaction can group their effects. Helidon does not choose a submission
 size automatically or retry failed submissions.
 
-Batching uses prepared DML under the existing [SQL guidelines](data-jdbc.md#sql-guidelines).
-It does not map query rows, return generated keys, derive SQL, or perform entity
-persistence. Literal and configured repository SQL support batching. Imperative batches
-can use `JdbcClient.create(sql)` or a fresh statement from `JdbcClient.prepare(...)`.
-Use ordinary [statement execution](imperative.md#statement-execution) and
-[generated-key operations](imperative.md#return-generated-keys) for those result shapes.
-Generated configured batches require a client from the Helidon JDBC provider.
-Alternate client providers may reject the terminal with `UnsupportedOperationException`
-after reference validation without consuming input. SQL and transaction behavior still
-need to match the databases supported by the application.
+Follow the [SQL guidelines](data-jdbc.md#sql-guidelines) when writing prepared DML
+and check transaction behavior on the databases your application supports. Generated
+configured batches require a client from the Helidon JDBC provider. Other providers
+may reject `executeBatch` with `UnsupportedOperationException` after validating its
+arguments and before traversing input.

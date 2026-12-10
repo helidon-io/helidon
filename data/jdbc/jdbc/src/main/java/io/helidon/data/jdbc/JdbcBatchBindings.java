@@ -93,7 +93,7 @@ final class JdbcBatchBindings implements JdbcClient.BatchBindings {
     JdbcOperation.Bind[] complete() {
         for (JdbcOperation.Bind bind : binds) {
             if (bind == null) {
-                throw new IllegalStateException("The current batch item does not bind every SQL parameter position.");
+                throw new IllegalStateException("The batch binder left a SQL parameter position unbound.");
             }
         }
         return binds;
@@ -110,8 +110,7 @@ final class JdbcBatchBindings implements JdbcClient.BatchBindings {
 
     private void validateOpen() {
         if (!open || Thread.currentThread() != owner) {
-            throw new IllegalStateException("Batch bindings may be used only while the callback is running "
-                    + "and on the thread that invoked it.");
+            throw new IllegalStateException("Use batch bindings only during the callback and on its thread.");
         }
     }
 
@@ -122,7 +121,7 @@ final class JdbcBatchBindings implements JdbcClient.BatchBindings {
         if (binarySnapshots == null) {
             JdbcOperation.Bind captured = new JdbcOperation.Bind(bytes, null);
             int unassigned = 0;
-            // A final assignment leaves no later binding that could reuse this snapshot.
+            // Keep the snapshot for reuse only if another assignment can follow this one.
             for (JdbcOperation.Bind bind : binds) {
                 if (bind == null && ++unassigned > positions) {
                     binarySnapshots = new BinarySnapshots(bytes, captured);
@@ -136,7 +135,7 @@ final class JdbcBatchBindings implements JdbcClient.BatchBindings {
             binarySnapshots.otherSnapshots = new IdentityHashMap<>(1);
         }
         JdbcOperation.Bind previous = first ? binarySnapshots.firstSnapshot : binarySnapshots.otherSnapshots.get(bytes);
-        // A callback may mutate the same array between binds, so identity alone does not establish reuse.
+        // Compare the bytes because the callback can mutate an array between assignments.
         if (previous != null && Arrays.equals((byte[]) previous.value(), bytes)) {
             return previous;
         }
@@ -172,7 +171,7 @@ final class JdbcBatchBindings implements JdbcClient.BatchBindings {
     }
 
     /**
-     * Tracks one binary input without a map and allocates a map only for additional arrays.
+     * Keeps the first array and its snapshot in fields. A map tracks snapshots for additional arrays.
      */
     private static final class BinarySnapshots {
         private final byte[] firstValue;
