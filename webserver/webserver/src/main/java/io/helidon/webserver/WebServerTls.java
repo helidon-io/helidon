@@ -247,6 +247,7 @@ public final class WebServerTls {
          */
         public Builder config(Config config) {
             config.get("enabled").asBoolean().ifPresent(this::enabled);
+            config.get("named-groups").asList(String.class).ifPresent(this::namedGroups);
 
             if (explicitEnabled != null && !explicitEnabled) {
                 return this;
@@ -260,7 +261,6 @@ public final class WebServerTls {
                     .ifExists(it -> trust(KeyConfig.create(it)));
 
             config.get("protocols").asList(String.class).ifPresent(this::enabledProtocols);
-            config.get("named-groups").asList(String.class).ifPresent(this::namedGroups);
             config.get("session-cache-size").asLong().ifPresent(this::sessionCacheSize);
             config.get("cipher-suite").asList(String.class).ifPresent(this::allowedCipherSuite);
             DeprecatedConfig.get(config, "session-timeout-seconds", "session-timeout")

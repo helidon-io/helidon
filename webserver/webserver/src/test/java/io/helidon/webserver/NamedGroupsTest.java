@@ -112,6 +112,28 @@ class NamedGroupsTest {
         }
     }
 
+    @Test
+    void namedGroupsSurviveReenablingTls() throws Exception {
+        assumeTrue(supportsHybridTls(), "Default SunJSSE runtime does not support X25519MLKEM768");
+        Config config = Config.just(ConfigSources.create(Map.of("enabled", "false",
+                                                               "named-groups.0", "X25519MLKEM768")));
+        WebServer server = createServer(WebServerTls.builder()
+                .config(config)
+                .enabled(true)
+                .enabledProtocols("TLSv1.3")
+                .privateKey(KeyConfig.pemBuilder()
+                                    .key(Resource.create("ssl/key.pkcs8.pem"))
+                                    .certChain(Resource.create("ssl/certificate.pem")))
+                .build());
+        try {
+            server.start().await(TIMEOUT);
+            assertThat(request(server, client("X25519MLKEM768")), is("named groups"));
+            assertRejected(server, client("x25519"));
+        } finally {
+            server.shutdown().await(TIMEOUT);
+        }
+    }
+
     @ParameterizedTest
     @ValueSource(booleans = {false, true})
     void explicitClientProtocols(boolean suppliedContext) throws Exception {
