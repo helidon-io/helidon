@@ -1,5 +1,5 @@
 /*
- * Copyright (c) 2022, 2023 Oracle and/or its affiliates.
+ * Copyright (c) 2022, 2026 Oracle and/or its affiliates.
  *
  * Licensed under the Apache License, Version 2.0 (the "License");
  * you may not use this file except in compliance with the License.
@@ -16,15 +16,15 @@
 package io.helidon.webserver.benchmark.jmh;
 
 import java.io.IOException;
-import java.io.OutputStream;
 import java.nio.file.Files;
 import java.nio.file.Path;
-import java.nio.file.StandardOpenOption;
+import java.nio.file.StandardCopyOption;
 import java.util.ArrayList;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
-import java.util.function.Function;
-import java.util.stream.Collectors;
+
+import io.helidon.common.Errors;
 
 import jakarta.json.bind.Jsonb;
 import jakarta.json.bind.JsonbBuilder;
@@ -32,6 +32,7 @@ import jakarta.json.bind.JsonbConfig;
 import jakarta.json.bind.annotation.JsonbVisibility;
 import org.eclipse.yasson.FieldAccessStrategy;
 import org.eclipse.yasson.YassonConfig;
+import org.openjdk.jmh.results.Result;
 import org.openjdk.jmh.results.RunResult;
 
 @JsonbVisibility(FieldAccessStrategy.class)
@@ -45,6 +46,7 @@ public class BaseLine {
 
     private String benchmark;
     private PrimaryMetric primaryMetric;
+    private String configuration;
 
     public BaseLine() {
     }
@@ -62,18 +64,53 @@ public class BaseLine {
         );
     }
 
+    static BaseLine capture(String benchmark, Result<?> result, String configuration) {
+        var baseline = new BaseLine(benchmark, result.getScore(), result.getScoreUnit());
+        double[] confidence = result.getScoreConfidence();
+        baseline.primaryMetric.lower = confidence[0];
+        baseline.primaryMetric.upper = confidence[1];
+        baseline.configuration = configuration;
+        return baseline;
+    }
+
     public static void save(Path file, Map<String, BaseLine> baseLineMap) throws IOException {
-        OutputStream outputStream = Files.newOutputStream(file, StandardOpenOption.CREATE, StandardOpenOption.TRUNCATE_EXISTING);
-        JSON_B.toJson(baseLineMap.values(), outputStream);
-        outputStream.flush();
-        outputStream.close();
+        Path destination = file.toAbsolutePath();
+        Path temporary = Files.createTempFile(destination.getParent(), ".jmh-baseline-", ".json");
+        try {
+            try (var output = Files.newOutputStream(temporary)) {
+                JSON_B.toJson(baseLineMap.values(), output);
+            }
+            Files.move(temporary, destination, StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING);
+        } catch (IOException | RuntimeException | Error failure) {
+            try {
+                Files.deleteIfExists(temporary);
+            } catch (IOException | RuntimeException cleanup) {
+                failure.addSuppressed(cleanup);
+            }
+            throw failure;
+        }
     }
 
     public static Map<String, BaseLine> load(Path file) throws IOException {
-        List<BaseLine> baseLines = JSON_B.fromJson(Files.newInputStream(file, StandardOpenOption.READ),
-                                                   new ArrayList<BaseLine>() {
-                                                   }.getClass().getGenericSuperclass());
-        return baseLines.stream().collect(Collectors.toMap(BaseLine::getBenchmark, Function.identity()));
+        List<BaseLine> baseLines;
+        try (var input = Files.newInputStream(file)) {
+            baseLines = JSON_B.fromJson(input, new ArrayList<BaseLine>() { }.getClass().getGenericSuperclass());
+        }
+        var errors = Errors.collector();
+        Map<String, BaseLine> indexed = new LinkedHashMap<>();
+        if (baseLines == null) {
+            errors.fatal("JMH baseline must contain a list of measurements");
+        } else {
+            for (BaseLine baseline : baseLines) {
+                if (baseline == null || baseline.benchmark == null || baseline.benchmark.isBlank()) {
+                    errors.fatal("JMH baseline measurement name is required");
+                } else if (indexed.putIfAbsent(baseline.benchmark, baseline) != null) {
+                    errors.fatal("JMH baseline measurement names must be unique");
+                }
+            }
+        }
+        errors.collect().checkValid();
+        return indexed;
     }
 
     public String getBenchmark() {
@@ -89,10 +126,30 @@ public class BaseLine {
         return primaryMetric;
     }
 
+    void validateMeasurement(String unit, String expectedConfiguration, Errors.Collector errors) {
+        if (!expectedConfiguration.equals(configuration)) {
+            errors.fatal(benchmark + " benchmark configuration must match the current run");
+        }
+        if (primaryMetric == null) {
+            errors.fatal(benchmark + " primaryMetric is required");
+            return;
+        }
+        if (!unit.equals(primaryMetric.scoreUnit)) {
+            errors.fatal(benchmark + " scoreUnit must be " + unit);
+        }
+        primaryMetric.validate(benchmark, "B/op".equals(unit), errors);
+    }
+
+    String configuration() {
+        return configuration;
+    }
+
     @JsonbVisibility(FieldAccessStrategy.class)
     public static class PrimaryMetric {
-        private double score;
+        private Double score;
         private String scoreUnit;
+        private Double lower;
+        private Double upper;
 
         public PrimaryMetric() {
         }
@@ -108,6 +165,33 @@ public class BaseLine {
 
         public String getScoreUnit() {
             return scoreUnit;
+        }
+
+        private static boolean finite(String field, Double value, Errors.Collector errors) {
+            if (value == null) {
+                errors.fatal(field + " is required");
+                return false;
+            }
+            if (!Double.isFinite(value)) {
+                errors.fatal(field + " must be finite");
+                return false;
+            }
+            return true;
+        }
+
+        private void validate(String name, boolean zeroAllowed, Errors.Collector errors) {
+            boolean scorePresent = finite(name + ".score", score, errors);
+            boolean lowerPresent = finite(name + ".lower", lower, errors);
+            boolean upperPresent = finite(name + ".upper", upper, errors);
+            if (scorePresent && (zeroAllowed ? score < 0 : score <= 0)) {
+                errors.fatal(name + (zeroAllowed ? " score must be nonnegative" : " score must be positive"));
+            }
+            if (scorePresent && lowerPresent && lower > score) {
+                errors.fatal(name + " confidence lower bound must not exceed the score");
+            }
+            if (scorePresent && upperPresent && upper < score) {
+                errors.fatal(name + " confidence upper bound must not be less than the score");
+            }
         }
     }
 }
