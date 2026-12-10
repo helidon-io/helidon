@@ -127,10 +127,10 @@ reliable Java name from the parent declaration. A parent compiled with `-paramet
 preserves that name. An application can instead supply `@Data.Param` or redeclare the
 method with explicit parameter names. This requirement still applies when the current
 configured SQL is positional, because a later replacement can use named markers.
-Inherited aliases are retained without `-parameters`, while literal positional methods
-need no parameter name metadata. Positional configured batches also permit unavailable
-Java names or duplicate record component names. A named batch replacement requires
-known, unique names for every input and fails activation when those names are unavailable.
+Inherited aliases work without `-parameters`. Positional literal methods need no
+parameter name metadata. A configured batch without aliases can also use positional
+SQL when Java names are unavailable or record component names collide. A named SQL
+replacement fails activation unless every input has a known, unique name.
 See [Batch Processing](batch.md#sources-and-parameter-binding).
 
 ### Optional Defaults
@@ -219,13 +219,12 @@ holds the definition, and the client retains no history of these definitions. Th
 plans are separate from the [parameter count cache](data-jdbc.md#parameter-count-cache)
 used by `JdbcClient.create(sql)`.
 
-Unlike generated repository bindings, ordinary imperative `Statement.bind` operations
-require scalar values that are not `null` and provide no typed SQL NULL operation.
-Null handling remains explicit in the SQL, as described in
-[Parameter Binding](imperative.md#parameter-binding). Batches use `BatchBindings.bindNull`
-for typed SQL NULL and can execute fresh statements from these definitions; see
-[Batch Processing](batch.md#imperative-applications). Applications can also continue to
-use `JdbcClient.create(sql)` for positional statements when they do not need a reusable definition.
+`Statement.bind` requires a non-null scalar. Specify SQL `NULL` in the SQL itself for
+ordinary imperative operations. See [Parameter Binding](imperative.md#parameter-binding).
+To bind a typed SQL `NULL` in a batch, use `BatchBindings.bindNull`. A prepared
+definition supplies a fresh statement for each batch. See
+[Batch Processing](batch.md#imperative-applications).
+Use `JdbcClient.create(sql)` for a positional statement that needs no reusable definition.
 
 ## Binding and Validation
 
@@ -239,12 +238,11 @@ ordered input list must be empty.
 Validation is divided between compilation and initialization because deployment SQL
 is not available to the annotation processor. During compilation, Helidon checks the
 reference syntax, parameter types, aliases, return types, execution contracts, and
-markers in known inline defaults. Ordinary configured queries and updates require
-reliable input names. For batches, Helidon checks source shapes and scalar types
-independently of deployment SQL. Names must be known and unique when the declaration
-requires named SQL; positional layouts can use inputs without those names. Deployed
-SQL and its compatibility with the available names are checked at activation.
-The annotation processor reads neither deployment configuration nor database metadata.
+markers in inline defaults. Ordinary configured queries and updates require reliable
+input names at compilation. For batches, the processor checks source shapes and scalar
+types and requires known, unique names when the declaration requires named SQL.
+At activation, Helidon checks the deployed SQL against the compiled inputs. The
+processor does not read deployment configuration or database metadata.
 
 The actual SQL is validated when the repository is activated or the imperative
 application calls `prepare(...)`. At that point, Helidon checks that the string is
@@ -259,8 +257,8 @@ captured item. Unknown names, invalid positions, and duplicate assignments fail
 immediately. A named binding validates all matching positions before assigning any
 of them, and missing bindings are rejected before the operation acquires a connection.
 An ordinary statement with missing bindings can be completed and executed later.
-Once batch capture starts, the statement cannot execute again even if capture fails;
-see [Capture and Binding Lifetime](batch.md#capture-and-binding-lifetime).
+Batch capture consumes the statement even if capture fails. See
+[Capture and Binding Lifetime](batch.md#capture-and-binding-lifetime).
 Once execution begins, the database validates SQL grammar and schema references,
 while the existing mapping, cardinality, and generated key checks apply to their
 supported execution types.

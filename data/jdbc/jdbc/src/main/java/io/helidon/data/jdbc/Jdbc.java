@@ -48,10 +48,9 @@ public final class Jdbc {
      */
     public enum ExecutionType {
         /**
-         * Allows code generation to infer query, update, or batch behavior from the method
-         * signature and its JDBC annotations. An exact {@link JdbcClient.BatchResult} return
-         * selects batch execution unless row mapping or generated keys select another operation.
-         * Input containers do not select batch execution.
+         * Infers query, update, or batch execution from the method signature and its JDBC annotations.
+         * The return type must be exactly {@link JdbcClient.BatchResult} to infer batch execution.
+         * Row mapping and generated keys can select another operation. Batch sources alone do not select batch execution.
          */
         AUTO,
 
@@ -66,24 +65,23 @@ public final class Jdbc {
         UPDATE,
 
         /**
-         * Executes a prepared DML statement for each captured parameter set.
-         * Repository SQL may be literal or loaded from application configuration.
-         * Methods must return {@code void} or {@link JdbcClient.BatchResult}.
-         * Methods returning {@code void} must select this mode explicitly.
-         * {@link #AUTO} can select this mode for a method returning exactly {@link JdbcClient.BatchResult}.
-         * Generated keys and row mapping are not supported.
+         * Submits captured parameter sets as a prepared DML batch.
+         * The statement can use literal or configured SQL. The method must return {@code void} or
+         * {@link JdbcClient.BatchResult}. Select {@code BATCH} explicitly for a {@code void} method.
+         * {@link #AUTO} can infer {@code BATCH} from an exact {@link JdbcClient.BatchResult} return type.
+         * Use a separate operation for generated keys or row mapping.
          */
         BATCH
     }
 
     /**
-     * Limits the number of parameter sets submitted in each JDBC batch execution.
-     * The value must be positive, and the method must resolve to {@link ExecutionType#BATCH}.
-     * This annotation does not select batch execution. It applies to literal and configured SQL.
+     * Limits the number of parameter sets in each JDBC batch submission.
+     * Use a positive value on a method that already resolves to {@link ExecutionType#BATCH}.
+     * The limit applies to literal and configured SQL.
      * <p>
-     * All bindings are captured before JDBC acquisition. Submissions reuse one connection and prepared statement
-     * without creating transaction boundaries. The size does not bound capture memory or establish commit or rollback.
-     * Without this annotation, a nonempty batch uses one JDBC batch execution.
+     * Helidon holds all captured bindings in memory before acquiring JDBC resources. All submissions share one
+     * connection and prepared statement and follow the same transaction rules as an unsized batch. Without this
+     * annotation, a successful nonempty batch makes one JDBC submission.
      */
     @Target(ElementType.METHOD)
     @Retention(RetentionPolicy.CLASS)
@@ -92,7 +90,7 @@ public final class Jdbc {
         /**
          * Returns the maximum number of parameter sets in one JDBC submission.
          *
-         * @return The value must be greater than zero.
+         * @return The maximum must be greater than zero.
          */
         int value();
     }

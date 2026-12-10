@@ -157,6 +157,7 @@ The following annotations describe a JDBC repository and its methods:
 | `@Jdbc.Client` | Selects the JDBC client managed by the Service Registry. |
 | `@Jdbc.Statement` | Declares the SQL for a method. |
 | `@Jdbc.Execution` | Selects `AUTO`, `QUERY`, `UPDATE`, or `BATCH` execution. |
+| `@Jdbc.BatchSize` | Limits parameter sets per JDBC submission for a batch method. |
 | `@Jdbc.GeneratedKeys` | Requests generated keys from an update. |
 | `@Jdbc.RowMapper` | Selects a row mapper service supplied by the application. |
 | `@Data.Param` | Associates a repository parameter with a named SQL marker. It belongs to the Helidon Data API, but currently applies only to repository methods using `@Jdbc.Statement`. `Data.Query` and Jakarta Persistence repository generation ignore it. |
@@ -202,12 +203,10 @@ long updateStatus(String status, long id);
 ```
 
 A statement uses either named markers or positional markers rather than mixing
-the two forms. For ordinary queries and updates, every scalar method parameter must
-be referenced by at least one named marker or represented by one positional marker.
-A named parameter can appear more than once. With positional markers, the number
-of scalar parameters must equal the number of markers. Batch methods instead bind
-expanded scalar inputs, including record components, in the order described in
-[Batch Processing](batch.md#sources-and-parameter-binding).
+the two forms. For ordinary queries and updates, give each scalar parameter at least
+one matching named marker or exactly one positional marker. A named marker can
+appear more than once. Batch methods can also bind record components as separate
+scalar inputs. See [Batch Processing](batch.md#sources-and-parameter-binding).
 
 Repository parameters cannot represent a variable length SQL `IN` list. Each
 value requires a separate scalar parameter and marker. The imperative model can
@@ -277,9 +276,8 @@ determines case sensitivity and collation.
 `@Jdbc.Execution` defaults to `AUTO`. Helidon infers query, update, or batch execution
 from the Java method contract and JDBC annotations, not from SQL keywords.
 
-An exact `JdbcClient.BatchResult` return selects batching when no row mapper or
-generated keys select another operation. Void batch methods require explicit `BATCH`
-selection. See [Batch Processing](batch.md) for supported inputs and return types.
+Use explicit `BATCH` for a `void` batch method. See [Batch Processing](batch.md)
+for supported inputs and return types.
 
 | Method contract | Inferred execution |
 |-----------------|--------------------|

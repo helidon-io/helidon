@@ -18,14 +18,19 @@ package io.helidon.codegen.classmodel;
 
 import java.io.IOException;
 import java.io.StringWriter;
+import java.util.Iterator;
 import java.util.List;
+import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
 
 import io.helidon.common.types.ElementKind;
 import io.helidon.common.types.TypeName;
+import io.helidon.common.types.TypeNames;
 
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.CsvSource;
 
 import static org.hamcrest.CoreMatchers.hasItem;
 import static org.hamcrest.CoreMatchers.hasItems;
@@ -34,6 +39,98 @@ import static org.hamcrest.MatcherAssert.assertThat;
 import static org.hamcrest.collection.IsEmptyCollection.empty;
 
 class ImportOrganizerTest {
+    @Test
+    void qualifiesTypesDespiteRequestedImports() throws IOException {
+        TypeName iterator = TypeName.create("java.util.Iterator<java.lang.String>");
+        TypeName nested = TypeName.builder()
+                .type(List.class)
+                .addTypeArgument(TypeName.builder()
+                                         .className("?")
+                                         .wildcard(true)
+                                         .addUpperBound(iterator)
+                                         .build())
+                .build();
+        for (boolean qualified : List.of(false, true)) {
+            ClassModel.Builder model = ClassModel.builder()
+                    .packageName("com.acme")
+                    .name("Example")
+                    .addImport(Iterator.class)
+                    .addMethod(method -> method.name("accept")
+                            .addParameter(parameter -> parameter.name("direct").type(iterator))
+                            .addParameter(parameter -> parameter.name("nested").type(nested))
+                            .addParameter(parameter -> parameter.name("rest").type(iterator).vararg(true)));
+            if (qualified) {
+                model.qualifyType(TypeName.create(Iterator.class));
+            }
+            StringWriter writer = new StringWriter();
+            model.build().write(writer);
+
+            String iteratorName = qualified ? "java.util.Iterator" : "Iterator";
+            String iteratorImport = qualified ? "" : "import java.util.Iterator;\n";
+            assertThat("The generated signature must honor qualification=" + qualified + ".", writer.toString(), is("""
+                    package com.acme;
+
+                    %simport java.util.List;
+
+                    public class Example {
+
+                        public void accept(%2$s<String> direct, List<? extends %2$s<String>> nested, %2$s<String>... rest) {
+                        }
+
+                    }
+                    """.formatted(iteratorImport, iteratorName)));
+        }
+    }
+
+    @Test
+    void qualifiesMemberNameWhenImportsAreDisabled() {
+        ImportOrganizer.Builder imports = ImportOrganizer.builder()
+                .packageName("com.acme")
+                .typeName("Example");
+        imports.qualifyType(TypeNames.MAP);
+
+        Type entry = Type.fromTypeName(TypeName.create(Map.Entry.class));
+        assertThat(imports.build().typeName(entry, false), is("java.util.Map.Entry"));
+    }
+
+    @ParameterizedTest(name = "{0}")
+    @CsvSource({
+            "Default imports, , Map, Map.Entry, true",
+            "Qualified owner, java.util.Map, java.util.Map, java.util.Map.Entry, false",
+            "Qualified member, java.util.Map.Entry, Map, java.util.Map.Entry, true"
+    })
+    void qualifiesMemberSignatures(String scenario, String qualifiedType, String ownerName, String entryName, boolean importsMap)
+            throws IOException {
+        TypeName entry = TypeName.builder(TypeName.create(Map.Entry.class))
+                .addTypeArgument(TypeNames.STRING)
+                .addTypeArgument(TypeNames.STRING)
+                .build();
+        ClassModel.Builder model = ClassModel.builder()
+                .packageName("com.acme")
+                .name("Example")
+                .addImport(Map.class)
+                .addMethod(method -> method.name("accept")
+                        .addParameter(parameter -> parameter.name("map").type(TypeNames.MAP))
+                        .addParameter(parameter -> parameter.name("entry").type(entry)));
+        if (qualifiedType != null) {
+            model.qualifyType(TypeName.create(qualifiedType));
+        }
+        var writer = new StringWriter();
+        model.build().write(writer);
+
+        String mapImport = importsMap ? "import java.util.Map;\n\n" : "";
+        assertThat(scenario + " must use the expected type names and imports.", writer.toString(), is("""
+                package com.acme;
+
+                %spublic class Example {
+
+                    public void accept(%s map, %s<String, String> entry) {
+                    }
+
+                }
+                """.formatted(mapImport, ownerName, entryName)));
+    }
+
     @Test
     void testImportSystemLoggerLevel() throws IOException {
         TypeName typeNameLevel = TypeName.create(System.Logger.Level.class);
