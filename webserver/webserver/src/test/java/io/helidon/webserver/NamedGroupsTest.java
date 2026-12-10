@@ -168,6 +168,9 @@ class NamedGroupsTest {
             }
             WebClient client = WebClient.builder().tls(tls.build()).keepAlive(false).build();
             assertThat(request(server, client), is("named groups"));
+            tls.enabledProtocols(List.of("TLSv1.2"));
+            WebClient tls12Client = WebClient.builder().tls(tls.build()).keepAlive(false).build();
+            assertRejected(server, tls12Client);
         } finally {
             server.shutdown().await(TIMEOUT);
         }
