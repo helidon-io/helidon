@@ -72,6 +72,56 @@ interface CallableRepository extends CallableParent<Integer> {
     @Jdbc.OutParameter(value = "result", type = JDBCType.VARCHAR)
     Outputs aggregate(Integer value);
 
+    interface CollisionNames {
+        // These names reproduce application members that hide generated static qualifiers.
+        @SuppressWarnings("checkstyle:ConstantName")
+        CollisionNamespace java = new CollisionNamespace();
+        @SuppressWarnings("checkstyle:ConstantName")
+        Object io = new Object();
+        Object INTEGER = new Object();
+        Object UPDATE_COUNT = new Object();
+        Object ROWS = new Object();
+
+        default <T> T requireNonNull(T value, String message) {
+            throw new AssertionError("The application null check must not run.");
+        }
+        interface Objects {
+        }
+
+        interface JDBCType {
+        }
+
+        interface JdbcClient {
+        }
+    }
+
+    @Data.Repository
+    @Data.Provider("jdbc")
+    interface Inherited extends CallableRepository, CollisionNames {
+    }
+
+    @Data.Repository
+    @Data.Provider("jdbc")
+    interface InheritedRecord extends RecordMapperReuseRepository, CollisionNames {
+    }
+
+    // The accessible fields mimic package and type qualifiers so an incorrectly resolved expression can compile.
+    @SuppressWarnings({"checkstyle:MemberName", "checkstyle:VisibilityModifier"})
+    final class CollisionNamespace {
+        final CollisionNamespace util = this;
+        final CollisionNamespace sql = this;
+        final CollisionNamespace Objects = this;
+        final CollisionNamespace JDBCType = this;
+        // Qualification is necessary because the JDBCType field hides the imported enum in expressions.
+        final JDBCType INTEGER = java.sql.JDBCType.VARCHAR;
+        final JDBCType VARCHAR = java.sql.JDBCType.INTEGER;
+        final JDBCType REF_CURSOR = java.sql.JDBCType.INTEGER;
+
+        <T> T requireNonNull(T value, String message) {
+            throw new AssertionError(message);
+        }
+    }
+
     record Outputs(int value,
                     List<Projection> rows,
                     Optional<String> result) {

@@ -134,16 +134,16 @@ public final class GeneratedJdbcData {
 
     /**
      * Prepares callable SQL against the requirements of a generated repository method.
-     * The leading return must be present exactly when leadingReturn is true.
-     * A true namedOnly flag requires named argument markers. Logical names include
-     * every input and output once, with return first when a leading return is required.
+     * The SQL must contain a leading return exactly when {@code leadingReturn} is true.
+     * When {@code namedOnly} is true, argument markers must be named. Logical names include
+     * every input and output once, with {@code return} first when a leading return is required.
      * The names are defensively copied. Validation performs no JDBC work.
      * <p>
      * The native provider scans once and retains an immutable definition. Each supplier
      * invocation creates an independent stage without rescanning SQL or retaining a
      * transaction context. The supplier is safe to share, but its stages are not safe
-     * for concurrent mutation. Alternate clients receive general preparation after
-     * validation when namedOnly is false. Named-only preparation requires the native client.
+     * for concurrent mutation. Other providers use general preparation after validation
+     * when {@code namedOnly} is false. Named preparation requires the native client.
      *
      * @param client The client owns execution of the prepared call.
      * @param sql The SQL defines one callable statement.

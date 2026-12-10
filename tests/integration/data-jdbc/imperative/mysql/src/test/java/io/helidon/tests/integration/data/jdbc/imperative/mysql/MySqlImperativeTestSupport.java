@@ -21,7 +21,8 @@ import io.helidon.tests.integration.data.jdbc.database.mysql.MySqlDatabase;
 import org.testcontainers.containers.MySQLContainer;
 
 final class MySqlImperativeTestSupport {
-    static final MySQLContainer<?> MYSQL = MySqlDatabase.container();
+    static final MySQLContainer<?> MYSQL = MySqlDatabase.container()
+            .withCommand("--log-bin-trust-function-creators=1");
 
     private MySqlImperativeTestSupport() {
     }

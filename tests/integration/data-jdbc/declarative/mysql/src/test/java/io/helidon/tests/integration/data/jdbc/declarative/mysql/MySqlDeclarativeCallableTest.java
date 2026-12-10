@@ -25,8 +25,7 @@ import org.testcontainers.junit.jupiter.Testcontainers;
 @Testcontainers(disabledWithoutDocker = true)
 class MySqlDeclarativeCallableTest extends AbstractJdbcCallableContract {
     @Container
-    static final GenericContainer<?> DATABASE = MySqlDeclarativeTestSupport.MYSQL
-            .withCommand("--log-bin-trust-function-creators=1");
+    static final GenericContainer<?> DATABASE = MySqlDeclarativeTestSupport.MYSQL;
 
     @Override
     protected Config configuration() {

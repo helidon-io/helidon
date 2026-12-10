@@ -16,12 +16,16 @@
 package io.helidon.data.jdbc;
 
 import java.math.BigDecimal;
+import java.sql.Array;
+import java.sql.Blob;
 import java.sql.CallableStatement;
+import java.sql.Clob;
 import java.sql.Date;
 import java.sql.JDBCType;
 import java.sql.ResultSet;
 import java.sql.SQLException;
 import java.sql.SQLFeatureNotSupportedException;
+import java.sql.SQLXML;
 import java.sql.Statement;
 import java.sql.Time;
 import java.sql.Timestamp;
@@ -29,6 +33,7 @@ import java.time.LocalDate;
 import java.time.LocalDateTime;
 import java.time.LocalTime;
 import java.util.ArrayList;
+import java.util.BitSet;
 import java.util.Calendar;
 import java.util.GregorianCalendar;
 import java.util.HashSet;
@@ -52,6 +57,7 @@ final class JdbcCallResult implements JdbcClient.CallResult {
     private final JdbcConnectionLease lease;
     private final Thread thread = Thread.currentThread();
     private final Set<String> selectedCursors = new HashSet<>();
+    private BitSet retrievedOutputs;
     private JdbcClient.CallResultKind kind;
     private long count;
     private int event;
@@ -217,6 +223,7 @@ final class JdbcCallResult implements JdbcClient.CallResult {
                 }
                 return statement.wasNull() ? null : scalar;
             });
+            retrieved(output);
             @SuppressWarnings("unchecked")
             T detached = (T) value;
             return Optional.ofNullable(detached);
@@ -258,9 +265,35 @@ final class JdbcCallResult implements JdbcClient.CallResult {
         Throwable primary = JdbcExceptionTranslator.mergeProcessingFailures(failure, escaped);
         if (primary == null) {
             try {
-                // A selected but unconsumed cursor is discarded with the statement.
                 cursorPending = false;
                 skipRemainingResults();
+                process(() -> {
+                    closeCurrent();
+                    for (JdbcCallOutput output : outputs.values()) {
+                        if (retrievedOutputs != null && retrievedOutputs.get(output.index())) {
+                            continue;
+                        }
+                        Object discarded = output.type() == JDBCType.REF_CURSOR
+                                ? readCursor(output)
+                                : JdbcExceptionTranslator.invoke("discarding a callable output",
+                                        () -> statement.getObject(output.index()));
+                        // Retrieving unused outputs completes the call without mapping application values.
+                        JdbcExceptionTranslator.invokeVoid("releasing a discarded callable output", () -> {
+                            if (discarded instanceof ResultSet rows) {
+                                rows.close();
+                            } else if (discarded instanceof Blob blob) {
+                                blob.free();
+                            } else if (discarded instanceof Clob clob) {
+                                clob.free();
+                            } else if (discarded instanceof SQLXML xml) {
+                                xml.free();
+                            } else if (discarded instanceof Array array) {
+                                array.free();
+                            }
+                        });
+                    }
+                    return Boolean.TRUE;
+                });
             } catch (RuntimeException | Error caught) {
                 primary = caught;
             }
@@ -321,15 +354,17 @@ final class JdbcCallResult implements JdbcClient.CallResult {
     }
 
     private ResultSet readCursor(JdbcCallOutput output) throws SQLException {
-        Object value = JdbcExceptionTranslator.invoke("reading a callable REF_CURSOR output",
-                () -> statement.getObject(output.index()));
-        if (value == null) {
-            return null;
-        }
-        if (!(value instanceof ResultSet resultSet)) {
-            throw new DataException("The JDBC driver did not return a result set for a REF_CURSOR output.");
-        }
+        ResultSet resultSet = JdbcExceptionTranslator.invoke("reading a callable REF_CURSOR output",
+                () -> statement.getObject(output.index(), ResultSet.class));
+        retrieved(output);
         return resultSet;
+    }
+
+    private void retrieved(JdbcCallOutput output) {
+        if (retrievedOutputs == null) {
+            retrievedOutputs = new BitSet();
+        }
+        retrievedOutputs.set(output.index());
     }
 
     private void selectEvent(boolean rows) throws SQLException {

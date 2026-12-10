@@ -100,7 +100,7 @@ record JdbcCallablePlan(List<Output> outputs, List<Output> components, TypedElem
         }
         List<Output> positioned = callParameters.outputs();
         JdbcSqlParameterPlan parameters = callParameters.plan();
-        // Snapshot restrictions belong to the outputs terminal. Callbacks select their own detached result.
+        // Only the outputs terminal requires a scalar snapshot. Callbacks construct their own detached result.
         boolean snapshot = control == null && method.typeName().equals(JdbcCodegenTypes.OUT_PARAMETERS);
         JdbcMethodPlan plan = JdbcMethodPlan.callableUnmapped(method, parameters);
         List<Output> mappedOutputs = new ArrayList<>();
@@ -145,7 +145,7 @@ record JdbcCallablePlan(List<Output> outputs, List<Output> components, TypedElem
         return plan;
     }
 
-    // Inherited declarations compare JDBC registrations and bindings before mapping the effective return type.
+    // Compare inherited registrations and bindings before mapping the resolved return type.
     static Parameters executionParameters(TypedElementInfo method, RoundContext context, String sql,
                                           JdbcSqlReference reference, List<Output> outputs) {
         TypedElementInfo control = null;
@@ -181,8 +181,99 @@ record JdbcCallablePlan(List<Output> outputs, List<Output> components, TypedElem
         } else {
             configured = JdbcSqlParameterPlan.configured("", inputs, method, context.typeHierarchyResolver());
         }
-        return parameters(method, context, reference == null ? sql : reference.defaultSql(),
-                          inputs, outputs, configured, control);
+        String callableSql = reference == null ? sql : reference.defaultSql();
+        Map<String, TypedElementInfo> inputNames = new HashMap<>();
+        inputs.forEach(input -> inputNames.put(JdbcSqlParameterPlan.effectiveName(input), input));
+        Map<String, Output> outputNames = new HashMap<>();
+        boolean returns = outputs.stream().anyMatch(output -> output.marker().isEmpty());
+        if (returns && inputNames.containsKey("return")) {
+            throw JdbcMethodPlan.failure(method, "A leading callable return cannot be an input or INOUT parameter.");
+        }
+        List<String> names = new ArrayList<>();
+        if (returns) {
+            names.add("return");
+        }
+        names.addAll(inputs.stream().map(JdbcSqlParameterPlan::effectiveName).toList());
+        for (Output output : outputs) {
+            if (outputNames.putIfAbsent(output.name(), output) != null) {
+                throw JdbcMethodPlan.failure(method, "Callable output names must be unique.");
+            }
+            if (!names.contains(output.name())) {
+                names.add(output.name());
+            }
+            TypedElementInfo input = inputNames.get(output.name());
+            if (input != null && !INPUT_TYPES.getOrDefault(output.type(), Set.of(output.type()))
+                    .contains(JdbcScalarTypes.nullJdbcTypeConstant(input.typeName()))) {
+                throw JdbcMethodPlan.failure(input, "The input type is incompatible with its INOUT registration.");
+            }
+        }
+        boolean aliases = inputs.stream().anyMatch(input -> input.hasAnnotation(JdbcCodegenTypes.DATA_PARAM));
+        boolean namedOnly = aliases || outputs.stream().anyMatch(output -> !output.marker().isEmpty());
+        Parameters configuredParameters = configured == null ? null
+                : new Parameters(new JdbcSqlParameterPlan(configured.sql(), configured.binds(), names.size()),
+                                 outputs, List.copyOf(names), namedOnly, control);
+        if (callableSql == null) {
+            return configuredParameters;
+        }
+        JdbcSqlMarkerLexer.Result parsed;
+        try {
+            parsed = JdbcSqlMarkerLexer.parse(callableSql, true);
+        } catch (IllegalArgumentException failure) {
+            throw JdbcMethodPlan.failure(method, failure.getMessage());
+        }
+        if (configured == null && parsed.style() == JdbcSqlMarkerLexer.MarkerStyle.NAMED) {
+            JdbcSqlParameterPlan.validateParameterNames(inputs, method, context.typeHierarchyResolver());
+        }
+        if (parsed.leadingReturn() != returns) {
+            throw JdbcMethodPlan.failure(method, returns
+                    ? "An unnamed @Jdbc.OutParameter requires a leading ? = call return slot."
+                    : "A leading callable return requires exactly one unnamed method output.");
+        }
+        if (parsed.style() == JdbcSqlMarkerLexer.MarkerStyle.POSITIONAL && namedOnly) {
+            throw JdbcMethodPlan.failure(method, aliases
+                    ? "@Data.Param requires named SQL markers and cannot be used with positional SQL."
+                    : "Positional callable arguments cannot declare ordinary outputs. Use named SQL markers.");
+        }
+        List<String> markers = new ArrayList<>(parsed.markers());
+        if (parsed.style() == JdbcSqlMarkerLexer.MarkerStyle.POSITIONAL) {
+            if (markers.size() != names.size()) {
+                throw JdbcMethodPlan.failure(method,
+                        "The positional callable marker count must match its inputs and optional leading return.");
+            }
+            markers = names;
+        } else if (parsed.leadingReturn()) {
+            markers.set(0, "return");
+            if (markers.subList(1, markers.size()).contains("return")) {
+                throw JdbcMethodPlan.failure(method, "A leading callable return reserves the logical name return.");
+            }
+        }
+        if (!new HashSet<>(markers).equals(new HashSet<>(names))) {
+            throw JdbcMethodPlan.failure(method, "Callable SQL markers must match every input and output declaration.");
+        }
+        List<Output> positioned = configured == null ? new ArrayList<>() : outputs;
+        for (Output output : outputs) {
+            int index = markers.indexOf(output.name());
+            if (index < 0 || markers.lastIndexOf(output.name()) != index) {
+                throw JdbcMethodPlan.failure(method, "An OUT or INOUT marker must occur exactly once.");
+            }
+            if (configured == null) {
+                positioned.add(new Output(output.name(), output.marker(), output.type(), output.typeName(), output.scale(),
+                                          index + 1, output.valueType(), null));
+            }
+        }
+        if (configuredParameters != null) {
+            // Validate the inline default, but retain the positions resolved from deployment SQL.
+            return configuredParameters;
+        }
+        List<JdbcSqlParameterPlan.Bind> binds = new ArrayList<>();
+        for (int index = 0; index < markers.size(); index++) {
+            TypedElementInfo input = inputNames.get(markers.get(index));
+            if (input != null) {
+                binds.add(JdbcSqlParameterPlan.binding(index + 1, input));
+            }
+        }
+        return new Parameters(new JdbcSqlParameterPlan(parsed.sql(), binds, markers.size()),
+                              List.copyOf(positioned), List.copyOf(names), namedOnly, control);
     }
 
     private static NormalizedOutputs normalizeOutputs(TypedElementInfo method, RoundContext context) {
@@ -278,103 +369,6 @@ record JdbcCallablePlan(List<Output> outputs, List<Output> components, TypedElem
         return new NormalizedOutputs(List.copyOf(outputs), List.copyOf(componentTypes.keySet()));
     }
 
-    private static Parameters parameters(TypedElementInfo method, RoundContext context, String sql,
-                                         List<TypedElementInfo> inputs, List<Output> outputs,
-                                         JdbcSqlParameterPlan configured, TypedElementInfo control) {
-        Map<String, TypedElementInfo> inputNames = new HashMap<>();
-        inputs.forEach(input -> inputNames.put(JdbcSqlParameterPlan.effectiveName(input), input));
-        Map<String, Output> outputNames = new HashMap<>();
-        boolean returns = outputs.stream().anyMatch(output -> output.marker().isEmpty());
-        if (returns && inputNames.containsKey("return")) {
-            throw JdbcMethodPlan.failure(method, "A leading callable return cannot be an input or INOUT parameter.");
-        }
-        List<String> names = new ArrayList<>();
-        if (returns) {
-            names.add("return");
-        }
-        names.addAll(inputs.stream().map(JdbcSqlParameterPlan::effectiveName).toList());
-        for (Output output : outputs) {
-            if (outputNames.putIfAbsent(output.name(), output) != null) {
-                throw JdbcMethodPlan.failure(method, "Callable output names must be unique.");
-            }
-            if (!names.contains(output.name())) {
-                names.add(output.name());
-            }
-            TypedElementInfo input = inputNames.get(output.name());
-            if (input != null && !INPUT_TYPES.getOrDefault(output.type(), Set.of(output.type()))
-                    .contains(JdbcScalarTypes.nullJdbcTypeConstant(input.typeName()))) {
-                throw JdbcMethodPlan.failure(input, "The input type is incompatible with its INOUT registration.");
-            }
-        }
-        boolean aliases = inputs.stream().anyMatch(input -> input.hasAnnotation(JdbcCodegenTypes.DATA_PARAM));
-        boolean namedOnly = aliases || outputs.stream().anyMatch(output -> !output.marker().isEmpty());
-        Parameters configuredParameters = configured == null ? null
-                : new Parameters(new JdbcSqlParameterPlan(configured.sql(), configured.binds(), names.size()),
-                                 outputs, List.copyOf(names), namedOnly, control);
-        if (sql == null) {
-            return configuredParameters;
-        }
-        JdbcSqlMarkerLexer.Result parsed;
-        try {
-            parsed = JdbcSqlMarkerLexer.parse(sql, true);
-        } catch (IllegalArgumentException failure) {
-            throw JdbcMethodPlan.failure(method, failure.getMessage());
-        }
-        if (configured == null && parsed.style() == JdbcSqlMarkerLexer.MarkerStyle.NAMED) {
-            JdbcSqlParameterPlan.validateParameterNames(inputs, method, context.typeHierarchyResolver());
-        }
-        if (parsed.leadingReturn() != returns) {
-            throw JdbcMethodPlan.failure(method, returns
-                    ? "An unnamed @Jdbc.OutParameter requires a leading ? = call return slot."
-                    : "A leading callable return requires exactly one unnamed method output.");
-        }
-        if (parsed.style() == JdbcSqlMarkerLexer.MarkerStyle.POSITIONAL && namedOnly) {
-            throw JdbcMethodPlan.failure(method, aliases
-                    ? "@Data.Param requires named SQL markers and cannot be used with positional SQL."
-                    : "Positional callable arguments cannot declare ordinary outputs. Use named SQL markers.");
-        }
-        List<String> markers = new ArrayList<>(parsed.markers());
-        if (parsed.style() == JdbcSqlMarkerLexer.MarkerStyle.POSITIONAL) {
-            if (markers.size() != names.size()) {
-                throw JdbcMethodPlan.failure(method,
-                        "The positional callable marker count must match its inputs and optional leading return.");
-            }
-            markers = names;
-        } else if (parsed.leadingReturn()) {
-            markers.set(0, "return");
-            if (markers.subList(1, markers.size()).contains("return")) {
-                throw JdbcMethodPlan.failure(method, "A leading callable return reserves the logical name return.");
-            }
-        }
-        if (!new HashSet<>(markers).equals(new HashSet<>(names))) {
-            throw JdbcMethodPlan.failure(method, "Callable SQL markers must match every input and output declaration.");
-        }
-        List<Output> positioned = configured == null ? new ArrayList<>() : outputs;
-        for (Output output : outputs) {
-            int index = markers.indexOf(output.name());
-            if (index < 0 || markers.lastIndexOf(output.name()) != index) {
-                throw JdbcMethodPlan.failure(method, "An OUT or INOUT marker must occur exactly once.");
-            }
-            if (configured == null) {
-                positioned.add(new Output(output.name(), output.marker(), output.type(), output.typeName(), output.scale(),
-                                          index + 1, output.valueType(), null));
-            }
-        }
-        if (configuredParameters != null) {
-            // The inline default validates the contract. Deployment SQL supplies the actual positions.
-            return configuredParameters;
-        }
-        List<JdbcSqlParameterPlan.Bind> binds = new ArrayList<>();
-        for (int index = 0; index < markers.size(); index++) {
-            TypedElementInfo input = inputNames.get(markers.get(index));
-            if (input != null) {
-                binds.add(JdbcSqlParameterPlan.binding(index + 1, input));
-            }
-        }
-        return new Parameters(new JdbcSqlParameterPlan(parsed.sql(), binds, markers.size()),
-                              List.copyOf(positioned), List.copyOf(names), namedOnly, control);
-    }
-
     private static JdbcMethodPlan outputMapping(TypedElementInfo method, Output output, RoundContext context,
                                                 TypeName type, JdbcSqlParameterPlan parameters) {
         if (output.type().equals("REF_CURSOR")) {
@@ -392,29 +386,28 @@ record JdbcCallablePlan(List<Output> outputs, List<Output> components, TypedElem
         while ((type.isOptional() || type.isList()) && type.typeArguments().size() == 1) {
             type = type.typeArguments().getFirst();
         }
-        return components(type, context);
-    }
-
-    private static List<TypedElementInfo> components(TypeName type, RoundContext context) {
+        TypeName recordType = type;
         TypeInfo info = context.typeInfo(type).orElse(null);
         if (info == null || info.kind() != ElementKind.RECORD) {
             return List.of();
         }
+        Map<String, List<TypedElementInfo>> accessors = new HashMap<>();
+        for (TypedElementInfo element : info.elementInfo()) {
+            if (element.kind() == ElementKind.METHOD && element.parameterArguments().isEmpty()) {
+                accessors.computeIfAbsent(element.elementName(), _ -> new ArrayList<>()).add(element);
+            }
+        }
         return info.elementInfo().stream().filter(element -> element.kind() == ElementKind.RECORD_COMPONENT)
                 .map(element -> {
                     TypedElementInfo.Builder builder = TypedElementInfo.builder(element)
-                            .typeName(context.typeHierarchyResolver().resolveMemberType(info, type, element.typeName()));
+                            .typeName(context.typeHierarchyResolver().resolveMemberType(info, recordType, element.typeName()));
                     // Method annotations on a legacy record component can be present only on its accessor.
-                    info.elementInfo().stream()
-                            .filter(accessor -> accessor.kind() == ElementKind.METHOD
-                                    && accessor.elementName().equals(element.elementName())
-                                    && accessor.parameterArguments().isEmpty())
-                            .forEach(accessor -> {
-                                declarations(accessor).forEach(builder::addAnnotation);
-                                if (!element.hasAnnotation(JdbcCodegenTypes.JDBC_ROW_MAPPER)) {
-                                    accessor.findAnnotation(JdbcCodegenTypes.JDBC_ROW_MAPPER).ifPresent(builder::addAnnotation);
-                                }
-                            });
+                    accessors.getOrDefault(element.elementName(), List.of()).forEach(accessor -> {
+                        declarations(accessor).forEach(builder::addAnnotation);
+                        if (!element.hasAnnotation(JdbcCodegenTypes.JDBC_ROW_MAPPER)) {
+                            accessor.findAnnotation(JdbcCodegenTypes.JDBC_ROW_MAPPER).ifPresent(builder::addAnnotation);
+                        }
+                    });
                     return builder.build();
                 })
                 .toList();

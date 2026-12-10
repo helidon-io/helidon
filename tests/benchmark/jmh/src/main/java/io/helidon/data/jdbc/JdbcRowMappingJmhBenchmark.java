@@ -42,7 +42,7 @@ import org.openjdk.jmh.annotations.State;
 import org.openjdk.jmh.annotations.Warmup;
 
 /**
- * Measures ordinary row mapping using only APIs common to both sides of the CALL change.
+ * Measures ordinary row mapping using APIs available before and after callable support.
  */
 @BenchmarkMode(Mode.AverageTime)
 @OutputTimeUnit(TimeUnit.NANOSECONDS)
@@ -156,13 +156,19 @@ public class JdbcRowMappingJmhBenchmark {
                 default -> throw new UnsupportedOperationException("The JDBC stub does not support " + method.getName() + ".");
             });
             CallableStatement callable = rowStatement(CallableStatement.class, rows, false);
-            CallableStatement cursorStatement = stub(CallableStatement.class, (_, method, _) -> switch (method.getName()) {
+            CallableStatement cursorStatement = stub(CallableStatement.class,
+                                                    (_, method, arguments) -> switch (method.getName()) {
                 case "execute" -> {
                     rowIndex = -1;
                     yield false;
                 }
                 case "getLargeUpdateCount" -> -1L;
-                case "getObject" -> rows;
+                case "getObject" -> {
+                    if (arguments.length != 2 || arguments[1] != ResultSet.class) {
+                        throw new IllegalStateException("The cursor stub requires typed result set retrieval.");
+                    }
+                    yield rows;
+                }
                 case "registerOutParameter", "close" -> null;
                 default -> throw new UnsupportedOperationException("The JDBC stub does not support " + method.getName() + ".");
             });

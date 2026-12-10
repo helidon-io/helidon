@@ -15,7 +15,6 @@
  */
 package io.helidon.data.jdbc.codegen;
 
-import java.util.Objects;
 import java.util.Optional;
 
 import io.helidon.codegen.classmodel.ClassModel;
@@ -41,10 +40,12 @@ final class JdbcRecordMapperGenerator {
      * @param plan method plan
      * @param fieldName generated mapper field name
      * @param classModel repository implementation
+     * @param nullCheckOwner The type provides null checks outside inherited scope when necessary.
      */
     static void generate(JdbcMethodPlan plan,
                          String fieldName,
-                         ClassModel.Builder classModel) {
+                         ClassModel.Builder classModel,
+                         TypeName nullCheckOwner) {
 
         TypeName mapperType = TypeName.builder(JdbcCodegenTypes.ROW_MAPPER)
                 .addTypeArgument(plan.mappedType())
@@ -55,7 +56,7 @@ final class JdbcRecordMapperGenerator {
                     .isStatic(true)
                     .isFinal(true)
                     .addContentLine("row -> {")
-                    .addContent(Objects.class).addContentLine(".requireNonNull(row, \"The current row must not be null.\");");
+                    .addContent(nullCheckOwner).addContentLine(".requireNonNull(row, \"The current row must not be null.\");");
             addConstructor(field, plan.mappedType());
             // Record components use canonical constructor order. Labels allow the SQL columns to use a different order.
             for (int index = 0; index < plan.recordComponents().size(); index++) {

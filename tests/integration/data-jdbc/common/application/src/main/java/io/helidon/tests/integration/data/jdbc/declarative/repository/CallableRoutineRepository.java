@@ -417,6 +417,106 @@ public interface CallableRoutineRepository extends InferredCallableParent<Intege
     @Jdbc.OutParameter(type = JDBCType.TIMESTAMP)
     JdbcClient.OutParameters snapshotTimestamp(int nullMode);
 
+    @Jdbc.Statement("${application.calls.typed:{call sp_typed(:value, :selected)}}")
+    @Jdbc.OutParameter(value = "selected", type = JDBCType.VARCHAR)
+    @Jdbc.OutParameter(value = "value", type = JDBCType.CHAR)
+    TypedValue typedInout(@Data.Param("selected") String label, @Data.Param("value") String input);
+
+    @Jdbc.Statement("{call sp_precision(:value)}")
+    @Jdbc.OutParameter(value = "value", type = JDBCType.DECIMAL, scale = 0)
+    BigDecimal precisionInout(BigDecimal value);
+
+    @Jdbc.Statement("{call sp_binary(:value)}")
+    @Jdbc.OutParameter(value = "value", type = JDBCType.VARBINARY)
+    byte[] binaryInout(byte[] value);
+
+    @Jdbc.Statement("{call sp_write_output(:input, :value)}")
+    @Jdbc.OutParameter(value = "value", type = JDBCType.INTEGER)
+    void discardWrite(String input, int value);
+
+    @Jdbc.Statement("{call sp_write_output(:input, :value)}")
+    @Jdbc.OutParameter(value = "value", type = JDBCType.INTEGER)
+    void consumeWrite(String input, int value, Consumer<JdbcClient.CallResult> result);
+
+    @Jdbc.Statement("/* routine ? :hidden */ {? = call sp_add(:input)}")
+    @Jdbc.OutParameter(type = JDBCType.INTEGER)
+    int commentedReturn(int input);
+
+    @Jdbc.Statement("${application.calls.commented:-- routine ?\n{? = call sp_add(:input)}}")
+    @Jdbc.OutParameter(type = JDBCType.INTEGER)
+    int configuredCommentedReturn(int input);
+
+    interface CollisionNames {
+        // These legal names hide both generated type names and their package prefix.
+        @SuppressWarnings("checkstyle:ConstantName")
+        Object java = new Object();
+        @SuppressWarnings("checkstyle:ConstantName")
+        Object io = new Object();
+        Object INTEGER = new Object();
+        Object UPDATE_COUNT = new Object();
+        Object ROWS = new Object();
+
+        default <T> T requireNonNull(T value, String message) {
+            throw new AssertionError("The application null check must not run.");
+        }
+
+        interface Objects {
+        }
+
+        interface JDBCType {
+        }
+
+        interface JdbcClient {
+        }
+    }
+
+    interface CollisionMethods {
+        @Jdbc.Statement("{call sp_direct()}")
+        @Jdbc.Execution(Jdbc.ExecutionType.CALL)
+        int direct();
+
+        @Jdbc.Statement("{call sp_noop()}")
+        @Jdbc.Execution(Jdbc.ExecutionType.CALL)
+        int noDirect();
+
+        @Jdbc.Statement("{? = call sp_add(:input)}")
+        @Jdbc.OutParameter
+        Optional<Integer> scalar(Integer input);
+
+        @Jdbc.Statement("${application.collision.scalar:{? = call sp_add(:value)}}")
+        @Jdbc.OutParameter
+        Optional<Integer> configured(@Data.Param("value") Integer input);
+
+        @Jdbc.Statement("{? = call sp_add(:input)}")
+        @Jdbc.OutParameter(type = JDBCType.INTEGER)
+        void consume(Integer input, Consumer<JdbcClient.CallResult> callback);
+
+        @Jdbc.Statement("{call sp_values(:input, :value, :other)}")
+        @Jdbc.OutParameter(value = "value", type = JDBCType.INTEGER)
+        @Jdbc.OutParameter(value = "other", type = JDBCType.VARCHAR)
+        Values aggregate(Integer input, Integer value, String other);
+
+        @Jdbc.Statement("{? = call sp_cursor(:input)}")
+        @Jdbc.OutParameter(type = JDBCType.REF_CURSOR)
+        List<Integer> cursor(int input);
+
+        @Jdbc.Statement("SELECT COUNT(*) FROM TX_MATRIX WHERE DATA_VALUE = :value")
+        @Jdbc.Execution(Jdbc.ExecutionType.QUERY)
+        int count(String value);
+
+        @Jdbc.Statement("INSERT INTO TX_MATRIX(DATA_VALUE) VALUES (:value)")
+        @Jdbc.Execution(Jdbc.ExecutionType.UPDATE)
+        int write(String value);
+    }
+
+    @Data.Repository
+    @Data.Provider("jdbc")
+    interface Collision extends CollisionNames, CollisionMethods {
+    }
+
+    record TypedValue(String selected, Optional<String> value) {
+    }
+
     record ConfiguredValues(String other, int value) {
     }
 

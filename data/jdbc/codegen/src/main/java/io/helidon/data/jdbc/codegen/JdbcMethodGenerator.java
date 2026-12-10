@@ -20,7 +20,6 @@ import java.util.HashSet;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
-import java.util.Objects;
 import java.util.Set;
 import java.util.function.Supplier;
 
@@ -33,9 +32,7 @@ import io.helidon.codegen.classmodel.Method;
 import io.helidon.codegen.classmodel.Parameter;
 import io.helidon.codegen.classmodel.TypeArgument;
 import io.helidon.common.types.AccessModifier;
-import io.helidon.common.types.ElementKind;
 import io.helidon.common.types.ResolvedType;
-import io.helidon.common.types.TypeInfo;
 import io.helidon.common.types.TypeName;
 import io.helidon.common.types.TypeNames;
 import io.helidon.common.types.TypedElementInfo;
@@ -52,7 +49,7 @@ final class JdbcMethodGenerator {
                                                                   JdbcCodegenTypes.GENERATED_JDBC_DATA,
                                                                   JdbcCodegenTypes.JDBC_TYPE,
                                                                   JdbcCodegenTypes.DATA_EXCEPTION,
-                                                                  TypeName.create(Objects.class),
+                                                                  JdbcCodegenTypes.OBJECTS,
                                                                   TypeName.create(Override.class));
 
     /**
@@ -133,7 +130,7 @@ final class JdbcMethodGenerator {
         final String bindParameterMethodName;
         if (nullableBindCount > 1) {
             Set<String> repositoryMethodNames = new HashSet<>();
-            collectMethodNames(repositoryInfo.interfaceInfo(), new HashSet<>(), repositoryMethodNames);
+            JdbcGeneratedSupport.collectMethodNames(repositoryInfo.interfaceInfo(), new HashSet<>(), repositoryMethodNames);
             String candidate = JdbcCodegenConstants.BIND_PARAMETER_METHOD_NAME;
             int suffix = 2;
             // The helper is private but it still participates in Java member lookup, so inherited repository names
@@ -161,13 +158,19 @@ final class JdbcMethodGenerator {
             }
         }
         List<MapperDependency> mapperDependencies = mapperDependencies(mappingPlans, classModel);
+        if (bindParameterMethodName != null) {
+            memberNames.add(bindParameterMethodName);
+        }
+        JdbcGeneratedSupport support = JdbcGeneratedSupport.generate(roundContext, repositoryInfo, className, memberNames,
+                                                                      plans, mappingPlans, mapperDependencies);
+        TypeName nullCheckOwner = support.nullChecks();
         JdbcRepositoryClassGenerator.generateConstructor(classModel, repositoryInfo, mapperDependencies, plans);
         Map<ResolvedType, JdbcMethodPlan> recordMappers = new LinkedHashMap<>();
         for (JdbcMethodPlan mappingPlan : mappingPlans) {
             if (mappingPlan.mappingKind() == JdbcMethodPlan.MappingKind.RECORD) {
                 JdbcMethodPlan first = recordMappers.putIfAbsent(ResolvedType.create(mappingPlan.mappedType()), mappingPlan);
                 if (first == null) {
-                    JdbcRecordMapperGenerator.generate(mappingPlan, mappingPlan.mapperFieldName(), classModel);
+                    JdbcRecordMapperGenerator.generate(mappingPlan, mappingPlan.mapperFieldName(), classModel, nullCheckOwner);
                 } else {
                     mappingPlan.mapperFieldName(first.mapperFieldName());
                 }
@@ -186,7 +189,8 @@ final class JdbcMethodGenerator {
                                       .addTypeArgument(JdbcCodegenTypes.JDBC_CLIENT_STATEMENT).build())
                         .isFinal(true));
             }
-            classModel.addMethod(method -> generateMethod(plan, method, bindParameterMethodName, countOwner));
+            classModel.addMethod(method -> generateMethod(plan, method, bindParameterMethodName, countOwner,
+                                                               support));
         }
         if (bindParameterMethodName != null) {
             classModel.addMethod(method -> generateBindParameter(method, bindParameterMethodName));
@@ -277,29 +281,37 @@ final class JdbcMethodGenerator {
      * @param method generated method
      * @param bindParameterMethodName shared nullable-bind helper, or {@code null} to emit the branch inline
      * @param countOwner The type provides exact update count conversion.
+     * @param support The owners resolve generated static expressions outside inherited scope when necessary.
      */
     private static void generateMethod(JdbcMethodPlan plan,
                                        Method.Builder method,
                                        String bindParameterMethodName,
-                                       TypeName countOwner) {
+                                       TypeName countOwner,
+                                       JdbcGeneratedSupport support) {
+        TypeName nullCheckOwner = support.nullChecks();
+        TypeName jdbcTypeOwner = support.jdbcTypes();
         TypedElementInfo declaration = plan.method();
         boolean intUpdate = plan.operation() == JdbcMethodPlan.Operation.UPDATE
                 && declaration.typeName().equals(TypeNames.PRIMITIVE_INT);
         Map<String, String> typeNames = new LinkedHashMap<>();
         if (!declaration.typeParameters().isEmpty()) {
             Set<String> referencedNames = new HashSet<>();
-            GENERATED_TYPES.forEach(type -> addTypeNames(type, referencedNames));
-            addTypeNames(declaration.typeName(), referencedNames);
-            declaration.parameterArguments().forEach(parameter -> addTypeNames(parameter.typeName(), referencedNames));
-            declaration.throwsChecked().forEach(type -> addTypeNames(type, referencedNames));
-            declaration.typeParameters().forEach(type -> addTypeNames(type, referencedNames));
+            GENERATED_TYPES.forEach(type -> JdbcGeneratedSupport.addTypeNames(type, referencedNames));
+            JdbcGeneratedSupport.addTypeNames(nullCheckOwner, referencedNames);
+            JdbcGeneratedSupport.addTypeNames(jdbcTypeOwner, referencedNames);
+            JdbcGeneratedSupport.addTypeNames(support.callResultKinds(), referencedNames);
+            JdbcGeneratedSupport.addTypeNames(declaration.typeName(), referencedNames);
+            declaration.parameterArguments().forEach(parameter ->
+                    JdbcGeneratedSupport.addTypeNames(parameter.typeName(), referencedNames));
+            declaration.throwsChecked().forEach(type -> JdbcGeneratedSupport.addTypeNames(type, referencedNames));
+            declaration.typeParameters().forEach(type -> JdbcGeneratedSupport.addTypeNames(type, referencedNames));
             if (intUpdate) {
-                addTypeNames(countOwner, referencedNames);
+                JdbcGeneratedSupport.addTypeNames(countOwner, referencedNames);
             }
             if (plan.callable() != null) {
                 // Aggregate mapping uses component types and their boxed class literals only in the method body.
                 for (JdbcCallablePlan.Output output : plan.callable().components()) {
-                    addTypeNames(output.valueType(), referencedNames);
+                    JdbcGeneratedSupport.addTypeNames(output.valueType(), referencedNames);
                 }
             }
             Set<String> occupied = new HashSet<>(referencedNames);
@@ -321,9 +333,12 @@ final class JdbcMethodGenerator {
                 .addAnnotation(Annotation.create(Override.class));
         declaration.typeParameters().forEach(type ->
                 method.addGenericArgument(TypeArgument.create(renameTypeVariables(type, typeNames))));
-        // Repository parameters can shadow fields and type names used in generated code. Override parameter names are not part of
-        // the Java method signature, so rename only colliding implementation parameters and retain their bind mapping.
+        // Parameter names do not affect Java method signatures. Rename colliding implementation parameters
+        // while preserving their SQL bindings.
         Set<String> generatedFieldNames = new HashSet<>();
+        generatedFieldNames.add(nullCheckOwner.className());
+        generatedFieldNames.add(jdbcTypeOwner.className());
+        generatedFieldNames.add(support.callResultKinds().className());
         generatedFieldNames.add(JdbcCodegenConstants.JDBC_CLIENT_NAME);
         generatedFieldNames.add(plan.sqlFieldName());
         generatedFieldNames.add(JdbcCodegenConstants.OPTIONAL_VALUE_PARAMETER_NAME);
@@ -339,7 +354,7 @@ final class JdbcMethodGenerator {
             generatedFieldNames.add(separator < 0 ? packageName : packageName.substring(0, separator));
         }
         // Reserve Objects across execution types so generated null checks resolve to java.util.Objects.
-        generatedFieldNames.add(Objects.class.getSimpleName());
+        generatedFieldNames.add(JdbcCodegenTypes.OBJECTS.className());
         if (intUpdate) {
             generatedFieldNames.add(JdbcCodegenTypes.MATH.className());
             generatedFieldNames.add(countOwner.className());
@@ -376,7 +391,7 @@ final class JdbcMethodGenerator {
             statementName = JdbcCodegenConstants.JDBC_STATEMENT_NAME + statementNameSuffix++;
         }
         if (plan.callable() != null && plan.callable().control() != null) {
-            method.addContent(Objects.class).addContent(".requireNonNull(")
+            method.addContent(nullCheckOwner).addContent(".requireNonNull(")
                     .addContent(parameterNames.get(plan.callable().control().elementName()))
                     .addContentLine(", \"The callable callback must not be null.\");");
         }
@@ -397,32 +412,15 @@ final class JdbcMethodGenerator {
                     .addContentLine(");");
         }
         for (JdbcSqlParameterPlan.Bind bind : plan.parameterPlan().binds()) {
-            addBind(method, statementName, parameterNames, bind, plan.configured() ? null : bindParameterMethodName);
+            addBind(method, statementName, parameterNames, bind, plan.configured() ? null : bindParameterMethodName,
+                    jdbcTypeOwner);
         }
         if (plan.callable() == null) {
             addTerminal(plan, method, statementName, countOwner);
         } else {
             JdbcCallableGenerator.terminal(plan, method, statementName, parameterNames,
-                                           type -> renameTypeVariables(type, typeNames));
+                                           type -> renameTypeVariables(type, typeNames), support);
         }
-    }
-
-    private static void addTypeNames(TypeName type, Set<String> names) {
-        if (!type.generic() && !type.wildcard()) {
-            TypeName boxed = type.boxed();
-            names.add(boxed.className());
-            names.addAll(boxed.enclosingNames());
-            String packageName = boxed.packageName();
-            if (!packageName.isEmpty()) {
-                int separator = packageName.indexOf('.');
-                names.add(separator < 0 ? packageName : packageName.substring(0, separator));
-            }
-        }
-        type.typeArguments().forEach(argument -> addTypeNames(argument, names));
-        type.upperBounds().forEach(bound -> addTypeNames(bound, names));
-        type.lowerBounds().forEach(bound -> addTypeNames(bound, names));
-        type.componentType().ifPresent(component -> addTypeNames(component, names));
-        type.enclosingType().ifPresent(owner -> addTypeNames(owner, names));
     }
 
     private static TypeName renameTypeVariables(TypeName type, Map<String, String> names) {
@@ -449,12 +447,14 @@ final class JdbcMethodGenerator {
      * @param parameterNames source-to-generated parameter names
      * @param bind physical bind
      * @param bindParameterMethodName shared nullable-bind helper, or {@code null} to emit the branch inline
+     * @param jdbcTypeOwner The type provides JDBC constants outside inherited scope when necessary.
      */
     private static void addBind(Method.Builder method,
                                 String statementName,
                                 Map<String, String> parameterNames,
                                 JdbcSqlParameterPlan.Bind bind,
-                                String bindParameterMethodName) {
+                                String bindParameterMethodName,
+                                TypeName jdbcTypeOwner) {
         String parameterName = parameterNames.get(bind.parameter().elementName());
         String destination = bind.position() == 0
                 ? "\"" + JdbcSqlParameterPlan.effectiveName(bind.parameter()) + "\""
@@ -479,7 +479,7 @@ final class JdbcMethodGenerator {
                     .addContent(", ")
                     .addContent(parameterName)
                     .addContent(", ")
-                    .addContent(JdbcCodegenTypes.JDBC_TYPE)
+                    .addContent(jdbcTypeOwner)
                     .addContent(".")
                     .addContent(bind.nullJdbcTypeConstant())
                     .addContentLine(");");
@@ -494,7 +494,7 @@ final class JdbcMethodGenerator {
                 .addContent(", ")
                 .addContent(destination)
                 .addContent(", ")
-                .addContent(JdbcCodegenTypes.JDBC_TYPE)
+                .addContent(jdbcTypeOwner)
                 .addContent(".")
                 .addContent(bind.nullJdbcTypeConstant())
                 .addContentLine(");")
@@ -635,30 +635,6 @@ final class JdbcMethodGenerator {
         case RECORD, SERVICE, EXPLICIT -> method.addContent(plan.mapperFieldName());
         default -> throw new AssertionError("The JDBC mapping kind '" + plan.mappingKind()
                                                      + "' does not use a mapper instance.");
-        }
-    }
-
-    /**
-     * Collects every declared repository method name so a generated private
-     * helper cannot conflict with an inherited instance method.
-     *
-     * @param typeInfo current repository interface
-     * @param visited visited interface declarations
-     * @param methodNames collected method names
-     */
-    private static void collectMethodNames(TypeInfo typeInfo,
-                                           Set<String> visited,
-                                           Set<String> methodNames) {
-        if (!visited.add(typeInfo.typeName().genericTypeName().resolvedName())) {
-            return;
-        }
-        typeInfo.elementInfo()
-                .stream()
-                .filter(element -> element.kind() == ElementKind.METHOD)
-                .map(TypedElementInfo::elementName)
-                .forEach(methodNames::add);
-        for (TypeInfo interfaceInfo : typeInfo.interfaceTypeInfo()) {
-            collectMethodNames(interfaceInfo, visited, methodNames);
         }
     }
 
