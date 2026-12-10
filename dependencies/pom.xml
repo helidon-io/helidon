@@ -37,7 +37,6 @@
         Changing these versions requires approval for a new third party dependency!
         -->
         <version.lib.antlr>4.13.2</version.lib.antlr>
-        <version.lib.bytebuddy>1.18.15</version.lib.bytebuddy>
         <version.lib.commons-compress>1.27.1</version.lib.commons-compress>
         <version.lib.commons-lang>3.18.0</version.lib.commons-lang>
         <version.lib.cron-utils>9.2.1</version.lib.cron-utils>
@@ -216,11 +215,6 @@
                 <groupId>org.yaml</groupId>
                 <artifactId>snakeyaml</artifactId>
                 <version>${version.lib.snakeyaml}</version>
-            </dependency>
-            <dependency>
-                <groupId>net.bytebuddy</groupId>
-                <artifactId>byte-buddy</artifactId>
-                <version>${version.lib.bytebuddy}</version>
             </dependency>
             <dependency>
                 <groupId>org.antlr</groupId>

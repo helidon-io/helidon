@@ -53,7 +53,7 @@ import static org.hamcrest.MatcherAssert.assertThat;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.Mockito.mock;
-import static org.mockito.Mockito.verifyZeroInteractions;
+import static org.mockito.Mockito.verifyNoInteractions;
 import static org.mockito.Mockito.when;
 
 class JdbcClientConfigTest {
@@ -98,7 +98,7 @@ class JdbcClientConfigTest {
         assertThat(client.prototype().dataSource().orElseThrow(), sameInstance(dataSource));
         assertThat(client.prototype().dataSourceName(), is(Optional.empty()));
         assertThat(client.prototype().connection(), is(Optional.empty()));
-        verifyZeroInteractions(dataSource);
+        verifyNoInteractions(dataSource);
     }
 
     /**
@@ -408,7 +408,7 @@ class JdbcClientConfigTest {
         assertThat(config.toString(), not(containsString(sensitiveValue)));
         assertThat(builder.toString(), containsString("****"));
         assertThat(config.toString(), containsString("****"));
-        verifyZeroInteractions(dataSource);
+        verifyNoInteractions(dataSource);
     }
 
     /**
@@ -463,7 +463,7 @@ class JdbcClientConfigTest {
         assertThrows(IllegalArgumentException.class, () -> replacement.get().bind("secret", 1));
         assertThat(factory.toString(), not(containsString("secret")));
         assertThat(factory.get().toString(), not(containsString("secret")));
-        verifyZeroInteractions(source);
+        verifyNoInteractions(source);
     }
 
     @Test
@@ -476,7 +476,7 @@ class JdbcClientConfigTest {
         client.prepare("select ?", List.of("value")).get().bind("value", "positional");
         client.prepare("select ?").get().bind(1, "indexed");
         client.prepare("select 1", List.of()).get();
-        verifyZeroInteractions(source);
+        verifyNoInteractions(source);
     }
 
     @Test
@@ -506,7 +506,7 @@ class JdbcClientConfigTest {
         assertThrows(IllegalArgumentException.class, () -> factory.get().bind("fake", 1));
         client.prepare("select ? /* large SQL */" + " ".repeat(70000)).get().bind(1, 1);
         assertThrows(IllegalArgumentException.class, () -> client.create("select :value"));
-        verifyZeroInteractions(source);
+        verifyNoInteractions(source);
     }
 
     private static void assertSourceConflict(Runnable construction) {

@@ -36,7 +36,7 @@ import static org.hamcrest.CoreMatchers.sameInstance;
 import static org.hamcrest.MatcherAssert.assertThat;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.mockito.Mockito.mock;
-import static org.mockito.Mockito.verifyZeroInteractions;
+import static org.mockito.Mockito.verifyNoInteractions;
 
 class JdbcClientRegistryTest {
 
@@ -63,7 +63,7 @@ class JdbcClientRegistryTest {
             assertThat(Services.all(JdbcClientConfig.class), is(List.of(pokemon, audit)));
             assertThat(Services.getNamed(JdbcClient.class, "pokemon").prototype(), sameInstance(pokemon));
             assertThat(Services.getNamed(JdbcClient.class, "audit").prototype(), sameInstance(audit));
-            verifyZeroInteractions(dataSource);
+            verifyNoInteractions(dataSource);
         } finally {
             manager.shutdown();
         }
@@ -117,7 +117,7 @@ class JdbcClientRegistryTest {
             assertThat(Services.all(JdbcClientConfig.class), is(List.of(programmatic)));
             assertThat(Services.getNamed(JdbcClient.class, "programmatic-client").prototype(),
                        sameInstance(programmatic));
-            verifyZeroInteractions(dataSource);
+            verifyNoInteractions(dataSource);
         } finally {
             manager.shutdown();
         }
@@ -141,7 +141,7 @@ class JdbcClientRegistryTest {
             OverflowRepository repository = Services.get(OverflowRepository.class);
 
             assertThat(repository == null, is(false));
-            verifyZeroInteractions(dataSource);
+            verifyNoInteractions(dataSource);
         } finally {
             manager.shutdown();
         }

@@ -1,5 +1,5 @@
 /*
- * Copyright (c) 2025 Oracle and/or its affiliates.
+ * Copyright (c) 2025, 2026 Oracle and/or its affiliates.
  *
  * Licensed under the Apache License, Version 2.0 (the "License");
  * you may not use this file except in compliance with the License.
@@ -15,6 +15,8 @@
  */
 
 package io.helidon.webclient.context;
+
+import java.util.Arrays;
 
 import io.helidon.common.context.Context;
 import io.helidon.config.Config;
@@ -59,7 +61,7 @@ class WebClientContextPropagationTest {
         requestContext.register("io.helidon.webclient.context.propagation.cid", new String[] {cid});
 
         ArgumentCaptor<HeaderName> headerName = ArgumentCaptor.forClass(HeaderName.class);
-        ArgumentCaptor<String> headerValues = ArgumentCaptor.forClass(String.class);
+        ArgumentCaptor<String[]> headerValues = ArgumentCaptor.forClass(String[].class);
         ClientRequestHeaders headers = mock(ClientRequestHeaders.class);
         WebClientServiceRequest serviceRequest = mock(WebClientServiceRequest.class);
         when(serviceRequest.context()).thenReturn(requestContext);
@@ -70,7 +72,8 @@ class WebClientContextPropagationTest {
         verify(headers, atLeast(3))
                 .set(headerName.capture(), headerValues.capture());
         assertThat(headerName.getAllValues(), hasItems(NO_DEFAULT, TID, CID));
-        assertThat(headerValues.getAllValues(), hasItems("first", "second", "third"));
+        assertThat(headerValues.getAllValues().stream().flatMap(Arrays::stream).toList(),
+                   hasItems("first", "second", "third"));
     }
 
     @Test
@@ -85,7 +88,7 @@ class WebClientContextPropagationTest {
         requestContext.register("io.helidon.webclient.context.propagation.cid", cid);
 
         ArgumentCaptor<HeaderName> headerName = ArgumentCaptor.forClass(HeaderName.class);
-        ArgumentCaptor<String> headerValues = ArgumentCaptor.forClass(String.class);
+        ArgumentCaptor<String[]> headerValues = ArgumentCaptor.forClass(String[].class);
         ClientRequestHeaders headers = mock(ClientRequestHeaders.class);
         WebClientServiceRequest serviceRequest = mock(WebClientServiceRequest.class);
         when(serviceRequest.context()).thenReturn(requestContext);
@@ -96,10 +99,8 @@ class WebClientContextPropagationTest {
         verify(headers, atLeast(3))
                 .set(headerName.capture(), headerValues.capture());
         assertThat(headerName.getAllValues(), hasItems(NO_DEFAULT, TID, CID));
-        assertThat(headerValues.getAllValues(), hasItems("first",
-                                                         "second",
-                                                         "third",
-                                                         "fourth"));
+        assertThat(headerValues.getAllValues().stream().flatMap(Arrays::stream).toList(),
+                   hasItems("first", "second", "third", "fourth"));
 
     }
 
@@ -108,7 +109,7 @@ class WebClientContextPropagationTest {
         Context requestContext = Context.create();
 
         ArgumentCaptor<HeaderName> headerName = ArgumentCaptor.forClass(HeaderName.class);
-        ArgumentCaptor<String> headerValues = ArgumentCaptor.forClass(String.class);
+        ArgumentCaptor<String[]> headerValues = ArgumentCaptor.forClass(String[].class);
         ClientRequestHeaders headers = mock(ClientRequestHeaders.class);
         WebClientServiceRequest serviceRequest = mock(WebClientServiceRequest.class);
         when(serviceRequest.context()).thenReturn(requestContext);
@@ -119,8 +120,7 @@ class WebClientContextPropagationTest {
         verify(headers, atLeast(2))
                 .set(headerName.capture(), headerValues.capture());
         assertThat(headerName.getAllValues(), hasItems(TID, CID));
-        assertThat(headerValues.getAllValues(), hasItems("unknown",
-                                                         "first",
-                                                         "second"));
+        assertThat(headerValues.getAllValues().stream().flatMap(Arrays::stream).toList(),
+                   hasItems("unknown", "first", "second"));
     }
 }

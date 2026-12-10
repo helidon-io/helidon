@@ -61,7 +61,7 @@ import static org.mockito.Mockito.RETURNS_SELF;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.verify;
-import static org.mockito.Mockito.verifyZeroInteractions;
+import static org.mockito.Mockito.verifyNoInteractions;
 import static org.mockito.Mockito.when;
 
 @Testing.Test(perMethod = true)
@@ -132,7 +132,7 @@ class TracingObserverSupportTest {
 
         verify(owningSemantics).create(any(), anyString(), any(), any());
         verify(globalTracer, never()).extract(any());
-        verifyZeroInteractions(globalSemantics);
+        verifyNoInteractions(globalSemantics);
     }
 
     @Test
@@ -154,7 +154,7 @@ class TracingObserverSupportTest {
         observer.register(featureContext, List.of(), endpoint -> endpoint);
 
         assertThat("Semantic conventions supplier calls", semanticsSupplierCalls.get(), is(0));
-        verifyZeroInteractions(featureContext);
+        verifyNoInteractions(featureContext);
     }
 
     @Test

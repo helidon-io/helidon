@@ -75,7 +75,7 @@
         <version.lib.mysql-connector-j>26.7.0</version.lib.mysql-connector-j>
         <version.lib.postgresql>42.7.15</version.lib.postgresql>
         <!-- Dependencies convergence via jinjava -->
-        <version.lib.mockito>2.23.4</version.lib.mockito>
+        <version.lib.mockito>5.25.0</version.lib.mockito>
         <version.lib.mockserver>5.15.0</version.lib.mockserver>
         <version.lib.restito>0.9.1</version.lib.restito>
         <version.lib.rxjava2-jdk9-interop>0.1.0</version.lib.rxjava2-jdk9-interop>

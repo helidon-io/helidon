@@ -47,7 +47,7 @@ import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.verify;
-import static org.mockito.Mockito.verifyZeroInteractions;
+import static org.mockito.Mockito.verifyNoInteractions;
 import static org.mockito.Mockito.when;
 
 class JdbcClientFactoryTest {
@@ -79,7 +79,7 @@ class JdbcClientFactoryTest {
         assertThat(clients.size(), is(2));
         assertQualifiedClient(clients.get(0), Service.Named.DEFAULT_NAME, defaultConfig);
         assertQualifiedClient(clients.get(1), "inventory", inventoryConfig);
-        verifyZeroInteractions(dataSource);
+        verifyNoInteractions(dataSource);
     }
 
     /**
@@ -101,7 +101,7 @@ class JdbcClientFactoryTest {
 
         assertQualifiedClient(client, "inventory", config);
         verify(instance).get();
-        verifyZeroInteractions(dataSource);
+        verifyNoInteractions(dataSource);
     }
 
     /**
@@ -129,7 +129,7 @@ class JdbcClientFactoryTest {
         assertQualifiedClient(client, "inventory", config);
         verify(preferred).get();
         verify(fallback, never()).get();
-        verifyZeroInteractions(preferredDataSource, fallbackDataSource);
+        verifyNoInteractions(preferredDataSource, fallbackDataSource);
     }
 
     /**
@@ -183,7 +183,7 @@ class JdbcClientFactoryTest {
 
         assertQualifiedClient(client, "existing", config);
         assertThat(client.get().prototype().dataSource().orElseThrow(), sameInstance(dataSource));
-        verifyZeroInteractions(dataSource);
+        verifyNoInteractions(dataSource);
     }
 
     /**

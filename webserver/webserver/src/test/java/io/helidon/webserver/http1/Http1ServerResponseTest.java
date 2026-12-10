@@ -87,7 +87,7 @@ import static org.mockito.Mockito.doAnswer;
 import static org.mockito.Mockito.doThrow;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.verify;
-import static org.mockito.Mockito.verifyZeroInteractions;
+import static org.mockito.Mockito.verifyNoInteractions;
 import static org.mockito.Mockito.when;
 
 class Http1ServerResponseTest {
@@ -207,7 +207,7 @@ class Http1ServerResponseTest {
         assertThrows(IndexOutOfBoundsException.class, () -> response.send(bytes, position, length));
 
         assertThat(response.isSent(), is(false));
-        verifyZeroInteractions(writer);
+        verifyNoInteractions(writer);
     }
 
     @ParameterizedTest
@@ -271,7 +271,7 @@ class Http1ServerResponseTest {
 
         IOException exception = assertThrows(IOException.class, () -> output.write(new byte[contentLength + 1]));
         assertThat(exception.getMessage(), containsString("additional 1 bytes"));
-        verifyZeroInteractions(writer);
+        verifyNoInteractions(writer);
     }
 
     @Test
@@ -308,7 +308,7 @@ class Http1ServerResponseTest {
         byte[] reusable = expected.getBytes(StandardCharsets.US_ASCII);
 
         response.outputStream().write(reusable);
-        verifyZeroInteractions(writer);
+        verifyNoInteractions(writer);
         Arrays.fill(reusable, (byte) 'x');
         response.commit();
 
@@ -522,7 +522,7 @@ class Http1ServerResponseTest {
 
         assertThrows(IllegalArgumentException.class,
                      () -> response.send("original".getBytes(StandardCharsets.UTF_8)));
-        verifyZeroInteractions(writer);
+        verifyNoInteractions(writer);
         assertThat(response.resetEntity(), is(true));
         response.status(Status.INTERNAL_SERVER_ERROR_500);
         response.send("recovered".getBytes(StandardCharsets.UTF_8));
@@ -554,7 +554,7 @@ class Http1ServerResponseTest {
 
         assertThrows(IllegalArgumentException.class,
                      () -> response.send("original".getBytes(StandardCharsets.UTF_8)));
-        verifyZeroInteractions(writer);
+        verifyNoInteractions(writer);
         assertThat(response.resetEntity(), is(true));
         response.status(Status.INTERNAL_SERVER_ERROR_500);
         response.send("recovered".getBytes(StandardCharsets.UTF_8));
@@ -585,7 +585,7 @@ class Http1ServerResponseTest {
 
         assertThrows(IllegalArgumentException.class, response::commit);
         output.close();
-        verifyZeroInteractions(writer);
+        verifyNoInteractions(writer);
         assertThat(response.resetEntity(), is(true));
         response.status(Status.INTERNAL_SERVER_ERROR_500);
         response.send("recovered".getBytes(StandardCharsets.UTF_8));
@@ -1380,7 +1380,7 @@ class Http1ServerResponseTest {
                 () -> assertThat(exception.getMessage(), containsString("HEAD request")),
                 () -> assertThat(response.isSent(), is(false))
         );
-        verifyZeroInteractions(writer);
+        verifyNoInteractions(writer);
     }
 
     @Test
@@ -1585,7 +1585,7 @@ class Http1ServerResponseTest {
                 () -> assertThat(filterApplied.get(), is(false)),
                 () -> assertThat(response.isSent(), is(false))
         );
-        verifyZeroInteractions(writer);
+        verifyNoInteractions(writer);
     }
 
     @Test
@@ -1617,7 +1617,7 @@ class Http1ServerResponseTest {
                 () -> assertThat(filterWritten.get(), is(false)),
                 () -> assertThat(response.isSent(), is(false))
         );
-        verifyZeroInteractions(writer);
+        verifyNoInteractions(writer);
     }
 
     @Test
@@ -1639,7 +1639,7 @@ class Http1ServerResponseTest {
                 () -> assertThat(encoderWritten.get(), is(false)),
                 () -> assertThat(response.isSent(), is(false))
         );
-        verifyZeroInteractions(writer);
+        verifyNoInteractions(writer);
     }
 
     @Test
@@ -1656,7 +1656,7 @@ class Http1ServerResponseTest {
                 () -> assertThat(exception.getMessage(), containsString("HEAD request")),
                 () -> assertThat(response.isSent(), is(false))
         );
-        verifyZeroInteractions(writer);
+        verifyNoInteractions(writer);
     }
 
     @Test
@@ -1667,7 +1667,7 @@ class Http1ServerResponseTest {
 
         OutputStream output = response.outputStream();
         output.flush();
-        verifyZeroInteractions(writer);
+        verifyNoInteractions(writer);
 
         IllegalStateException exception = assertThrows(IllegalStateException.class,
                                                         () -> output.write("entity".getBytes(StandardCharsets.UTF_8)));
@@ -1676,7 +1676,7 @@ class Http1ServerResponseTest {
                 () -> assertThat(exception.getMessage(), containsString("HEAD request")),
                 () -> assertThat(response.isSent(), is(false))
         );
-        verifyZeroInteractions(writer);
+        verifyNoInteractions(writer);
     }
 
     @ParameterizedTest
@@ -1719,7 +1719,7 @@ class Http1ServerResponseTest {
 
         OutputStream output = response.outputStream();
         output.flush();
-        verifyZeroInteractions(writer);
+        verifyNoInteractions(writer);
         response.commit();
 
         var responseBuffer = ArgumentCaptor.forClass(BufferData.class);
