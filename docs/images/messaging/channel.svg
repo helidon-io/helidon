@@ -1,0 +1,135 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!--
+    Copyright (c) 2026 Oracle and/or its affiliates.
+
+    Licensed under the Apache License, Version 2.0 (the "License");
+    you may not use this file except in compliance with the License.
+    You may obtain a copy of the License at
+
+        http://www.apache.org/licenses/LICENSE-2.0
+
+    Unless required by applicable law or agreed to in writing, software
+    distributed under the License is distributed on an "AS IS" BASIS,
+    WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+    See the License for the specific language governing permissions and
+    limitations under the License.
+-->
+<svg xmlns="http://www.w3.org/2000/svg" width="840" height="498" viewBox="0 0 840 498"
+     role="img" aria-labelledby="title description">
+  <title id="title">Input and output options for the orders channel</title>
+  <desc id="description">Incoming and outgoing YAML bind orders to the JMS connector primary, using queues orders-in
+    and orders-out respectively. A named Emitter and a processor consuming drafts can also send to orders.
+    A receiver handles each order, and a downstream processor forwards it to validated-orders.</desc>
+  <defs>
+    <linearGradient id="metal" x2="0" y2="1" gradientUnits="objectBoundingBox">
+      <stop stop-color="#4a8d91"/>
+      <stop offset=".26" stop-color="#24666b"/>
+      <stop offset=".7" stop-color="#185358"/>
+      <stop offset="1" stop-color="#103f46"/>
+    </linearGradient>
+    <marker id="arrow" markerWidth="8" markerHeight="8" refX="7" refY="4" orient="auto" markerUnits="userSpaceOnUse">
+      <path d="M0 0 L8 4 L0 8 Z" fill="#426277"/>
+    </marker>
+    <style>
+      text { font-family: sans-serif; fill: #18374a; }
+      .heading { font-size: 19px; font-weight: bold; }
+      .label { font-size: 17px; font-weight: bold; }
+      .code { font-family: monospace; font-size: 12.5px; }
+      .annotation { fill: #825000; }
+      .keyword { fill: #a32049; }
+      .type, .key { fill: #115c9f; }
+      .method { fill: #6639a6; }
+      .string { fill: #17653e; }
+      .node { fill: #fff; stroke: #8ba7b6; stroke-width: 1.5; }
+      .flow { fill: none; stroke: #426277; stroke-width: 2; stroke-linejoin: round; }
+      .channel { fill: #fff; text-anchor: middle; }
+    </style>
+  </defs>
+
+  <rect width="840" height="498" rx="12" fill="#f3f7f8"/>
+  <text class="heading" x="18" y="34">Input options</text>
+  <text class="heading" x="516" y="34">Output options</text>
+
+  <g class="flow">
+    <path d="M324 118 H328 Q340 118 340 130 V258 Q340 270 352 270"/>
+    <path d="M324 414 H328 Q340 414 340 402 V282 Q340 270 352 270"/>
+    <path d="M324 270 H363" marker-end="url(#arrow)"/>
+  </g>
+
+  <!-- Messages enter the open end of the channel and flow to each configured output. -->
+  <path d="M374 237 H469 C483 237 483 303 469 303 H374 Z" fill="url(#metal)" stroke="#17464b" stroke-width="2"/>
+  <ellipse cx="374" cy="270" rx="10" ry="33" fill="#95c7c7" stroke="#17464b" stroke-width="2"/>
+  <ellipse cx="374" cy="270" rx="6" ry="26" fill="#153d46"/>
+  <path d="M467 236 C481 236 481 304 467 304 L473 304 C487 304 487 236 473 236 Z"
+        fill="#73a6a8" stroke="#17464b" stroke-width="2"/>
+  <text class="channel" x="424" y="264" font-size="15">Channel</text>
+  <text class="channel" x="424" y="286" font-size="20" font-weight="bold">orders</text>
+
+  <g class="flow" marker-end="url(#arrow)">
+    <path d="M484 270 H488 Q499 270 499 258 V129 Q499 117 511 117 H513"/>
+    <path d="M484 270 H513"/>
+    <path d="M484 270 H488 Q499 270 499 282 V401 Q499 413 511 413 H513"/>
+  </g>
+
+<g id="incoming">
+    <rect class="node" x="14" y="49" width="310" height="139" rx="7"/>
+    <text class="label" x="26" y="72">Incoming connector</text>
+    <text class="code" xml:space="preserve"><tspan x="26" y="94"><tspan class="key">messaging</tspan>:</tspan>
+      <tspan x="26" y="110.5">  <tspan class="key">incoming</tspan>:</tspan>
+      <tspan x="26" y="127">    <tspan class="key">orders</tspan>:</tspan>
+      <tspan x="26" y="143.5">      <tspan class="key">connector</tspan>: <tspan class="string">primary</tspan></tspan>
+      <tspan x="26" y="160">      <tspan class="key">destination</tspan>: <tspan class="string">orders-in</tspan></tspan>
+      <tspan x="26" y="176.5">      <tspan class="key">destination-type</tspan>: <tspan class="string">QUEUE</tspan></tspan></text>
+  </g>
+
+<g id="emitter">
+    <rect class="node" x="14" y="198" width="310" height="145" rx="7"/>
+    <text class="label" x="26" y="221">Named emitter</text>
+    <text class="code" xml:space="preserve"><tspan x="26" y="243"><tspan class="annotation">@Service.Inject</tspan></tspan>
+      <tspan x="26" y="259.5"><tspan class="annotation">@Service.Named</tspan>(<tspan class="string">"orders"</tspan>)</tspan>
+      <tspan x="26" y="276"><tspan class="type">Emitter</tspan>&lt;<tspan class="type">Order</tspan>&gt; orders;</tspan>
+      <tspan x="26" y="292.5"><tspan class="keyword">void</tspan> <tspan class="method">send</tspan>(<tspan class="type">Order</tspan> order) {</tspan>
+      <tspan x="26" y="309">    orders.<tspan class="method">emit</tspan>(order);</tspan>
+      <tspan x="26" y="325.5">}</tspan></text>
+  </g>
+
+<g id="produce">
+    <rect class="node" x="14" y="353" width="310" height="122" rx="7"/>
+    <text class="label" x="26" y="376">Upstream processor</text>
+    <text class="code" xml:space="preserve"><tspan x="26" y="398"><tspan class="annotation">@Messaging.ReceiveFrom</tspan>(<tspan class="string">"drafts"</tspan>)</tspan>
+      <tspan x="26" y="414.5"><tspan class="annotation">@Messaging.SendTo</tspan>(<tspan class="string">"orders"</tspan>)</tspan>
+      <tspan x="26" y="431"><tspan class="type">Order</tspan> <tspan class="method">submit</tspan>(<tspan class="type">Draft</tspan> draft) {</tspan>
+      <tspan x="26" y="447.5">    <tspan class="keyword">return</tspan> draft.<tspan class="method">toOrder</tspan>();</tspan>
+      <tspan x="26" y="464">}</tspan></text>
+  </g>
+
+<g id="receiver">
+    <rect class="node" x="516" y="64" width="310" height="105" rx="7"/>
+    <text class="label" x="528" y="87">Receiver method</text>
+    <text class="code" xml:space="preserve"><tspan x="528" y="109"><tspan class="annotation">@Messaging.ReceiveFrom</tspan>(<tspan class="string">"orders"</tspan>)</tspan>
+      <tspan x="528" y="125.5"><tspan class="keyword">void</tspan> <tspan class="method">receive</tspan>(<tspan class="type">Order</tspan> order) {</tspan>
+      <tspan x="528" y="142">    <tspan class="method">save</tspan>(order);</tspan>
+      <tspan x="528" y="158.5">}</tspan></text>
+  </g>
+
+<g id="process">
+    <rect class="node" x="516" y="207" width="310" height="122" rx="7"/>
+    <text class="label" x="528" y="230">Downstream processor</text>
+    <text class="code" xml:space="preserve"><tspan x="528" y="252"><tspan class="annotation">@Messaging.ReceiveFrom</tspan>(<tspan class="string">"orders"</tspan>)</tspan>
+      <tspan x="528" y="268.5"><tspan class="annotation">@Messaging.SendTo</tspan>(<tspan class="string">"validated-orders"</tspan>)</tspan>
+      <tspan x="528" y="285"><tspan class="type">Order</tspan> <tspan class="method">validate</tspan>(<tspan class="type">Order</tspan> order) {</tspan>
+      <tspan x="528" y="301.5">    <tspan class="keyword">return</tspan> <tspan class="method">validateOrder</tspan>(order);</tspan>
+      <tspan x="528" y="318">}</tspan></text>
+  </g>
+
+<g id="outgoing">
+    <rect class="node" x="516" y="343" width="310" height="139" rx="7"/>
+    <text class="label" x="528" y="366">Outgoing connector</text>
+    <text class="code" xml:space="preserve"><tspan x="528" y="388"><tspan class="key">messaging</tspan>:</tspan>
+      <tspan x="528" y="404.5">  <tspan class="key">outgoing</tspan>:</tspan>
+      <tspan x="528" y="421">    <tspan class="key">orders</tspan>:</tspan>
+      <tspan x="528" y="437.5">      <tspan class="key">connector</tspan>: <tspan class="string">primary</tspan></tspan>
+      <tspan x="528" y="454">      <tspan class="key">destination</tspan>: <tspan class="string">orders-out</tspan></tspan>
+      <tspan x="528" y="470.5">      <tspan class="key">destination-type</tspan>: <tspan class="string">QUEUE</tspan></tspan></text>
+  </g>
+</svg>
