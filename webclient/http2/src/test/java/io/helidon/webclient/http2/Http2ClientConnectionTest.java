@@ -1897,8 +1897,10 @@ class Http2ClientConnectionTest {
     }
 
     @ParameterizedTest
-    @CsvSource({"false, false", "false, true", "true, false", "true, true"})
-    void invalidMethodTrailersResetStreamAndPreserveConnection(boolean continued, boolean consumePriorData)
+    @CsvSource({"malformed, false, false", "malformed, false, true", "malformed, true, false", "malformed, true, true",
+                "literal, false, false", "literal, false, true", "literal, true, false", "literal, true, true",
+                "indexed, false, false", "indexed, false, true", "indexed, true, false", "indexed, true, true"})
+    void invalidMethodTrailersResetStreamAndPreserveConnection(String encoding, boolean continued, boolean consumePriorData)
             throws Exception {
         try (MockedConnectionTestContext test = new MockedConnectionTestContext()) {
             test.offerInbound(settingsFrame(2));
@@ -1925,8 +1927,13 @@ class Http2ClientConnectionTest {
                            connection.flowControl().incrementInboundConnectionWindowSize(0),
                            is(initialWindow - (consumePriorData ? 0 : queuedData.header().length())));
 
-                // Incremental :method G/T, followed by a new dynamic entry after the invalid method.
-                BufferData methodField = BufferData.create(new byte[] {0x42, 3, 'G', '/', 'T'});
+                BufferData methodField = switch (encoding) {
+                case "malformed" -> BufferData.create(new byte[] {0x42, 3, 'G', '/', 'T'});
+                case "literal" -> BufferData.create(new byte[] {0, 7, ':', 'm', 'e', 't', 'h', 'o', 'd', 3, 'G', 'E', 'T'});
+                case "indexed" -> BufferData.create(new byte[] {(byte) 0x82}); // Static :method: GET.
+                default -> throw new IllegalArgumentException(encoding);
+                };
+                // Insert a new dynamic entry after the invalid pseudo-header.
                 BufferData sharedField = BufferData.create(new byte[] {
                         0x40, 8, 'x', '-', 's', 'h', 'a', 'r', 'e', 'd',
                         12, 't', 'r', 'a', 'i', 'l', 'e', 'r', '-', 's', 'y', 'n', 'c'

@@ -436,6 +436,22 @@ public class Http2Headers {
     }
 
     /**
+     * Validate that request or response trailers do not contain pseudo-headers.
+     *
+     * @throws Http2Exception if the trailers contain a pseudo-header
+     */
+    public void validateTrailers() throws Http2Exception {
+        if (pseudoHeaders.size() != 0) {
+            throw new Http2Exception(Http2ErrorCode.PROTOCOL, "Pseudo header in trailers");
+        }
+        for (Header header : headers) {
+            if (header.headerName().isPseudoHeader()) {
+                throw new Http2Exception(Http2ErrorCode.PROTOCOL, "Pseudo header in trailers");
+            }
+        }
+    }
+
+    /**
      * Validate client or server request.
      *
      * @throws Http2Exception in case the request is invalid

@@ -772,8 +772,7 @@ public class Http2ClientStream implements Http2Stream, ReleasableResource {
                         validateRegularHeaders(headers.httpHeaders());
                     }
                 } else if (trailerBlock) {
-                    // Surface deferred method validation only after the entire HPACK block has been decoded.
-                    headers.method();
+                    headers.validateTrailers();
                 }
             } catch (Http2Exception e) {
                 int discardedDataLength = trailerBlock ? buffer.failAndDiscard(e) : 0;

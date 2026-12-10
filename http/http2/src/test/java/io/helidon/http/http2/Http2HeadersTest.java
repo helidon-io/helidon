@@ -66,6 +66,8 @@ class Http2HeadersTest {
                 Http2Headers decoded = headers(prefix + " " + wireName + " " + lengthAndValue(value), table);
                 assertPseudoHeader(decoded, name, value);
                 assertThat(decoded.httpHeaders().size(), is(0));
+                Http2Exception trailer = assertThrows(Http2Exception.class, decoded::validateTrailers);
+                assertThat(trailer.code(), is(Http2ErrorCode.PROTOCOL));
 
                 if (prefix.equals("40")) {
                     Http2Headers reused = headers("be", table);
@@ -88,6 +90,8 @@ class Http2HeadersTest {
         String authority = "00 " + lengthAndValue(":authority") + " " + lengthAndValue("example.com");
         Http2Headers request = headers(method + " " + scheme + " " + path + " " + authority, table);
         request.validateRequest();
+        Http2Exception trailer = assertThrows(Http2Exception.class, request::validateTrailers);
+        assertThat(trailer.code(), is(Http2ErrorCode.PROTOCOL));
 
         Http2Headers response = headers("00 " + lengthAndValue(":status") + " " + lengthAndValue("200"), table);
         response.validateResponse();
