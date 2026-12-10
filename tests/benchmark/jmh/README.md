@@ -46,9 +46,12 @@ The existing `JunitJmhRunnerTest` campaign discovers these six methods through i
 `Http2HeadersJmhBenchmark` measures pre-encoded HPACK request and response decoding together with semantic validation,
 and separately measures URI scheme validation. Requests cover `http`, `https`, and a custom scheme; responses cover
 status 200 and 299. The common request fields use static indexes; custom scheme and status 299 values use indexed names
-with literal values. The fixtures do not insert dynamic-table entries. Decoding reuses thread-local input buffers and
-decoder state, and includes the allocations performed by decoding and validation. Encoding, TCP, TLS, and routing are
-outside the measurement.
+with literal values. The initial-header fixtures do not insert dynamic-table entries. Request trailers contain two
+ordinary fields; response trailers cover a single `grpc-status` and three trailing metadata fields. Trailer setup
+primes the dynamic table once, and the measured blocks reuse those indexed entries without inserting more. Decoding
+reuses thread-local input buffers and decoder state, and includes allocations performed by decoding and validation.
+Encoding, network, TLS, routing, connection locks, and the complete stream lifecycle are excluded. This is a
+decoder/validation microbenchmark, not a full connection or throughput benchmark.
 
 After preparing repository artifacts, verify the fixtures and run only this benchmark with:
 
@@ -75,6 +78,17 @@ mvn test -Ptests,jmh -pl tests/benchmark/jmh -Dtest=Http2HeadersJmhRunnerTest \
 ```
 
 Do not compare baseline rejection timing with successful candidate decoding as a throughput improvement.
+
+For the 4.x baseline lacking `validateTrailers`, overlay the same benchmark, fixtures and runner, then adapt only the
+two trailer validation statements in the benchmark: omit `headers.validateTrailers()` in `decodeRequestTrailers`
+(retaining `headers.method()`), and replace `headers.validateTrailers()` with `headers.method()` in
+`decodeResponseTrailers`. These are the respective baseline call boundaries. Run both `comparableFixtures` and
+`trailerFixtures` for the baseline fixture check; the default runner includes both trailer methods. This explicit
+adaptation means the validation operations differ, while the encoded workload and harness remain the same.
+
+```shell
+mvn test -Ptests,jmh -pl tests/benchmark/jmh '-Dtest=Http2HeadersJmhFixtureTest#comparableFixtures+trailerFixtures'
+```
 
 ## Troubleshooting
 

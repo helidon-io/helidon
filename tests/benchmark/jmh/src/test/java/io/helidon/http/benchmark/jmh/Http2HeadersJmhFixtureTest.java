@@ -16,6 +16,9 @@
 
 package io.helidon.http.benchmark.jmh;
 
+import java.util.List;
+
+import io.helidon.http.HeaderNames;
 import io.helidon.http.http2.Http2Headers;
 import io.helidon.http.http2.Http2HeadersJmhBenchmark;
 
@@ -62,6 +65,33 @@ class Http2HeadersJmhFixtureTest {
             state.setup();
             for (int i = 0; i < 2; i++) {
                 assertThat(benchmark.decodeLiteralRequest(state).scheme(), is("https"));
+            }
+        }
+    }
+
+    @Test
+    void trailerFixtures() {
+        Http2HeadersJmhBenchmark benchmark = new Http2HeadersJmhBenchmark();
+        var request = new Http2HeadersJmhBenchmark.RequestTrailerState();
+        request.setup();
+        for (int i = 0; i < 10; i++) {
+            var headers = benchmark.decodeRequestTrailers(request).httpHeaders();
+            assertThat(headers.stream().count(), is(2L));
+            assertThat(headers.values(HeaderNames.create("x-checksum")), is(List.of("abc")));
+            assertThat(headers.values(HeaderNames.create("x-count")), is(List.of("2")));
+        }
+        for (String fields : new String[] {"status", "metadata"}) {
+            var response = new Http2HeadersJmhBenchmark.ResponseTrailerState();
+            response.fields = fields;
+            response.setup();
+            for (int i = 0; i < 10; i++) {
+                var headers = benchmark.decodeResponseTrailers(response).httpHeaders();
+                assertThat(headers.stream().count(), is(fields.equals("status") ? 1L : 3L));
+                assertThat(headers.values(HeaderNames.create("grpc-status")), is(List.of("0")));
+                if (fields.equals("metadata")) {
+                    assertThat(headers.values(HeaderNames.create("grpc-message")), is(List.of("ok")));
+                    assertThat(headers.values(HeaderNames.create("x-trace-id")), is(List.of("abc")));
+                }
             }
         }
     }

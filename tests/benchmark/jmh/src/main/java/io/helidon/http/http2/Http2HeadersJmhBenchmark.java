@@ -16,6 +16,7 @@
 
 package io.helidon.http.http2;
 
+import java.nio.charset.StandardCharsets;
 import java.util.HexFormat;
 
 import io.helidon.common.buffers.BufferData;
@@ -30,7 +31,7 @@ import org.openjdk.jmh.annotations.State;
 
 /**
  * Pre-encoded HPACK decoding and validation. Each decode includes allocations performed by decoding and validation;
- * encoding, TCP, TLS and routing are excluded. None of the fixtures uses incremental indexing.
+ * encoding, TCP, TLS, routing, connection locks and the complete stream lifecycle are excluded.
  */
 public class Http2HeadersJmhBenchmark {
     @Benchmark
@@ -44,6 +45,21 @@ public class Http2HeadersJmhBenchmark {
     public Http2Headers decodeResponse(ResponseState state) {
         Http2Headers headers = state.fixture.decode();
         headers.validateResponse();
+        return headers;
+    }
+
+    @Benchmark
+    public Http2Headers decodeRequestTrailers(RequestTrailerState state) {
+        Http2Headers headers = state.fixture.decode();
+        headers.method();
+        headers.validateTrailers();
+        return headers;
+    }
+
+    @Benchmark
+    public Http2Headers decodeResponseTrailers(ResponseTrailerState state) {
+        Http2Headers headers = state.fixture.decode();
+        headers.validateTrailers();
         return headers;
     }
 
@@ -66,6 +82,15 @@ public class Http2HeadersJmhBenchmark {
                 || !"/".equals(headers.path()) || !"example.com".equals(headers.authority())) {
             throw new IllegalStateException("Unexpected request headers");
         }
+    }
+
+    private static String indexedLiteral(String name, String value) {
+        return "40" + literalString(name) + literalString(value);
+    }
+
+    private static String literalString(String value) {
+        byte[] bytes = value.getBytes(StandardCharsets.US_ASCII);
+        return HexFormat.of().toHexDigits((byte) bytes.length) + HexFormat.of().formatHex(bytes);
     }
 
     @State(Scope.Thread)
@@ -132,6 +157,41 @@ public class Http2HeadersJmhBenchmark {
         }
     }
 
+    @State(Scope.Thread)
+    public static class RequestTrailerState {
+        private Fixture fixture;
+
+        @Setup
+        public void setup() {
+            fixture = new Fixture("bfbe", true);
+            fixture.prime(indexedLiteral("x-checksum", "abc") + indexedLiteral("x-count", "2"));
+        }
+    }
+
+    @State(Scope.Thread)
+    public static class ResponseTrailerState {
+        @Param({"status", "metadata"})
+        public String fields;
+        private Fixture fixture;
+
+        @Setup
+        public void setup() {
+            switch (fields) {
+            case "status" -> {
+                fixture = new Fixture("be", true);
+                fixture.prime(indexedLiteral("grpc-status", "0"));
+            }
+            case "metadata" -> {
+                fixture = new Fixture("c0bfbe", true);
+                fixture.prime(indexedLiteral("grpc-status", "0")
+                                      + indexedLiteral("grpc-message", "ok")
+                                      + indexedLiteral("x-trace-id", "abc"));
+            }
+            default -> throw new IllegalArgumentException(fields);
+            }
+        }
+    }
+
     private static class Fixture {
         private final Http2Headers.DynamicTable table = Http2Headers.DynamicTable.create(4096);
         private final Http2HuffmanDecoder huffman = Http2HuffmanDecoder.create();
@@ -140,12 +200,26 @@ public class Http2HeadersJmhBenchmark {
         private final Http2FrameData[] frames;
 
         private Fixture(String hex) {
+            this(hex, false);
+        }
+
+        private Fixture(String hex, boolean trailer) {
             data = BufferData.create(HexFormat.of().parseHex(hex));
+            int flags = Http2Flag.END_OF_HEADERS | (trailer ? Http2Flag.END_OF_STREAM : 0);
             Http2FrameHeader header = Http2FrameHeader.create(data.available(),
+                                                             Http2FrameTypes.HEADERS,
+                                                             Http2Flag.HeaderFlags.create(flags),
+                                                             1);
+            frames = new Http2FrameData[] {new Http2FrameData(header, data)};
+        }
+
+        private void prime(String hex) {
+            BufferData primeData = BufferData.create(HexFormat.of().parseHex(hex));
+            Http2FrameHeader header = Http2FrameHeader.create(primeData.available(),
                                                              Http2FrameTypes.HEADERS,
                                                              Http2Flag.HeaderFlags.create(Http2Flag.END_OF_HEADERS),
                                                              1);
-            frames = new Http2FrameData[] {new Http2FrameData(header, data)};
+            Http2Headers.create(null, table, huffman, basis, new Http2FrameData(header, primeData));
         }
 
         private Http2Headers decode() {
