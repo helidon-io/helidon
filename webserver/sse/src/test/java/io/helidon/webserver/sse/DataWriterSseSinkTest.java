@@ -22,6 +22,8 @@ import java.io.OutputStream;
 import java.io.UncheckedIOException;
 import java.nio.charset.StandardCharsets;
 import java.time.Duration;
+import java.util.ArrayList;
+import java.util.List;
 import java.util.Optional;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
@@ -487,7 +489,58 @@ class DataWriterSseSinkTest {
         assertThat("entity stream created after invalid response", entityStreamCreated.get(), is(false));
     }
 
+    @Test
+    void shouldPreserveTrailingNewlineInData() {
+        for (String ending : new String[] {"\r", "\n", "\r\n"}) {
+            ByteArrayOutputStream output = new ByteArrayOutputStream();
+            SseEvent event = SseEvent.create(
+                    ("hello" + ending).getBytes(StandardCharsets.UTF_8));
+
+            try (DataWriterSseSink sink = createSink(output)) {
+                sink.emit(event);
+                assertThat(output.toString(StandardCharsets.UTF_8),
+                           equalTo("data:hello\ndata:\n\n"));
+            }
+        }
+    }
+
+    @Test
+    void shouldPreserveTrailingNewlineInComment() {
+        for (String ending : new String[] {"\r", "\n", "\r\n"}) {
+            ByteArrayOutputStream output = new ByteArrayOutputStream();
+            SseEvent event = SseEvent.builder()
+                    .comment("hello" + ending)
+                    .build();
+
+            try (DataWriterSseSink sink = createSink(output)) {
+                sink.emit(event);
+                assertThat(output.toString(StandardCharsets.UTF_8),
+                           equalTo(":hello\n:\n\n"));
+            }
+        }
+    }
+
+    @Test
+    void emptyFieldLinesUseOneNonEmptyWriteEach() {
+        List<String> writes = new ArrayList<>();
+        ByteArrayOutputStream output = new ByteArrayOutputStream() {
+            @Override
+            public void write(byte[] bytes, int offset, int length) {
+                writes.add(new String(bytes, offset, length, StandardCharsets.UTF_8));
+                super.write(bytes, offset, length);
+            }
+        };
+        try (DataWriterSseSink sink = createSink(output, 0)) {
+            sink.emit(SseEvent.builder().comment("\n").data(new byte[] {'\n'}).build());
+            assertThat(writes, equalTo(List.of(":\n", ":\n", "data:\n", "data:\n", "\n")));
+        }
+    }
+
     private static DataWriterSseSink createSink(OutputStream output) {
+        return createSink(output, 4096);
+    }
+
+    private static DataWriterSseSink createSink(OutputStream output, int bufferSize) {
         SinkProviderContext context = mock(SinkProviderContext.class);
         ServerResponse response = mock(ServerResponse.class);
         ConnectionContext connectionContext = mock(ConnectionContext.class);
@@ -500,7 +553,7 @@ class DataWriterSseSinkTest {
         when(response.status()).thenReturn(Status.OK_200);
         when(response.headers()).thenReturn(ServerResponseHeaders.create());
         when(connectionContext.listenerContext()).thenReturn(listenerContext);
-        enableBuffering(listenerContext);
+        writeBufferSize(listenerContext, bufferSize);
         return new DataWriterSseSink(context);
     }
 
