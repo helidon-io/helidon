@@ -52,7 +52,7 @@ import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.Mockito.doAnswer;
 import static org.mockito.Mockito.mock;
-import static org.mockito.Mockito.verifyZeroInteractions;
+import static org.mockito.Mockito.verifyNoInteractions;
 import static org.mockito.Mockito.when;
 
 class DataWriterSseSinkTest {
@@ -208,7 +208,7 @@ class DataWriterSseSinkTest {
             sink.emit(SseEvent.create("hello".getBytes(StandardCharsets.UTF_8)));
         }
 
-        verifyZeroInteractions(contentEncodingContext);
+        verifyNoInteractions(contentEncodingContext);
         assertThat(entityOutputStream.toString(StandardCharsets.UTF_8), equalTo("data:hello\n\n"));
     }
 

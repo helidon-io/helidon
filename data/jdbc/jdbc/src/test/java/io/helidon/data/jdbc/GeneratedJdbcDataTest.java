@@ -31,7 +31,7 @@ import static org.hamcrest.CoreMatchers.sameInstance;
 import static org.hamcrest.MatcherAssert.assertThat;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.mockito.Mockito.mock;
-import static org.mockito.Mockito.verifyZeroInteractions;
+import static org.mockito.Mockito.verifyNoInteractions;
 
 class GeneratedJdbcDataTest {
 
@@ -115,7 +115,7 @@ class GeneratedJdbcDataTest {
                 () -> GeneratedJdbcData.prepareNamed(alternate, " ", List.of("")));
         assertThrows(UnsupportedOperationException.class,
                 () -> GeneratedJdbcData.prepareNamed(alternate, "select :name", List.of("name")));
-        verifyZeroInteractions(alternate);
+        verifyNoInteractions(alternate);
     }
 
     /**
@@ -140,7 +140,7 @@ class GeneratedJdbcDataTest {
         assertThrows(IllegalArgumentException.class, () -> GeneratedJdbcData.prepareNamed(client, "select 1", List.of()));
         client.prepare("select ?", List.of("name")).get().bind(1, "value");
         client.create("select ?").bind(1, "value");
-        verifyZeroInteractions(source);
+        verifyNoInteractions(source);
     }
 
     /**
@@ -166,7 +166,7 @@ class GeneratedJdbcDataTest {
         assertThrows(IllegalArgumentException.class, () -> second.bind("other", "value"));
         assertThat(factory.toString(), not(containsString("CANARY")));
         assertThat(first.toString(), not(containsString("CANARY")));
-        verifyZeroInteractions(source);
+        verifyNoInteractions(source);
     }
 
     private static final class AlternateClient implements JdbcClient {

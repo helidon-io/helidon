@@ -63,7 +63,7 @@ import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
-import static org.mockito.Mockito.verifyZeroInteractions;
+import static org.mockito.Mockito.verifyNoInteractions;
 import static org.mockito.Mockito.when;
 
 class GeneratedScalarBindingTest {
@@ -209,7 +209,7 @@ class GeneratedScalarBindingTest {
             assertThrows(IllegalArgumentException.class, () -> new ConfiguredBindingRepository__Jdbc(
                     JdbcClient.builder().dataSource(source).build(), configuredSql(sql)));
         }
-        verifyZeroInteractions(source);
+        verifyNoInteractions(source);
     }
 
     @Test
@@ -273,7 +273,7 @@ class GeneratedScalarBindingTest {
             when(metadata.getColumnLabel(1)).thenReturn("VALUE");
             ConfiguredBindingRepository repository = new ConfiguredBindingRepository__Jdbc(
                     JdbcClient.builder().dataSource(source).build(), configuredSql(sql));
-            verifyZeroInteractions(source);
+            verifyNoInteractions(source);
             assertThat(repository.find("name", null), is(List.of()));
             if (sql.startsWith("select :")) {
                 verify(statement).setNull(1, JDBCType.VARCHAR.getVendorTypeNumber());
@@ -319,7 +319,7 @@ class GeneratedScalarBindingTest {
         blankDefault.put("application.sql.defaulted", " ");
         assertThrows(IllegalArgumentException.class, () -> new ConfiguredBindingRepository__Jdbc(client,
                 Config.just(ConfigSources.create(blankDefault))));
-        verifyZeroInteractions(source);
+        verifyNoInteractions(source);
     }
 
     /**
@@ -380,7 +380,7 @@ class GeneratedScalarBindingTest {
                 Services.set(JdbcClientConfig.class, JdbcClient.builder().dataSourceName("shared-source").buildPrototype());
                 ConfiguredBindingRepository firstRepository = first.registry().get(ConfiguredBindingRepository.class);
                 ConfiguredBindingRepository secondRepository = second.registry().get(ConfiguredBindingRepository.class);
-                verifyZeroInteractions(firstSource, secondSource);
+                verifyNoInteractions(firstSource, secondSource);
                 assertThrows(DataException.class, () -> firstRepository.find("name", "email"));
                 assertThrows(DataException.class, () -> secondRepository.find("name", "email"));
                 verify(firstConnection).prepareStatement("select ?, ?, ?");
@@ -419,7 +419,7 @@ class GeneratedScalarBindingTest {
                 when(metadata.getColumnLabel(1)).thenReturn("VALUE");
                 ConfiguredAliasBindingRepository repository = new ConfiguredAliasBindingRepository__Jdbc(
                         JdbcClient.builder().dataSource(source).build(), configuredAliasSql(sql));
-                verifyZeroInteractions(source);
+                verifyNoInteractions(source);
                 assertThat(repository.find(nullLookup ? null : "VALUE_CANARY", nullLookup ? "email" : null), is(List.of()));
                 int lookupPosition = repeated ? 2 : 1;
                 int emailPosition = repeated ? 1 : 2;
@@ -458,7 +458,7 @@ class GeneratedScalarBindingTest {
         JdbcClient alternate = mock(JdbcClient.class);
         assertThrows(UnsupportedOperationException.class, () -> new ConfiguredAliasBindingRepository__Jdbc(
                 alternate, configuredAliasSql("select :lookup, :email")));
-        verifyZeroInteractions(source, alternate);
+        verifyNoInteractions(source, alternate);
     }
 
     /**
@@ -486,7 +486,7 @@ class GeneratedScalarBindingTest {
         when(keys.getLong(1)).thenReturn(42L);
         ConfiguredAliasBindingRepository repository = new ConfiguredAliasBindingRepository__Jdbc(
                 JdbcClient.builder().dataSource(source).build(), configuredAliasSql("select :lookup, :email"));
-        verifyZeroInteractions(source);
+        verifyNoInteractions(source);
         repository.update(null, "tag");
         verify(update).setString(1, "tag");
         verify(update).setNull(2, JDBCType.VARCHAR.getVendorTypeNumber());
@@ -514,7 +514,7 @@ class GeneratedScalarBindingTest {
                 configuredAliasSql("select :email, :lookup, :email"));
         ConfiguredAliasBindingRepository replacement = new ConfiguredAliasBindingRepository__Jdbc(client,
                 configuredAliasSql("select :lookup, :email"));
-        verifyZeroInteractions(source);
+        verifyNoInteractions(source);
         DataException oldFailure = assertThrows(DataException.class, () -> first.find("name", null));
         DataException newFailure = assertThrows(DataException.class, () -> replacement.find("name", null));
         assertThat(oldFailure.toString(), not(containsString("CANARY")));
