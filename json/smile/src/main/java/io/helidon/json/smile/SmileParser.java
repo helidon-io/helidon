@@ -448,19 +448,25 @@ public final class SmileParser extends JsonParserBase {
     @Override
     public int readString(JsonStringMatcher matcher) {
         Objects.requireNonNull(matcher);
-        if (currentToken == '"' && keyExpected && !sharedKeysEnabled
-                && currentByte >= SmileConstants.KEY_SHORT_ASCII_MIN && currentByte <= SmileConstants.KEY_SHORT_ASCII_MAX) {
-            int length = (currentByte & SmileConstants.KEY_STRING_LENGTH_MASK) + SmileConstants.KEY_SHORT_ASCII_LENGTH_ADD;
-            if (length >= bufferLength - currentIndex) {
-                throw createException("Unexpected end of the binary JSON found");
-            }
-            int ordinal = SmileKeyMatcher.matchAsciiKey(this, matcher, buffer, currentIndex + 1, length);
-            currentIndex += length;
+        if (currentToken != '"' || (keyExpected ? sharedKeysEnabled : sharedValuesEnabled)) {
+            return super.readString(matcher);
+        }
+        int length = SmileStringMatcher.shortAsciiLength(currentByte, keyExpected);
+        if (length == 0) {
+            return super.readString(matcher);
+        }
+        if (length >= bufferLength - currentIndex) {
+            throw createException("Unexpected end of the binary JSON found");
+        }
+        int ordinal = SmileStringMatcher.matchAscii(this, matcher, buffer, currentIndex + 1, length);
+        currentIndex += length;
+        if (keyExpected) {
             keyExpected = false;
             forcedEvent = Bytes.COLON_BYTE;
-            return ordinal;
+        } else {
+            checkNextAfterValue();
         }
-        return super.readString(matcher);
+        return ordinal;
     }
 
     @Override
@@ -911,16 +917,15 @@ public final class SmileParser extends JsonParserBase {
     @Override
     public byte[] readBinary() {
         if (currentByte == (SmileConstants.TOKEN_BINARY_7BIT & 0xFF)) {
-            int rawLen = (int) readUnsignedVInt();
-            byte[] data = decode7Bit(rawLen, encodedLength7Bit(rawLen));
+            byte[] data = decode7Bit();
             checkNextAfterValue();
             return data;
         } else if (currentByte == (SmileConstants.TOKEN_BINARY_RAW & 0xFF)) {
             if (!rawBinaryEnabled) {
                 throw createException("Raw binary not enabled in header");
             }
-            int rawLen = (int) readUnsignedVInt();
-            if (currentIndex + rawLen >= bufferLength) {
+            int rawLen = SmileBinary.readLength(this, this::readNextByte);
+            if (rawLen > bufferLength - currentIndex - 1) {
                 throw createException("Unexpected end of the JSON");
             }
             byte[] bytes = new byte[rawLen];
@@ -1108,18 +1113,12 @@ public final class SmileParser extends JsonParserBase {
     }
 
     private BigInteger decodeBigInteger() {
-        int rawLength = (int) readUnsignedVInt();
-        int encodedLen = encodedLength7Bit(rawLength);
-        byte[] decodedBytes = decode7Bit(rawLength, encodedLen);
-        return new BigInteger(decodedBytes);
+        return new BigInteger(decode7Bit());
     }
 
     private BigDecimal decodeBigDecimal() {
         int scale = zigzagDecodeInt((int) readUnsignedVInt());
-        int rawLength = (int) readUnsignedVInt();
-        int encodedLen = encodedLength7Bit(rawLength);
-        byte[] decodedBytes = decode7Bit(rawLength, encodedLen);
-        return new BigDecimal(new BigInteger(decodedBytes), scale);
+        return new BigDecimal(decodeBigInteger(), scale);
     }
 
     private int decodeInt() {
@@ -1306,7 +1305,7 @@ public final class SmileParser extends JsonParserBase {
 
     private boolean trySharedProperty(JsonKey key, int index, int token) {
         if (index >= bufferLength - 1
-                || !SmileKeyMatcher.matchesShortReference(token, sharedKeyStrings, nextSharedKeyIndex, key)) {
+                || !SmileStringMatcher.matchesShortReference(token, sharedKeyStrings, nextSharedKeyIndex, key)) {
             return false;
         }
         currentIndex = index;
@@ -1793,7 +1792,13 @@ public final class SmileParser extends JsonParserBase {
         if (raw && !rawBinaryEnabled) {
             throw createException("Raw binary not enabled in header");
         }
-        long length = SmileBinary.encodedLength(this, readUnsignedVInt(), raw);
+        skipBinaryPayload(raw);
+        checkNextAfterValue();
+    }
+
+    private void skipBinaryPayload(boolean raw) {
+        int rawLength = SmileBinary.readLength(this, this::readNextByte);
+        long length = raw ? rawLength : SmileBinary.encodedLength(rawLength);
         if (length > bufferLength - currentIndex - 1) {
             throw createException("Unexpected end of binary value");
         }
@@ -1801,7 +1806,6 @@ public final class SmileParser extends JsonParserBase {
             SmileBinary.validate7BitPayload(this, buffer, currentIndex + 1, (int) length);
         }
         currentIndex += (int) length;
-        checkNextAfterValue();
     }
 
     private void skipNumber() {
@@ -1826,12 +1830,10 @@ public final class SmileParser extends JsonParserBase {
         } else if (b == SmileConstants.TOKEN_FLOAT64) {
             currentIndex += 10;
         } else if (b == SmileConstants.TOKEN_BIG_INT) {
-            int rawLength = (int) readUnsignedVInt();
-            currentIndex += encodedLength7Bit(rawLength);
+            skipBinaryPayload(false);
         } else if (b == SmileConstants.TOKEN_BIG_DEC) {
             readUnsignedVInt();
-            int rawLength = (int) readUnsignedVInt();
-            currentIndex += encodedLength7Bit(rawLength);
+            skipBinaryPayload(false);
         }
         if (currentIndex >= bufferLength) {
             throw createException("Unexpected end of the number");
@@ -1861,28 +1863,23 @@ public final class SmileParser extends JsonParserBase {
     }
 
     /**
-     * Returns the number of 7-bit-encoded bytes required to represent
-     * {@code rawLen} raw bytes: ceil(rawLen * 8 / 7).
-     */
-    private static int encodedLength7Bit(int rawLen) {
-        return (rawLen * 8 + 6) / 7;
-    }
-
-    /**
      * Decodes Smile "safe binary" data back to raw bytes.
-     *
-     * @param rawLen    expected number of decoded bytes (from the VInt length prefix)
      */
-    private byte[] decode7Bit(int rawLen, int encodedLen) {
+    private byte[] decode7Bit() {
+        int rawLen = SmileBinary.readLength(this, this::readNextByte);
+        long encodedLen = SmileBinary.encodedLength(rawLen);
+        if (encodedLen > bufferLength - currentIndex - 1) {
+            throw createException("Unexpected end of the JSON");
+        }
         byte[] out = new byte[rawLen];
         int accumulator = 0;
         int bitsHeld = 0;
         int outputIndex = 0;
-        int last = currentIndex + encodedLen;
-        int lastByteBits = rawLen * 8 - (encodedLen - 1) * 7;
+        int last = currentIndex + (int) encodedLen;
+        int lastByteBits = (int) (rawLen * 8L - (encodedLen - 1) * 7);
         int shift = 7 - lastByteBits;
 
-        for (int i = currentIndex + 1; i < bufferLength && i <= last; i++) {
+        for (int i = currentIndex + 1; i <= last; i++) {
             int b = buffer[i] & 0x7F;
             if (i == last) {
                 b <<= shift;
@@ -1894,11 +1891,8 @@ public final class SmileParser extends JsonParserBase {
                 out[outputIndex++] = (byte) ((accumulator >> bitsHeld) & 0xFF);
             }
         }
-        if (outputIndex == rawLen) {
-            currentIndex += encodedLen;
-            return out;
-        }
-        throw createException("Unexpected end of the JSON");
+        currentIndex = last;
+        return out;
     }
 
     private void validateStructureClose(byte token) {

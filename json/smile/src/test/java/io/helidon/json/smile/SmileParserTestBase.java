@@ -1656,6 +1656,28 @@ abstract class SmileParserTestBase {
         }
     }
 
+    @Test
+    void rejectsUnsupportedBinaryLengthBeforeTheTerminalByte() {
+        for (byte token : new byte[] {SmileConstants.TOKEN_BINARY_7BIT, SmileConstants.TOKEN_BINARY_RAW}) {
+            // This prefix already requires at least Integer.MAX_VALUE + 1 bytes, irrespective of the terminal byte.
+            byte[] prefix = {0x3A, 0x29, 0x0A, SmileConstants.HEADER_FEATURE_RAW_BINARY, token, 0x10, 0, 0, 0};
+            JsonException skipped = assertThrows(JsonException.class, () -> createParser(prefix).skip());
+            JsonException read = assertThrows(JsonException.class, () -> createParser(prefix).readBinary());
+            assertThat(skipped.getMessage(), containsString("Invalid binary value length"));
+            assertThat(read.getMessage(), containsString("Invalid binary value length"));
+        }
+    }
+
+    @Test
+    void maximumSupportedBinaryLengthStillRequiresItsPayload() {
+        for (byte token : new byte[] {SmileConstants.TOKEN_BINARY_7BIT, SmileConstants.TOKEN_BINARY_RAW}) {
+            byte[] header = {0x3A, 0x29, 0x0A, SmileConstants.HEADER_FEATURE_RAW_BINARY, token,
+                    0x0F, 0x7F, 0x7F, 0x7F, (byte) 0xBF};
+            JsonException exception = assertThrows(JsonException.class, () -> createParser(header).skip());
+            assertThat(exception.getMessage(), containsString("Unexpected end of binary value"));
+        }
+    }
+
     private static byte[] nestedArrays(int depth) {
         byte[] smileData = new byte[SmileConstants.HEADER_LENGTH + depth + 1 + depth];
         int index = writeHeader(smileData);

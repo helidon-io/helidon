@@ -617,17 +617,23 @@ final class SmileInputStreamParser extends JsonParserBase {
     @Override
     public int readString(JsonStringMatcher matcher) {
         Objects.requireNonNull(matcher);
-        if (currentToken == '"' && keyExpected && !sharedKeysEnabled
-                && currentByte >= SmileConstants.KEY_SHORT_ASCII_MIN && currentByte <= SmileConstants.KEY_SHORT_ASCII_MAX) {
-            int length = (currentByte & SmileConstants.KEY_STRING_LENGTH_MASK) + SmileConstants.KEY_SHORT_ASCII_LENGTH_ADD;
-            ensureBytes(length);
-            int ordinal = SmileKeyMatcher.matchAsciiKey(this, matcher, buffer, currentIndex + 1, length);
-            currentIndex += length;
+        if (currentToken != '"' || (keyExpected ? sharedKeysEnabled : sharedValuesEnabled)) {
+            return super.readString(matcher);
+        }
+        int length = SmileStringMatcher.shortAsciiLength(currentByte, keyExpected);
+        if (length == 0) {
+            return super.readString(matcher);
+        }
+        ensureBytes(length);
+        int ordinal = SmileStringMatcher.matchAscii(this, matcher, buffer, currentIndex + 1, length);
+        currentIndex += length;
+        if (keyExpected) {
             keyExpected = false;
             forcedEvent = Bytes.COLON_BYTE;
-            return ordinal;
+        } else {
+            checkNextAfterValue();
         }
-        return super.readString(matcher);
+        return ordinal;
     }
 
     @Override
@@ -1110,15 +1116,14 @@ final class SmileInputStreamParser extends JsonParserBase {
     public byte[] readBinary() {
         int rawByte = this.currentByte;
         if (rawByte == (SmileConstants.TOKEN_BINARY_7BIT & 0xFF)) {
-            int rawLen = (int) readUnsignedVInt();
-            byte[] data = decode7Bit(rawLen, encodedLength7Bit(rawLen));
+            byte[] data = decode7Bit();
             checkNextAfterValue();
             return data;
         } else if (rawByte == (SmileConstants.TOKEN_BINARY_RAW & 0xFF)) {
             if (!rawBinaryEnabled) {
                 throw createException("Raw binary not enabled in Smile header");
             }
-            int rawLen = (int) readUnsignedVInt();
+            int rawLen = SmileBinary.readLength(this, this::readNextByte);
             ensureBytes(rawLen);
             byte[] bytes = new byte[rawLen];
             System.arraycopy(buffer, currentIndex + 1, bytes, 0, rawLen);
@@ -1314,7 +1319,13 @@ final class SmileInputStreamParser extends JsonParserBase {
         if (raw && !rawBinaryEnabled) {
             throw createException("Raw binary not enabled in Smile header");
         }
-        long length = SmileBinary.encodedLength(this, readUnsignedVInt(), raw);
+        skipBinaryPayload(raw);
+        checkNextAfterValue();
+    }
+
+    private void skipBinaryPayload(boolean raw) {
+        int rawLength = SmileBinary.readLength(this, this::readNextByte);
+        long length = raw ? rawLength : SmileBinary.encodedLength(rawLength);
         while (length > 0) {
             if (!hasNextByte()) {
                 throw createException("Unexpected end of binary value");
@@ -1326,7 +1337,6 @@ final class SmileInputStreamParser extends JsonParserBase {
             currentIndex += count;
             length -= count;
         }
-        checkNextAfterValue();
     }
 
     /**
@@ -1356,18 +1366,10 @@ final class SmileInputStreamParser extends JsonParserBase {
                 readNextByte();
             }
         } else if (b == (SmileConstants.TOKEN_BIG_INT & 0xFF)) {
-            int rawLength = (int) readUnsignedVInt();
-            int encodedLen = encodedLength7Bit(rawLength);
-            for (int i = 0; i < encodedLen; i++) {
-                readNextByte();
-            }
+            skipBinaryPayload(false);
         } else if (b == (SmileConstants.TOKEN_BIG_DEC & 0xFF)) {
             readUnsignedVInt();                         // scale
-            int rawLength = (int) readUnsignedVInt();
-            int encodedLen = encodedLength7Bit(rawLength);
-            for (int i = 0; i < encodedLen; i++) {
-                readNextByte();
-            }
+            skipBinaryPayload(false);
         }
         // Small-int tokens are single bytes — nothing extra to skip.
         checkNextAfterValue();
@@ -1463,7 +1465,7 @@ final class SmileInputStreamParser extends JsonParserBase {
 
     private boolean trySharedProperty(JsonKey key, int index, int token) {
         if (index >= bufferLength - 1
-                || !SmileKeyMatcher.matchesShortReference(token, sharedKeyStrings, nextSharedKeyIndex, key)) {
+                || !SmileStringMatcher.matchesShortReference(token, sharedKeyStrings, nextSharedKeyIndex, key)) {
             return false;
         }
         currentIndex = index;
@@ -2146,16 +2148,12 @@ final class SmileInputStreamParser extends JsonParserBase {
     }
 
     private BigInteger decodeBigInteger() {
-        int rawLength = (int) readUnsignedVInt();
-        int encodedLen = encodedLength7Bit(rawLength);
-        return new BigInteger(decode7Bit(rawLength, encodedLen));
+        return new BigInteger(decode7Bit());
     }
 
     private BigDecimal decodeBigDecimal() {
         int scale = zigzagDecodeInt((int) readUnsignedVInt());
-        int rawLength = (int) readUnsignedVInt();
-        int encodedLen = encodedLength7Bit(rawLength);
-        return new BigDecimal(new BigInteger(decode7Bit(rawLength, encodedLen)), scale);
+        return new BigDecimal(decodeBigInteger(), scale);
     }
 
     /**
@@ -2198,30 +2196,20 @@ final class SmileInputStreamParser extends JsonParserBase {
     }
 
     /**
-     * Returns the number of 7-bit-encoded bytes required to represent {@code rawLen}
-     * raw bytes: {@code ceil(rawLen * 8 / 7)}.
-     */
-    private static int encodedLength7Bit(int rawLen) {
-        return (rawLen * 8 + 6) / 7;
-    }
-
-    /**
      * Decodes Smile "safe binary" (7-bit-per-byte) data back to raw bytes.
-     * Reads {@code encodedLen} bytes via {@link #readNextByte()}, which handles
-     * buffer boundaries transparently.
-     *
-     * @param rawLen     expected number of decoded bytes
-     * @param encodedLen number of 7-bit-encoded source bytes
+     * Reads the encoded payload with {@link #readNextByte()} across buffer boundaries.
      */
-    private byte[] decode7Bit(int rawLen, int encodedLen) {
+    private byte[] decode7Bit() {
+        int rawLen = SmileBinary.readLength(this, this::readNextByte);
+        long encodedLen = SmileBinary.encodedLength(rawLen);
         byte[] out = new byte[rawLen];
         int accumulator = 0;
         int bitsHeld = 0;
         int outputIndex = 0;
-        int lastByteBits = rawLen * 8 - (encodedLen - 1) * 7;
+        int lastByteBits = (int) (rawLen * 8L - (encodedLen - 1) * 7);
         int shift = 7 - lastByteBits;
 
-        for (int i = 0; i < encodedLen; i++) {
+        for (long i = 0; i < encodedLen; i++) {
             int b = readNextByte() & 0x7F;
             if (i == encodedLen - 1) {
                 b <<= shift;

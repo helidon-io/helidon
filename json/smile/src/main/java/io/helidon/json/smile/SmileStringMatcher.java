@@ -23,10 +23,10 @@ import io.helidon.json.JsonString;
 import io.helidon.json.JsonStringMatcher;
 
 /**
- * Property-name matching shared by the two Smile parsers.
+ * String matching shared by the two Smile parsers.
  */
-final class SmileKeyMatcher {
-    private SmileKeyMatcher() {
+final class SmileStringMatcher {
+    private SmileStringMatcher() {
     }
 
     static boolean matchesShortReference(int token, JsonString[] keys, int keyCount, JsonKey expected) {
@@ -35,7 +35,13 @@ final class SmileKeyMatcher {
                 && index < keyCount && expected.value().equals(keys[index].value());
     }
 
-    static int matchAsciiKey(JsonParser parser, JsonStringMatcher matcher, byte[] input, int start, int length) {
+    static int shortAsciiLength(int token, boolean key) {
+        int first = key ? SmileConstants.KEY_SHORT_ASCII_MIN : SmileConstants.VALUE_TINY_ASCII_MIN;
+        int last = key ? SmileConstants.KEY_SHORT_ASCII_MAX : SmileConstants.VALUE_SHORT_ASCII_MAX;
+        return token >= first && token <= last ? token - first + 1 : 0;
+    }
+
+    static int matchAscii(JsonParser parser, JsonStringMatcher matcher, byte[] input, int start, int length) {
         int end = start + length;
         int state = 0;
         while (end - start >= Long.BYTES) {

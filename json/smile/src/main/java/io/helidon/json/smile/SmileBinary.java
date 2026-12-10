@@ -16,6 +16,8 @@
 
 package io.helidon.json.smile;
 
+import java.util.function.IntSupplier;
+
 import io.helidon.common.buffers.Bytes;
 import io.helidon.json.JsonParser;
 
@@ -28,11 +30,26 @@ final class SmileBinary {
     private SmileBinary() {
     }
 
-    static long encodedLength(JsonParser parser, long rawLength, boolean raw) {
-        if (rawLength < 0 || rawLength > Integer.MAX_VALUE) {
-            throw parser.createException("Invalid binary value length");
+    static int readLength(JsonParser parser, IntSupplier nextByte) {
+        long prefix = 0;
+        while (true) {
+            int b = nextByte.getAsInt() & 0xFF;
+            if ((b & 0x80) != 0) {
+                if ((b & 0x40) != 0) {
+                    throw parser.createException("Invalid Smile VInt final byte: 0x" + Integer.toHexString(b));
+                }
+                return (int) ((prefix << 6) | (b & 0x3F));
+            }
+            prefix = (prefix << 7) | b;
+            // Even the shortest completion needs six more bits from the terminal byte.
+            if (prefix > (Integer.MAX_VALUE >>> 6)) {
+                throw parser.createException("Invalid binary value length");
+            }
         }
-        return raw ? rawLength : (rawLength * 8 + 6) / 7;
+    }
+
+    static long encodedLength(int rawLength) {
+        return (rawLength * 8L + 6) / 7;
     }
 
     static void validate7BitPayload(JsonParser parser, byte[] buffer, int start, int length) {

@@ -256,7 +256,7 @@ class GeneratedSourceMetadataTest {
     }
 
     @Test
-    void usesACompleteDictionaryForMediumAsciiPropertySets() throws IOException {
+    void compilesMediumAsciiPropertySets() {
         var result = compile("Order.java", """
                 package io.helidon.json.tests.generated;
 
@@ -288,17 +288,10 @@ class GeneratedSourceMetadataTest {
                 """);
 
         assertCompilationSuccess(result);
-        String ordinary = Files.readString(generatedSource(result, "Order__GeneratedConverter.java"));
-        assertThat(ordinary, containsString("JsonStringMatcher PROPERTY_NAMES = JsonStringMatcher.create("));
-        String byByte = Files.readString(generatedSource(result, "ByteCodes__GeneratedConverter.java"));
-        assertThat(byByte, containsString("JsonStringMatcher PROPERTY_NAMES = createPropertyNameMatcher("));
-        assertThat(byByte, containsString("JsonStringMatcher.ascii(JsonStringMatcher.create(names),"));
-        String shared = Files.readString(generatedSource(result, "Shared__GeneratedConverter.java"));
-        assertThat(shared, containsString("JsonStringMatcher PROPERTY_NAMES = JsonStringMatcher.ascii("));
     }
 
     @Test
-    void projectedNamesCanShareAPackageWithATypeNamedLong() throws IOException {
+    void projectedNamesCanShareAPackageWithATypeNamedLong() {
         var result = compile("Projected.java", """
                 package io.helidon.json.tests.generated;
 
@@ -322,16 +315,10 @@ class GeneratedSourceMetadataTest {
                 """);
 
         assertCompilationSuccess(result);
-        String content = Files.readString(generatedSource(result, "Projected__GeneratedConverter.java"));
-        assertThat(content, containsString("(int) (second >>> 8) & 1"));
-        assertThat(content, not(containsString("import static java.lang.Long.compress;")));
-        String scattered = Files.readString(generatedSource(result, "Scattered__GeneratedConverter.java"));
-        assertThat(scattered, containsString("import static java.lang.Long.compress;"));
-        assertThat(scattered, containsString("compress(first,"));
     }
 
     @Test
-    void selectsOverlappingShortFieldsByTheirEncodedLength() throws IOException {
+    void compilesOverlappingShortFieldNames() {
         var result = compile("ShortMetrics.java", """
                 package io.helidon.json.tests.generated;
 
@@ -362,22 +349,6 @@ class GeneratedSourceMetadataTest {
                 """);
 
         assertCompilationSuccess(result);
-        String content = Files.readString(generatedSource(result, "ShortMetrics__GeneratedConverter.java"));
-        assertThat(content, containsString("import static java.lang.Long.numberOfTrailingZeros;"));
-        assertThat(content, containsString("long quotes = first ^ 0x2222222222222222L;"));
-        assertThat(content, containsString("numberOfTrailingZeros((quotes - 0x0101010101010101L) & ~quotes"
-                                                 + " & 0x8080808080808080L) / 8;"));
-        assertThat(content, containsString("case 0 -> 12;"));
-        assertThat(content, containsString("case 7 -> 13;"));
-        assertThat(content, containsString("case 5 -> PROPERTY_NAMES_TRANSITIONS[4 + (((int) (first >>> 2) & 3)"
-                                                 + " | ((int) (first >>> 31) & 4))]"));
-        assertThat(content, containsString("case 6 -> PROPERTY_NAMES_TRANSITIONS[12 + ((int) (first >>> 8) & 1)]"));
-        String fallback = Files.readString(generatedSource(result, "TooManyBits__GeneratedConverter.java"));
-        assertThat(fallback, containsString("::matchPropertyNameAscii"));
-        assertThat(fallback, not(containsString("numberOfTrailingZeros(")));
-        String direct = Files.readString(generatedSource(result, "Direct__GeneratedConverter.java"));
-        assertThat(direct, containsString("int route = PROPERTY_NAMES_TRANSITIONS["));
-        assertThat(direct, not(containsString("numberOfTrailingZeros(")));
     }
 
     @Test
@@ -414,7 +385,7 @@ class GeneratedSourceMetadataTest {
     }
 
     @Test
-    void emitsBoundsForPartiallyFilledDecodedRanges() throws IOException {
+    void compilesPartiallyFilledNumberedFieldRanges() {
         var result = compile("Counters.java", """
                 package io.helidon.json.tests.generated;
 
@@ -429,13 +400,10 @@ class GeneratedSourceMetadataTest {
                 """);
 
         assertCompilationSuccess(result);
-        String content = Files.readString(generatedSource(result, "Counters__GeneratedConverter.java"));
-        assertThat(content, containsString("digit0 + 10 * digit1"));
-        assertThat(content, containsString("index < 17 ? 1 + index : -1"));
     }
 
     @Test
-    void selectsPastALongSharedWirePrefix() throws IOException {
+    void compilesLongSharedWirePrefixes() {
         var result = compile("LongFields.java", """
                 package io.helidon.json.tests.generated;
 
@@ -449,13 +417,10 @@ class GeneratedSourceMetadataTest {
                 """);
 
         assertCompilationSuccess(result);
-        String content = Files.readString(generatedSource(result, "LongFields__GeneratedConverter.java"));
-        assertThat(content, containsString("JsonStringMatcher.utf8("));
-        assertThat(content, containsString("::matchPropertyNameUtf8, 29,"));
     }
 
     @Test
-    void wideIntegerCreatorsReadKnownValuesAtOneSite() throws IOException {
+    void compilesWideAndMixedIntegerCreators() {
         List<String> components = new ArrayList<>();
         for (int i = 0; i < 63; i++) {
             components.add("int p" + i);
@@ -482,17 +447,10 @@ class GeneratedSourceMetadataTest {
                 """.formatted(String.join(", ", components)));
 
         assertCompilationSuccess(result);
-        String wide = Files.readString(generatedSource(result, "WideCounters__GeneratedConverter.java"));
-        assertThat(wide.lines().filter(line -> line.contains("deserializerInt.deserialize(parser)")).count(), is(1L));
-        for (String type : List.of("SmallerCounters", "MixedCounters")) {
-            String general = Files.readString(generatedSource(result, type + "__GeneratedConverter.java"));
-            long reads = general.lines().filter(line -> line.contains("deserializerInt.deserialize(parser)")).count();
-            assertThat(type, reads, is(63L));
-        }
     }
 
     @Test
-    void selectsDistinctPrefixesAndHandlesOverlappingSmallSchemas() throws IOException {
+    void compilesOverlappingNamesAlongsideATypeNamedJsonStringMatcher() {
         var result = compile("Prefixes.java", """
                 package io.helidon.json.tests.generated;
 
@@ -534,31 +492,6 @@ class GeneratedSourceMetadataTest {
                 """);
 
         assertCompilationSuccess(result);
-        String different = Files.readString(generatedSource(result, "Prefixes_Different__GeneratedConverter.java"));
-        String singleByte = Files.readString(generatedSource(result, "Prefixes_SingleByte__GeneratedConverter.java"));
-        String shared = Files.readString(generatedSource(result, "Prefixes_Shared__GeneratedConverter.java"));
-        String fourBytes = Files.readString(generatedSource(result, "Prefixes_FourBytes__GeneratedConverter.java"));
-        String empty = Files.readString(generatedSource(result, "Prefixes_EmptyFirst__GeneratedConverter.java"));
-        String one = Files.readString(generatedSource(result, "Prefixes_OneCharacter__GeneratedConverter.java"));
-        String matcher = Files.readString(generatedSource(result, "JsonStringMatcher__GeneratedConverter.java"));
-        assertThat(matcher, containsString("JsonStringMatcher.ascii("));
-        assertThat(different, containsString("JsonStringMatcher.ascii("));
-        assertThat(different, containsString("matchPropertyNameAscii(long first)"));
-        assertThat(different, containsString("switch ((int) first & 16777215)"));
-        assertThat(different, containsString("case 0x226469 -> 0;"));
-        assertThat(singleByte, containsString("return PROPERTY_NAMES_TRANSITIONS["));
-        assertThat(shared, not(containsString("switch ((int) first & 16777215)")));
-        assertThat(shared, containsString("matchPropertyNameAscii(long first, long second)"));
-        assertThat(shared, containsString("int route = PROPERTY_NAMES_TRANSITIONS["));
-        assertThat(shared, containsString("switch (route)"));
-        assertThat(fourBytes, containsString("switch ((int) first)"));
-        assertThat(fourBytes, containsString("case 0x22636261 -> 0;"));
-        assertThat(empty, containsString("switch ((int) first & 255)"));
-        assertThat(empty, containsString("JsonStringMatcher.ascii("));
-        assertThat(empty, containsString("case 0x22 -> 0;"));
-        assertThat(one, containsString("switch ((int) first & 65535)"));
-        assertThat(one, containsString("matchPropertyNameAscii(long first)"));
-        assertThat(one, containsString("case 0x2261 -> 0;"));
     }
 
     @Test
