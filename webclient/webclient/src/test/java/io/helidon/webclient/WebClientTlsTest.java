@@ -16,6 +16,7 @@
 package io.helidon.webclient;
 
 import java.util.Optional;
+import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
@@ -66,9 +67,28 @@ public class WebClientTlsTest {
         assertThat(parameters.getClass().getMethod("getNamedGroups").invoke(parameters),
                    is(new String[] {"secp256r1", "x25519"}));
         assertThat(tls.enabledProtocols(), is(List.of("TLSv1.3")));
-        assertThat(tls, not(WebClientTls.builder().namedGroups(List.of("x25519", "secp256r1"))
-                                   .enabledProtocols(List.of("TLSv1.3")).build()));
+        WebClientTls reversed = WebClientTls.builder().namedGroups(List.of("x25519", "secp256r1"))
+                .enabledProtocols(List.of("TLSv1.3")).build();
+        Map<WebClientTls, String> poolKeys = new HashMap<>();
+        poolKeys.put(tls, "configured");
+        poolKeys.put(reversed, "reversed");
+        assertThat(poolKeys.size(), is(2));
+        assertThat(poolKeys.get(WebClientTls.builder().config(config).build()), is("configured"));
+        assertThat(poolKeys.get(reversed), is("reversed"));
         assertThat(WebClientTls.builder().build(), not(WebClientTls.builder().namedGroups(List.of()).build()));
+    }
+
+    @Test
+    void protocolOrderAffectsPoolIdentity() {
+        WebClientTls tls = WebClientTls.builder().enabledProtocols(List.of("TLSv1.3", "TLSv1.2")).build();
+        WebClientTls reversed = WebClientTls.builder().enabledProtocols(List.of("TLSv1.2", "TLSv1.3")).build();
+        Map<WebClientTls, String> poolKeys = new HashMap<>();
+        poolKeys.put(tls, "configured");
+        poolKeys.put(reversed, "reversed");
+        assertThat(poolKeys.size(), is(2));
+        assertThat(poolKeys.get(WebClientTls.builder().enabledProtocols(List.of("TLSv1.3", "TLSv1.2")).build()),
+                   is("configured"));
+        assertThat(poolKeys.get(reversed), is("reversed"));
     }
 
     @Test

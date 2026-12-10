@@ -46,6 +46,7 @@ public class WebClientTls {
     private final SSLContext sslContext;
     private final List<String> namedGroups;
     private final List<String> enabledProtocols;
+    private final int namedGroupsAndProtocolsHash;
 
     private WebClientTls(Builder builder) {
         this.trustAll = builder.trustAll;
@@ -57,6 +58,7 @@ public class WebClientTls {
         this.allowedCipherSuite = builder.allowedCipherSuite;
         this.namedGroups = builder.namedGroups;
         this.enabledProtocols = builder.enabledProtocols;
+        this.namedGroupsAndProtocolsHash = 31 * Objects.hashCode(namedGroups) + Objects.hashCode(enabledProtocols);
     }
 
     /**
@@ -171,15 +173,14 @@ public class WebClientTls {
 
     @Override
     public int hashCode() {
-        return Objects.hash(trustAll,
-                            disableHostnameVerification,
-                            clientPrivateKey,
-                            certificates,
-                            clientCertificateChain,
-                            allowedCipherSuite,
-                            namedGroups,
-                            enabledProtocols,
-                            sslContext);
+        int result = Objects.hash(trustAll,
+                                 disableHostnameVerification,
+                                 clientPrivateKey,
+                                 certificates,
+                                 clientCertificateChain,
+                                 allowedCipherSuite);
+        result = 31 * 31 * result + namedGroupsAndProtocolsHash;
+        return 31 * result + Objects.hashCode(sslContext);
     }
 
     /**
