@@ -65,8 +65,9 @@ class NamedGroupsTest {
         String updatedGroup = supportsHybridTls() ? "X25519MLKEM768" : "secp256r1";
         FakeReloadableTlsManager manager = (FakeReloadableTlsManager)
                 new FakeTlsManagerProvider().create(Config.empty(), "named-groups");
-        WebServer server = start(serverTls("x25519", manager));
+        WebServer server = createServer(serverTls("x25519", manager));
         try {
+            server.start().await(TIMEOUT);
             assertThat(request(server, client("x25519")), is("named groups"));
             assertRejected(server, client(updatedGroup));
             server.updateTls(serverTls(updatedGroup));
@@ -93,16 +94,18 @@ class NamedGroupsTest {
         WebServer server = WebServer.builder()
                 .config(config.get("server"))
                 .routing(routing -> routing.any((req, res) -> res.send("named groups")))
-                .build().start().await(TIMEOUT);
+                .build();
         try {
+            server.start().await(TIMEOUT);
             WebClient hybrid = WebClient.builder().config(config.get("webclient")).keepAlive(false).build();
             assertThat(request(server, hybrid), is("named groups"));
             assertRejected(server, client("x25519"));
         } finally {
             server.shutdown().await(TIMEOUT);
         }
-        WebServer classicalServer = start(serverTls("x25519"));
+        WebServer classicalServer = createServer(serverTls("x25519"));
         try {
+            classicalServer.start().await(TIMEOUT);
             assertRejected(classicalServer, client("X25519MLKEM768"));
         } finally {
             classicalServer.shutdown().await(TIMEOUT);
@@ -115,13 +118,14 @@ class NamedGroupsTest {
         KeyConfig trust = KeyConfig.pemBuilder()
                 .certificates(Resource.create("ssl/named-groups-certificate.pem"))
                 .build();
-        WebServer server = start(WebServerTls.builder()
+        WebServer server = createServer(WebServerTls.builder()
                 .enabledProtocols("TLSv1.3")
                 .privateKey(KeyConfig.pemBuilder()
                                     .key(Resource.create("ssl/key.pkcs8.pem"))
                                     .certChain(Resource.create("ssl/named-groups-certificate.pem")))
                 .build());
         try {
+            server.start().await(TIMEOUT);
             WebClientTls.Builder tls = WebClientTls.builder()
                     .certificateTrustStore(trust)
                     .enabledProtocols(List.of("TLSv1.3"));
@@ -158,10 +162,10 @@ class NamedGroupsTest {
         }
     }
 
-    private static WebServer start(WebServerTls tls) {
+    private static WebServer createServer(WebServerTls tls) {
         return WebServer.builder().tls(tls)
                 .routing(routing -> routing.any((req, res) -> res.send("named groups")))
-                .build().start().await(TIMEOUT);
+                .build();
     }
 
     private static WebServerTls serverTls(String group) {
