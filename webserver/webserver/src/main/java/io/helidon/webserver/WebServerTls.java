@@ -365,7 +365,8 @@ public final class WebServerTls {
         }
 
         /**
-         * Configure ordered key exchange groups. Omitting this option preserves provider defaults.
+         * Configure ordered key exchange groups. The builder retains this selection across configuration updates.
+         * To use provider defaults, start with a new builder and omit this option.
          * An empty list disables named-group negotiation on providers that honor it.
          * Names must be nonblank and unique. Support depends on the runtime and TLS provider.
          *
