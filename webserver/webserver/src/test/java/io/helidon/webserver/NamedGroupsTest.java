@@ -48,6 +48,7 @@ import static org.hamcrest.CoreMatchers.is;
 import static org.hamcrest.MatcherAssert.assertThat;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assumptions.assumeTrue;
+import static org.mockito.Mockito.mock;
 
 class NamedGroupsTest {
     private static final Duration TIMEOUT = Duration.ofSeconds(20);
@@ -80,6 +81,28 @@ class NamedGroupsTest {
         builder.enabled(true);
         IllegalStateException error = assertThrows(IllegalStateException.class, builder::build);
         assertThat(error.getMessage(), is("TLS named-groups configuration requires SSLParameters.setNamedGroups support"));
+    }
+
+    @Test
+    void missingReplacementContextPreservesTls() throws Exception {
+        KeyConfig key = KeyConfig.pemBuilder()
+                .key(Resource.create("ssl/key.pkcs8.pem"))
+                .certChain(Resource.create("ssl/named-groups-certificate.pem"))
+                .build();
+        WebServer server = createServer(WebServerTls.builder().privateKey(key).build());
+        WebClient client = WebClient.builder()
+                .tls(WebClientTls.builder().sslContext(trustedContext(key.certChain().get(0))).build())
+                .keepAlive(false)
+                .build();
+        WebServerTls replacement = WebServerTls.builder().tlsManager(mock(TlsManager.class)).build();
+        try {
+            server.start().await(TIMEOUT);
+            assertThat(request(server, client), is("named groups"));
+            assertThrows(IllegalStateException.class, () -> server.updateTls(replacement));
+            assertThat(request(server, client), is("named groups"));
+        } finally {
+            server.shutdown().await(TIMEOUT);
+        }
     }
 
     @Test

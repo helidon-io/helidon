@@ -143,6 +143,9 @@ class HttpInitializer extends ChannelInitializer<SocketChannel> {
             if (tlsContext == null) {
                 throw new IllegalStateException("Current TLS context is not set, update not allowed");
             }
+            if (context == null) {
+                throw new IllegalStateException("Replacement TLS context is not set");
+            }
             tlsContext = new TlsContext(context, tls);
         } finally {
             tlsUpdateLock.unlock();
