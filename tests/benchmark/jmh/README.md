@@ -119,6 +119,72 @@ not establish retained or peak heap usage. These measurements exclude JDBC execu
 completion, and database throughput. They also do not measure the effect of `@Jdbc.BatchSize`, which limits submissions
 after complete capture.
 
+## JDBC batch results
+
+`JdbcBatchResultJmhBenchmark` measures actual generated `void` and `BatchResult` methods through the public batch terminal.
+It covers literal and configured SQL with 0, 1, 32, 129, 4096, and 4097 items. Every item supplies a 48 character string and
+a constant integer through two markers. A `batchSize` of zero selects the original unsized overload. A value of 128 selects
+a method annotated with `@Jdbc.BatchSize(128)`. Zero is a benchmark selector and is never passed to the sized terminal.
+
+The `discarded` method retains the generated void behavior. Its return value observes a checksum of JDBC bindings without
+forcing the discarded result to escape. The `inspected` control reads the total and every entry. The `totalOnly` and
+`firstEntry` controls exercise selective result access. The `repeatedEntries` control reads every entry twice and obtains
+the view on every indexed access. The `evidence` control isolates count accumulation and result freezing from capture and
+JDBC dispatch. It creates a fresh accumulator on every invocation, including when result freezing is memoized.
+
+The JDBC doubles report zero for the first logical item and one for every later item. They reuse and overwrite a full
+submission buffer and prepare any short final buffer outside measurement. Setup checks every count and its global position.
+The doubles run without a database or transaction coordinator. Their proxy dispatch and binding costs are included in the
+execution measurements. These results measure provider overhead and do not establish database throughput, driver memory
+use, or transaction costs.
+
+Build the matching runtime, generators, and benchmark from the repository root.
+
+```shell
+mvn -ntp -Ptests,-long-tests \
+    -pl tests/benchmark/jmh -am -DskipTests install
+mvn -ntp -f tests/benchmark/jmh/pom.xml \
+    dependency:build-classpath -Dmdep.outputFile=target/jdbc-batch-result-classpath
+JDBC_BATCH_RESULT_CLASSPATH="tests/benchmark/jmh/target/classes:$(cat tests/benchmark/jmh/target/jdbc-batch-result-classpath)"
+java -cp "$JDBC_BATCH_RESULT_CLASSPATH" org.openjdk.jmh.Main \
+    '^io\.helidon\.data\.jdbc\.JdbcBatchResultJmhBenchmark\.(discarded|inspected)$' \
+    -p rowCount=1,32,4096 -t 1 -f 3 -wi 5 -w 1s -i 5 -r 1s -foe true \
+    -jvmArgs '-Xms256m -Xmx256m -XX:+UseG1GC' -prof gc -rf json \
+    -rff tests/benchmark/jmh/target/jdbc-batch-result-baseline.json
+```
+
+Measure the selected baseline before changing result storage. Rebuild the changed runtime and rerun the identical benchmark
+with the same JDK, payloads, parameters, JVM settings, and measurement options. Use a separate JSON filename for each candidate.
+Record source revisions or content hashes for every runtime variant and the unchanged benchmark. When the harness changes,
+remeasure the baseline with that harness. Preserve existing local corrections when preparing a comparison baseline.
+
+Divide microseconds per invocation and `gc.alloc.rate.norm` bytes per invocation by `rowCount` for per item values. For empty
+batches, report costs per invocation. Report variation and inspect individual forks, extending unstable cases. Allocated
+bytes do not establish retained or peak heap usage. Deferred entry views perform work when entries are read, so compare
+the reading controls as well as discarded results. A volatile cached view can add a cost to repeated access.
+
+Run focused controls for empty batches and short final submissions with `-p rowCount=0,129,4097`. Smoke the complete matrix
+with `-f 0 -wi 0 -i 1 -r 20ms` before measuring variants. That smoke run checks workload execution and supplies no performance
+evidence. Measure additional reading controls on small and bulk inputs:
+
+```shell
+java -cp "$JDBC_BATCH_RESULT_CLASSPATH" org.openjdk.jmh.Main \
+    '^io\.helidon\.data\.jdbc\.JdbcBatchResultJmhBenchmark\.(totalOnly|firstEntry|repeatedEntries)$' \
+    -p configured=false -p batchSize=0 -p rowCount=1,4096 -t 1 -f 3 -wi 5 -w 1s -i 5 -r 1s \
+    -foe true -jvmArgs '-Xms256m -Xmx256m -XX:+UseG1GC' -prof gc -rf json \
+    -rff tests/benchmark/jmh/target/jdbc-batch-reading-baseline.json
+```
+
+Run the isolated control separately to avoid repeating it for configuration and submission settings that it does not use:
+
+```shell
+java -cp "$JDBC_BATCH_RESULT_CLASSPATH" org.openjdk.jmh.Main \
+    '^io\.helidon\.data\.jdbc\.JdbcBatchResultJmhBenchmark\.evidence$' \
+    -p configured=false -p batchSize=0 -p rowCount=1,32,4096 -t 1 -f 3 -wi 5 -w 1s -i 5 -r 1s \
+    -foe true -jvmArgs '-Xms256m -Xmx256m -XX:+UseG1GC' -prof gc -rf json \
+    -rff tests/benchmark/jmh/target/jdbc-batch-evidence-baseline.json
+```
+
 ## Messaging runtime
 
 The messaging benchmarks separate payload and batch construction, runtime dispatch, singleton-versus-batch

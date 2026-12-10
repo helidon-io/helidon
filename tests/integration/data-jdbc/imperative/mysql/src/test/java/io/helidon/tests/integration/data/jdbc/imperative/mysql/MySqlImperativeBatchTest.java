@@ -17,10 +17,12 @@ package io.helidon.tests.integration.data.jdbc.imperative.mysql;
 
 import java.lang.management.ManagementFactory;
 import java.lang.management.MemoryType;
+import java.lang.management.ThreadMXBean;
 import java.sql.DriverManager;
 import java.sql.JDBCType;
 import java.util.List;
 import java.util.Objects;
+import java.util.function.LongSupplier;
 import java.util.stream.IntStream;
 
 import io.helidon.config.Config;
@@ -31,7 +33,6 @@ import io.helidon.tests.integration.data.jdbc.contract.AbstractJdbcBatchContract
 import io.helidon.tests.integration.data.jdbc.support.TestConfigFactory;
 import io.helidon.transaction.Tx;
 
-import com.sun.management.ThreadMXBean;
 import com.zaxxer.hikari.HikariConfig;
 import com.zaxxer.hikari.HikariDataSource;
 import org.junit.jupiter.api.Test;
@@ -42,6 +43,8 @@ import org.testcontainers.junit.jupiter.Testcontainers;
 import static org.hamcrest.CoreMatchers.is;
 import static org.hamcrest.MatcherAssert.assertThat;
 import static org.junit.jupiter.api.Assertions.assertThrows;
+import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.when;
 
 /**
  * Executes the imperative batch contract against MySQL.
@@ -128,11 +131,12 @@ class MySqlImperativeBatchTest extends AbstractJdbcBatchContract {
         }
     }
 
+    /**
+     * JDBC assertions remain independent of optional allocation counters.
+     */
     @Test
     void measuresSubmissionSizesWithFixedPayloadAndTransactionMode() throws Exception {
-        ThreadMXBean threads = (ThreadMXBean) ManagementFactory.getThreadMXBean();
-        assertThat(threads.isThreadAllocatedMemorySupported(), is(true));
-        threads.setThreadAllocatedMemoryEnabled(true);
+        LongSupplier allocatedBytes = allocationCounter(ManagementFactory.getThreadMXBean());
         try (var metadataConnection = DriverManager.getConnection(MYSQL.getJdbcUrl(), MYSQL.getUsername(), MYSQL.getPassword())) {
             var metadata = metadataConnection.getMetaData();
             System.out.printf("Batch measurement environment: Java=%s, database=%s, driver=%s, URL=%s, maxHeapBytes=%d, GC=%s.%n",
@@ -153,21 +157,55 @@ class MySqlImperativeBatchTest extends AbstractJdbcBatchContract {
         for (int size : new int[] {0, 1, 32, 128}) {
             for (int iteration = 0; iteration < 5; iteration++) {
                 pools.forEach(pool -> pool.resetPeakUsage());
-                long allocated = threads.getThreadAllocatedBytes(Thread.currentThread().threadId());
+                long allocated = allocatedBytes.getAsLong();
                 long started = System.nanoTime();
                 JdbcClient.BatchResult result = transactions().transaction(Tx.Type.REQUIRED, () -> size == 0
                         ? definition.get().executeBatch(items, binder) : definition.get().executeBatch(items, size, binder));
                 long elapsed = System.nanoTime() - started;
-                long bytes = threads.getThreadAllocatedBytes(Thread.currentThread().threadId()) - allocated;
+                long finished = allocatedBytes.getAsLong();
+                String bytes = allocated < 0 || finished < allocated ? "unavailable" : Long.toString(finished - allocated);
                 assertThat(result.entries().size(), is(items.size()));
                 if (iteration >= 2) {
                     long peakHeap = pools.stream().mapToLong(pool -> pool.getPeakUsage().getUsed()).sum();
                     System.out.printf("Batch measurement: size=%s, sample=%d, items=512, markers=2, emailBytes=48, nameBytes=5, "
-                                    + "transaction=REQUIRED, elapsedNs=%d, allocatedBytes=%d, heapPoolPeakSumBytes=%d.%n",
+                                    + "transaction=REQUIRED, elapsedNs=%d, allocatedBytes=%s, heapPoolPeakSumBytes=%d.%n",
                             size == 0 ? "unsized" : Integer.toString(size), iteration - 1, elapsed, bytes, peakHeap);
                 }
             }
         }
+    }
+
+    /**
+     * Missing, disabled, and unsupported instrumentation produces an unavailable reading without enabling global state.
+     */
+    @Test
+    void allocationCountersAreOptional() {
+        assertThat(allocationCounter(mock(ThreadMXBean.class)).getAsLong(), is(-1L));
+        com.sun.management.ThreadMXBean extended = mock(com.sun.management.ThreadMXBean.class);
+        assertThat("Unsupported counters are unavailable.", allocationCounter(extended).getAsLong(), is(-1L));
+        when(extended.isThreadAllocatedMemorySupported()).thenReturn(true);
+        assertThat("Disabled counters are unavailable.", allocationCounter(extended).getAsLong(), is(-1L));
+        when(extended.isThreadAllocatedMemoryEnabled()).thenReturn(true);
+        when(extended.getThreadAllocatedBytes(Thread.currentThread().threadId())).thenReturn(-1L, 123L)
+                .thenThrow(new UnsupportedOperationException("The counter is unavailable."));
+        LongSupplier counter = allocationCounter(extended);
+        assertThat("An unavailable reading remains unavailable.", counter.getAsLong(), is(-1L));
+        assertThat("Available readings are retained.", counter.getAsLong(), is(123L));
+        assertThat("Unsupported sampling remains optional.", counter.getAsLong(), is(-1L));
+    }
+
+    private static LongSupplier allocationCounter(ThreadMXBean threads) {
+        if (threads instanceof com.sun.management.ThreadMXBean extended
+                && extended.isThreadAllocatedMemorySupported() && extended.isThreadAllocatedMemoryEnabled()) {
+            return () -> {
+                try {
+                    return extended.getThreadAllocatedBytes(Thread.currentThread().threadId());
+                } catch (UnsupportedOperationException _) {
+                    return -1;
+                }
+            };
+        }
+        return () -> -1;
     }
 
 }

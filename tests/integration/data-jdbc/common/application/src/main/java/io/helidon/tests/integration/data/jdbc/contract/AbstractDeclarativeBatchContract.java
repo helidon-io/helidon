@@ -51,6 +51,52 @@ import static org.junit.jupiter.api.Assertions.assertThrows;
  * Executes generated source adapters through the same real-driver batch contract.
  */
 public abstract class AbstractDeclarativeBatchContract extends AbstractJdbcBatchContract {
+    /**
+     * Private cursor implementations and inherited Object records retain binding and transaction semantics.
+     */
+    @Test
+    protected final void accessibleAdaptersPreserveCaptureAndTransactions() {
+        BatchRepository.Accessible repository = service(BatchRepository.Accessible.class);
+        DatabaseFixture fixture = service(DatabaseFixture.class);
+        for (boolean configured : List.of(false, true)) {
+            String scenario = "Accessible adapters with configured=" + configured + ".";
+            String prefix = configured ? "accessible-configured" : "accessible-literal";
+            var names = new BatchRepository.CursorSource<>(List.of(prefix + "-one", prefix + "-two"));
+            JdbcClient.BatchResult scalars = configured ? repository.configuredScalar(names, null, new long[] {1, 2})
+                    : repository.scalar(names, null, new long[] {1, 2});
+            assertThat(scenario, scalars.totalUpdateCount().orElseThrow(), is(2L));
+            assertThat(scenario, fixture.committedByName(prefix + "-one"),
+                       is(Optional.of(new ContactView(1, prefix + "-one", Optional.empty()))));
+            var unequal = new BatchRepository.CursorSource<>(List.of(prefix + "-unwritten", prefix + "-extra"));
+            assertThrows(IllegalArgumentException.class, () -> {
+                if (configured) {
+                    repository.configuredScalar(unequal, null, new long[] {1});
+                } else {
+                    repository.scalar(unequal, null, new long[] {1});
+                }
+            }, scenario);
+            assertThat(scenario, fixture.committedByName(prefix + "-unwritten"), is(Optional.empty()));
+
+            var records = new BatchRepository.CursorSource<>(List.of(
+                    new BatchRepository.RecordContract.Object(prefix + "-record", null, 1)));
+            JdbcClient.BatchResult result = configured ? repository.configuredRecords(records) : repository.records(records);
+            assertThat(scenario, result.totalUpdateCount().orElseThrow(), is(1L));
+            assertThrows(TxException.class, () -> transactions().transaction(Tx.Type.REQUIRED, () -> {
+                var rolledBack = new BatchRepository.CursorSource<>(List.of(
+                        new BatchRepository.RecordContract.Object(prefix + "-rollback", null, 1)));
+                if (configured) {
+                    repository.configuredRecords(rolledBack);
+                } else {
+                    repository.records(rolledBack);
+                }
+                throw new IllegalStateException("The application rolled back the accessible adapter batch.");
+            }), scenario);
+            assertThat(scenario, fixture.committedByName(prefix + "-rollback"), is(Optional.empty()));
+            assertThat(scenario, fixture.committedByName(prefix + "-record"),
+                       is(Optional.of(new ContactView(1, prefix + "-record", Optional.empty()))));
+        }
+    }
+
     @Test
     protected final void adapterTypeNamesPreserveBindingsAndTransactionOwnership() {
         BatchRepository repository = service(BatchRepository.class);

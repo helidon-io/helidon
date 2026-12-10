@@ -24,6 +24,7 @@ import java.time.LocalDateTime;
 import java.time.LocalTime;
 import java.util.Iterator;
 import java.util.List;
+import java.util.Objects;
 import java.util.Set;
 
 import io.helidon.data.Data;
@@ -240,6 +241,73 @@ public interface BatchRepository extends BatchAliasStatements<String> {
     interface Required {
         @Jdbc.Statement("${application.batches.required}")
         JdbcClient.BatchResult insert(Iterable<String> name);
+    }
+
+    /**
+     * Supplies an application record whose name also identifies the platform row element type.
+     */
+    interface RecordContract {
+        record Object(String name, String email, long id) {
+        }
+    }
+
+    /**
+     * Exercises accessible iterator views and inherited record names through real generated execution.
+     */
+    @Data.Repository
+    @Data.Provider("jdbc")
+    interface Accessible extends RecordContract {
+        @Jdbc.Statement("UPDATE CONTACT SET NAME = :name, EMAIL = :email WHERE ID = :ids")
+        @Jdbc.BatchSize(1)
+        JdbcClient.BatchResult scalar(CursorSource<String> name, String email, long[] ids);
+
+        @Jdbc.Statement("${application.batches.accessible-scalar:UPDATE CONTACT SET NAME = :name, EMAIL = :email "
+                + "WHERE ID = :ids}")
+        @Jdbc.BatchSize(1)
+        JdbcClient.BatchResult configuredScalar(CursorSource<String> name, String email, long[] ids);
+
+        @Jdbc.Statement("UPDATE CONTACT SET NAME = :name, EMAIL = :email WHERE ID = :id")
+        JdbcClient.BatchResult records(CursorSource<Object> values);
+
+        @Jdbc.Statement("${application.batches.accessible-records:UPDATE CONTACT SET NAME = :name, EMAIL = :email "
+                + "WHERE ID = :id}")
+        JdbcClient.BatchResult configuredRecords(CursorSource<Object> values);
+    }
+
+    /**
+     * Exposes a public source with a private covariant iterator implementation.
+     *
+     * @param <T> The source retains its declared element type.
+     */
+    final class CursorSource<T> implements Iterable<T> {
+        private final List<T> values;
+
+        public CursorSource(List<T> values) {
+            this.values = Objects.requireNonNull(values, "The source values must not be null.");
+        }
+
+        @Override
+        public Cursor<T> iterator() {
+            return new Cursor<>(values.iterator());
+        }
+
+        private static final class Cursor<T> implements Iterator<T> {
+            private final Iterator<T> values;
+
+            private Cursor(Iterator<T> values) {
+                this.values = values;
+            }
+
+            @Override
+            public boolean hasNext() {
+                return values.hasNext();
+            }
+
+            @Override
+            public T next() {
+                return values.next();
+            }
+        }
     }
 
     record Replacement(String name) {
