@@ -94,4 +94,30 @@
             <scope>test</scope>
         </dependency>
     </dependencies>
+
+    <build>
+        <plugins>
+            <plugin>
+                <groupId>org.apache.maven.plugins</groupId>
+                <artifactId>maven-failsafe-plugin</artifactId>
+                <executions>
+                    <execution>
+                        <id>blocking-tls-signature-schemes</id>
+                        <goals>
+                            <goal>integration-test</goal>
+                            <goal>verify</goal>
+                        </goals>
+                        <configuration>
+                            <includes>
+                                <include>**/BlockingTlsSignatureSchemesIT.java</include>
+                            </includes>
+                            <systemPropertyVariables>
+                                <jdk.tls.server.SignatureSchemes>rsa_pss_rsae_sha256,rsa_pkcs1_sha256</jdk.tls.server.SignatureSchemes>
+                            </systemPropertyVariables>
+                        </configuration>
+                    </execution>
+                </executions>
+            </plugin>
+        </plugins>
+    </build>
 </project>

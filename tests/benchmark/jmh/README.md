@@ -34,6 +34,14 @@ the repository root:
 mvn -ntp clean install -DskipTests
 ```
 
+The blocking TLS handshake benchmark measures a fresh TLS 1.3 connection and a small HTTP/1 response.
+It runs with `x25519` and `X25519MLKEM768`, each with the listener using its default TLS parameters
+and with the listener restricted to the client's protocol, cipher suite, and group.
+
+```shell
+mvn test -Ptests,jmh -pl :helidon-tests-benchmark-jmh -Dtest=TlsBlockingHandshakeJmhRunnerTest
+```
+
 The JDBC client creation benchmark isolates the statement-stage path before
 connection acquisition. It compares the cached imperative path with the
 compile-time marker-count path used by generated repositories for one repeated

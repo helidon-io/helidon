@@ -131,6 +131,13 @@ supported third-party transport SPI.
 Configure TLS either programmatically, or by the Helidon configuration
 framework.
 
+If you use `use-nio: false`, check your TLS settings when upgrading. Blocking
+listeners now enforce the configured protocols, cipher suites and client authentication.
+Helidon-generated TLS parameters now use server cipher-suite preference on both transports, correcting earlier NIO behavior.
+On listeners that serve HTTP/2 over TLS 1.2, configure `tls.cipher-suite` to offer only suites permitted for HTTP/2.
+If the server selects a prohibited suite, an HTTP/2 peer can close the connection with `INADEQUATE_SECURITY`
+as described in [RFC 9113 §9.2.2](https://www.rfc-editor.org/rfc/rfc9113#section-9.2.2).
+
 #### Configuring TLS in Your Code
 
 To configure TLS in WebServer programmatically create your keystore
@@ -364,6 +371,49 @@ server:
           resource:
             resource-path: "chain.pem"
 ```
+
+#### Requiring hybrid post-quantum key exchange
+
+Oracle JDK 27 supports `X25519MLKEM768` with the default SunJSSE provider starting
+with the initial release. See the [Oracle JDK 27 release notes](https://www.oracle.com/java/technologies/javase/27-relnote-issues.html).
+
+With the JDK's SunJSSE provider, enable only TLS 1.3 and list only
+`X25519MLKEM768` under `named-groups`. Every full handshake then uses both
+X25519 and ML-KEM-768 for key exchange.
+If you also allow a classical group, SunJSSE can accept a key share for it even
+when the hybrid group is listed first.
+Omitting `named-groups` uses the provider defaults, while `named-groups: []` disables group negotiation.
+
+Use OpenSSL to generate a P-256 private key for ECDSA server authentication.
+
+```shell
+openssl genpkey -algorithm EC -pkeyopt ec_paramgen_curve:prime256v1 -out server-key.pem
+```
+
+Restrict access to `server-key.pem` to the server account. Put the matching server
+certificate first in `server-chain.pem`, followed by any intermediate certificates.
+For the localhost example, include `DNS:localhost` in the certificate's subject alternative names.
+
+```yaml [application.yaml]
+server:
+  port: 8443
+  tls:
+    # Uncomment if SunJSSE is installed but another TLS provider is the default.
+    # provider: SunJSSE
+    protocols: ["TLSv1.3"]
+    cipher-suite: ["TLS_AES_256_GCM_SHA384"]
+    named-groups: ["X25519MLKEM768"]
+    private-key:
+      pem:
+        key:
+          resource:
+            path: "server-key.pem"
+        cert-chain:
+          resource:
+            path: "server-chain.pem"
+```
+
+See the [matching WebClient configuration](../webclient.md#requiring-hybrid-post-quantum-key-exchange).
 
 #### Configuring TLS over Unix Domain Sockets
 
