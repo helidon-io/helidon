@@ -177,9 +177,8 @@ public class ClientWsConnection implements WsSession, Runnable {
     }
 
     /**
-     * Closes WebSocket session. If {@code code} is negative, then a CLOSE frame
-     * with no code or reason is sent. This can be used to test CLOSE frames with
-     * no payload, as required by the spec.
+     * Closes WebSocket session. If {@code code} is negative or {@link WsCloseCodes#NO_STATUS_CODE},
+     * then a CLOSE frame with no code or reason is sent.
      *
      * @param code   close code, may be one of {@link WsCloseCodes}
      * @param reason reason description
@@ -199,8 +198,7 @@ public class ClientWsConnection implements WsSession, Runnable {
     private void sendClose(int code, String reason) {
         sendLock.lock();
         try {
-            // send empty close (no code or reason) if code is negative
-            if (code < 0) {
+            if (code < 0 || code == WsCloseCodes.NO_STATUS_CODE) {
                 sendLocked(ClientWsFrame.control(WsOpCode.CLOSE, BufferData.empty()));
             } else {
                 byte[] reasonBytes = reason.getBytes(StandardCharsets.UTF_8);
@@ -367,13 +365,22 @@ public class ClientWsConnection implements WsSession, Runnable {
             listener.onMessage(this, payload, frame.fin());
         }
         case CLOSE -> {
+            if (!frame.fin()) {
+                throw new WsCloseException("Close frame must be final", WsCloseCodes.PROTOCOL_ERROR);
+            }
+            int status = WsCloseCodes.NO_STATUS_CODE;
+            if (payload.available() > 0) {
+                status = payload.readInt16();
+                if (status == WsCloseCodes.NO_STATUS_CODE) {
+                    throw new WsCloseException("Peer sent reserved close code 1005", WsCloseCodes.PROTOCOL_ERROR);
+                }
+            }
             closeInitiated(ConnectionOutcome.REMOTE_CLOSE);
-            int status = payload.readInt16();
             String reason;
             if (payload.available() > 0) {
                 reason = payload.readString(payload.available(), StandardCharsets.UTF_8);
             } else {
-                reason = "normal";
+                reason = "";
             }
             if (closeNotified.compareAndSet(false, true)) {
                 listener.onClose(this, status, reason);

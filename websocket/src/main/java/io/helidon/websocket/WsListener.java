@@ -68,6 +68,8 @@ public interface WsListener {
 
     /**
      * Received close.
+     * When a client receives a Close frame with an empty payload, the status is
+     * {@link WsCloseCodes#NO_STATUS_CODE} and the reason is the empty string.
      *
      * @param session WebSocket session
      * @param status  close status
