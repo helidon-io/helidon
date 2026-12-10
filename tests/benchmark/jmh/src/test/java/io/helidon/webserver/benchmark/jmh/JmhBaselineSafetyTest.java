@@ -34,6 +34,7 @@ import org.junit.jupiter.api.parallel.ResourceLock;
 import org.junit.jupiter.api.parallel.Resources;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.CsvSource;
+import org.junit.jupiter.params.provider.ValueSource;
 
 import static org.hamcrest.MatcherAssert.assertThat;
 import static org.hamcrest.Matchers.containsString;
@@ -123,13 +124,35 @@ class JmhBaselineSafetyTest {
         }
     }
 
-    @Test
-    void runnerRejectsAliasedOutputBeforeJmhCanOverwriteBaseline() throws Exception {
+    @ParameterizedTest
+    @CsvSource({"webserver.jmh.baseline", "http.observation.jmh.baseline"})
+    void eitherRunnerProtectsTheOtherConfiguredBaseline(String otherBaseline) throws Exception {
+        Path own = Files.writeString(directory.resolve("own.json"), "own reviewed baseline");
+        Path protectedFile = Files.writeString(directory.resolve("other.json"), "other reviewed baseline");
+        String previous = System.setProperty(otherBaseline, protectedFile.toString());
+        try {
+            assertThrows(Errors.ErrorMessagesException.class,
+                    () -> JunitJmhRunnerTest.requireBaseline(own, false, List.of(protectedFile)));
+            assertThat(Files.readString(protectedFile), is("other reviewed baseline"));
+        } finally {
+            if (previous == null) {
+                System.clearProperty(otherBaseline);
+            } else {
+                System.setProperty(otherBaseline, previous);
+            }
+        }
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void runnerRejectsAliasedOutputBeforeJmhCanOverwriteBaseline(boolean otherRunner) throws Exception {
         Path file = directory.resolve("reviewed-baseline.json");
         String original = "Retained baseline must not be overwritten";
         Files.writeString(file, original);
+        Path own = otherRunner ? Files.writeString(directory.resolve("own-reviewed.json"), "own baseline") : file;
         Map<String, String> settings = Map.of(
-                "http.observation.jmh.baseline", file.toString(),
+                "webserver.jmh.baseline", (otherRunner ? file : directory.resolve("general-baseline.json")).toString(),
+                "http.observation.jmh.baseline", own.toString(),
                 "http.observation.jmh.result", file.toString(),
                 "http.observation.jmh.forks", "0",
                 "http.observation.jmh.warmupIterations", "0",

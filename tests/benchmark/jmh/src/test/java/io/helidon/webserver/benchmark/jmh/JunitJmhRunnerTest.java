@@ -22,6 +22,9 @@ import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.Collection;
 import java.util.List;
+import java.util.LinkedHashMap;
+import java.util.Map;
+import java.nio.file.InvalidPathException;
 import java.util.stream.Stream;
 
 import io.helidon.common.Errors;
@@ -101,11 +104,29 @@ public class JunitJmhRunnerTest {
         if (!reset && !Files.isRegularFile(file)) {
             errors.fatal("JMH baseline file is required; establish one explicitly with webserver.jmh.resetBaseline=true");
         }
-        Path baseline = canonical(file);
+        var baselines = new LinkedHashMap<String, Path>();
+        configuredPath(baselines, "webserver.jmh.baseline", "jmh-baseline.json", errors);
+        configuredPath(baselines, "http.observation.jmh.baseline", "http-observation-jmh-baseline.json", errors);
+        var baselineEntries = new ArrayList<>(baselines.entrySet());
+        if (baselineEntries.size() == 2
+                && sameFile(baselineEntries.get(0).getValue(), baselineEntries.get(1).getValue())) {
+            errors.fatal("webserver.jmh.baseline and http.observation.jmh.baseline must refer to different files");
+        }
+        addSelectedPath(baselines, "selected JMH baseline", file);
+        var outputs = new LinkedHashMap<String, Path>();
+        outputs.put("general JMH result", Path.of("target/benchmark-result.json"));
+        outputs.put("HTTP/2 reuse JMH result", Path.of("target/benchmark-result-http2-reuse.json"));
+        outputs.put("HTTP/2 flow-control JMH result", Path.of("target/benchmark-result-http2-flow-control.json"));
+        configuredPath(outputs, "http.observation.jmh.result", "target/http-observation-jmh.json", errors);
+        int index = 0;
         for (Path result : resultFiles) {
-            if (baseline.equals(canonical(result))
-                    || (Files.exists(file) && Files.exists(result) && Files.isSameFile(file, result))) {
-                errors.fatal("JMH baseline and result output must refer to different files");
+            addSelectedPath(outputs, "selected JMH result " + index++, result);
+        }
+        for (var baseline : baselines.entrySet()) {
+            for (var output : outputs.entrySet()) {
+                if (sameFile(baseline.getValue(), output.getValue())) {
+                    errors.fatal(baseline.getKey() + " and " + output.getKey() + " must refer to different files");
+                }
             }
         }
         errors.collect().checkValid();
@@ -160,6 +181,29 @@ public class JunitJmhRunnerTest {
         if (benchmark.regression()) {
             System.out.println("⚠ Still within the error margin " + errMarginDesc);
         }
+    }
+
+    private static void configuredPath(Map<String, Path> paths, String key, String defaultValue,
+                                       Errors.Collector errors) {
+        try {
+            paths.put(key, Path.of(System.getProperty(key, defaultValue)));
+        } catch (InvalidPathException _) {
+            errors.fatal(key + " must identify a valid file path");
+        }
+    }
+
+    private static void addSelectedPath(Map<String, Path> paths, String name, Path selected) throws IOException {
+        for (Path existing : paths.values()) {
+            if (sameFile(existing, selected)) {
+                return;
+            }
+        }
+        paths.put(name, selected);
+    }
+
+    private static boolean sameFile(Path first, Path second) throws IOException {
+        return canonical(first).equals(canonical(second))
+                || (Files.exists(first) && Files.exists(second) && Files.isSameFile(first, second));
     }
 
     private static Path canonical(Path file) throws IOException {

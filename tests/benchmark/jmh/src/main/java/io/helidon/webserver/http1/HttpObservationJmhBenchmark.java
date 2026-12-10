@@ -38,6 +38,7 @@ import io.helidon.common.concurrency.limits.LimitAlgorithm;
 import io.helidon.common.context.Context;
 import io.helidon.common.socket.PeerInfo;
 import io.helidon.http.HeaderNames;
+import io.helidon.http.HeaderName;
 import io.helidon.http.HttpPrologue;
 import io.helidon.http.Method;
 import io.helidon.http.WritableHeaders;
@@ -200,7 +201,9 @@ public class HttpObservationJmhBenchmark {
      * Native HTTP/1 exchange for the CORS-package benchmark, including a fresh request and completed response per operation.
      */
     public static class CorsExchange extends ExchangeState {
+        private static final HeaderName LISTENER_HEADER = HeaderNames.create("x-benchmark-listener");
         private final Filters filters;
+        private final boolean existingListener;
         private final HttpSecurity security = HttpSecurity.create();
         private final HttpPrologue prologue = HttpPrologue.create("HTTP/1.1", "HTTP", "1.1", Method.OPTIONS, "/", true);
         private final WritableHeaders<?> headers = WritableHeaders.create()
@@ -226,12 +229,21 @@ public class HttpObservationJmhBenchmark {
         private final Callable<Void> route = () -> { response.send(); return null; };
 
         public CorsExchange(Filter filter) {
+            this(filter, "https://example.com", false);
+        }
+
+        public CorsExchange(Filter filter, String origin, boolean existingListener) {
+            this.existingListener = existingListener;
+            headers.set(HeaderNames.ORIGIN, origin);
             initialize(0);
             filters = Filters.create(ErrorHandlers.create(Map.of()), List.of(filter));
             invoke();
             if (!response.headers().first(HeaderNames.ACCESS_CONTROL_ALLOW_ORIGIN).orElseThrow()
-                    .equals("https://example.com")) {
+                    .equals(origin)) {
                 throw new IllegalStateException("Benchmark did not validate the cross-origin preflight");
+            }
+            if (response.headers().contains(LISTENER_HEADER) != existingListener) {
+                throw new IllegalStateException("Benchmark did not run the configured before-send listener");
             }
             verify(0);
         }
@@ -239,6 +251,10 @@ public class HttpObservationJmhBenchmark {
         public long invoke() {
             request = Http1ServerRequest.create(ctx, security, prologue, headers, 1, outcome);
             response = response();
+            if (existingListener) {
+                var currentResponse = response;
+                response.beforeSend(() -> currentResponse.headers().set(LISTENER_HEADER, "present"));
+            }
             writer.bytes = 0;
             filters.filter(ctx, request, response, route);
             return response.bytesWritten();

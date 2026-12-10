@@ -26,6 +26,7 @@ import org.openjdk.jmh.annotations.Benchmark;
 import org.openjdk.jmh.annotations.BenchmarkMode;
 import org.openjdk.jmh.annotations.Mode;
 import org.openjdk.jmh.annotations.OutputTimeUnit;
+import org.openjdk.jmh.annotations.Param;
 import org.openjdk.jmh.annotations.Scope;
 import org.openjdk.jmh.annotations.Setup;
 import org.openjdk.jmh.annotations.State;
@@ -38,14 +39,20 @@ import org.openjdk.jmh.annotations.State;
 @OutputTimeUnit(TimeUnit.NANOSECONDS)
 @State(Scope.Thread)
 public class CorsFilterJmhBenchmark {
+    @Param({"https://example.com", "https://example.com:443"})
+    public String origin = "https://example.com";
+    @Param({"false", "true"})
+    public boolean existingListener;
+
     private HttpObservationJmhBenchmark.CorsExchange exchange;
 
     @Setup
     public void setup() {
         var config = CorsConfig.builder().addPath(CorsPathConfig.builder().pathPattern("/*")
-                .allowOrigins(Set.of("https://example.com")).allowMethods(Set.of("GET")).build()).buildPrototype();
+                .allowOrigins(Set.of(origin)).allowMethods(Set.of("GET")).build()).buildPrototype();
         exchange = new HttpObservationJmhBenchmark.CorsExchange(new CorsHttpFilter(
-                CorsValidator.create(config, WebServer.DEFAULT_SOCKET_NAME), WebServer.DEFAULT_SOCKET_NAME));
+                CorsValidator.create(config, WebServer.DEFAULT_SOCKET_NAME), WebServer.DEFAULT_SOCKET_NAME),
+                origin, existingListener);
     }
 
     @Benchmark

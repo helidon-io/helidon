@@ -16,10 +16,8 @@
 
 package io.helidon.webserver.benchmark.jmh;
 
-import io.helidon.webserver.http1.HttpObservationJmhBenchmark;
 import io.helidon.webserver.cors.CorsFilterJmhBenchmark;
-
-import org.junit.jupiter.api.Test;
+import io.helidon.webserver.http1.HttpObservationJmhBenchmark;
 
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.CsvSource;
@@ -58,9 +56,14 @@ class HttpObservationBenchmarkTest {
             assertThat(benchmark.responseWrite(state), is(expected));
         }
     }
-    @Test
-    void allowedPreflightCompletesEveryInvocation() {
+
+    @ParameterizedTest
+    @CsvSource({"https://example.com, false", "https://example.com, true",
+                "https://example.com:443, false", "https://example.com:443, true"})
+    void allowedPreflightCompletesEveryInvocation(String origin, boolean existingListener) {
         var benchmark = new CorsFilterJmhBenchmark();
+        benchmark.origin = origin;
+        benchmark.existingListener = existingListener;
         benchmark.setup();
         long expected = benchmark.allowedOptions();
         assertThat(expected, greaterThan(0L));
