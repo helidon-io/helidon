@@ -188,6 +188,11 @@ If you also allow a classical group, SunJSSE can accept a key share for it even
 when the hybrid group is listed first.
 Omitting `named-groups` uses the provider defaults, while `named-groups: []` disables group negotiation.
 
+`X25519MLKEM768` provides hybrid post-quantum key exchange for the session keys that protect TLS traffic.
+The server authenticates itself with a classical P-256 ECDSA signature.
+Oracle JDK 25 provides ML-DSA through JCA, but its SunJSSE provider does not support ML-DSA for
+[TLS certificate authentication](https://docs.oracle.com/en/java/javase/25/docs/specs/security/standard-names.html#signature-schemes).
+
 Use OpenSSL to generate a P-256 private key for ECDSA server authentication.
 
 ```shell
