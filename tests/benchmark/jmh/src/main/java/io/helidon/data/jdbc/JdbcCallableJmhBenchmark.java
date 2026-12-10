@@ -82,10 +82,37 @@ public class JdbcCallableJmhBenchmark {
     }
 
     /**
+     * Binds each input and reads its registered integer output before completing the call.
+     *
+     * @param state The state supplies a prepared definition and output names.
+     * @return The result is the sum of all retrieved values.
+     * @throws NullPointerException The state is null.
+     */
+    @Benchmark
+    public int lookupInoutOutputs(OutputState state) {
+        Objects.requireNonNull(state, "The benchmark state must not be null.");
+        JdbcClient.Statement statement = state.definition.get();
+        for (int index = 0; index < state.outputNames.size(); index++) {
+            statement.bind(state.outputNames.get(index), index);
+        }
+        JdbcClient.Call call = statement.call();
+        for (String name : state.outputNames) {
+            call.out(name, JDBCType.INTEGER);
+        }
+        return call.map(result -> {
+            int sum = 0;
+            for (String name : state.outputNames) {
+                sum += result.get(name, Integer.class);
+            }
+            return sum;
+        });
+    }
+
+    /**
      * Registers and executes a call, then reads every output by name inside its scope.
      *
      * @param state The state supplies a prepared definition and output names.
-     * @return The sum retains every retrieved value for JMH consumption.
+     * @return The result is the sum of all retrieved values.
      * @throws NullPointerException The state is null.
      */
     @Benchmark
@@ -213,8 +240,8 @@ public class JdbcCallableJmhBenchmark {
             CallableStatement statement = stub(CallableStatement.class, (_, method, arguments) -> switch (method.getName()) {
                 case "execute", "wasNull" -> false;
                 case "getLargeUpdateCount" -> -1L;
-                case "getInt" -> arguments[0];
-                case "registerOutParameter", "close" -> null;
+                case "getInt", "getObject" -> arguments[0];
+                case "registerOutParameter", "setInt", "setObject", "close" -> null;
                 default -> throw new UnsupportedOperationException("The JDBC stub does not support " + method.getName() + ".");
             });
             Connection connection = stub(Connection.class, (_, method, _) -> switch (method.getName()) {
@@ -234,7 +261,7 @@ public class JdbcCallableJmhBenchmark {
     }
 
     /**
-     * Supplies the indexed row workload for the original row mapping benchmarks.
+     * Supplies indexed rows for query, callable, and generated key mapping benchmarks.
      */
     @State(Scope.Thread)
     public static class RowState {

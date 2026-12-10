@@ -199,7 +199,7 @@ public final class Jdbc {
 
     /**
      * Registers an output on a repository method. A nonempty value selects a named SQL marker.
-     * An empty value declares the leading callable return, whose logical name is return.
+     * An empty value declares the leading callable return, whose logical name is {@code return}.
      * The leading return must be the only output declaration. Other output declarations
      * require named SQL markers, while the leading return may precede named or positional inputs.
      * A leading return requires registration even when its value is discarded.
@@ -248,7 +248,8 @@ public final class Jdbc {
         String typeName() default "";
 
         /**
-         * Returns the fractional scale for NUMERIC or DECIMAL registration.
+         * Returns the fractional scale for NUMERIC or DECIMAL output registration.
+         * This scale does not control the scale of an INOUT input value.
          *
          * @return A nonnegative scale, or minus one when unspecified.
          */

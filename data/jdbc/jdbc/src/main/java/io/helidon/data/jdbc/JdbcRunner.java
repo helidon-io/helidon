@@ -15,6 +15,7 @@
  */
 package io.helidon.data.jdbc;
 
+import java.math.BigDecimal;
 import java.sql.CallableStatement;
 import java.sql.Connection;
 import java.sql.PreparedStatement;
@@ -156,7 +157,15 @@ final class JdbcRunner {
             statement = JdbcExceptionTranslator.invoke("preparing a callable JDBC statement",
                                                         () -> connection.prepareCall(operation.sql()));
             CallableStatement callable = statement;
+            JdbcOperation.Bind[] binds = operation.binds();
+            JdbcCallOutput[] inputOutputs = null;
             for (JdbcCallOutput output : outputs.values()) {
+                if (binds[output.index() - 1] != null) {
+                    if (inputOutputs == null) {
+                        inputOutputs = new JdbcCallOutput[binds.length];
+                    }
+                    inputOutputs[output.index() - 1] = output;
+                }
                 JdbcExceptionTranslator.invokeVoid("registering a callable JDBC output", () -> {
                     if (!output.typeName().isEmpty()) {
                         callable.registerOutParameter(output.index(), output.type().getVendorTypeNumber(), output.typeName());
@@ -167,7 +176,39 @@ final class JdbcRunner {
                     }
                 });
             }
-            bind(statement, operation.binds());
+            if (inputOutputs == null) {
+                bind(statement, binds);
+            } else {
+                for (int index = 0; index < binds.length; index++) {
+                    JdbcOperation.Bind binding = binds[index];
+                    if (binding == null) {
+                        continue;
+                    }
+                    int position = index + 1;
+                    JdbcCallOutput output = inputOutputs[index];
+                    JdbcExceptionTranslator.invokeVoid("binding a callable JDBC parameter", () -> {
+                        if (output == null) {
+                            if (binding.typed()) {
+                                callable.setNull(position, binding.type().getVendorTypeNumber());
+                            } else {
+                                JdbcScalarAccess.bind(callable, position, binding.value());
+                            }
+                        } else if (binding.typed()) {
+                            if (output.typeName().isEmpty()) {
+                                callable.setNull(position, output.type().getVendorTypeNumber());
+                            } else {
+                                callable.setNull(position, output.type().getVendorTypeNumber(), output.typeName());
+                            }
+                        } else if (binding.value() instanceof BigDecimal decimal) {
+                            // The input value keeps its own scale independently of output registration.
+                            callable.setObject(position, decimal, output.type().getVendorTypeNumber(),
+                                               Math.max(0, decimal.scale()));
+                        } else {
+                            callable.setObject(position, binding.value(), output.type().getVendorTypeNumber());
+                        }
+                    });
+                }
+            }
             result = new JdbcCallResult(operation, statement, outputs, lease);
             result.start();
             value = mapper.map(result);

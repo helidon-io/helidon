@@ -32,6 +32,7 @@ import io.helidon.service.registry.Services;
 import org.junit.jupiter.api.Test;
 
 import static org.hamcrest.CoreMatchers.is;
+import static org.hamcrest.CoreMatchers.notNullValue;
 import static org.hamcrest.CoreMatchers.sameInstance;
 import static org.hamcrest.MatcherAssert.assertThat;
 import static org.junit.jupiter.api.Assertions.assertThrows;
@@ -140,7 +141,9 @@ class JdbcClientRegistryTest {
 
             OverflowRepository repository = Services.get(OverflowRepository.class);
 
-            assertThat(repository == null, is(false));
+            assertThat(repository, notNullValue());
+            assertThat(Services.get(CallableRepository.Inherited.class), notNullValue());
+            assertThat(Services.get(CallableRepository.InheritedRecord.class), notNullValue());
             verifyNoInteractions(dataSource);
         } finally {
             manager.shutdown();

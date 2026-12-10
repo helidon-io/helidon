@@ -331,18 +331,22 @@ public interface JdbcClient extends RuntimeType.Api<JdbcClientConfig> {
     }
 
     /**
-     * Configures outputs and executes one callable statement. Registration performs no JDBC work.
+     * Registers outputs and executes one callable statement. Registration performs no JDBC work.
      * Both escape forms may invoke procedures or functions as supported by the driver.
      * The application supplies compatible SQL and driver connection settings.
      * A leading return must be registered as an output even when its value is discarded.
-     * Transaction controlling routines are unsupported within a local JDBC transaction.
+     * Routines that control transactions are unsupported within a local JDBC transaction.
+     * <p>
+     * On success, Helidon discards remaining direct results, retrieves unread registered outputs,
+     * and releases their JDBC resources before closing the statement. Discarded outputs are not
+     * mapped to application values.
      */
     @Api.Incubating
     interface Call {
 
         /**
-         * Registers one ordinary output by its marker name or positional layout name.
-         * The definition must retain a unique position for this name. Use returns for a leading return.
+         * Registers an OUT or INOUT parameter by its SQL marker name or positional layout name.
+         * The name must identify exactly one position. Use {@link #returns(JDBCType)} for a leading return.
          *
          * @param name The marker or layout name also identifies the output value.
          * @param type The JDBC registration type.
@@ -355,12 +359,13 @@ public interface JdbcClient extends RuntimeType.Api<JdbcClientConfig> {
         default Call out(String name, JDBCType type) {
             Objects.requireNonNull(name, "The output name must not be null.");
             Objects.requireNonNull(type, "The output type must not be null.");
-            throw new UnsupportedOperationException("Logical callable registration is unsupported.");
+            throw new UnsupportedOperationException(
+                    "This provider does not support callable output registration by logical name.");
         }
 
         /**
-         * Registers one ordinary output by its marker name or positional layout name.
-         * The definition must retain a unique position for this name. Use returns for a leading return.
+         * Registers an OUT or INOUT parameter by its SQL marker name or positional layout name.
+         * The name must identify exactly one position. Use {@link #returns(JDBCType, String)} for a leading return.
          *
          * @param name The marker or layout name also identifies the output value.
          * @param type The JDBC registration type.
@@ -375,16 +380,17 @@ public interface JdbcClient extends RuntimeType.Api<JdbcClientConfig> {
             Objects.requireNonNull(name, "The output name must not be null.");
             Objects.requireNonNull(type, "The output type must not be null.");
             Objects.requireNonNull(typeName, "The database type name must not be null.");
-            throw new UnsupportedOperationException("Logical callable registration is unsupported.");
+            throw new UnsupportedOperationException(
+                    "This provider does not support callable output registration by logical name.");
         }
 
         /**
-         * Registers one ordinary output by its marker name or positional layout name.
-         * The definition must retain a unique position for this name. Use returns for a leading return.
+         * Registers an OUT or INOUT parameter by its SQL marker name or positional layout name.
+         * The name must identify exactly one position. Use {@link #returns(JDBCType, int)} for a leading return.
          *
          * @param name The marker or layout name also identifies the output value.
          * @param type The JDBC registration type.
-         * @param scale The nonnegative scale requires NUMERIC or DECIMAL.
+         * @param scale The scale must be nonnegative and applies only to NUMERIC or DECIMAL outputs.
          * @return This callable stage.
          * @throws NullPointerException A reference argument is null.
          * @throws IllegalArgumentException The registration or parameter position is invalid.
@@ -394,11 +400,12 @@ public interface JdbcClient extends RuntimeType.Api<JdbcClientConfig> {
         default Call out(String name, JDBCType type, int scale) {
             Objects.requireNonNull(name, "The output name must not be null.");
             Objects.requireNonNull(type, "The output type must not be null.");
-            throw new UnsupportedOperationException("Logical callable registration is unsupported.");
+            throw new UnsupportedOperationException(
+                    "This provider does not support callable output registration by logical name.");
         }
 
         /**
-         * Registers the leading callable return at JDBC position one with the logical name return.
+         * Registers the leading callable return at JDBC position one with the logical name {@code return}.
          * The SQL must contain a leading {@code ? = call} return slot.
          *
          * @param type The JDBC registration type.
@@ -410,11 +417,11 @@ public interface JdbcClient extends RuntimeType.Api<JdbcClientConfig> {
          */
         default Call returns(JDBCType type) {
             Objects.requireNonNull(type, "The output type must not be null.");
-            throw new UnsupportedOperationException("Logical callable registration is unsupported.");
+            throw new UnsupportedOperationException("This provider does not support leading callable return registration.");
         }
 
         /**
-         * Registers the leading callable return at JDBC position one with the logical name return.
+         * Registers the leading callable return at JDBC position one with the logical name {@code return}.
          * The SQL must contain a leading {@code ? = call} return slot.
          *
          * @param type The JDBC registration type.
@@ -428,15 +435,15 @@ public interface JdbcClient extends RuntimeType.Api<JdbcClientConfig> {
         default Call returns(JDBCType type, String typeName) {
             Objects.requireNonNull(type, "The output type must not be null.");
             Objects.requireNonNull(typeName, "The database type name must not be null.");
-            throw new UnsupportedOperationException("Logical callable registration is unsupported.");
+            throw new UnsupportedOperationException("This provider does not support leading callable return registration.");
         }
 
         /**
-         * Registers the leading callable return at JDBC position one with the logical name return.
+         * Registers the leading callable return at JDBC position one with the logical name {@code return}.
          * The SQL must contain a leading {@code ? = call} return slot.
          *
          * @param type The JDBC registration type.
-         * @param scale The nonnegative scale requires NUMERIC or DECIMAL.
+         * @param scale The scale must be nonnegative and applies only to NUMERIC or DECIMAL outputs.
          * @return This callable stage.
          * @throws NullPointerException A reference argument is null.
          * @throws IllegalArgumentException The SQL has no leading return slot or the registration is invalid.
@@ -445,12 +452,12 @@ public interface JdbcClient extends RuntimeType.Api<JdbcClientConfig> {
          */
         default Call returns(JDBCType type, int scale) {
             Objects.requireNonNull(type, "The output type must not be null.");
-            throw new UnsupportedOperationException("Logical callable registration is unsupported.");
+            throw new UnsupportedOperationException("This provider does not support leading callable return registration.");
         }
 
 
         /**
-         * Registers an output or an input and output parameter.
+         * Registers an OUT or INOUT parameter at a JDBC position.
          *
          * @param name The unique logical output name.
          * @param index The unique JDBC position, starting at one.
@@ -603,9 +610,10 @@ public interface JdbcClient extends RuntimeType.Api<JdbcClientConfig> {
     }
 
     /**
-     * Exposes callable events and outputs on the invocation thread during the callback.
-     * Direct row stages also expire when their event advances. Outputs require END.
-     * Finish a selected cursor before accessing another output and read scalars first.
+     * Exposes callable results and outputs on the invocation thread during the callback.
+     * Direct row stages expire when the call advances to another event.
+     * Registered outputs are available only at {@link CallResultKind#END}.
+     * Read scalar outputs first, and finish each selected cursor before accessing another output.
      */
     @Api.Incubating
     interface CallResult {
@@ -618,7 +626,8 @@ public interface JdbcClient extends RuntimeType.Api<JdbcClientConfig> {
         CallResultKind resultKind();
 
         /**
-         * Discards the current event and advances with CLOSE_CURRENT_RESULT. END is idempotent.
+         * Discards the current event and advances with {@link java.sql.Statement#CLOSE_CURRENT_RESULT}.
+         * Calling this method at {@link CallResultKind#END} has no effect.
          *
          * @throws IllegalStateException The scope is unusable or a row terminal is active.
          * @throws io.helidon.data.DataException JDBC advancement failed.
@@ -696,7 +705,7 @@ public interface JdbcClient extends RuntimeType.Api<JdbcClientConfig> {
 
         /**
          * Retrieves an optional REF_CURSOR immediately. SQL NULL produces an empty optional without invoking the mapper.
-         * A present empty cursor remains present.
+         * An open cursor with no rows still produces a present optional.
          *
          * @param name The registered logical name.
          * @param mapper The row mapper.

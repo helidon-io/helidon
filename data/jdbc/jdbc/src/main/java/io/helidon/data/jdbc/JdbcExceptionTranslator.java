@@ -249,7 +249,7 @@ final class JdbcExceptionTranslator {
 
     /**
      * Combines JDBC cleanup with an earlier application or translated operation failure.
-     * Only the additional cleanup failure enters infrastructure sanitization.
+     * Only the additional cleanup failure is sanitized.
      *
      * @param primary The earlier failure, or {@code null}.
      * @param operation The stable cleanup operation label.

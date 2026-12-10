@@ -58,11 +58,12 @@ public final class JdbcSqlScanner {
     }
 
     /**
-     * Tests whether the SQL starts with a positional callable return slot.
+     * Tests whether the SQL starts with a positional callable return slot after optional whitespace and comments.
      *
      * @param source The source supplies the SQL to inspect.
-     * @return The result is true if the SQL starts with a positional callable return slot.
+     * @return The result is true when the first SQL construct is a positional callable return slot.
      * @throws NullPointerException The source is null.
+     * @throws IllegalArgumentException A leading comment is malformed.
      */
     public static boolean hasCallableReturn(String source) {
         Objects.requireNonNull(source, "The SQL source must not be null.");
@@ -72,13 +73,14 @@ public final class JdbcSqlScanner {
     }
 
     /**
-     * Tests whether a marker reported by the scanner occupies the leading callable return slot.
+     * Tests whether a reported marker occupies the callable return slot after optional whitespace and comments.
      *
      * @param source The original SQL.
      * @param start The marker start offset.
      * @param end The exclusive marker end offset.
      * @return Whether the marker occupies the callable return slot.
      * @throws NullPointerException The source is null.
+     * @throws IllegalArgumentException A leading comment is malformed.
      * @throws IndexOutOfBoundsException A marker offset is outside the source.
      */
     public static boolean callableReturnMarker(String source, int start, int end) {
@@ -90,6 +92,30 @@ public final class JdbcSqlScanner {
 
     private static int callableMarkerStart(String source) {
         int index = skipEscapeWhitespace(source, 0);
+        while (index + 1 < source.length()) {
+            if (source.charAt(index) == '/' && source.charAt(index + 1) == '*') {
+                int end = source.indexOf("*/", index + 2);
+                int nested = source.indexOf("/*", index + 2);
+                if (nested >= 0 && (end < 0 || nested < end)) {
+                    throw new JdbcSqlLexicalException("Nested block comments are not supported", PROFILE, nested);
+                }
+                if (end < 0) {
+                    throw new JdbcSqlLexicalException("The block comment is unterminated", PROFILE, source.length());
+                }
+                index = end + 2;
+            } else if (source.charAt(index) == '-' && source.charAt(index + 1) == '-') {
+                if (!JdbcSqlLexicalRules.lineComment(source, index)) {
+                    throw new JdbcSqlLexicalException("The double-dash SQL sequence is ambiguous", PROFILE, index);
+                }
+                index += 2;
+                while (index < source.length() && source.charAt(index) != '\n' && source.charAt(index) != '\r') {
+                    index++;
+                }
+            } else {
+                break;
+            }
+            index = skipEscapeWhitespace(source, index);
+        }
         return index < source.length() && source.charAt(index) == '{' ? skipEscapeWhitespace(source, index + 1) : -1;
     }
 
