@@ -18,7 +18,9 @@ package io.helidon.webserver;
 
 import java.util.Arrays;
 import java.util.Collection;
+import java.util.Collections;
 import java.util.HashSet;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Objects;
 import java.util.Optional;
@@ -478,7 +480,7 @@ public final class WebServerTls {
             if (cipherSuite.isEmpty()) {
                 throw new IllegalStateException("Allowed cipher suite has to have at least one cipher specified");
             }
-            this.cipherSuite = Set.copyOf(cipherSuite);
+            this.cipherSuite = Collections.unmodifiableSet(new LinkedHashSet<>(List.copyOf(cipherSuite)));
             return this;
         }
 
