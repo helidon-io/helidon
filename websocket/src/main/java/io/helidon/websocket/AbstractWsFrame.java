@@ -112,6 +112,9 @@ abstract sealed class AbstractWsFrame implements WsFrame permits ServerWsFrame, 
         if (frameLength < 0) {
             throw new WsCloseException("Negative payload length", WsCloseCodes.PROTOCOL_ERROR);
         }
+        if ((length == 126 && frameLength < 126) || (length == 127 && frameLength <= 0xffff)) {
+            throw new WsCloseException("Non-minimal payload length encoding", WsCloseCodes.PROTOCOL_ERROR);
+        }
         if (frameLength > maxFrameLength) {
             throw new WsCloseException("Payload too large", WsCloseCodes.TOO_BIG);
         }
