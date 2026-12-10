@@ -59,6 +59,18 @@ class NamedGroupsTest {
     }
 
     @Test
+    void explicitDisableTakesPrecedenceOverPrivateKey() {
+        WebServerTls tls = WebServerTls.builder()
+                .namedGroups(List.of("x25519"))
+                .enabled(false)
+                .privateKey(KeyConfig.pemBuilder()
+                                    .key(Resource.create("ssl/key.pkcs8.pem"))
+                                    .certChain(Resource.create("ssl/certificate.pem")))
+                .build();
+        assertThat(tls.enabled(), is(false));
+    }
+
+    @Test
     void disabledTlsOnUnsupportedRuntime() {
         assumeTrue(!supportsNamedGroups(), "Runtime supports SSLParameters.setNamedGroups");
         Config config = Config.just(ConfigSources.create(Map.of("enabled", "false", "named-groups.0", "x25519")));

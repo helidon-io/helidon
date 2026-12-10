@@ -66,7 +66,7 @@ public final class WebServerTls {
     private final ClientAuthentication clientAuth;
     private final List<String> namedGroups;
 
-    private WebServerTls(Builder builder) {
+    private WebServerTls(Builder builder, boolean enabled) {
         this.tlsManager = builder.tlsManager;
         this.enabledTlsProtocols = Set.copyOf(builder.enabledTlsProtocols);
         this.cipherSuite = builder.cipherSuite;
@@ -76,7 +76,7 @@ public final class WebServerTls {
         this.trustAll = builder.trustAll;
         this.sessionCacheSize = (int) builder.sessionCacheSize;
         this.sessionTimeoutSeconds = (int) builder.sessionTimeoutSeconds;
-        this.enabled = builder.enabled;
+        this.enabled = enabled;
         this.clientAuth = builder.clientAuth;
         this.namedGroups = builder.namedGroups;
     }
@@ -231,10 +231,10 @@ public final class WebServerTls {
             if (!enabled) {
                 this.explicitSslContext = null;
                 // ssl is disabled
-                return new WebServerTls(this);
+                return new WebServerTls(this, enabled);
             }
 
-            WebServerTls tls = new WebServerTls(this);
+            WebServerTls tls = new WebServerTls(this, enabled);
             tlsManager.init(tls);
             return tls;
         }
