@@ -251,25 +251,12 @@ requestBuilder.request(JsonObject.class)
 
 Configure TLS either programmatically or by the Helidon configuration framework.
 
+[[hybrid-key-exchange]]
 ==== Hybrid key exchange
 
-`tls.named-groups` specifies an ordered list of key exchange groups. Omitting it preserves provider defaults.
-An empty list disables named-group negotiation on providers that honor it. Names must be nonblank and unique.
-Per-connection configuration uses `SSLParameters.setNamedGroups`, introduced in JDK 20.
-The runtime must expose that API. Explicit configuration fails if it is unavailable.
-Providers determine support for group names and may ignore this setting.
-
-The first Oracle JDK update providing SunJSSE `X25519MLKEM768` is
-https://www.oracle.com/java/technologies/javase/25-0-5-relnotes.html[Oracle JDK 25.0.5].
-On that runtime, configure TLS 1.3 and only this group to require hybrid key exchange on full handshakes.
-Oracle's https://blogs.oracle.com/java/post-quantum-cryptography-in-long-term-support-jdk-releases[post-quantum roadmap]
-announces hybrid TLS key exchange for JDK 17 and JDK 21 in H1 2027.
-That schedule identifies planned support. A specific released update and its per-connection named-group API
-must be verified before using this configuration on those releases.
-
-Place the CA certificate that the client trusts for this server at `ssl/named-groups-certificate.pem`
-on the client application's classpath, or change the path below. For a self-signed server certificate,
-use that certificate as the trust anchor.
+Use this configuration with the xref:webserver.adoc#hybrid-key-exchange[hybrid WebServer and runtime requirements].
+Place the server's trusted CA certificate at the classpath path below.
+For a self-signed server, use its certificate.
 
 [source,yaml]
 ----
@@ -283,13 +270,6 @@ webclient:
           resource:
             resource-path: "ssl/named-groups-certificate.pem"
 ----
-
-Load the `webclient` node using `WebClient.builder().config(config.get("webclient"))`.
-The builder equivalents are `WebClientTls.builder().enabledProtocols(List.of("TLSv1.3"))`
-and `.namedGroups(List.of("X25519MLKEM768"))`.
-Use the paired xref:webserver.adoc#hybrid-key-exchange[WebServer configuration], then start a fresh client
-with `named-groups: [x25519]` and verify the handshake fails.
-Use fresh TLS contexts and connections when checking this restriction because resumed sessions may reuse prior key material.
 
 ==== Configuring TLS in your code
 

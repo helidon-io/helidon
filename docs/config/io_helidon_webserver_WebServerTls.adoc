@@ -55,7 +55,7 @@ Type: link:{javadoc-base-url}/io.helidon.webserver/io/helidon/webserver/WebServe
  it is required to support at least some ciphers.
 |`client-auth` |ClientAuthentication (REQUIRE, OPTIONAL, NONE) |`none` |Configures whether client authentication will be required or not.
 |`enabled` |boolean |`true` |Can be used to disable TLS even if keys are configured.
-|`named-groups` |string[&#93; |{nbsp} |Ordered key exchange groups. Omission preserves provider defaults. An empty list disables named-group negotiation on providers that honor it. Requires the `SSLParameters.setNamedGroups` runtime API and provider support. Names must be nonblank and unique.
+|`named-groups` |string[&#93; |{nbsp} |Ordered, unique, nonblank key exchange group names. Omission preserves provider defaults. An empty list disables negotiation on providers that honor it. Requires `SSLParameters.setNamedGroups` and provider support.
 |`session-cache-size` |long |{nbsp} |Set the size of the cache used for storing SSL session objects. `0` to use the
  default value.
 |`session-timeout-seconds` |long |{nbsp} |Set the timeout for the cached SSL session objects, in seconds. `0` to use the
