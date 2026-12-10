@@ -317,14 +317,23 @@ public class WebClientTls {
         }
 
         /**
-         * Configure a metric from configuration.
-         * The following configuration key are used:
+         * Configure client TLS using the following options.
          * <table>
-         * <caption>Client Metric configuration options</caption>
+         * <caption>Client TLS configuration options</caption>
          * <tr>
          *     <th>key</th>
          *     <th>default</th>
          *     <th>description</th>
+         * </tr>
+         * <tr>
+         *     <td>{@link #namedGroups(List) named-groups}</td>
+         *     <td>Provider defaults</td>
+         *     <td>Ordered key exchange groups. An empty list disables named-group negotiation on providers that honor it.</td>
+         * </tr>
+         * <tr>
+         *     <td>{@link #enabledProtocols(List) protocols}</td>
+         *     <td>Provider defaults</td>
+         *     <td>TLS protocols to enable. An empty list uses the provider defaults.</td>
          * </tr>
          * <tr>
          *     <td>server.disable-hostname-verification</td>
