@@ -762,12 +762,41 @@ class Http1ConnectionTest {
 
         var response = ArgumentCaptor.forClass(BufferData.class);
         assertAll(
-                () -> assertThrows(CloseConnectionException.class, () -> connection.handle(FixedLimit.create())),
+                () -> {
+                    var thrown = assertThrows(ServerConnectionException.class, () -> connection.handle(FixedLimit.create()));
+                    assertThat(thrown.getCause(), sameInstance(failure));
+                },
                 () -> {
                     verify(writer).write(response.capture());
                     assertThat(new String(response.getValue().readBytes(), StandardCharsets.ISO_8859_1),
                                containsString("HTTP/1.1 200 OK\r\n"));
                 });
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void failureAfterFallbackPublicationDoesNotSendAnotherResponse(boolean ioFailure) {
+        RuntimeException failure = ioFailure
+                ? new UncheckedIOException(new IOException("Synthetic application I/O after error response"))
+                : new IllegalArgumentException("Synthetic callback failure after error response");
+        DataWriter writer = mock(DataWriter.class);
+        Router router = Router.builder().addRouting(HttpRouting.builder().get("/", (_, response) -> {
+            response.whenSent(() -> {
+                throw failure;
+            });
+            throw new IllegalStateException("Synthetic routing failure");
+        })).build();
+        var connection = createConnection(DataReader.create(() -> CONNECTION_CLOSE_REQUEST),
+                                          writer,
+                                          DirectHandlers.create(),
+                                          router);
+
+        assertAll(
+                () -> {
+                    var thrown = assertThrows(ServerConnectionException.class, () -> connection.handle(FixedLimit.create()));
+                    assertThat(thrown.getCause(), sameInstance(failure));
+                },
+                () -> verify(writer).write(any(BufferData.class)));
     }
 
     @ParameterizedTest

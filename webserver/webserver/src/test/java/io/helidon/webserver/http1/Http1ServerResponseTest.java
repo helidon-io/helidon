@@ -54,6 +54,7 @@ import io.helidon.http.encoding.ContentEncoder;
 import io.helidon.http.encoding.ContentEncodingContext;
 import io.helidon.http.encoding.gzip.GzipEncoding;
 import io.helidon.http.media.MediaContext;
+import io.helidon.webserver.CloseConnectionException;
 import io.helidon.webserver.ConnectionContext;
 import io.helidon.webserver.ListenerConfig;
 import io.helidon.webserver.ListenerContext;
@@ -260,6 +261,31 @@ class Http1ServerResponseTest {
         assertThat(assertThrows(ServerConnectionException.class, response::flushHeaders), sameInstance(thrown));
         assertThat(assertThrows(ServerConnectionException.class, response::commit), sameInstance(thrown));
         verify(writer).write(any(BufferData.class));
+    }
+
+    @ParameterizedTest
+    @EnumSource(value = FirstWrite.class, names = {"HEADERS", "CLOSE"})
+    void terminalFailureDuringStreamCompletionPreventsReplacement(FirstWrite path) {
+        DataWriter writer = mock(DataWriter.class);
+        var failure = new CloseConnectionException("Synthetic terminal failure during response publication");
+        var listener = mock(Http1ConnectionListener.class);
+        doThrow(failure).when(listener).status(any(), any());
+        Http1ServerResponse response = createResponse(writer,
+                                                      Method.GET,
+                                                      ContentEncodingContext.create(),
+                                                      WebServer.builder().buildPrototype(),
+                                                      ServerRequestHeaders.create(WritableHeaders.create()),
+                                                      listener);
+
+        assertThat(assertThrows(CloseConnectionException.class, () -> path.send(response)), sameInstance(failure));
+        assertAll(
+                () -> assertThat(response.bytesWritten(), is(0L)),
+                () -> assertThat(response.resetStream(), is(false)),
+                () -> assertThat(response.reset(), is(false)),
+                () -> assertThat(response.resetEntity(), is(false)),
+                () -> assertThat(assertThrows(CloseConnectionException.class, response::flushHeaders), sameInstance(failure)),
+                () -> assertThat(assertThrows(CloseConnectionException.class, response::commit), sameInstance(failure)),
+                () -> verifyNoInteractions(writer));
     }
 
     @ParameterizedTest
