@@ -39,6 +39,36 @@ the repository root:
 mvn -ntp clean install -DskipTests
 ```
 
+## HTTP/1 response byte accounting
+
+`Http1ResponseWriteJmhRunnerTest` runs automatically with the `jmh` profile. It checks average time in `ns/op` and
+allocation in `B/op` for direct, buffered, and flushed/chunked responses with 32-byte and 16-KiB payloads. The workload
+uses the native HTTP/1 response and an in-memory consuming writer. Setup checks the response and exact accepted-byte count.
+The buffered case commits after stream close and uses the server's normal framing choice for each payload size.
+
+Create a baseline explicitly on a trusted revision with this benchmark code:
+
+```shell
+mvn -ntp -Ptests,jmh -pl :helidon-tests-benchmark-jmh -am test \
+    -Dtest=Http1ResponseWriteJmhRunnerTest -Dsurefire.failIfNoSpecifiedTests=false \
+    -Dhttp1.response.write.jmh.baseline=/absolute/path/http1-response-write-jmh-baseline.json \
+    -Dhttp1.response.write.jmh.resetBaseline=true
+```
+
+On the candidate revision, run the same command without `-Dhttp1.response.write.jmh.resetBaseline=true`. Verification
+requires a complete, compatible baseline and leaves it untouched. If the property is omitted, the baseline lives in
+`tests/benchmark/jmh/http1-response-write-jmh-baseline.json`. Raw JMH output is written separately to
+`tests/benchmark/jmh/target/http1-response-write-jmh.json`. Keep the baseline outside `target` so it survives `clean`.
+
+The runner defaults to three forks, one thread, five one-second warmup iterations, eight one-second measurement
+iterations, a fixed 512 MiB heap, and the GC profiler. Use the same machine, JDK, benchmark code, and settings for both
+runs. The build fails if any case exceeds `webserver.jmh.errorMargin` (15% of current time) or
+`webserver.jmh.allocationMargin` (8 additional B/op). The `http1.response.write.jmh.forks`,
+`http1.response.write.jmh.warmupIterations`, `http1.response.write.jmh.measurementIterations`, and
+`http1.response.write.jmh.iterationMillis` properties allow a shorter wiring check with its own baseline.
+
+## Additional subsystem benchmarks
+
 The blocking TLS handshake benchmark measures a fresh TLS 1.3 connection and a small HTTP/1 response.
 It runs with `x25519` and `X25519MLKEM768`, each with the listener using its default TLS parameters
 and with the listener restricted to the client's protocol, cipher suite, and group.
