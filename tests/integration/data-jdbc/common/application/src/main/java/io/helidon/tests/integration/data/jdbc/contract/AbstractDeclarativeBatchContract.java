@@ -281,7 +281,7 @@ public abstract class AbstractDeclarativeBatchContract extends AbstractJdbcBatch
                         "sized-config-before-one", "sized-config-before-two", null,
                         "sized-config-may-run", "sized-config-never")), null));
         assertThat(failure.result().entries().get(4).status(), is(JdbcClient.BatchResult.Status.NOT_REPORTED));
-        assertThat(fixture.committedByName("sized-config-before-one").isPresent(), is(true));
+        assertThat(fixture.committedByName("sized-config-before-one"), not(Optional.empty()));
         assertThat(fixture.committedByName("sized-config-never"), is(Optional.empty()));
         assertThat(repository.sizedConfigured(List.of("sized-config-reused"), null).entries().size(), is(1));
     }
@@ -710,8 +710,8 @@ public abstract class AbstractDeclarativeBatchContract extends AbstractJdbcBatch
         assertThat(empty.totalUpdateCount().orElseThrow(), is(0L));
         assertThrows(IllegalArgumentException.class,
                 () -> repository.alignedAliases(List.of("mismatch-one", "mismatch-two").iterator(), null, 1));
-        assertThat(fixture.committedByName("alpha").isPresent(), is(true));
-        assertThat(fixture.committedByName("beta").isPresent(), is(true));
+        assertThat(fixture.committedByName("alpha"), not(Optional.empty()));
+        assertThat(fixture.committedByName("beta"), not(Optional.empty()));
         assertThat(fixture.committedByName("mismatch-one"), is(Optional.empty()));
     }
 
@@ -742,7 +742,7 @@ public abstract class AbstractDeclarativeBatchContract extends AbstractJdbcBatch
         assertThat(fixture.committedByName("alias-prefix"), is(Optional.empty()));
         transactions().transaction(Tx.Type.REQUIRED,
                 () -> repository.insertAliased(List.of("alias-reused"), null));
-        assertThat(fixture.committedByName("alias-reused").isPresent(), is(true));
+        assertThat(fixture.committedByName("alias-reused"), not(Optional.empty()));
     }
 
     @Test
@@ -758,13 +758,14 @@ public abstract class AbstractDeclarativeBatchContract extends AbstractJdbcBatch
                 .filter(name -> fixture.committedByName(name).isPresent()).toList();
         assertThat(committed, is(committedAfterPartialFailure()));
         repository.insertAliased(List.of("alias-after-failure"), null);
-        assertThat(fixture.committedByName("alias-after-failure").isPresent(), is(true));
+        assertThat(fixture.committedByName("alias-after-failure"), not(Optional.empty()));
         transactions().transaction(Tx.Type.REQUIRED, () -> {
             repository.insertAliased(List.of("alias-before-caught"), null);
             assertThrows(JdbcBatchException.class, () -> repository.insertAliased(Arrays.asList((String) null), null));
             return null;
         });
-        assertThat(fixture.committedByName("alias-before-caught").isPresent(), is(!constraintFailureAbortsTransaction()));
+        assertThat(fixture.committedByName("alias-before-caught"),
+                   constraintFailureAbortsTransaction() ? is(Optional.empty()) : not(Optional.empty()));
     }
 
     private static String configurationName(String variant) {

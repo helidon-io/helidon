@@ -64,7 +64,7 @@ import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
-import static org.mockito.Mockito.verifyZeroInteractions;
+import static org.mockito.Mockito.verifyNoInteractions;
 import static org.mockito.Mockito.when;
 
 class GeneratedBatchTest {
@@ -202,7 +202,7 @@ class GeneratedBatchTest {
         assertConfidential(failure);
         assertThat(failure.getCause(), is((Throwable) null));
         assertThat(failure.getSuppressed().length, is(0));
-        verifyZeroInteractions(source);
+        verifyNoInteractions(source);
     }
 
     @Test
@@ -222,7 +222,7 @@ class GeneratedBatchTest {
         assertThat(missingRecord.getMessage(), is("The batch record element must not be null."));
         assertThrows(IllegalStateException.class,
                 () -> repository.records(List.of(new Configured.Change("fail", 1L)).iterator()));
-        verifyZeroInteractions(source);
+        verifyNoInteractions(source);
         when(statement.executeBatch()).thenReturn(new int[] {1});
         repository.duplicates(List.of(new Configured.Replacement("replacement")),
                 List.of(new Configured.Expected(7, "expected")).iterator());
@@ -452,7 +452,7 @@ class GeneratedBatchTest {
             NullPointerException itemMissing = assertThrows(NullPointerException.class,
                     () -> binder.bind(bindings, null));
             assertThat(itemMissing.getMessage(), is("The batch item must not be null."));
-            verifyZeroInteractions(bindings);
+            verifyNoInteractions(bindings);
             return result;
         });
         Literal repository = new BatchCollisionRepository_Literal__Jdbc(client);
@@ -503,7 +503,7 @@ class GeneratedBatchTest {
         Literal repository = new BatchCollisionRepository_Literal__Jdbc(client);
         assertThrows(NullPointerException.class, () -> repository.array(null, (byte[]) null));
         assertThrows(NullPointerException.class, () -> repository.insert(List.of(), "constant", null));
-        verifyZeroInteractions(client);
+        verifyNoInteractions(client);
     }
     @Test
     void alignmentAndEmptyCapturePerformNoJdbcWork() {
@@ -513,7 +513,7 @@ class GeneratedBatchTest {
         assertThat(repository.array(new int[0], new byte[0]).entries().size(), is(0));
         assertThrows(IllegalArgumentException.class, () -> repository.array(new int[] {1}, new byte[0]));
         assertThrows(IllegalArgumentException.class, () -> repository.array(new int[] {1, 2}, (byte) 3));
-        verifyZeroInteractions(source);
+        verifyNoInteractions(source);
     }
 
     /**
@@ -552,7 +552,7 @@ class GeneratedBatchTest {
                 List.of(new Literal.Item("fail", 1)).iterator()));
         assertThrows(NullPointerException.class, () -> repository.insert(List.of("value"), "constant",
                 Arrays.asList((Literal.Item) null).iterator()));
-        verifyZeroInteractions(source);
+        verifyNoInteractions(source);
     }
 
     /**
@@ -586,7 +586,7 @@ class GeneratedBatchTest {
                 () -> configured.scalar(missingIterator, null));
         assertThat(prepared.getMessage(), is("The batch iterator must not be null."));
         assertThrows(NullPointerException.class, () -> configured.aliases(null, new long[0]));
-        verifyZeroInteractions(source);
+        verifyNoInteractions(source);
     }
 
     @Test
@@ -656,7 +656,7 @@ class GeneratedBatchTest {
         };
         assertThat(assertThrows(IllegalStateException.class,
                 () -> repository.aliases(new long[] {1}, iterator, "constant")), sameInstance(failure));
-        verifyZeroInteractions(source);
+        verifyNoInteractions(source);
     }
 
     @Test
@@ -813,7 +813,7 @@ class GeneratedBatchTest {
         };
         assertThat(assertThrows(IllegalStateException.class, () -> repository.sized(brokenSource, null)),
                    sameInstance(application));
-        verifyZeroInteractions(source);
+        verifyNoInteractions(source);
         Configured.Change.ACCESSES.set(0);
         Connection connection = mock(Connection.class);
         PreparedStatement statement = mock(PreparedStatement.class);
