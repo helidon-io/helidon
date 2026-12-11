@@ -24,6 +24,7 @@ import java.sql.JDBCType;
 import java.sql.ResultSet;
 import java.sql.ResultSetMetaData;
 import java.sql.SQLException;
+import java.sql.SQLFeatureNotSupportedException;
 import java.time.LocalDate;
 import java.util.Calendar;
 import java.util.List;
@@ -497,6 +498,50 @@ class JdbcCallableFailureTest {
                         }), description);
                 assertThat(description, observed, sameInstance(first.get()));
                 fixture.complete(true, description);
+            }
+        }
+    }
+
+    /**
+     * Caught national character read failures remain primary and release the participating transaction reservation.
+     */
+    @Test
+    void retainsCaughtNationalCharacterFailures() throws Exception {
+        for (JDBCType type : List.of(JDBCType.NCHAR, JDBCType.NVARCHAR, JDBCType.LONGNVARCHAR)) {
+            for (boolean unsupported : new boolean[] {false, true}) {
+                for (boolean transactional : new boolean[] {false, true}) {
+                    String description = type + " unsupported=" + unsupported + ", transactional=" + transactional;
+                    try (Fixture fixture = new Fixture(false, transactional)) {
+                        SQLException driver = unsupported
+                                ? new SQLFeatureNotSupportedException("national-driver-canary", "0A000", 91)
+                                : new SQLException("national-driver-canary", "HY000", 92);
+                        when(fixture.callable.getNString(1)).thenThrow(driver);
+                        AtomicReference<DataException> first = new AtomicReference<>();
+                        DataException observed = assertThrows(DataException.class,
+                                () -> fixture.statement("{call national_sql_canary(?)}").call().out("value", 1, type)
+                                        .consume(result -> {
+                                            result.skipRemainingResults();
+                                            first.set(assertThrows(DataException.class,
+                                                    () -> result.optional("value", String.class), description));
+                                            assertThrows(IllegalStateException.class,
+                                                    () -> result.optional("value", String.class), description);
+                                        }), description);
+                        assertThat(description, observed, sameInstance(first.get()));
+                        String diagnostic = render(observed);
+                        assertThat(description, diagnostic, not(containsString("national-driver-canary")));
+                        assertThat(description, diagnostic, not(containsString("national_sql_canary")));
+                        fixture.complete(true, description);
+
+                        when(fixture.callable.getInt(1)).thenReturn(42);
+                        assertThat(description, fixture.statement("{call routine(?)}").call()
+                                .out("value", 1, JDBCType.INTEGER).outputs().get("value", Integer.class), is(42));
+                        verify(fixture.callable, times(1).description(description)).getNString(1);
+                        verify(fixture.callable, never().description(description)).getString(1);
+                        verify(fixture.callable, times(2).description(description)).execute();
+                        verify(fixture.callable, times(2).description(description)).close();
+                        verify(fixture.connection, times(2).description(description)).close();
+                    }
+                }
             }
         }
     }

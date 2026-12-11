@@ -683,6 +683,7 @@ class JdbcCallTest {
         when(statement.getDouble(1)).thenReturn(2.5D);
         when(statement.getBigDecimal(1)).thenReturn(new BigDecimal("1.234"));
         when(statement.getString(1)).thenReturn("value");
+        when(statement.getNString(1)).thenReturn("value");
         when(statement.getBytes(1)).thenReturn(new byte[] {0, 1, (byte) 255});
         when(statement.getDate(eq(1), any(Calendar.class)))
                 .thenReturn(new Date(date.atStartOfDay(ZoneOffset.UTC).toInstant().toEpochMilli()));
@@ -690,20 +691,26 @@ class JdbcCallTest {
         when(statement.getTimestamp(1)).thenReturn(Timestamp.valueOf(timestamp));
         when(statement.getTimestamp(eq(1), any(Calendar.class))).thenReturn(Timestamp.from(timestamp.toInstant(ZoneOffset.UTC)));
         for (Map.Entry<JDBCType, Object> entry : samples.entrySet()) {
+            clearInvocations(statement);
             JdbcClient.OutParameters result = client.create("{call routine(?)}").call()
                     .out("value", 1, entry.getKey()).outputs();
             assertThat(entry.getKey().name(), result.get("value", entry.getValue().getClass()), is(entry.getValue()));
             assertThrows(IllegalArgumentException.class, () -> result.get("value", Object.class),
                          entry.getKey() + " rejects an incompatible canonical class.");
+            if (entry.getValue() instanceof String) {
+                verifyCharacterGetter(entry.getKey(), entry.getKey().name());
+            }
         }
         when(statement.wasNull()).thenReturn(true);
         when(statement.getBigDecimal(1)).thenReturn(null);
         when(statement.getString(1)).thenReturn(null);
+        when(statement.getNString(1)).thenReturn(null);
         when(statement.getBytes(1)).thenReturn(null);
         when(statement.getDate(eq(1), any(Calendar.class))).thenReturn(null);
         when(statement.getObject(1, LocalTime.class)).thenReturn(null);
         when(statement.getTimestamp(eq(1), any(Calendar.class))).thenReturn(null);
         for (Map.Entry<JDBCType, Object> entry : samples.entrySet()) {
+            clearInvocations(statement);
             JdbcClient.OutParameters result = client.create("{call routine(?)}").call()
                     .out("value", 1, entry.getKey()).outputs();
             Class<?> canonical = entry.getValue().getClass();
@@ -714,6 +721,46 @@ class JdbcCallTest {
                          entry.getKey() + " rejects an incompatible canonical class for SQL NULL.");
             assertThrows(IllegalArgumentException.class, () -> result.optional("missing", canonical),
                          entry.getKey() + " rejects an unregistered output name.");
+            if (entry.getValue() instanceof String) {
+                verifyCharacterGetter(entry.getKey(), entry.getKey() + " SQL NULL");
+            }
+        }
+    }
+
+    /**
+     * Scoped character reads use the getter selected by registration and preserve SQL NULL and padding.
+     */
+    @Test
+    void readsRegisteredCharacterOutputs() throws Exception {
+        for (JDBCType type : List.of(JDBCType.CHAR, JDBCType.VARCHAR, JDBCType.LONGVARCHAR,
+                                    JDBCType.NCHAR, JDBCType.NVARCHAR, JDBCType.LONGNVARCHAR, JDBCType.NUMERIC)) {
+            String[] values = type == JDBCType.NUMERIC ? new String[] {"42.25", null}
+                    : new String[] {"caf\u00e9 \u6f22\u5b57", "", "padded  ", null};
+            for (String expected : values) {
+                setup();
+                String description = type + " value=" + expected;
+                boolean national = type == JDBCType.NCHAR || type == JDBCType.NVARCHAR || type == JDBCType.LONGNVARCHAR;
+                if (national) {
+                    when(statement.getNString(1)).thenReturn(expected);
+                    when(statement.getString(1)).thenThrow(new SQLException("The ordinary character getter must not run."));
+                } else {
+                    when(statement.getString(1)).thenReturn(expected);
+                    when(statement.getNString(1)).thenThrow(new SQLException("The national character getter must not run."));
+                }
+                when(statement.wasNull()).thenReturn(expected == null);
+                Optional<String> actual = client.create("{call routine(?)}").call().out("value", 1, type).map(result -> {
+                    result.skipRemainingResults();
+                    return result.optional("value", String.class);
+                });
+                assertThat(description, actual, is(Optional.ofNullable(expected)));
+                verifyCharacterGetter(type, description);
+                verify(statement, never().description(description)).getObject(1);
+                verify(statement, times(1).description(description)).execute();
+                verify(statement, times(1).description(description)).close();
+                verify(connection, times(1).description(description)).close();
+                verify(connection, never().description(description)).commit();
+                verify(connection, never().description(description)).rollback();
+            }
         }
     }
 
@@ -1239,5 +1286,15 @@ class JdbcCallTest {
         when(metadata.getColumnCount()).thenReturn(1);
         when(resultSet.next()).thenReturn(size > 0, false);
         when(resultSet.getInt(1)).thenReturn(value);
+    }
+
+    private void verifyCharacterGetter(JDBCType type, String description) throws SQLException {
+        if (type == JDBCType.NCHAR || type == JDBCType.NVARCHAR || type == JDBCType.LONGNVARCHAR) {
+            verify(statement, times(1).description(description)).getNString(1);
+            verify(statement, never().description(description)).getString(1);
+        } else {
+            verify(statement, times(1).description(description)).getString(1);
+            verify(statement, never().description(description)).getNString(1);
+        }
     }
 }

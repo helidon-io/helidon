@@ -174,7 +174,11 @@ final class JdbcCallResult implements JdbcClient.CallResult {
                 } else if (target == BigDecimal.class) {
                     scalar = statement.getBigDecimal(index);
                 } else if (target == String.class) {
-                    scalar = statement.getString(index);
+                    // National character registrations use their dedicated JDBC getter.
+                    scalar = switch (output.type()) {
+                    case NCHAR, NVARCHAR, LONGNVARCHAR -> statement.getNString(index);
+                    default -> statement.getString(index);
+                    };
                 } else if (target == byte[].class) {
                     byte[] bytes = statement.getBytes(index);
                     return bytes == null ? null : bytes.clone();
