@@ -35,7 +35,6 @@ import java.util.concurrent.Future;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicReference;
-import java.util.function.BooleanSupplier;
 
 import javax.sql.DataSource;
 
@@ -207,8 +206,8 @@ public abstract class AbstractJdbcHealthContract {
     protected void freshProbesPreserveOwnershipAndOrdinaryReuse() throws Exception {
         var probe = probe(client, query(), Duration.ofSeconds(2));
         assertThat(acquisitions.size(), is(0));
-        assertThat(probe.getAsBoolean(), is(true));
-        assertThat(probe.getAsBoolean(), is(true));
+        assertThat("The first client probe must succeed.", probe.call().status(), is(HealthCheckResponse.Status.UP));
+        assertThat("The second client probe must succeed.", probe.call().status(), is(HealthCheckResponse.Status.UP));
         assertThat(acquisitions.size(), is(2));
         for (Connection connection : acquisitions) {
             verify(connection, never()).commit();
@@ -235,13 +234,15 @@ public abstract class AbstractJdbcHealthContract {
              Connection _ = pool.getConnection();
              var _ = shortProbeAcquisitions()) {
             a.setAutoCommit(false);
-            assertThat(probe.getAsBoolean(), is(false));
-            assertThat(sourceProbe.getAsBoolean(), is(false));
+            assertDown(probe, "The client check must report pool exhaustion.");
+            assertDown(sourceProbe, "The datasource check must report pool exhaustion.");
             assertThat(a.getAutoCommit(), is(false));
             a.rollback();
         }
-        assertThat(probe.getAsBoolean(), is(true));
-        assertThat(sourceProbe.getAsBoolean(), is(true));
+        assertThat("The client check must recover after pool exhaustion.", probe.call().status(),
+                   is(HealthCheckResponse.Status.UP));
+        assertThat("The datasource check must recover after pool exhaustion.", sourceProbe.call().status(),
+                   is(HealthCheckResponse.Status.UP));
         assertThat(client.create(query()).map(row -> row.get(1, Integer.class)).one(), is(1));
     }
 
@@ -316,9 +317,9 @@ public abstract class AbstractJdbcHealthContract {
         }
         // The same SELECT must succeed after the fixture releases its lock and the workers return their leases.
         assertThat("Client check after releasing the lock", probe(checkedClient, timeoutQuery, Duration.ofSeconds(2))
-                .getAsBoolean(), is(true));
+                .call().status(), is(HealthCheckResponse.Status.UP));
         assertThat("Data source check after releasing the lock", probe(observedSource, timeoutQuery, Duration.ofSeconds(2))
-                .getAsBoolean(), is(true));
+                .call().status(), is(HealthCheckResponse.Status.UP));
         for (Connection connection : acquisitions) {
             verify(connection, never()).setAutoCommit(anyBoolean());
             verify(connection, never()).commit();
@@ -342,8 +343,10 @@ public abstract class AbstractJdbcHealthContract {
         HealthCheckResponse clientFailure = failed.call();
         assertThat(clientFailure.status(), is(HealthCheckResponse.Status.DOWN));
         assertThat(clientFailure.details(), anEmptyMap());
-        assertThat(probe(client, query(), Duration.ofSeconds(2)).getAsBoolean(), is(true));
-        assertThat(probe(source, query(), Duration.ofSeconds(2)).getAsBoolean(), is(true));
+        assertThat("The client check must recover after SQL failure.",
+                   probe(client, query(), Duration.ofSeconds(2)).call().status(), is(HealthCheckResponse.Status.UP));
+        assertThat("The datasource check must recover after SQL failure.",
+                   probe(source, query(), Duration.ofSeconds(2)).call().status(), is(HealthCheckResponse.Status.UP));
         assertThat(client.create(query()).map(row -> row.get(1, Integer.class)).one(), is(1));
         assertThat(pool.getHikariPoolMXBean().getActiveConnections(), is(0));
     }
@@ -371,19 +374,22 @@ public abstract class AbstractJdbcHealthContract {
             transactions.transaction(Tx.Type.REQUIRED, () -> {
                 managed.create("INSERT INTO TX_MATRIX (DATA_VALUE) VALUES ('health-pending')").execute();
                 int before = acquisitions.size();
-                assertThat(healthy.getAsBoolean(), is(true));
-                assertThat(broken.getAsBoolean(), is(false));
-                assertThat(healthySource.getAsBoolean(), is(true));
-                assertThat(brokenSource.getAsBoolean(), is(false));
+                assertThat("The client check must succeed during the caller transaction.", healthy.call().status(),
+                           is(HealthCheckResponse.Status.UP));
+                assertDown(broken, "The client check must report SQL failure during the caller transaction.");
+                assertThat("The datasource check must succeed during the caller transaction.", healthySource.call().status(),
+                           is(HealthCheckResponse.Status.UP));
+                assertDown(brokenSource, "The datasource check must report SQL failure during the caller transaction.");
                 assertThat(acquisitions.size(), is(before + 4));
                 Connection caller = acquisitions.get(before - 1);
                 try (Connection _ = pool.getConnection();
                      Connection _ = pool.getConnection();
                      var _ = shortProbeAcquisitions()) {
-                    assertThat(healthy.getAsBoolean(), is(false));
-                    assertThat(broken.getAsBoolean(), is(false));
-                    assertThat(healthySource.getAsBoolean(), is(false));
-                    assertThat(brokenSource.getAsBoolean(), is(false));
+                    assertDown(healthy, "The client check must report pool exhaustion during the caller transaction.");
+                    assertDown(broken, "The client check with invalid SQL must fail when the caller exhausts the pool.");
+                    assertDown(healthySource, "The datasource check must report pool exhaustion during the caller transaction.");
+                    assertDown(brokenSource,
+                               "The datasource check with invalid SQL must fail when the caller exhausts the pool.");
                     assertThat(acquisitions.size(), is(before + 4));
                     assertThat(caller.getAutoCommit(), is(false));
                     verify(caller, never()).commit();
@@ -398,7 +404,8 @@ public abstract class AbstractJdbcHealthContract {
             IllegalStateException application = new IllegalStateException("Application failure.");
             TxException escaped = assertThrows(TxException.class, () -> transactions.transaction(Tx.Type.REQUIRED, () -> {
                 managed.create("INSERT INTO TX_MATRIX (DATA_VALUE) VALUES ('health-rollback')").execute();
-                assertThat(healthy.getAsBoolean(), is(true));
+                assertThat("The client check must succeed before the caller rolls back.", healthy.call().status(),
+                           is(HealthCheckResponse.Status.UP));
                 throw application;
             }));
             assertThat(escaped.getCause(), sameInstance(application));
@@ -408,10 +415,14 @@ public abstract class AbstractJdbcHealthContract {
                     throw application;
                 }));
                 assertThat(joined.getCause(), sameInstance(application));
-                assertThat(healthy.getAsBoolean(), is(true));
-                assertThat(broken.getAsBoolean(), is(false));
-                assertThat(healthySource.getAsBoolean(), is(true));
-                assertThat(brokenSource.getAsBoolean(), is(false));
+                assertThat("The client check must succeed when the caller transaction is marked for rollback.",
+                           healthy.call().status(), is(HealthCheckResponse.Status.UP));
+                assertDown(broken,
+                           "The client check must report SQL failure when the caller transaction is marked for rollback.");
+                assertThat("The datasource check must succeed when the caller transaction is marked for rollback.",
+                           healthySource.call().status(), is(HealthCheckResponse.Status.UP));
+                assertDown(brokenSource,
+                           "The datasource check must report SQL failure when the caller transaction is marked for rollback.");
                 return null;
             }));
             assertThat(observer.create("SELECT COUNT(*) FROM TX_MATRIX").map(row -> row.get(1, Long.class)).one(), is(1L));
@@ -437,7 +448,8 @@ public abstract class AbstractJdbcHealthContract {
         ConnectionConfig connection = ConnectionConfig.create(databaseConfig().get("data.clients.jdbc")
                 .asNodeList().orElseThrow().getFirst().get("connection"));
         JdbcClient direct = JdbcClient.builder().connection(connection).build();
-        assertThat(probe(direct, query(), Duration.ofSeconds(2)).getAsBoolean(), is(true));
+        assertThat("The direct source check must succeed.", probe(direct, query(), Duration.ofSeconds(2)).call().status(),
+                   is(HealthCheckResponse.Status.UP));
         var manager = ServiceRegistryManager.create();
         GlobalServiceRegistry.registry(manager.registry());
         try {
@@ -445,7 +457,7 @@ public abstract class AbstractJdbcHealthContract {
             JdbcClient named = JdbcClient.builder().dataSourceName("health-source").build();
             var probe = probe(named, query(), Duration.ofSeconds(2));
             assertThat(acquisitions.size(), is(0));
-            assertThat(probe.getAsBoolean(), is(true));
+            assertThat("The named source check must succeed.", probe.call().status(), is(HealthCheckResponse.Status.UP));
             assertThat(acquisitions.size(), is(1));
         } finally {
             manager.shutdown();
@@ -851,8 +863,10 @@ public abstract class AbstractJdbcHealthContract {
                      () -> JdbcClientHealthCheck.builder().client(client).query(executable).build());
         assertThat(acquisitions.size(), is(0));
         String ordinary = "/* ordinary */ " + query() + " /* ordinary */";
-        assertThat(probe(source, ordinary, Duration.ofSeconds(2)).getAsBoolean(), is(true));
-        assertThat(probe(client, ordinary, Duration.ofSeconds(2)).getAsBoolean(), is(true));
+        assertThat("The datasource check must accept ordinary comments.",
+                   probe(source, ordinary, Duration.ofSeconds(2)).call().status(), is(HealthCheckResponse.Status.UP));
+        assertThat("The client check must accept ordinary comments.",
+                   probe(client, ordinary, Duration.ofSeconds(2)).call().status(), is(HealthCheckResponse.Status.UP));
         assertThat(acquisitions.size(), is(2));
         for (Connection acquisition : acquisitions) {
             verify(acquisition).prepareStatement(ordinary);
@@ -1063,8 +1077,8 @@ public abstract class AbstractJdbcHealthContract {
                     .statement("SELECT * FROM JDBC_HEALTH_TABLE_MISSING").build().call();
             assertThat(failure.status(), is(HealthCheckResponse.Status.DOWN));
             assertThat(failure.details(), is(Map.of()));
-            assertThat(probe(source, "SELECT * FROM JDBC_HEALTH_TABLE_MISSING", Duration.ofSeconds(2))
-                               .getAsBoolean(), is(false));
+            assertDown(probe(source, "SELECT * FROM JDBC_HEALTH_TABLE_MISSING", Duration.ofSeconds(2)),
+                       "The datasource check must report SQL failure alongside the legacy client.");
             assertThat(legacyCheck.call().status(), is(HealthCheckResponse.Status.UP));
             try (var rows = legacy.execute().query(query())) {
                 assertThat(rows.map(row -> row.column(1).get(Number.class).intValue()).toList(), is(List.of(1)));
@@ -1114,15 +1128,18 @@ public abstract class AbstractJdbcHealthContract {
         }
     }
 
-    private static BooleanSupplier probe(DataSource source, String query, Duration timeout) {
-        DataSourceHealthCheck check = DataSourceHealthCheck.builder()
-                .dataSource(source).query(query).queryTimeout(timeout).build();
-        return () -> check.call().status() == HealthCheckResponse.Status.UP;
+    private static void assertDown(HealthCheck check, String phase) {
+        HealthCheckResponse response = check.call();
+        assertThat(phase, response.status(), is(HealthCheckResponse.Status.DOWN));
+        assertThat(phase, response.details(), anEmptyMap());
     }
 
-    private static BooleanSupplier probe(JdbcClient client, String query, Duration timeout) {
-        JdbcClientHealthCheck check = JdbcClientHealthCheck.builder().client(client).query(query).queryTimeout(timeout).build();
-        return () -> check.call().status() == HealthCheckResponse.Status.UP;
+    private static DataSourceHealthCheck probe(DataSource source, String query, Duration timeout) {
+        return DataSourceHealthCheck.builder().dataSource(source).query(query).queryTimeout(timeout).build();
+    }
+
+    private static JdbcClientHealthCheck probe(JdbcClient client, String query, Duration timeout) {
+        return JdbcClientHealthCheck.builder().client(client).query(query).queryTimeout(timeout).build();
     }
 
     private static void assertStatus(Http1Client http, String path, int status) {
@@ -1315,12 +1332,12 @@ public abstract class AbstractJdbcHealthContract {
                 var failed = clientCheck
                         ? probe(JdbcClient.builder().dataSource(failingSource).build(), query(), Duration.ofSeconds(2))
                         : probe(failingSource, query(), Duration.ofSeconds(2));
-                assertThat(phase, failed.getAsBoolean(), is(false));
+                assertDown(failed, phase);
                 verify(connection, never()).setAutoCommit(anyBoolean());
                 verify(connection, never()).commit();
                 verify(connection, never()).rollback();
             }
-            assertThat(phase, probe(client, query(), Duration.ofSeconds(2)).getAsBoolean(), is(true));
+            assertThat(phase, probe(client, query(), Duration.ofSeconds(2)).call().status(), is(HealthCheckResponse.Status.UP));
         }
     }
 

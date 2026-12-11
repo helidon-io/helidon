@@ -21,7 +21,6 @@ import java.sql.ResultSet;
 import java.sql.SQLException;
 import java.time.Duration;
 import java.util.Map;
-import java.util.function.BooleanSupplier;
 
 import javax.sql.DataSource;
 
@@ -32,6 +31,7 @@ import org.junit.jupiter.api.Test;
 import static org.hamcrest.CoreMatchers.is;
 import static org.hamcrest.CoreMatchers.sameInstance;
 import static org.hamcrest.MatcherAssert.assertThat;
+import static org.hamcrest.Matchers.anEmptyMap;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyBoolean;
@@ -74,11 +74,10 @@ class JdbcClientProbeTest {
     void retainsActualResolvedSourceAndExecutesFreshEmptyAndNonemptyProbes() throws Exception {
         Fixture fixture = fixture();
         when(fixture.rows().next()).thenReturn(true, true, false);
-        BooleanSupplier probe = probe(JdbcTestClients.create(fixture.source()),
-                                                             "SELECT 1;", Duration.ofSeconds(3));
+        JdbcClientHealthCheck probe = probe(JdbcTestClients.create(fixture.source()), "SELECT 1;", Duration.ofSeconds(3));
         verifyNoInteractions(fixture.source());
-        assertThat(probe.getAsBoolean(), is(true));
-        assertThat(probe.getAsBoolean(), is(true));
+        assertThat("The first probe must succeed.", probe.call().status(), is(HealthCheckResponse.Status.UP));
+        assertThat("The second probe must succeed.", probe.call().status(), is(HealthCheckResponse.Status.UP));
         verify(fixture.source(), times(2)).getConnection();
         verify(fixture.connection(), times(2)).prepareStatement("SELECT 1");
         verify(fixture.statement(), times(2)).setQueryTimeout(3);
@@ -119,7 +118,7 @@ class JdbcClientProbeTest {
         Fixture fixture = fixture();
         Error fatal = new OutOfMemoryError("The delegated execution failed.");
         when(fixture.statement().execute()).thenThrow(fatal);
-        assertThat(assertThrows(OutOfMemoryError.class, () -> probe(fixture).getAsBoolean()), sameInstance(fatal));
+        assertThat(assertThrows(OutOfMemoryError.class, () -> probe(fixture).call()), sameInstance(fatal));
         verify(fixture.statement()).close();
         verify(fixture.connection()).close();
         noTransactionControl(fixture.connection());
@@ -134,11 +133,13 @@ class JdbcClientProbeTest {
         JdbcConnectionLease.Provider provider = mock(JdbcConnectionLease.Provider.class);
         JdbcClientConfig config = JdbcClientConfig.builder().dataSource(fixture.source()).buildPrototype();
         JdbcClient client = new JdbcClientImpl(config, fixture.source(), provider, JdbcClientConfigSupport.cachePolicy(config));
-        BooleanSupplier probe = probe(client, "SELECT 1", Duration.ofSeconds(2));
+        JdbcClientHealthCheck probe = probe(client, "SELECT 1", Duration.ofSeconds(2));
         verifyNoInteractions(provider, fixture.source());
 
-        assertThat(probe.getAsBoolean(), is(true));
-        assertThat(probe.getAsBoolean(), is(true));
+        assertThat("The first invocation must validate the caller context.", probe.call().status(),
+                   is(HealthCheckResponse.Status.UP));
+        assertThat("The second invocation must validate the caller context.", probe.call().status(),
+                   is(HealthCheckResponse.Status.UP));
 
         var order = inOrder(provider, fixture.source());
         for (int invocation = 0; invocation < 2; invocation++) {
@@ -193,9 +194,9 @@ class JdbcClientProbeTest {
         doThrow(fatal).when(provider).checkProbeContext();
         JdbcClientConfig config = JdbcClientConfig.builder().dataSource(fixture.source()).buildPrototype();
         JdbcClient client = new JdbcClientImpl(config, fixture.source(), provider, JdbcClientConfigSupport.cachePolicy(config));
-        BooleanSupplier probe = probe(client, "SELECT 1", Duration.ofSeconds(2));
+        JdbcClientHealthCheck probe = probe(client, "SELECT 1", Duration.ofSeconds(2));
 
-        assertThat(assertThrows(OutOfMemoryError.class, probe::getAsBoolean), sameInstance(fatal));
+        assertThat(assertThrows(OutOfMemoryError.class, probe::call), sameInstance(fatal));
         verify(provider).checkProbeContext();
         verify(provider, never()).acquire(any());
         verifyNoInteractions(fixture.source(), fixture.connection(), fixture.statement(), fixture.rows());
@@ -210,14 +211,15 @@ class JdbcClientProbeTest {
         JdbcTransactionConnectionManager manager = new JdbcTransactionConnectionManager();
         JdbcClientConfig config = JdbcClientConfig.builder().dataSource(fixture.source()).buildPrototype();
         JdbcClient client = new JdbcClientImpl(config, fixture.source(), manager, JdbcClientConfigSupport.cachePolicy(config));
-        BooleanSupplier probe = probe(client, "SELECT 1", Duration.ofSeconds(2));
+        JdbcClientHealthCheck probe = probe(client, "SELECT 1", Duration.ofSeconds(2));
         manager.start("foreign");
         manager.begin("foreign-id");
         try {
-            assertThat(probe.getAsBoolean(), is(false));
+            assertDown(probe, "An active foreign context must reject the probe.");
             verifyNoInteractions(fixture.source());
-            assertThrows(IllegalStateException.class, () -> manager.suspend("wrong-id"));
-            assertThat(probe.getAsBoolean(), is(false));
+            assertThrows(IllegalStateException.class, () -> manager.suspend("wrong-id"),
+                         "Suspending the wrong foreign transaction must fail.");
+            assertDown(probe, "A failed foreign context must reject the probe.");
             verifyNoInteractions(fixture.source());
         } finally {
             manager.rollback("foreign-id");
@@ -226,8 +228,9 @@ class JdbcClientProbeTest {
         manager.start(Jdbc.PROVIDER);
         manager.begin("local-id");
         try {
-            assertThrows(IllegalStateException.class, () -> manager.suspend("wrong-id"));
-            assertThat(probe.getAsBoolean(), is(false));
+            assertThrows(IllegalStateException.class, () -> manager.suspend("wrong-id"),
+                         "Suspending the wrong local transaction must fail.");
+            assertDown(probe, "A failed local context must reject the probe.");
             verifyNoInteractions(fixture.source());
         } finally {
             manager.rollback("local-id");
@@ -235,12 +238,17 @@ class JdbcClientProbeTest {
         }
     }
 
-    private static BooleanSupplier probe(JdbcClient client, String query, Duration timeout) {
-        JdbcClientHealthCheck check = JdbcClientHealthCheck.builder().client(client).query(query).queryTimeout(timeout).build();
-        return () -> check.call().status() == HealthCheckResponse.Status.UP;
+    private static void assertDown(JdbcClientHealthCheck check, String phase) {
+        HealthCheckResponse response = check.call();
+        assertThat(phase, response.status(), is(HealthCheckResponse.Status.DOWN));
+        assertThat(phase, response.details(), anEmptyMap());
     }
 
-    private static BooleanSupplier probe(Fixture fixture) {
+    private static JdbcClientHealthCheck probe(JdbcClient client, String query, Duration timeout) {
+        return JdbcClientHealthCheck.builder().client(client).query(query).queryTimeout(timeout).build();
+    }
+
+    private static JdbcClientHealthCheck probe(Fixture fixture) {
         return probe(JdbcTestClients.create(fixture.source()), "SELECT 1", Duration.ofSeconds(2));
     }
 
