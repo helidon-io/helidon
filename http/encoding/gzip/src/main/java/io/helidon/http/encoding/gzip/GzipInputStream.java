@@ -41,7 +41,7 @@ final class GzipInputStream extends InflaterInputStream {
     private int position;
     private boolean finished;
     private boolean closed;
-    private IOException completionFailure;
+    private Exception completionFailure;
 
     GzipInputStream(InputStream input) throws IOException {
         super(Objects.requireNonNull(input), new Inflater(true), 512);
@@ -64,7 +64,10 @@ final class GzipInputStream extends InflaterInputStream {
             return 0;
         }
         if (completionFailure != null) {
-            throw completionFailure;
+            if (completionFailure instanceof IOException e) {
+                throw e;
+            }
+            throw (RuntimeException) completionFailure;
         }
         while (!finished) {
             int count = super.read(bytes, offset, length);
@@ -127,7 +130,7 @@ final class GzipInputStream extends InflaterInputStream {
                 }
             }
             finished = true;
-        } catch (IOException e) {
+        } catch (IOException | RuntimeException e) {
             completionFailure = e;
             throw e;
         }
