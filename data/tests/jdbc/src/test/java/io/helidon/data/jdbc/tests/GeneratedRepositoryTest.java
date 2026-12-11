@@ -50,6 +50,7 @@ import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyInt;
 import static org.mockito.ArgumentMatchers.anyString;
+import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.doAnswer;
 import static org.mockito.Mockito.doReturn;
 import static org.mockito.Mockito.inOrder;
@@ -178,7 +179,7 @@ class GeneratedRepositoryTest {
     }
 
     /**
-     * Colliding and reused mapper fields preserve their projections while renamed inputs remain bound values.
+     * Colliding mapper fields and output locals preserve their projections while inputs remain bound values.
      */
     @Test
     void executesCollidingCallableMappers() {
@@ -211,11 +212,18 @@ class GeneratedRepositoryTest {
         var expected = new CallableMapperCollisionRepository.Outputs(
                 List.of(new CallableMapperCollisionRepository.Projection(42)), 0);
 
-        assertThat(repository.aggregate("bound input"), is(expected));
+        assertThat(repository.aggregate("bound input", "base", "second", "fourth"), is(expected));
+        InOrder outputReads = inOrder(result);
+        outputReads.verify(result).skipRemainingResults();
+        outputReads.verify(result).get("count", Integer.class);
+        outputReads.verify(result).cursor(eq("rows"), any());
         assertThat(repository.reused("reused input"), is(expected));
         assertThat(repository.aggregate_OUTPUT_0("query input"),
                    is(new CallableMapperCollisionRepository.Other("ordinary")));
         verify(statement).bind(1, "bound input");
+        verify(statement).bind(2, "base");
+        verify(statement).bind(3, "second");
+        verify(statement).bind(4, "fourth");
         verify(statement).bind(1, "reused input");
         verify(statement).bind(1, "query input");
     }

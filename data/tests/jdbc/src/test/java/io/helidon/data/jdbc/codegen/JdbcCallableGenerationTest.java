@@ -114,6 +114,39 @@ class JdbcCallableGenerationTest {
     }
 
     @Test
+    void compilesWideCallableOutputRecords() throws IOException {
+        for (int width : List.of(2, 32, 128)) {
+            String components = IntStream.range(0, width).mapToObj(index -> "int value" + index).collect(joining(", "));
+            String declarations = IntStream.range(0, width)
+                    .mapToObj(index -> "@Jdbc.OutParameter(\"value" + (width - index - 1) + "\")")
+                    .collect(joining("\n"));
+            String markers = IntStream.range(0, width).mapToObj(index -> ":value" + index).collect(joining(", "));
+            for (boolean collision : List.of(false, true)) {
+                String parameters = collision ? "String __helidonOutput, String __helidonOutput2, String __helidonOutput4" : "";
+                String inputs = collision ? ":__helidonOutput, :__helidonOutput2, :__helidonOutput4, " : "";
+                String sql = "{call routine(" + inputs + markers + ")}";
+                List<String> locals = IntStream.rangeClosed(1, width + (collision ? 3 : 0))
+                        .filter(index -> !collision || index != 1 && index != 2 && index != 4)
+                        .mapToObj(index -> index == 1 ? "__helidonOutput" : "__helidonOutput" + index)
+                        .toList();
+                for (boolean configured : List.of(false, true)) {
+                    String statement = configured ? "${application.call:" + sql + "}" : sql;
+                    String description = "width=" + width + ", collision=" + collision + ", configured=" + configured;
+                    TestCompiler.Result result = compile("""
+                            @Jdbc.Statement("%s")
+                            %s
+                            Outputs aggregate(%s);
+                            record Outputs(%s) { }
+                            """.formatted(statement, declarations, parameters, components));
+                    assertThat(description + ": " + result.diagnostics(), result.success(), is(true));
+                    String generated = Files.readString(result.sourceOutput().resolve("example/Repository__Jdbc.java"));
+                    assertThat(description, generated, containsString("Outputs(" + String.join(", ", locals) + ")"));
+                }
+            }
+        }
+    }
+
+    @Test
     void rejectsNamedReturnSlots() {
         for (String sql : List.of("{:total = call routine()}", "${application.sql.call:{ :total=CALL routine()}}")) {
             TestCompiler.Result result = compile("""

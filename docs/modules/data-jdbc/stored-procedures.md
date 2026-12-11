@@ -186,9 +186,11 @@ without a matching input is OUT. An input and output with the same effective nam
 INOUT. The effective input name comes from `@Data.Param` when present, or the Java
 argument name otherwise. Output markers must occur exactly once. Declarative OUT and
 INOUT arguments other than a leading return require named SQL markers, including when
-SQL comes from configuration.
-Imperative calls retain explicit positional registration. Helidon validates that the
-input type is compatible with the output registration.
+SQL comes from configuration. During annotation processing, Helidon checks that each
+declarative INOUT input type is compatible with its resolved output registration.
+
+Imperative calls retain explicit positional registration. The JDBC driver handles
+INOUT input conversion to the registered type and reports conversion failures.
 
 INOUT binding uses the registered JDBC type for both nonnull values and typed SQL
 `NULL`. For decimal inputs, Helidon preserves the input value's fractional scale.
