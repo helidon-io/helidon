@@ -19,7 +19,6 @@ package io.helidon.webclient.http2;
 import java.io.IOException;
 import java.io.UncheckedIOException;
 import java.net.InetAddress;
-import java.nio.channels.SocketChannel;
 import java.nio.charset.StandardCharsets;
 import java.time.Duration;
 import java.util.List;
@@ -35,15 +34,11 @@ import java.util.concurrent.TimeoutException;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicReference;
 
-import javax.net.ssl.SSLEngine;
-import javax.net.ssl.SSLSession;
-
 import io.helidon.common.Size;
 import io.helidon.common.buffers.BufferData;
 import io.helidon.common.buffers.DataReader;
 import io.helidon.common.buffers.DataWriter;
 import io.helidon.common.socket.SocketContext;
-import io.helidon.common.socket.TlsNioSocket;
 import io.helidon.common.tls.Tls;
 import io.helidon.http.ClientResponseHeaders;
 import io.helidon.http.HeaderNames;
@@ -1693,17 +1688,13 @@ class Http2ClientConnectionTest {
     }
 
     @Test
-    void peerTlsClosurePreventsConnectionReuse() {
+    void inputClosurePreventsConnectionReuse() {
         try (MockedConnectionTestContext test = new MockedConnectionTestContext()) {
-            var engine = mock(SSLEngine.class);
-            when(engine.getSession()).thenReturn(mock(SSLSession.class));
-            var socket = TlsNioSocket.client(mock(SocketChannel.class), engine, "client");
-            when(test.clientConnection.helidonSocket()).thenReturn(socket);
             test.offerInbound(settingsFrame(2));
             Http2ClientConnection connection = test.createConnection(false);
             Http2ClientStream active = connection.createStream(STREAM_CONFIG);
 
-            when(engine.isInboundDone()).thenReturn(true);
+            when(test.socket.isInboundDone()).thenReturn(true);
             assertThat(connection.tryStream(STREAM_CONFIG), is(nullValue()));
             assertThrows(IllegalStateException.class, () -> connection.createStream(STREAM_CONFIG));
             assertThat(test.transportClosed.get(), is(false));

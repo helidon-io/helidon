@@ -293,11 +293,7 @@ public final class TlsNioSocket extends NioSocket {
         idle = true;
     }
 
-    /**
-     * Whether the TLS engine can no longer receive application data from the peer.
-     *
-     * @return whether TLS input has ended
-     */
+    @Override
     public boolean isInboundDone() {
         return engine.isInboundDone();
     }
