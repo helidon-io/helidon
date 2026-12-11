@@ -92,7 +92,7 @@ import static org.mockito.Mockito.doAnswer;
 import static org.mockito.Mockito.doThrow;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.verify;
-import static org.mockito.Mockito.verifyZeroInteractions;
+import static org.mockito.Mockito.verifyNoInteractions;
 import static org.mockito.Mockito.when;
 import static org.mockito.Mockito.withSettings;
 
@@ -499,7 +499,7 @@ class ConnectionHandlerTest {
                     assertThat("Request permit remains unavailable", requestPermits.availablePermits(), is(0));
                     assertThat("Connection permit was released", connectionPermits.availablePermits(), is(1));
                     assertThat("No application handler ran", handled.get(), is(0));
-                    verifyZeroInteractions(routedUpgrade);
+                    verifyNoInteractions(routedUpgrade);
                 } finally {
                     releaseWrite.countDown();
                     heldPermit.dropped();
