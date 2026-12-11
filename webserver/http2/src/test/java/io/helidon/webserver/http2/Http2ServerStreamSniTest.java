@@ -16,27 +16,38 @@
 
 package io.helidon.webserver.http2;
 
+import java.io.FilterInputStream;
 import java.io.IOException;
 import java.io.UncheckedIOException;
 import java.nio.charset.StandardCharsets;
+import java.time.Duration;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Optional;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.IntConsumer;
 
 import io.helidon.common.buffers.BufferData;
 import io.helidon.common.buffers.DataWriter;
+import io.helidon.common.concurrency.limits.FixedLimit;
 import io.helidon.common.socket.SocketContext;
 import io.helidon.common.uri.UriAuthority;
 import io.helidon.http.DirectHandler;
+import io.helidon.http.ForbiddenException;
 import io.helidon.http.HeaderNames;
 import io.helidon.http.HeaderValues;
 import io.helidon.http.HttpPrologue;
+import io.helidon.http.HttpTransportObserver.ConnectionObservation;
+import io.helidon.http.HttpTransportObserver.Direction;
+import io.helidon.http.HttpTransportObserver.Initiator;
+import io.helidon.http.HttpTransportObserver.StreamOutcome;
 import io.helidon.http.Method;
+import io.helidon.http.NotFoundException;
 import io.helidon.http.RequestException;
 import io.helidon.http.Status;
 import io.helidon.http.WritableHeaders;
@@ -56,7 +67,9 @@ import io.helidon.http.http2.Http2Settings;
 import io.helidon.http.http2.Http2StreamState;
 import io.helidon.http.http2.Http2StreamWriter;
 import io.helidon.http.http2.Http2WindowUpdate;
+import io.helidon.webserver.CloseConnectionException;
 import io.helidon.webserver.ConnectionContext;
+import io.helidon.webserver.ErrorHandling;
 import io.helidon.webserver.ListenerConfig;
 import io.helidon.webserver.ListenerContext;
 import io.helidon.webserver.Router;
@@ -69,8 +82,12 @@ import io.helidon.webserver.http2.spi.Http2SubProtocolSelector;
 import io.helidon.webserver.http2.spi.SubProtocolResult;
 
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.CsvSource;
+import org.junit.jupiter.params.provider.ValueSource;
 
 import static org.hamcrest.CoreMatchers.hasItems;
+import static org.hamcrest.CoreMatchers.instanceOf;
 import static org.hamcrest.CoreMatchers.is;
 import static org.hamcrest.CoreMatchers.nullValue;
 import static org.hamcrest.CoreMatchers.sameInstance;
@@ -85,6 +102,7 @@ import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
+import static org.mockito.Mockito.verifyNoInteractions;
 import static org.mockito.Mockito.when;
 
 class Http2ServerStreamSniTest {
@@ -102,6 +120,332 @@ class Http2ServerStreamSniTest {
                                                                           Method.HEAD,
                                                                           "/",
                                                                           true);
+
+    @ParameterizedTest(name = "response={0}, requestComplete={1}, explicitRead={2}, asynchronousWrite={3}")
+    @CsvSource({"REGULAR, false, false, false", "MAPPED_ERROR, false, false, false",
+                "FILTER_CLOSE, false, false, false", "HANDLER_CLOSE, false, false, false",
+                "REGULAR, true, false, false", "MAPPED_ERROR, true, false, false",
+                "REGULAR, false, true, false", "REGULAR, true, true, false", "REGULAR, false, false, true"})
+    void routingDoesNotDrainUnreadRequestInput(ResponseMode responseMode,
+                                               boolean requestComplete,
+                                               boolean explicitRead,
+                                               boolean asynchronousWrite) throws InterruptedException {
+        var reads = new AtomicInteger();
+        var receivedBody = new AtomicReference<byte[]>();
+        var status = new AtomicInteger();
+        var sent = new AtomicBoolean();
+        var resumed = new AtomicBoolean();
+        var failure = new AtomicReference<Throwable>();
+        var handlerInvoked = new AtomicBoolean();
+        var requestEnded = new AtomicBoolean(requestComplete);
+        var pendingStream = new AtomicReference<Http2ServerStream>();
+        var closeFailure = new CloseConnectionException("Application closed the stream");
+        var routing = HttpRouting.builder()
+                .addFilter((chain, _, response) -> {
+                    try {
+                        chain.proceed();
+                    } catch (Throwable thrown) {
+                        failure.set(thrown);
+                        throw thrown;
+                    }
+                    status.set(response.status().code());
+                    sent.set(response.isSent());
+                    resumed.set(true);
+                })
+                .addFilter((chain, request, _) -> {
+                    if (!request.headers().contains(HeaderNames.CONTENT_LENGTH)) {
+                        chain.proceed();
+                        return;
+                    }
+                    request.streamFilter(input -> new FilterInputStream(input) {
+                        @Override
+                        public int read() throws IOException {
+                            reads.incrementAndGet();
+                            completeRequestInput(pendingStream.get(), requestEnded);
+                            return super.read();
+                        }
+
+                        @Override
+                        public int read(byte[] bytes, int offset, int length) throws IOException {
+                            reads.incrementAndGet();
+                            completeRequestInput(pendingStream.get(), requestEnded);
+                            return super.read(bytes, offset, length);
+                        }
+                    });
+                    switch (responseMode) {
+                    case FILTER_CLOSE -> throw closeFailure;
+                    case MAPPED_ERROR, HANDLER_CLOSE -> throw new ForbiddenException("Rejected request");
+                    case REGULAR -> chain.proceed();
+                    }
+                })
+                .error(ForbiddenException.class, (_, _, _) -> {
+                    handlerInvoked.set(true);
+                    if (responseMode == ResponseMode.HANDLER_CLOSE) {
+                        throw closeFailure;
+                    }
+                    throw new NotFoundException("Mapped response")
+                            .header(HeaderValues.create("X-Mapped-Error", "hidden"));
+                })
+                .get("/", (request, response) -> {
+                    response.send();
+                    if (explicitRead) {
+                        try (var input = request.content().inputStream()) {
+                            receivedBody.set(input.readAllBytes());
+                        }
+                    }
+                })
+                .build();
+        var fixture = new MappedErrorFixture(routing);
+        fixture.writer.completeTerminalWrites = !asynchronousWrite;
+        var stream = fixture.stream(STREAM_ID);
+        pendingStream.set(stream);
+        stream.prologue(PROLOGUE);
+        stream.headers(headersWithAuthority("api.example.com", "2"), false);
+        byte[] initialData = requestComplete ? new byte[] {1, 2} : new byte[] {1};
+        int dataLength = initialData.length;
+        stream.flowControl().inbound().decrementWindowSize(dataLength);
+        stream.data(Http2FrameHeader.create(dataLength, Http2FrameTypes.DATA,
+                                             Http2Flag.DataFlags.create(requestComplete ? Http2Flag.END_OF_STREAM : 0),
+                                             STREAM_ID),
+                    BufferData.create(initialData), requestComplete);
+
+        var runnerFailure = new AtomicReference<Throwable>();
+        var runner = Thread.ofVirtual().start(() -> {
+            try {
+                stream.run();
+            } catch (Throwable thrown) {
+                runnerFailure.set(thrown);
+            }
+        });
+        try {
+            assertThat("Routing finishes", runner.join(Duration.ofSeconds(5)), is(true));
+            if (asynchronousWrite) {
+                assertThat(fixture.writer.hasPendingTerminalCallback(), is(true));
+                assertThat("The request stays unread before terminal response publication", reads.get(), is(0));
+                assertThat("Reset waits for the terminal response write", fixture.writer.rstStreamCount, is(0));
+                assertThat("Unread input stays retained before terminal response publication",
+                           fixture.budget.availableFrames(), is(15));
+                fixture.writer.completeTerminalWrite();
+            }
+        } finally {
+            try {
+                completeRequestInput(stream, requestEnded);
+            } finally {
+                runner.interrupt();
+                assertThat("The stream runner terminates", runner.join(Duration.ofSeconds(5)), is(true));
+            }
+        }
+        fixture.streams.doMaintenance();
+
+        assertThat("The stream runner succeeds", runnerFailure.get(), is(nullValue()));
+        boolean terminal = responseMode == ResponseMode.FILTER_CLOSE || responseMode == ResponseMode.HANDLER_CLOSE;
+        if (terminal) {
+            assertThat("The original close request reaches the enclosing filter", failure.get(), sameInstance(closeFailure));
+            assertThat(resumed.get(), is(false));
+            assertThat(fixture.writer.headers, is(nullValue()));
+        } else {
+            if (failure.get() != null) {
+                throw new AssertionError("The enclosing filter must resume normally", failure.get());
+            }
+            Status expectedStatus = responseMode == ResponseMode.MAPPED_ERROR ? Status.NOT_FOUND_404 : Status.OK_200;
+            assertThat("The enclosing filter resumes normally", resumed.get(), is(true));
+            assertThat(status.get(), is(expectedStatus.code()));
+            assertThat(sent.get(), is(true));
+            assertThat(fixture.writer.headers.status(), is(expectedStatus));
+            if (responseMode == ResponseMode.MAPPED_ERROR) {
+                assertThat(fixture.writer.headers.httpHeaders().first(HeaderNames.create("X-Mapped-Error")).orElseThrow(),
+                           is("hidden"));
+            }
+        }
+        assertThat(handlerInvoked.get(), is(responseMode == ResponseMode.MAPPED_ERROR || responseMode == ResponseMode.HANDLER_CLOSE));
+        if (explicitRead) {
+            assertThat("The handler receives the complete body after sending its response",
+                       receivedBody.get(), is(new byte[] {1, 2}));
+        } else {
+            assertThat("Routing does not automatically consume request input", reads.get(), is(0));
+        }
+        List<Http2ErrorCode> expectedResets = terminal ? List.of(Http2ErrorCode.STREAM_CLOSED)
+                : requestComplete || explicitRead ? List.of() : List.of(Http2ErrorCode.NO_ERROR);
+        assertThat(fixture.writer.rstStreamCodes, is(expectedResets));
+        assertThat(stream.streamState(), is(Http2StreamState.CLOSED));
+        if (!expectedResets.isEmpty()) {
+            assertThat(fixture.streams.get(STREAM_ID), is(nullValue()));
+        }
+        assertThat(fixture.budget.availableFrames(), is(16));
+        assertThat(fixture.budget.availableBytes(), is(65536L));
+
+        fixture.writer.completeTerminalWrites = true;
+        var next = fixture.stream(3);
+        next.prologue(PROLOGUE);
+        next.headers(headersWithAuthority("api.example.com"), true);
+        next.run();
+
+        assertThat("The same connection serves another stream", fixture.writer.headers.status(), is(Status.OK_200));
+        assertThat("The completed next request needs no reset", fixture.writer.rstStreamCount, is(expectedResets.size()));
+    }
+
+    private enum ResponseMode {
+        REGULAR,
+        MAPPED_ERROR,
+        FILTER_CLOSE,
+        HANDLER_CLOSE
+    }
+
+    private static void completeRequestInput(Http2ServerStream stream, AtomicBoolean requestEnded) {
+        if (requestEnded.compareAndSet(false, true)) {
+            stream.flowControl().inbound().decrementWindowSize(1);
+            stream.data(Http2FrameHeader.create(1, Http2FrameTypes.DATA,
+                                                 Http2Flag.DataFlags.create(Http2Flag.END_OF_STREAM), STREAM_ID),
+                        BufferData.create(new byte[] {2}), true);
+        }
+    }
+
+    @Test
+    void mappedResponseRetainsDataWriteFailureWhenResetAlsoFails() throws InterruptedException {
+        var writeFailure = new UncheckedIOException(new IOException("Terminal response write failed"));
+        var resetFailure = new IllegalStateException("Writer failed before reset");
+        var writer = new RecordingConnectionWriter(writeFailure);
+        writer.beforeResetWrite = () -> {
+            throw resetFailure;
+        };
+        var routing = HttpRouting.builder()
+                .addFilter((_, _, _) -> {
+                    throw new ForbiddenException("Rejected request");
+                })
+                .error(ForbiddenException.class, (_, _, _) -> {
+                    throw new NotFoundException("Mapped response");
+                })
+                .build();
+        var fixture = new MappedErrorFixture(routing, writer);
+        when(fixture.context.listenerContext().config()).thenReturn(ListenerConfig.builder()
+                .errorHandling(ErrorHandling.builder().includeEntity(true).build())
+                .build());
+        var stream = fixture.stream(STREAM_ID);
+        stream.prologue(PROLOGUE);
+        stream.headers(headersWithAuthority("api.example.com", "1"), false);
+
+        var failure = new AtomicReference<Throwable>();
+        var runner = Thread.ofVirtual().start(() -> {
+            try {
+                stream.run();
+            } catch (Throwable thrown) {
+                failure.set(thrown);
+            }
+        });
+        try {
+            assertThat("The failed response terminates", runner.join(Duration.ofSeconds(5)), is(true));
+        } finally {
+            stream.abortConnection();
+            runner.interrupt();
+            assertThat("The failed stream runner terminates", runner.join(Duration.ofSeconds(5)), is(true));
+        }
+        assertThat(failure.get(), instanceOf(ServerConnectionException.class));
+        assertThat("The original DATA write failure propagates", failure.get().getCause(), sameInstance(writeFailure));
+        assertThat("The reset failure is retained", List.of(failure.get().getSuppressed()), hasItems(resetFailure));
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void normalAndDefensiveNoErrorResetsKeepSeparateAccounting(boolean transportRejection) {
+        var fixture = new MappedErrorFixture(HttpRouting.builder()
+                .get("/", (_, response) -> response.send())
+                .build());
+        var stream = fixture.stream(STREAM_ID);
+        stream.prologue(PROLOGUE);
+        stream.headers(transportRejection ? headersWithoutAuthority("1") : headersWithAuthority("api.example.com", "1"),
+                       false);
+
+        stream.run();
+
+        assertThat(fixture.writer.headers.status(), is(transportRejection ? Status.BAD_REQUEST_400 : Status.OK_200));
+        assertThat(fixture.writer.rstStreamCodes, is(List.of(Http2ErrorCode.NO_ERROR)));
+        assertThat(stream.streamState(), is(Http2StreamState.CLOSED));
+        verify(fixture.checks, times(transportRejection ? 1 : 0)).madeYouResetCheck();
+    }
+
+    @ParameterizedTest(name = "{0}, stream IDs {1} and {2}")
+    @CsvSource({"ZERO_WINDOW_INCREMENT, 1, 3", "ZERO_WINDOW_INCREMENT, 1000001, 1010001",
+                "WINDOW_OVERFLOW, 1, 3", "WINDOW_OVERFLOW, 1000001, 1010001",
+                "EXCESS_BODY, 1000001, 1010001"})
+    void defensiveResetsOnActiveStreamsRequestGoAway(StreamViolation violation, int firstId, int secondId) {
+        var fixture = new MappedErrorFixture(HttpRouting.empty());
+        var connection = mock(Http2Connection.class);
+        var checks = new Http2ConnectionChecks(Http2Config.builder().maxRapidResets(1).build(), connection);
+
+        rejectActiveStream(fixture, checks, firstId, violation);
+        verifyNoInteractions(connection);
+        assertThrows(CloseConnectionException.class, () -> rejectActiveStream(fixture, checks, secondId, violation));
+
+        var expected = violation == StreamViolation.WINDOW_OVERFLOW
+                ? Http2ErrorCode.FLOW_CONTROL : Http2ErrorCode.PROTOCOL;
+        assertThat(fixture.writer.rstStreamCodes, is(List.of(expected, expected)));
+        verify(connection).writeGoAwayAndFinish(Http2ErrorCode.ENHANCE_YOUR_CALM, "MadeYouReset attack detected!");
+    }
+
+    private enum StreamViolation {
+        ZERO_WINDOW_INCREMENT, WINDOW_OVERFLOW, EXCESS_BODY
+    }
+
+    private static void rejectActiveStream(MappedErrorFixture fixture, Http2ConnectionChecks checks,
+                                           int streamId, StreamViolation violation) {
+        var stream = fixture.stream(streamId, checks);
+        stream.prologue(PROLOGUE);
+        stream.headers(headersWithAuthority("api.example.com", "1"), false);
+        fixture.streams.activate(streamId);
+        assertThat(fixture.streams.isActive(streamId), is(true));
+        var active = fixture.streams.get(streamId).stream();
+        assertThat(active, sameInstance(stream));
+        switch (violation) {
+        case ZERO_WINDOW_INCREMENT -> active.windowUpdate(new Http2WindowUpdate(0));
+        case WINDOW_OVERFLOW -> active.windowUpdate(new Http2WindowUpdate(Integer.MAX_VALUE));
+        case EXCESS_BODY -> {
+            active.flowControl().inbound().decrementWindowSize(2);
+            active.data(Http2FrameHeader.create(2, Http2FrameTypes.DATA, Http2Flag.DataFlags.create(0), streamId),
+                        BufferData.create(new byte[2]), false);
+        }
+        }
+    }
+
+    @ParameterizedTest(name = "defensive={0}, resetFails={1}, outcome={2}")
+    @CsvSource({"false, false, COMPLETED", "false, true, ERROR",
+                "true, false, REJECTED", "true, true, REJECTED"})
+    void responseObservationWaitsForUnreadInputReset(boolean defensive,
+                                                     boolean resetFails,
+                                                     StreamOutcome expectedOutcome) {
+        var fixture = new MappedErrorFixture(HttpRouting.builder()
+                .get("/", (_, response) -> response.send())
+                .build());
+        var outcomes = new ArrayList<StreamOutcome>();
+        var observation = mock(ConnectionObservation.class);
+        when(observation.streamOpened(Direction.BIDIRECTIONAL, Initiator.REMOTE)).thenReturn(outcomes::add);
+        var resetAttempts = new AtomicInteger();
+        fixture.writer.beforeResetWrite = () -> {
+            resetAttempts.incrementAndGet();
+            assertThat("Application completion waits for cleanup and defensive rejection stays settled",
+                       outcomes, is(defensive ? List.of(StreamOutcome.REJECTED) : List.of()));
+            if (resetFails) {
+                throw new UncheckedIOException(new IOException("Cleanup reset write failed"));
+            }
+        };
+        var stream = fixture.stream(STREAM_ID);
+        stream.observe(new Http2TransportObservation(observation), false);
+        stream.prologue(PROLOGUE);
+        stream.headers(defensive ? headersWithoutAuthority("1") : headersWithAuthority("api.example.com", "1"), false);
+
+        if (defensive && resetFails) {
+            assertThrows(ServerConnectionException.class, stream::run);
+        } else {
+            stream.run();
+        }
+        if (!resetFails) {
+            assertThat(fixture.writer.rstStreamCodes, is(List.of(Http2ErrorCode.NO_ERROR)));
+        }
+
+        assertThat(resetAttempts.get(), is(1));
+        assertThat(outcomes, is(List.of(expectedOutcome)));
+        stream.run();
+        assertThat("Late cleanup cannot complete the observation twice", outcomes, is(List.of(expectedOutcome)));
+    }
 
     @Test
     void missingAuthorityClosesStream() {
@@ -1874,6 +2218,47 @@ class Http2ServerStreamSniTest {
         }
     }
 
+    private static final class MappedErrorFixture {
+        private final Http2Config config = Http2Config.create();
+        private final ConnectionContext context = connectionContext();
+        private final Http2ConnectionStreams streams = new Http2ConnectionStreams();
+        private final Http2StreamAdmissionGate gate = new Http2StreamAdmissionGate();
+        private final InboundDataBudget budget = new InboundDataBudget(16, 65536);
+        private final Http2ConnectionChecks checks = mock(Http2ConnectionChecks.class);
+        private final RecordingConnectionWriter writer;
+        private final ConnectionFlowControl flowControl;
+        private final HttpRouting routing;
+
+        private MappedErrorFixture(HttpRouting routing) {
+            this(routing, new RecordingConnectionWriter());
+        }
+
+        private MappedErrorFixture(HttpRouting routing, RecordingConnectionWriter writer) {
+            this.routing = routing;
+            this.writer = writer;
+            writer.completeTerminalWrites = true;
+            when(context.listenerContext().contentEncodingContext()).thenReturn(ContentEncodingContext.create());
+            flowControl = ConnectionFlowControl.serverBuilder((_, _) -> { })
+                    .initialWindowSize(config.initialWindowSize())
+                    .maxFrameSize(config.maxFrameSize())
+                    .build();
+        }
+
+        private Http2ServerStream stream(int streamId) {
+            return stream(streamId, checks);
+        }
+
+        private Http2ServerStream stream(int streamId, Http2ConnectionChecks connectionChecks) {
+            var stream = new Http2ServerStream(context, streams, gate, NO_OP_RESET_TRACKER, routing, config, List.of(),
+                                               streamId, Http2Settings.builder().build(), Http2Settings.builder().build(),
+                                               writer, flowControl, budget,
+                                               connectionChecks);
+            streams.put(new Http2Connection.StreamContext(streamId, config.initialWindowSize(), stream));
+            stream.requestLimit(FixedLimit.create());
+            return stream;
+        }
+    }
+
     private static final class RecordingStreamWriter implements Http2StreamWriter {
         private Status status;
         private Http2Headers headers;
@@ -1929,6 +2314,9 @@ class Http2ServerStreamSniTest {
         private Runnable beforeResetWrite = () -> { };
         private Runnable terminalCallback;
         private int rstStreamCount;
+        private boolean completeTerminalWrites;
+        private Http2Headers headers;
+        private final List<Http2ErrorCode> rstStreamCodes = new ArrayList<>();
 
         private RecordingConnectionWriter() {
             this(false, null);
@@ -1953,6 +2341,7 @@ class Http2ServerStreamSniTest {
             if (frame.header().type() == Http2FrameTypes.RST_STREAM.type()) {
                 beforeResetWrite.run();
                 rstStreamCount++;
+                rstStreamCodes.add(Http2RstStream.create(frame.data()).errorCode());
             }
         }
 
@@ -1974,6 +2363,7 @@ class Http2ServerStreamSniTest {
                                 int streamId,
                                 Http2Flag.HeaderFlags flags,
                                 FlowControl.Outbound flowControl) {
+            this.headers = headers;
             return 0;
         }
 
@@ -1983,6 +2373,7 @@ class Http2ServerStreamSniTest {
                                 Http2Flag.HeaderFlags flags,
                                 FlowControl.Outbound flowControl,
                                 Runnable onEndStreamFrameWritten) {
+            this.headers = headers;
             if (flags.endOfStream()) {
                 failTerminalWrite();
                 captureTerminalCallback(onEndStreamFrameWritten);
@@ -1996,6 +2387,7 @@ class Http2ServerStreamSniTest {
                                 Http2Flag.HeaderFlags flags,
                                 Http2FrameData dataFrame,
                                 FlowControl.Outbound flowControl) {
+            this.headers = headers;
             return 0;
         }
 
@@ -2006,6 +2398,7 @@ class Http2ServerStreamSniTest {
                                 Http2FrameData dataFrame,
                                 FlowControl.Outbound flowControl,
                                 Runnable onEndStreamFrameWritten) {
+            this.headers = headers;
             failTerminalWrite();
             captureTerminalCallback(onEndStreamFrameWritten);
             return 0;
@@ -2019,6 +2412,10 @@ class Http2ServerStreamSniTest {
 
         private void captureTerminalCallback(Runnable callback) {
             terminalCallback = callback;
+            if (completeTerminalWrites) {
+                completeTerminalWrite();
+                return;
+            }
             if (!blockTerminalCallback) {
                 return;
             }

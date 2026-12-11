@@ -143,6 +143,11 @@ class Http2ServerStream extends Http2SubProtocolWriter implements Runnable, Http
     private Http2TransportObservation.Stream transportObservation;
     // must be volatile, as it is accessed both from connection thread and from stream thread
     private volatile Limit requestLimit;
+    private volatile boolean routingInProgress;
+    private boolean routingSucceeded;
+    private ResetReason responseResetReason = ResetReason.DEFENSIVE;
+    private boolean responsePublished;
+    private volatile boolean routingInputReleased;
 
     /**
      * A new HTTP/2 server stream.
@@ -425,7 +430,7 @@ class Http2ServerStream extends Http2SubProtocolWriter implements Runnable, Http
 
     @Override
     void cleanupAfterLocalClose() {
-        if (state == Http2StreamState.CLOSED) {
+        if (state == Http2StreamState.CLOSED && !routingInProgress && !routingInputReleased) {
             abortInboundData();
         }
     }
@@ -702,9 +707,12 @@ class Http2ServerStream extends Http2SubProtocolWriter implements Runnable, Http
                 try {
                     writeResetStream(rst, serverSettings);
                     resetSent = true;
-                } catch (SocketWriterException | UncheckedIOException writeFailure) {
+                } catch (RuntimeException | Error writeFailure) {
                     connectionFailed = true;
-                    throw writeFailure;
+                    if (writeFailure != e) {
+                        e.addSuppressed(writeFailure);
+                    }
+                    throw e;
                 }
             }
         } catch (RequestException e) {
@@ -764,7 +772,7 @@ class Http2ServerStream extends Http2SubProtocolWriter implements Runnable, Http
                 if (resetSent && connectionWriter != null) {
                     streamAdmissionGate.completePublication();
                 }
-                if (state == Http2StreamState.CLOSED) {
+                if (state == Http2StreamState.CLOSED && !routingInputReleased) {
                     abortInboundData();
                 }
                 headers = null;
@@ -882,7 +890,8 @@ class Http2ServerStream extends Http2SubProtocolWriter implements Runnable, Http
         AtomicBoolean rejectedStreamCompleted = new AtomicBoolean();
         Runnable completeRejectedStream = () -> completeRejectedResponse(resetRequestBody,
                                                                          rejectedStreamCompleted,
-                                                                         true);
+                                                                         true,
+                                                                         Http2ErrorCode.NO_ERROR);
         if (connectionWriter != null) {
             beginTerminalWrite();
         }
@@ -892,7 +901,7 @@ class Http2ServerStream extends Http2SubProtocolWriter implements Runnable, Http
                         Http2Flag.HeaderFlags.create(Http2Flag.END_OF_HEADERS | Http2Flag.END_OF_STREAM);
                 if (connectionWriter == null) {
                     writer.writeHeaders(http2Headers, streamId, flags, flowControl.outbound());
-                    completeRejectedResponse(resetRequestBody, rejectedStreamCompleted, false);
+                    completeRejectedResponse(resetRequestBody, rejectedStreamCompleted, false, Http2ErrorCode.NO_ERROR);
                 } else {
                     connectionWriter.writeHeaders(http2Headers,
                                                   streamId,
@@ -911,7 +920,7 @@ class Http2ServerStream extends Http2SubProtocolWriter implements Runnable, Http
                                         Http2Flag.HeaderFlags.create(Http2Flag.END_OF_HEADERS),
                                         new Http2FrameData(dataHeader, BufferData.create(entity)),
                                         flowControl.outbound());
-                    completeRejectedResponse(resetRequestBody, rejectedStreamCompleted, false);
+                    completeRejectedResponse(resetRequestBody, rejectedStreamCompleted, false, Http2ErrorCode.NO_ERROR);
                 } else {
                     connectionWriter.writeHeaders(http2Headers,
                                                   streamId,
@@ -938,7 +947,7 @@ class Http2ServerStream extends Http2SubProtocolWriter implements Runnable, Http
                 streamAdmissionGate.fail();
             }
             try {
-                completeRejectedResponse(resetRequestBody, rejectedStreamCompleted, false);
+                completeRejectedResponse(resetRequestBody, rejectedStreamCompleted, false, Http2ErrorCode.CANCEL);
             } catch (RuntimeException | Error cleanupFailure) {
                 writeFailure.addSuppressed(cleanupFailure);
             }
@@ -1038,18 +1047,12 @@ class Http2ServerStream extends Http2SubProtocolWriter implements Runnable, Http
                                        flowControl.outbound())
                     + writeDataFrame(frameData, endOfStream);
         } catch (UncheckedIOException e) {
-            streamFailed();
-            if (endOfStream) {
-                closeFromLocal();
-            }
+            writeFailed(endOfStream);
             throw new ServerConnectionException("Failed to write headers", e);
         } catch (Http2Exception e) {
             throw e;
         } catch (RuntimeException e) {
-            streamFailed();
-            if (endOfStream) {
-                closeFromLocal();
-            }
+            writeFailed(endOfStream);
             throw e;
         }
     }
@@ -1073,18 +1076,12 @@ class Http2ServerStream extends Http2SubProtocolWriter implements Runnable, Http
         try {
             return writeDataFrame(frameData, endOfStream);
         } catch (UncheckedIOException e) {
-            streamFailed();
-            if (endOfStream) {
-                closeFromLocal();
-            }
+            writeFailed(endOfStream);
             throw new ServerConnectionException("Failed to write frame data", e);
         } catch (Http2Exception e) {
             throw e;
         } catch (RuntimeException e) {
-            streamFailed();
-            if (endOfStream) {
-                closeFromLocal();
-            }
+            writeFailed(endOfStream);
             throw e;
         }
     }
@@ -1207,6 +1204,14 @@ class Http2ServerStream extends Http2SubProtocolWriter implements Runnable, Http
         }
     }
 
+    private void writeFailed(boolean endOfStream) {
+        streamFailed();
+        if (endOfStream) {
+            publishCloseFromLocal(false);
+            cleanupAfterLocalClose();
+        }
+    }
+
     private int writeDataFrame(Http2FrameData frameData, boolean endOfStream) {
         if (connectionWriter == null) {
             writer.writeData(frameData, flowControl.outbound());
@@ -1247,6 +1252,11 @@ class Http2ServerStream extends Http2SubProtocolWriter implements Runnable, Http
     }
 
     private void publishCloseFromLocal() {
+        publishCloseFromLocal(true);
+    }
+
+    private void publishCloseFromLocal(boolean successfullyPublished) {
+        boolean releaseInput;
         resetCompletionLock.lock();
         try {
             if (state == Http2StreamState.HALF_CLOSED_REMOTE || state == Http2StreamState.CLOSED) {
@@ -1258,8 +1268,45 @@ class Http2ServerStream extends Http2SubProtocolWriter implements Runnable, Http
             if (transportObservation != null) {
                 transportObservation.localEnd();
             }
+            responsePublished |= successfullyPublished;
+            releaseInput = claimRoutingInputRelease();
         } finally {
             resetCompletionLock.unlock();
+        }
+        if (releaseInput) {
+            releaseRoutingInput();
+        }
+    }
+
+    private void routingFinished(boolean successful, ResetReason resetReason) {
+        boolean releaseInput;
+        resetCompletionLock.lock();
+        try {
+            routingInProgress = false;
+            routingSucceeded = successful;
+            responseResetReason = resetReason;
+            releaseInput = claimRoutingInputRelease();
+        } finally {
+            resetCompletionLock.unlock();
+        }
+        if (releaseInput) {
+            releaseRoutingInput();
+        }
+    }
+
+    private boolean claimRoutingInputRelease() {
+        if (!routingSucceeded || !responsePublished || routingInputReleased) {
+            return false;
+        }
+        routingInputReleased = true;
+        return true;
+    }
+
+    private void releaseRoutingInput() {
+        if (remoteAlreadyComplete()) {
+            abortInboundData();
+        } else if (prepareRejectedStream(false)) {
+            completeRejectedStream(Http2ErrorCode.NO_ERROR, true, false, false, responseResetReason);
         }
     }
 
@@ -1328,7 +1375,7 @@ class Http2ServerStream extends Http2SubProtocolWriter implements Runnable, Http
 
         if (frame.header().flags(Http2FrameTypes.DATA).endOfStream()) {
             wasLastDataFrame = true;
-            if (state == Http2StreamState.CLOSED) {
+            if (state == Http2StreamState.CLOSED && (!routingInProgress || remoteResetReceived || connectionAborted)) {
                 throw RequestException.builder().message("Stream is closed.").build();
             }
         }
@@ -1347,10 +1394,11 @@ class Http2ServerStream extends Http2SubProtocolWriter implements Runnable, Http
 
     private void completeRejectedResponse(boolean resetRequestBody,
                                           AtomicBoolean rejectedStreamCompleted,
-                                          boolean trackedPublication) {
+                                          boolean trackedPublication,
+                                          Http2ErrorCode resetCode) {
         publishCloseFromLocal();
         if (rejectedStreamCompleted.compareAndSet(false, true)) {
-            completeRejectedStream(Http2ErrorCode.CANCEL, resetRequestBody, false, false);
+            completeRejectedStream(resetCode, resetRequestBody, false, false);
         }
         if (trackedPublication) {
             streamAdmissionGate.completePublication();
@@ -1361,6 +1409,14 @@ class Http2ServerStream extends Http2SubProtocolWriter implements Runnable, Http
                                         boolean resetRequestBody,
                                         boolean forceReset,
                                         boolean remoteEndOfStream) {
+        completeRejectedStream(resetCode, resetRequestBody, forceReset, remoteEndOfStream, ResetReason.DEFENSIVE);
+    }
+
+    private void completeRejectedStream(Http2ErrorCode resetCode,
+                                        boolean resetRequestBody,
+                                        boolean forceReset,
+                                        boolean remoteEndOfStream,
+                                        ResetReason resetReason) {
         boolean sendReset = false;
         boolean resetWritten = false;
         try {
@@ -1380,12 +1436,17 @@ class Http2ServerStream extends Http2SubProtocolWriter implements Runnable, Http
                             locallyResetStreamTracker.remoteComplete(this.streamId);
                         }
                     }
+                } else if (resetReason == ResetReason.APPLICATION_RESPONSE
+                        && remoteCompleteAfterReset && !remoteResetReceived && !resetStreamSent
+                        && transportObservation != null) {
+                    // The peer ended its upload while cleanup was being prepared, so no reset write will follow.
+                    transportObservation.remoteEnd();
                 }
             } finally {
                 resetCompletionLock.unlock();
             }
             if (sendReset) {
-                writeResetStream(resetCode);
+                writeResetStream(resetCode, resetReason);
                 resetWritten = true;
             }
         } finally {
@@ -1467,17 +1528,23 @@ class Http2ServerStream extends Http2SubProtocolWriter implements Runnable, Http
         return resetState;
     }
 
-    private void writeResetStream(Http2ErrorCode resetCode) {
+    private void writeResetStream(Http2ErrorCode resetCode, ResetReason resetReason) {
         Http2RstStream rst = new Http2RstStream(resetCode);
         try {
-            writeResetStream(rst, clientSettings);
+            writeResetStream(rst, clientSettings, resetReason);
         } catch (SocketWriterException | UncheckedIOException e) {
             throw new ServerConnectionException("Failed to write reset stream", e);
         }
-        connectionAttackVectorMetrics.madeYouResetCheck();
+        if (resetReason == ResetReason.DEFENSIVE) {
+            connectionAttackVectorMetrics.madeYouResetCheck();
+        }
     }
 
     private void writeResetStream(Http2RstStream reset, Http2Settings settings) {
+        writeResetStream(reset, settings, ResetReason.DEFENSIVE);
+    }
+
+    private void writeResetStream(Http2RstStream reset, Http2Settings settings, ResetReason resetReason) {
         resetCompletionLock.lock();
         try {
             windowUpdatesClosed = true;
@@ -1488,7 +1555,11 @@ class Http2ServerStream extends Http2SubProtocolWriter implements Runnable, Http
         try {
             writer.write(reset.toFrameData(settings, streamId, Http2Flag.NoFlags.create()));
             if (transportObservation != null) {
-                transportObservation.localReset();
+                if (resetReason == ResetReason.APPLICATION_RESPONSE) {
+                    transportObservation.responseCompleted();
+                } else {
+                    transportObservation.localReset();
+                }
             }
         } catch (RuntimeException | Error e) {
             streamFailed();
@@ -1648,6 +1719,14 @@ class Http2ServerStream extends Http2SubProtocolWriter implements Runnable, Http
                                                          http2Config.validateResponseHeaders(),
                                                          altSvcHeader);
             }
+            resetCompletionLock.lock();
+            try {
+                routingInProgress = true;
+            } finally {
+                resetCompletionLock.unlock();
+            }
+            boolean routingSuccessful = false;
+            ResetReason resetReason = ResetReason.DEFENSIVE;
             try {
                 if (outcome.disposition() == LimitAlgorithm.Outcome.Disposition.ACCEPTED) {
                     LimitAlgorithm.Outcome.Accepted accepted = (LimitAlgorithm.Outcome.Accepted) outcome;
@@ -1659,6 +1738,7 @@ class Http2ServerStream extends Http2SubProtocolWriter implements Runnable, Http
                         }
                         routing.route(ctx, request, response);
                         routingCompleted = true;
+                        resetReason = ResetReason.APPLICATION_RESPONSE;
                     } finally {
                         if (!routingCompleted) {
                             permit.dropped();
@@ -1684,27 +1764,15 @@ class Http2ServerStream extends Http2SubProtocolWriter implements Runnable, Http
                             .send("Too Many Concurrent Requests");
                     response.commit();
                 }
+                routingSuccessful = true;
             } catch (HttpException e) {
+                resetReason = ResetReason.DEFENSIVE;
                 if (!handleHttpException(e)) {
                     return;
                 }
+                routingSuccessful = true;
             } finally {
-                try {
-                    if (this.state != Http2StreamState.CLOSED) {
-                        request.content().consume();
-                    }
-                } catch (RequestException e) {
-                    if (this.state != Http2StreamState.CLOSED) {
-                        throw e;
-                    }
-                }
-                if (this.state == Http2StreamState.CLOSED) {
-                    // already closed
-                } else if (this.state == Http2StreamState.HALF_CLOSED_REMOTE) {
-                    this.state = Http2StreamState.CLOSED;
-                } else {
-                    this.state = Http2StreamState.HALF_CLOSED_LOCAL;
-                }
+                routingFinished(routingSuccessful, resetReason);
             }
         } else {
             handleSubProtocol(selectedSubProtocol);
@@ -1820,6 +1888,11 @@ class Http2ServerStream extends Http2SubProtocolWriter implements Runnable, Http
         if (transportObservation != null) {
             transportObservation.requestFailed();
         }
+    }
+
+    private enum ResetReason {
+        APPLICATION_RESPONSE,
+        DEFENSIVE
     }
 
     private enum ControlEvent implements StreamEvent {

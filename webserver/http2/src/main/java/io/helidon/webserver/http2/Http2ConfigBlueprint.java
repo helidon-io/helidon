@@ -135,9 +135,9 @@ interface Http2ConfigBlueprint extends ProtocolConfig, HttpConfig {
     Duration rapidResetCheckPeriod();
 
     /**
-     * Maximum number of rapid client resets within the check period and server-side resets over the connection lifetime
-     * before GOAWAY is sent, or {@code -1} to disable both reset-count checks; fixed internal bounds still apply to
-     * frames received after the server has locally reset a stream.
+     * Maximum number of rapid client resets within the check period or defensive server resets over the connection
+     * lifetime before GOAWAY is sent, excluding upload cleanup after a completed application response
+     * (use {@code -1} to disable both counts while retaining the fixed bounds on frames received after a local reset).
      * Rapid client resets are stream RST frames sent by the client before any data have been sent by the server.
      * Default value is {@code 50}.
      *

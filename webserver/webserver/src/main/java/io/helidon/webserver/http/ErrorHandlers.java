@@ -177,7 +177,7 @@ public final class ErrorHandlers {
                     "Cannot send response of an error handler, status and headers already written");
         }
         boolean keepAlive = e.keepAlive();
-        if (keepAlive && !request.content().consumed()) {
+        if (keepAlive && request.prologue().protocolVersion().equals("1.1") && !request.content().consumed()) {
             boolean expectContinue = request.headers().containsToken(HeaderValues.EXPECT_100);
             if (expectContinue && !request.continueSent()) {
                 // No content is coming, reset connection
@@ -191,6 +191,14 @@ public final class ErrorHandlers {
                 }
             }
         }
+        sendRequestException(ctx, request, response, e, keepAlive);
+    }
+
+    private void sendRequestException(ConnectionContext ctx,
+                                      ServerRequest request,
+                                      RoutingResponse response,
+                                      RequestException e,
+                                      boolean keepAlive) {
         prepareContentEncoding(ctx, request, response);
         ctx.listenerContext()
                 .directHandlers()
@@ -220,7 +228,7 @@ public final class ErrorHandlers {
                                 Throwable e,
                                 boolean deferEntityCleanup) {
         if (e instanceof HttpException httpException) {
-            handleHttpException(ctx, request, response, httpException, deferEntityCleanup, true);
+            handleHttpException(ctx, request, response, httpException, deferEntityCleanup, false);
         } else {
             // to be handled by error handler
             handleRequestException(ctx, request, response, RequestException.builder()
@@ -240,11 +248,12 @@ public final class ErrorHandlers {
                                      RoutingResponse response,
                                      HttpException exception,
                                      boolean deferEntityCleanup,
-                                     boolean includeMessage) {
+                                     boolean mappedException) {
         if (exception instanceof BadRequestException badRequest) {
             // The transport dispatches bad requests to its direct handler.
             throw badRequest;
         }
+        boolean includeMessage = !mappedException || ctx.listenerContext().config().errorHandling().includeEntity();
         handleRequestException(ctx, request, response, RequestException.builder()
                 .cause(exception)
                 .type(exception.status().code() == Status.BAD_REQUEST_400.code()
@@ -292,8 +301,7 @@ public final class ErrorHandlers {
         } catch (CloseConnectionException terminal) {
             throw terminal;
         } catch (HttpException ex) {
-            boolean includeMessage = ex == e || ctx.listenerContext().config().errorHandling().includeEntity();
-            handleHttpException(ctx, request, response, ex, deferEntityCleanup, includeMessage);
+            handleHttpException(ctx, request, response, ex, deferEntityCleanup, ex != e);
         } catch (Exception ex) {
             ctx.log(LOGGER, System.Logger.Level.TRACE, "Failed to handle exception.", ex);
             unhandledError(ctx, request, response, e, deferEntityCleanup);

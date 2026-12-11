@@ -342,6 +342,7 @@ class ContentLengthTest {
         byte[] responseBytes = h2conn.assertNextFrame(Http2FrameType.DATA, TIMEOUT).data().readBytes();
         assertThat(new String(responseBytes), is("done"));
 
+        assertThat(h2conn.assertRstStream(1, TIMEOUT).errorCode(), is(Http2ErrorCode.NO_ERROR));
         writePaddingOnlyData(h2conn, 1, true);
         assertNextRequestSucceeds(h2conn, 3);
     }

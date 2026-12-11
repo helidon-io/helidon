@@ -737,6 +737,11 @@ Each `Handler` has two parameters. `ServerRequest` and `ServerResponse`.
   headers and entity.
 - Response provides an ability to set response code, headers, and entity.
 
+An HTTP/2 handler can send its response before reading the entire request body.
+Once routing finishes and the response has been sent, WebServer discards unread
+request data. If the upload is still open, WebServer asks the client to stop
+sending on that stream. Other streams can continue using the connection.
+
 Status and headers configured on `ServerResponse` are mutable response metadata.
 Configure them before calling `send()` or `outputStream()` when they should
 apply to the response emitted by the route. Once configured, this metadata

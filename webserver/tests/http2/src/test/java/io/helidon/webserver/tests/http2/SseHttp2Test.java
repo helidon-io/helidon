@@ -198,7 +198,14 @@ class SseHttp2Test {
         try (Http2TestConnection connection = client.createConnection()) {
             connection.completeHandshake(TIMEOUT);
             FrameDemultiplexer frames = new FrameDemultiplexer(connection);
-            connection.request(1, Method.HEAD, "/sse-head", sseHeaders(), BufferData.empty());
+            Http2Headers requestHeaders = Http2Headers.create(sseHeaders())
+                    .method(Method.HEAD)
+                    .path("/sse-head")
+                    .scheme(connection.clientUri().scheme())
+                    .authority(connection.clientUri().authority());
+            connection.writer().writeHeaders(requestHeaders, 1,
+                                             Http2Flag.HeaderFlags.create(Http2Flag.END_OF_HEADERS | Http2Flag.END_OF_STREAM),
+                                             FlowControl.Outbound.NOOP);
 
             StreamCapture head = new StreamCapture();
             head.readUntilEnd(frames, 1);
