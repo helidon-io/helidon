@@ -56,6 +56,7 @@ import static org.mockito.Mockito.doReturn;
 import static org.mockito.Mockito.inOrder;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.never;
+import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
@@ -290,6 +291,66 @@ class GeneratedRepositoryTest {
             verify(callable).execute();
             verify(callable).close();
             verify(connection).close();
+        }
+
+        /**
+         * Generated scalar and record mappings select JDBC getters from explicit output registrations.
+         */
+        @Test
+        void readsNationalCharacterOutputs() throws Exception {
+            for (String shape : List.of("required", "optional", "record")) {
+                for (boolean sqlNull : new boolean[] {false, true}) {
+                    String description = shape + " SQL NULL=" + sqlNull;
+                    String expected = sqlNull ? null : "caf\u00e9 \u6f22\u5b57  ";
+                    DataSource source = mock(DataSource.class);
+                    Connection connection = mock(Connection.class);
+                    CallableStatement callable = mock(CallableStatement.class);
+                    when(source.getConnection()).thenReturn(connection);
+                    when(connection.getAutoCommit()).thenReturn(true);
+                    when(connection.prepareCall(anyString())).thenReturn(callable);
+                    when(callable.getLargeUpdateCount()).thenReturn(-1L);
+                    when(callable.getNString(1)).thenReturn(expected);
+                    when(callable.getString(1)).thenThrow(new SQLException("The ordinary character getter must not run."));
+                    when(callable.wasNull()).thenReturn(sqlNull);
+                    JdbcClient nativeClient = JdbcClient.builder().dataSource(source).build();
+                    CallableRepository national = new CallableRepository__Jdbc(nativeClient);
+                    switch (shape) {
+                    case "required" -> {
+                        if (sqlNull) {
+                            assertThrows(IllegalArgumentException.class, national::national, description);
+                        } else {
+                            assertThat(description, national.national(), is(expected));
+                        }
+                        verify(callable, times(1).description(description))
+                                .registerOutParameter(1, JDBCType.NCHAR.getVendorTypeNumber());
+                    }
+                    case "optional" -> {
+                        assertThat(description, national.optionalNational(), is(Optional.ofNullable(expected)));
+                        verify(callable, times(1).description(description))
+                                .registerOutParameter(1, JDBCType.NVARCHAR.getVendorTypeNumber());
+                    }
+                    case "record" -> {
+                        when(callable.getString(2)).thenReturn("ordinary");
+                        when(callable.wasNull()).thenReturn(false, sqlNull);
+                        assertThat(description, national.nationalAggregate(),
+                                   is(new CallableRepository.TypedOutputs("ordinary", Optional.ofNullable(expected))));
+                        verify(callable, times(1).description(description))
+                                .registerOutParameter(2, JDBCType.VARCHAR.getVendorTypeNumber());
+                        verify(callable, times(1).description(description))
+                                .registerOutParameter(1, JDBCType.LONGNVARCHAR.getVendorTypeNumber());
+                        verify(callable, times(1).description(description)).getString(2);
+                        verify(callable, never().description(description)).getNString(2);
+                    }
+                    default -> throw new AssertionError("The generated output shape " + shape + " is unknown.");
+                    }
+                    verify(callable, times(1).description(description)).getNString(1);
+                    verify(callable, never().description(description)).getString(1);
+                    verify(callable, never().description(description)).getObject(anyInt());
+                    verify(callable, times(1).description(description)).execute();
+                    verify(callable, times(1).description(description)).close();
+                    verify(connection, times(1).description(description)).close();
+                }
+            }
         }
 
         @Test

@@ -38,6 +38,19 @@ interface CallableRepository extends CallableParent<Integer> {
     @Jdbc.OutParameter(type = JDBCType.VARCHAR)
     String positional(int value);
 
+    @Jdbc.Statement("{? = call routine()}")
+    @Jdbc.OutParameter(type = JDBCType.NCHAR)
+    String national();
+
+    @Jdbc.Statement("{? = call routine()}")
+    @Jdbc.OutParameter(type = JDBCType.NVARCHAR)
+    Optional<String> optionalNational();
+
+    @Jdbc.Statement("{call routine(:value, :label)}")
+    @Jdbc.OutParameter(value = "label", type = JDBCType.VARCHAR)
+    @Jdbc.OutParameter(value = "value", type = JDBCType.LONGNVARCHAR)
+    TypedOutputs nationalAggregate();
+
     @Jdbc.Statement("{call routine(:SQL_SNAPSHOT, :value)}")
     @Jdbc.OutParameter(value = "value", type = JDBCType.INTEGER)
     // This parameter name can shadow the generated SQL field.
