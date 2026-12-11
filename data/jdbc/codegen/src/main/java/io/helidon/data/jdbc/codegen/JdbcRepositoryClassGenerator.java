@@ -103,11 +103,13 @@ final class JdbcRepositoryClassGenerator {
      * @param repositoryInfo The metadata describes the repository contract.
      * @param mapperDependencies The dependencies identify the statically typed mapper services.
      * @param plans The plans describe the validated repository methods.
+     * @param support The types provide static methods for preparing statements and organizing their parameters.
      */
     static void generateConstructor(ClassModel.Builder classModel,
                                     RepositoryInfo repositoryInfo,
                                     Iterable<JdbcMethodGenerator.MapperDependency> mapperDependencies,
-                                    List<JdbcMethodPlan> plans) {
+                                    List<JdbcMethodPlan> plans,
+                                    JdbcGeneratedSupport support) {
         Constructor.Builder constructor = Constructor.builder()
                 .accessModifier(AccessModifier.PACKAGE_PRIVATE);
         Annotation provider = Annotation.builder()
@@ -175,9 +177,8 @@ final class JdbcRepositoryClassGenerator {
                         .addContentLine("try {")
                         .addContent(JdbcCodegenTypes.CONFIG).addContent(" ").addContent(nodeName)
                         .addContent(" = config.get(").addContentLiteral(reference.key()).addContentLine(");")
-                        .addContent("if (").addContent(nodeName).addContent(".exists() && ")
-                        .addContent(nodeName).addContent(".type() != ").addContent(JdbcCodegenTypes.CONFIG)
-                        .addContentLine(".Type.VALUE) {")
+                        .addContent("if (").addContent(nodeName).addContent(".exists() && !")
+                        .addContent(nodeName).addContentLine(".type().isLeaf()) {")
                         .addContent("throw new ").addContent(JdbcCodegenTypes.DATA_EXCEPTION)
                         .addContentLine("(\"The configured SQL must be a scalar value.\");")
                         .addContentLine("}")
@@ -196,13 +197,13 @@ final class JdbcRepositoryClassGenerator {
                         .addContent("this.").addContent(plan.sqlFieldName()).addContent(" = ");
                 // Any parameter alias requires named SQL for the whole method input contract.
                 if (plan.callable() != null) {
-                    constructor.addContent(JdbcCodegenTypes.GENERATED_JDBC_DATA).addContent(".prepareCall(")
+                    constructor.addContent(support.jdbcBridge()).addContent(".prepareCall(")
                             .addContent(JdbcCodegenConstants.JDBC_CLIENT_NAME).addContent(", ");
                 } else {
-                    constructor.addContent(JdbcCodegenTypes.GENERATED_JDBC_DATA).addContent(".prepareStatement(")
+                    constructor.addContent(support.jdbcBridge()).addContent(".prepareStatement(")
                             .addContent(JdbcCodegenConstants.JDBC_CLIENT_NAME).addContent(", ");
                 }
-                constructor.addContent(sqlName).addContent(", ").addContent(List.class).addContent(".of(");
+                constructor.addContent(sqlName).addContent(", ").addContent(support.parameterLists()).addContent(".of(");
                 List<String> parameterNames = plan.callable() == null
                         ? plan.parameterPlan().binds().stream()
                                 .map(bind -> JdbcSqlParameterPlan.effectiveName(bind.parameter())).toList()

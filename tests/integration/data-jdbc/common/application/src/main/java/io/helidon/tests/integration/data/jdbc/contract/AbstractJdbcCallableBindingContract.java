@@ -49,21 +49,23 @@ public abstract class AbstractJdbcCallableBindingContract {
         }
         for (String type : List.of("CHAR", "VARCHAR")) {
             client().create("CREATE OR REPLACE PROCEDURE sp_typed(INOUT p_value " + type + ", INOUT selected VARCHAR) "
-                    + "LANGUAGE plpgsql AS $$ BEGIN selected := '" + type + "'; END $$").execute();
+                    + "LANGUAGE plpgsql AS $$ BEGIN selected := selected || '/default/" + type + "'; END $$").execute();
+            client().create("CREATE OR REPLACE PROCEDURE sp_typed_reordered(INOUT selected VARCHAR, INOUT p_value " + type + ") "
+                    + "LANGUAGE plpgsql AS $$ BEGIN selected := selected || '/reordered/" + type + "'; END $$").execute();
         }
         for (boolean configured : List.of(false, true)) {
-            if (configured) {
-                restartConfiguredCalls("typed");
-            }
+            String sql = configured ? restartConfiguredCalls("typed").get("typed").asString().get()
+                    : "{call sp_typed(:value, :selected)}";
+            String selected = configured ? "before/reordered/CHAR" : "before/default/CHAR";
             for (boolean nullInput : List.of(false, true)) {
                 String description = "The CHAR overload handles configured=" + configured + ", null=" + nullInput + ".";
                 if (generated()) {
                     var result = callableRepository().typedInout("before", nullInput ? null : "x");
-                    assertThat(description, result.selected(), is("CHAR"));
+                    assertThat(description, result.selected(), is(selected));
                     assertThat(description, result.value(), is(nullInput ? Optional.empty() : Optional.of("x")));
                 } else {
-                    JdbcClient.Statement stage = client().prepare("{call sp_typed(:value, :selected)}",
-                                                               List.of("selected", "value")).get().bind("selected", "before");
+                    JdbcClient.Statement stage = client().prepare(sql, List.of("selected", "value")).get()
+                            .bind("selected", "before");
                     if (nullInput) {
                         GeneratedJdbcData.bindNull(stage, "value", JDBCType.VARCHAR);
                     } else {
@@ -71,7 +73,7 @@ public abstract class AbstractJdbcCallableBindingContract {
                     }
                     JdbcClient.OutParameters result = stage.call().out("selected", JDBCType.VARCHAR)
                             .out("value", JDBCType.CHAR).outputs();
-                    assertThat(description, result.get("selected", String.class), is("CHAR"));
+                    assertThat(description, result.get("selected", String.class), is(selected));
                     assertThat(description, result.optional("value", String.class),
                                is(nullInput ? Optional.empty() : Optional.of("x")));
                 }

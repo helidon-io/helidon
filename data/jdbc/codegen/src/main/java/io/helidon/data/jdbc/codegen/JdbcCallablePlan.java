@@ -19,6 +19,7 @@ import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.LinkedHashMap;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
@@ -184,23 +185,21 @@ record JdbcCallablePlan(List<Output> outputs, List<Output> components, TypedElem
         String callableSql = reference == null ? sql : reference.defaultSql();
         Map<String, TypedElementInfo> inputNames = new HashMap<>();
         inputs.forEach(input -> inputNames.put(JdbcSqlParameterPlan.effectiveName(input), input));
-        Map<String, Output> outputNames = new HashMap<>();
+        Set<String> outputNames = new HashSet<>();
         boolean returns = outputs.stream().anyMatch(output -> output.marker().isEmpty());
         if (returns && inputNames.containsKey("return")) {
             throw JdbcMethodPlan.failure(method, "A leading callable return cannot be an input or INOUT parameter.");
         }
-        List<String> names = new ArrayList<>();
+        Set<String> names = new LinkedHashSet<>();
         if (returns) {
             names.add("return");
         }
-        names.addAll(inputs.stream().map(JdbcSqlParameterPlan::effectiveName).toList());
+        inputs.forEach(input -> names.add(JdbcSqlParameterPlan.effectiveName(input)));
         for (Output output : outputs) {
-            if (outputNames.putIfAbsent(output.name(), output) != null) {
+            if (!outputNames.add(output.name())) {
                 throw JdbcMethodPlan.failure(method, "Callable output names must be unique.");
             }
-            if (!names.contains(output.name())) {
-                names.add(output.name());
-            }
+            names.add(output.name());
             TypedElementInfo input = inputNames.get(output.name());
             if (input != null && !INPUT_TYPES.getOrDefault(output.type(), Set.of(output.type()))
                     .contains(JdbcScalarTypes.nullJdbcTypeConstant(input.typeName()))) {
@@ -209,9 +208,10 @@ record JdbcCallablePlan(List<Output> outputs, List<Output> components, TypedElem
         }
         boolean aliases = inputs.stream().anyMatch(input -> input.hasAnnotation(JdbcCodegenTypes.DATA_PARAM));
         boolean namedOnly = aliases || outputs.stream().anyMatch(output -> !output.marker().isEmpty());
+        List<String> logicalNames = List.copyOf(names);
         Parameters configuredParameters = configured == null ? null
                 : new Parameters(new JdbcSqlParameterPlan(configured.sql(), configured.binds(), names.size()),
-                                 outputs, List.copyOf(names), namedOnly, control);
+                                 outputs, logicalNames, namedOnly, control);
         if (callableSql == null) {
             return configuredParameters;
         }
@@ -234,31 +234,48 @@ record JdbcCallablePlan(List<Output> outputs, List<Output> components, TypedElem
                     ? "@Data.Param requires named SQL markers and cannot be used with positional SQL."
                     : "Positional callable arguments cannot declare ordinary outputs. Use named SQL markers.");
         }
-        List<String> markers = new ArrayList<>(parsed.markers());
+        List<String> markers = parsed.markers();
         if (parsed.style() == JdbcSqlMarkerLexer.MarkerStyle.POSITIONAL) {
             if (markers.size() != names.size()) {
                 throw JdbcMethodPlan.failure(method,
                         "The positional callable marker count must match its inputs and optional leading return.");
             }
-            markers = names;
+            markers = logicalNames;
         } else if (parsed.leadingReturn()) {
+            markers = new ArrayList<>(markers);
             markers.set(0, "return");
             if (markers.subList(1, markers.size()).contains("return")) {
                 throw JdbcMethodPlan.failure(method, "A leading callable return reserves the logical name return.");
             }
         }
-        if (!new HashSet<>(markers).equals(new HashSet<>(names))) {
+        Map<String, MarkerPosition> positions = outputs.isEmpty() ? Map.of() : new HashMap<>();
+        Set<String> markerNames;
+        if (outputs.isEmpty()) {
+            markerNames = new HashSet<>(markers);
+        } else {
+            for (int index = 0; index < markers.size(); index++) {
+                String name = markers.get(index);
+                MarkerPosition position = positions.get(name);
+                if (position == null) {
+                    positions.put(name, new MarkerPosition(index + 1));
+                } else {
+                    position.occurrences++;
+                }
+            }
+            markerNames = positions.keySet();
+        }
+        if (!markerNames.equals(names)) {
             throw JdbcMethodPlan.failure(method, "Callable SQL markers must match every input and output declaration.");
         }
         List<Output> positioned = configured == null ? new ArrayList<>() : outputs;
         for (Output output : outputs) {
-            int index = markers.indexOf(output.name());
-            if (index < 0 || markers.lastIndexOf(output.name()) != index) {
+            MarkerPosition position = positions.get(output.name());
+            if (position.occurrences != 1) {
                 throw JdbcMethodPlan.failure(method, "An OUT or INOUT marker must occur exactly once.");
             }
             if (configured == null) {
                 positioned.add(new Output(output.name(), output.marker(), output.type(), output.typeName(), output.scale(),
-                                          index + 1, output.valueType(), null));
+                                          position.first, output.valueType(), null));
             }
         }
         if (configuredParameters != null) {
@@ -273,7 +290,7 @@ record JdbcCallablePlan(List<Output> outputs, List<Output> components, TypedElem
             }
         }
         return new Parameters(new JdbcSqlParameterPlan(parsed.sql(), binds, markers.size()),
-                              List.copyOf(positioned), List.copyOf(names), namedOnly, control);
+                              List.copyOf(positioned), logicalNames, namedOnly, control);
     }
 
     private static NormalizedOutputs normalizeOutputs(TypedElementInfo method, RoundContext context) {
@@ -425,5 +442,14 @@ record JdbcCallablePlan(List<Output> outputs, List<Output> components, TypedElem
     }
 
     private record NormalizedOutputs(List<Output> outputs, List<String> componentOrder) {
+    }
+
+    private static final class MarkerPosition {
+        private final int first;
+        private int occurrences = 1;
+
+        private MarkerPosition(int first) {
+            this.first = first;
+        }
     }
 }

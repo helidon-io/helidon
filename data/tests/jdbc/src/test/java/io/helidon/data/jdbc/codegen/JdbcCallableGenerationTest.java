@@ -18,8 +18,10 @@ package io.helidon.data.jdbc.codegen;
 import java.io.IOException;
 import java.io.Writer;
 import java.nio.file.Files;
+import java.util.ArrayList;
 import java.util.List;
 import java.util.Set;
+import java.util.stream.IntStream;
 
 import javax.annotation.processing.AbstractProcessor;
 import javax.annotation.processing.RoundEnvironment;
@@ -42,9 +44,12 @@ import io.helidon.transaction.Tx;
 
 import org.junit.jupiter.api.Test;
 
+import static java.util.stream.Collectors.joining;
 import static org.hamcrest.CoreMatchers.containsString;
 import static org.hamcrest.CoreMatchers.is;
 import static org.hamcrest.MatcherAssert.assertThat;
+import static org.hamcrest.text.StringContainsInOrder.stringContainsInOrder;
+import static org.junit.jupiter.api.Assertions.assertAll;
 
 class JdbcCallableGenerationTest {
     @Test
@@ -153,6 +158,136 @@ class JdbcCallableGenerationTest {
                 TestCompiler.Result result = compiler().addSource("example/Repository.java", source).build().compile();
                 assertThat(collision + "/configured=" + configured + ": " + result.diagnostics(), result.success(), is(true));
             }
+        }
+    }
+
+    @Test
+    void compilesConfiguredConstructorWithInheritedQualifiers() {
+        assertAll(List.of("Object java = new Object(); interface List { }",
+                          "Object io = new Object(); interface Config { }").stream().map(inherited -> () -> {
+            TestCompiler.Result result = compiler().addSource("example/Repository.java", """
+                    package example;
+                    import io.helidon.data.Data;
+                    import io.helidon.data.jdbc.Jdbc;
+                    interface Names {
+                        %s
+                    }
+                    @Data.Repository @Data.Provider("jdbc")
+                    public interface Repository extends Names {
+                        @Jdbc.Statement("${application.call:{call routine()}}")
+                        @Jdbc.Execution(Jdbc.ExecutionType.CALL)
+                        void call();
+
+                        @Jdbc.Statement("${application.query:SELECT ID FROM ITEMS WHERE NAME = :name}")
+                        @Jdbc.Execution(Jdbc.ExecutionType.QUERY)
+                        int query(String name);
+
+                        @Jdbc.Statement("${application.update:UPDATE ITEMS SET NAME = :name WHERE ID = :id}")
+                        @Jdbc.Execution(Jdbc.ExecutionType.UPDATE)
+                        void update(String name, int id);
+                    }
+                    """.formatted(inherited)).build().compile();
+            assertThat(inherited + ": " + result.diagnostics(), result.success(), is(true));
+        }));
+    }
+
+    @Test
+    void compilesWithCompetingStaticImports() {
+        assertAll(List.of("List", "Objects", "JDBCType", "GeneratedJdbcData", "JdbcClient").stream().map(recordName -> () -> {
+            String prefix = switch (recordName) {
+                case "GeneratedJdbcData", "JdbcClient" -> "io";
+                default -> "java";
+            };
+            boolean directCall = recordName.equals("JdbcClient");
+            String sql = directCall ? "{call routine(:name)}" : "SELECT ID FROM ITEMS WHERE NAME = :name";
+            TestCompiler.Result result = compiler().addSource("example/Repository.java", """
+                    package example;
+                    import io.helidon.data.Data;
+                    import io.helidon.data.jdbc.Jdbc;
+                    record %1$s(int id) { }
+                    interface Names {
+                        Object %2$s = new Object();
+                    }
+                    @Data.Repository @Data.Provider("jdbc")
+                    public interface Repository extends Names {
+                        @Jdbc.Statement("${application.sql:%3$s}")
+                        @Jdbc.Execution(Jdbc.ExecutionType.%4$s)
+                        %1$s read(String name);
+                    }
+                    """.formatted(recordName, prefix, sql, directCall ? "CALL" : "QUERY")).build().compile();
+            assertThat(recordName + ": " + result.diagnostics(), result.success(), is(true));
+        }));
+    }
+
+    @Test
+    void compilesParameterListWithCompetingStringType() {
+        TestCompiler.Result result = compiler().addSource("example/Repository.java", """
+                package example;
+                import io.helidon.data.Data;
+                import io.helidon.data.jdbc.Jdbc;
+                record String(int id) { }
+                interface Names {
+                    Object java = new Object();
+                    interface List { }
+                }
+                @Data.Repository @Data.Provider("jdbc")
+                public interface Repository extends Names {
+                    @Jdbc.Statement("${application.query:SELECT ID FROM ITEMS WHERE NAME = :name}")
+                    String query(java.lang.String name);
+                }
+                """).build().compile();
+        assertThat(result.diagnostics().toString(), result.success(), is(true));
+    }
+
+    @Test
+    void compilesConfiguredCallWithInheritedBridgeNames() {
+        TestCompiler.Result result = compiler().addSource("example/Repository.java", """
+                package example;
+                import io.helidon.data.Data;
+                import io.helidon.data.jdbc.Jdbc;
+                interface Names {
+                    Object io = new Object();
+                    interface GeneratedJdbcData { }
+                    Object Repository__JdbcSupport = new Object();
+                }
+                @Data.Repository @Data.Provider("jdbc")
+                public interface Repository extends Names {
+                    @Jdbc.Statement("${application.call:{call routine()}}")
+                    @Jdbc.Execution(Jdbc.ExecutionType.CALL)
+                    void call();
+                }
+                """).build().compile();
+        assertThat(result.diagnostics().toString(), result.success(), is(true));
+        assertThat(Files.exists(result.sourceOutput().resolve("example/Repository__JdbcSupport2.java")), is(true));
+    }
+
+    @Test
+    void compilesLiteralAndConfiguredBindingsWithInheritedBridgeNames() {
+        String source = """
+                package example;
+                import io.helidon.data.Data;
+                import io.helidon.data.jdbc.Jdbc;
+                interface Names {
+                    Object io = new Object();
+                    interface GeneratedJdbcData { }
+                }
+                @Data.Repository @Data.Provider("jdbc")
+                public interface Repository extends Names {
+                    @Jdbc.Statement("{call literal(:value)}")
+                    @Jdbc.Execution(Jdbc.ExecutionType.CALL)
+                    void literal(Integer value);
+
+                    @Jdbc.Statement("${application.query:SELECT VALUE FROM ITEMS WHERE ID = :id}")
+                    String query(Integer id);
+                }
+                """;
+        for (boolean collision : List.of(false, true)) {
+            String declaration = collision ? source : source.replace("Object io = new Object();", "");
+            TestCompiler.Result result = compiler().addSource("example/Repository.java", declaration).build().compile();
+            String description = "collision=" + collision;
+            assertThat(description + ": " + result.diagnostics(), result.success(), is(true));
+            assertThat(description, Files.exists(result.sourceOutput().resolve("example/Repository__JdbcSupport.java")),
+                       is(collision));
         }
     }
 
@@ -568,14 +703,97 @@ class JdbcCallableGenerationTest {
     }
 
     @Test
-    void rejectsRepeatedOutputAndInvalidScale() {
-        TestCompiler.Result repeated = compile("""
-                @Jdbc.Statement("{call routine(:value, :value)}")
+    void preservesWideCallableMarkerLayout() throws IOException {
+        int width = 64;
+        List<String> outputs = IntStream.rangeClosed(1, width).mapToObj(index -> "out" + index).toList();
+        List<String> markers = new ArrayList<>(outputs.reversed());
+        markers.addAll(1, List.of("seed", "value", "seed"));
+        String sql = "{call routine(:" + String.join(", :", markers) + ")}";
+        String annotations = outputs.stream()
+                .map(name -> "@Jdbc.OutParameter(value = \"" + name + "\", type = JDBCType.INTEGER)")
+                .collect(joining("\n"));
+        TestCompiler.Result result = compile("""
+                @Jdbc.Statement("%1$s")
                 @Jdbc.OutParameter(value = "value", type = JDBCType.INTEGER)
-                int execute();
+                %2$s
+                void literal(@Data.Param("value") Integer input, @Data.Param("seed") int initial);
+
+                @Jdbc.Statement("${application.call:%1$s}")
+                @Jdbc.OutParameter(value = "value", type = JDBCType.INTEGER)
+                %2$s
+                void configured(@Data.Param("value") Integer input, @Data.Param("seed") int initial);
+                """.formatted(sql, annotations));
+        assertThat(result.diagnostics().toString(), result.success(), is(true));
+        String generated = Files.readString(result.sourceOutput().resolve("example/Repository__Jdbc.java"));
+
+        List<String> literal = new ArrayList<>();
+        literal.add(".out(\"value\", 3, JDBCType.INTEGER)");
+        List<String> configured = new ArrayList<>();
+        configured.add(".out(\"value\", JDBCType.INTEGER)");
+        for (int index = 0; index < width; index++) {
+            String name = outputs.get(index);
+            int position = index == width - 1 ? 1 : width + 3 - index;
+            literal.add(".out(\"" + name + "\", " + position + ", JDBCType.INTEGER)");
+            configured.add(".out(\"" + name + "\", JDBCType.INTEGER)");
+        }
+        assertThat("Literal registrations follow declaration order and use physical positions.",
+                   generated, stringContainsInOrder(literal));
+        assertThat("Configured registrations use logical names.", generated, stringContainsInOrder(configured));
+        assertThat("Every physical marker contributes to the literal count.",
+                   generated, containsString(".createGenerated(jdbcClient, SQL_LITERAL, " + markers.size() + ")"));
+        assertThat("The repeated input is bound at both positions, around the nullable INOUT value.",
+                   generated, stringContainsInOrder(".bind(2, initial)", ".bindNull(jdbcStatement, 3, JDBCType.INTEGER)",
+                                                    ".bind(3, input)", ".bind(4, initial)"));
+        assertThat("Configured input and output names retain their declaration order.", generated,
+                   containsString("List.of(\"value\", \"seed\", "
+                                         + outputs.stream().map(name -> "\"" + name + "\"").collect(joining(", ")) + ")"));
+        assertThat("The configured INOUT value binds a typed NULL by name.",
+                   generated, containsString(".bindNull(jdbcStatement, \"value\", JDBCType.INTEGER)"));
+    }
+
+    @Test
+    void checksMarkerCoverageBeforeMultiplicity() {
+        for (String arguments : List.of(":seed", ":seed, :value, :extra", ":seed, :value, :value, :extra")) {
+            for (String statement : List.of("%s", "${application.call:%s}")) {
+                String sql = statement.formatted("{call routine(" + arguments + ")}");
+                TestCompiler.Result result = compile("""
+                        @Jdbc.Statement("%s")
+                        @Jdbc.OutParameter(value = "value", type = JDBCType.INTEGER)
+                        void execute(int seed);
+                        """.formatted(sql));
+                assertThat(sql + "\n" + result.diagnostics(), result.success(), is(false));
+                assertThat(sql, result.diagnostics().toString(),
+                           containsString("Callable SQL markers must match every input and output declaration."));
+            }
+        }
+    }
+
+    @Test
+    void rejectsDuplicateOutputDeclarations() {
+        TestCompiler.Result result = compile("""
+                @Jdbc.Statement("{call routine(:value)}")
+                @Jdbc.OutParameter(value = "value", type = JDBCType.INTEGER)
+                @Jdbc.OutParameter(value = "value", type = JDBCType.SMALLINT)
+                void execute();
                 """);
-        assertThat(repeated.success(), is(false));
-        assertThat(String.join("\n", repeated.diagnostics()), containsString("exactly once"));
+        assertThat(result.diagnostics().toString(), result.success(), is(false));
+        assertThat(result.diagnostics().toString(), containsString("Callable output names must be unique."));
+    }
+
+    @Test
+    void rejectsRepeatedOutputAndInvalidScale() {
+        for (String sql : List.of("{call routine(:value, :value)}", "${application.call:{call routine(:value, :value)}}")) {
+            for (String parameter : List.of("", "Integer value")) {
+                TestCompiler.Result repeated = compile("""
+                        @Jdbc.Statement("%s")
+                        @Jdbc.OutParameter(value = "value", type = JDBCType.INTEGER)
+                        int execute(%s);
+                        """.formatted(sql, parameter));
+                String description = "SQL " + sql + " with parameters [" + parameter + "]";
+                assertThat(description + "\n" + repeated.diagnostics(), repeated.success(), is(false));
+                assertThat(description, repeated.diagnostics().toString(), containsString("exactly once"));
+            }
+        }
         TestCompiler.Result scale = compile("""
                 @Jdbc.Statement("{call routine(:value)}")
                 @Jdbc.OutParameter(value = "value", type = JDBCType.INTEGER, scale = 2)
@@ -1019,6 +1237,10 @@ import javax.lang.model.element.TypeElement;
                 @Jdbc.OutParameter Integer named(Integer input);
                 @Jdbc.Statement("{? = call routine()}")
                 @Jdbc.OutParameter Integer noArguments();
+
+                @Jdbc.Statement("{call routine(:return)}")
+                @Jdbc.Execution(Jdbc.ExecutionType.CALL)
+                void namedReturnArgument(@Data.Param("return") int input);
                 """);
         assertThat(result.diagnostics().toString(), result.success(), is(true));
     }

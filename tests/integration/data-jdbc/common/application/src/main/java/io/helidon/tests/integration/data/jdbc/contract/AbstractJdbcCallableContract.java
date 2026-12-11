@@ -1972,7 +1972,7 @@ public abstract class AbstractJdbcCallableContract extends AbstractJdbcCallableB
         Config sql = Config.just(ConfigSources.classpath("configured-statements/callable/" + resource + "/application.yaml"));
         values.putAll(sql.asMap().get());
         if (variant.equals("typed")) {
-            values.put("application.calls.typed", "{call sp_typed(:value, :selected)}");
+            values.put("application.calls.typed", "{call sp_typed_reordered(:selected, :value)}");
         }
         if (variant.equals("reordered")) {
             values.put("application.calls.values", "{call sp_values_reordered(:other, :value, :input)}");
