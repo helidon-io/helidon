@@ -15,7 +15,11 @@
  */
 package io.helidon.data.jdbc.codegen;
 
+import java.util.Iterator;
 import java.util.List;
+import java.util.NoSuchElementException;
+import java.util.Objects;
+import java.util.stream.IntStream;
 
 import io.helidon.common.types.TypeName;
 
@@ -25,15 +29,18 @@ import io.helidon.common.types.TypeName;
 final class JdbcCodegenTypes {
 
     static final TypeName CONFIG = TypeName.create("io.helidon.config.Config");
+    static final TypeName CONFIG_TYPE = TypeName.create("io.helidon.config.Config.Type");
     static final TypeName CONFIG_EXCEPTION = TypeName.create("io.helidon.config.ConfigException");
     static final TypeName DATA_EXCEPTION = TypeName.create("io.helidon.data.DataException");
     static final TypeName JDBC_CLIENT = TypeName.create("io.helidon.data.jdbc.JdbcClient");
+    static final TypeName JDBC_BATCH_RESULT = TypeName.create("io.helidon.data.jdbc.JdbcClient.BatchResult");
     static final TypeName JDBC_CLIENT_STATEMENT = TypeName.create("io.helidon.data.jdbc.JdbcClient.Statement");
     static final TypeName GENERATED_JDBC_DATA = TypeName.create("io.helidon.data.jdbc.GeneratedJdbcData");
     static final TypeName ROW_MAPPER = TypeName.create("io.helidon.data.jdbc.JdbcClient.RowMapper");
     static final TypeName JDBC_CLIENT_ANNOTATION = TypeName.create("io.helidon.data.jdbc.Jdbc.Client");
     static final TypeName JDBC_STATEMENT = TypeName.create("io.helidon.data.jdbc.Jdbc.Statement");
     static final TypeName JDBC_EXECUTION = TypeName.create("io.helidon.data.jdbc.Jdbc.Execution");
+    static final TypeName JDBC_BATCH_SIZE = TypeName.create("io.helidon.data.jdbc.Jdbc.BatchSize");
     static final TypeName JDBC_GENERATED_KEYS = TypeName.create("io.helidon.data.jdbc.Jdbc.GeneratedKeys");
     static final TypeName JDBC_ROW_MAPPER = TypeName.create("io.helidon.data.jdbc.Jdbc.RowMapper");
     static final TypeName DATA_PARAM = TypeName.create("io.helidon.data.Data.Param");
@@ -43,6 +50,12 @@ final class JdbcCodegenTypes {
     static final TypeName SERVICE_SINGLETON = TypeName.create("io.helidon.service.registry.Service.Singleton");
     static final TypeName SERVICE_NAMED = TypeName.create("io.helidon.service.registry.Service.Named");
     static final TypeName JDBC_TYPE = TypeName.create("java.sql.JDBCType");
+    static final TypeName ITERABLE = TypeName.create(Iterable.class);
+    static final TypeName ITERATOR = TypeName.create(Iterator.class);
+    static final TypeName INT_STREAM = TypeName.create(IntStream.class);
+    static final TypeName OBJECTS = TypeName.create(Objects.class);
+    static final TypeName ILLEGAL_ARGUMENT_EXCEPTION = TypeName.create(IllegalArgumentException.class);
+    static final TypeName NO_SUCH_ELEMENT_EXCEPTION = TypeName.create(NoSuchElementException.class);
     static final TypeName TX_MANDATORY = TypeName.create("io.helidon.transaction.Tx.Mandatory");
     static final TypeName TX_NEW = TypeName.create("io.helidon.transaction.Tx.New");
     static final TypeName TX_NEVER = TypeName.create("io.helidon.transaction.Tx.Never");

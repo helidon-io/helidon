@@ -62,6 +62,126 @@ mvn test -Ptests,jmh -pl :helidon-data-jdbc,:helidon-tests-benchmark-jmh -am \
     -Djdbc.client.creation.jmh.measurementIterations=1 -Djdbc.client.creation.jmh.measurementMillis=100 -ntp
 ```
 
+## JDBC batch capture
+
+[`JdbcBatchCaptureJmhBenchmark`](src/main/java/io/helidon/data/jdbc/JdbcBatchCaptureJmhBenchmark.java)
+measures batch capture before connection acquisition. Each invocation holds the complete set of captured bindings until
+it returns. Trial setup prepares application buffers and named SQL metadata.
+
+| Method | Workload |
+| --- | --- |
+| `indexedBinary` | Repeats the same binary input at multiple indexed markers within each item. |
+| `namedBinary` | Binds one binary input to repeated named markers. |
+| `indexedScalar` | Repeats an immutable string as a scalar control. |
+| `indexedMutatingBinary` | Mutates the final byte of the same array before each indexed bind. |
+| `indexedIndependentBinary` | Uses a distinct array for each indexed binary marker. |
+
+Each item also binds a scalar identifier. The following parameters control the captured inputs:
+
+| Parameter | Default values | Meaning |
+| --- | --- | --- |
+| `rowCount` | `32` | The number of items captured per invocation. |
+| `repetitions` | `1,8` | The number of physical markers for the binary or string input in each item. |
+| `payloadBytes` | `64,65536` | The length of each application byte array. This parameter does not affect the string control. |
+
+The default Maven benchmark runners do not select this class. Run it through the JMH command line. From the repository
+root, install the prerequisites and build the benchmark:
+
+```shell
+mvn -ntp -DskipTests install
+mvn -ntp -f tests/benchmark/jmh/pom.xml -DskipTests package dependency:build-classpath \
+    -Dmdep.outputFile=target/jdbc-batch-classpath
+JDBC_BATCH_CLASSPATH="tests/benchmark/jmh/target/classes:$(cat tests/benchmark/jmh/target/jdbc-batch-classpath)"
+```
+
+Run all five methods with the default input parameters, one thread, two forks, a fixed 256 MiB heap, and the GC profiler:
+
+```shell
+java -cp "$JDBC_BATCH_CLASSPATH" org.openjdk.jmh.Main \
+    '^io\.helidon\.data\.jdbc\.JdbcBatchCaptureJmhBenchmark\..*$' \
+    -t 1 -f 2 -wi 3 -w 1s -i 5 -r 1s -jvmArgs '-Xms256m -Xmx256m' \
+    -prof gc -rf json -rff tests/benchmark/jmh/target/jdbc-batch-capture.json
+```
+
+Override inputs with options such as `-p rowCount=1,32,128`. To check that the harness runs, select only `indexedBinary`
+and use `-p rowCount=1 -p repetitions=1 -p payloadBytes=64 -f 1 -wi 1 -w 100ms -i 1 -r 100ms`.
+Use full runs for performance comparisons.
+
+For comparisons, use identical benchmark source, JDKs, JVM settings, parameters, forks, and iteration settings across
+revisions. Rebuild and install the JDBC runtime in each checkout before building its benchmark. Save each revision's JSON
+under a separate result name and compare matching configurations, including the scalar, mutation, and distinct array
+controls. The legacy baseline file, reset option, and automatic regression checks described elsewhere in this README do
+not apply to these direct JMH runs.
+
+JMH reports average microseconds per capture. The GC profiler's `gc.alloc.rate.norm` reports bytes allocated per capture.
+Divide either number by `rowCount` for the cost per item. The benchmark ends at capture, so it excludes submission sizing,
+JDBC execution, driver buffering, and transaction completion. Use separate measurements for retained or peak heap usage.
+
+## JDBC batch results
+
+`JdbcBatchResultJmhBenchmark` measures generated `void` and `BatchResult` methods that call `Statement.executeBatch`.
+It covers literal and configured SQL with 0, 1, 32, 129, 4096, and 4097 items. Each item binds a string of 48 characters
+and a constant integer. Set `batchSize` to zero to select the overload without a size, or to 128 to select the generated
+method annotated with `@Jdbc.BatchSize(128)`.
+
+`discarded` calls the generated `void` method and returns a checksum of JDBC bindings, so the benchmark can observe the
+work while the batch result stays unused. `inspected` reads the total and every entry. `totalOnly` reads just the total,
+and `firstEntry` reads the first entry when present. `repeatedEntries` reads every entry twice and calls `entries()` on
+every indexed read. `evidence` creates a fresh accumulator on each invocation to measure how it records counts and freezes
+the result, without capture or JDBC dispatch.
+
+The JDBC doubles report zero for the first logical item and one for every later item. They reuse and overwrite a full
+submission buffer and prepare any short final buffer outside measurement. Setup checks each count and its input position.
+The execution measurements include proxy dispatch and binding costs. Use a separate database workload to measure throughput,
+driver memory use, or transaction costs.
+
+Build the matching runtime, generators, and benchmark from the repository root.
+
+```shell
+mvn -ntp -Ptests,-long-tests \
+    -pl tests/benchmark/jmh -am -DskipTests install
+mvn -ntp -f tests/benchmark/jmh/pom.xml \
+    dependency:build-classpath -Dmdep.outputFile=target/jdbc-batch-result-classpath
+JDBC_BATCH_RESULT_CLASSPATH="tests/benchmark/jmh/target/classes:$(cat tests/benchmark/jmh/target/jdbc-batch-result-classpath)"
+java -cp "$JDBC_BATCH_RESULT_CLASSPATH" org.openjdk.jmh.Main \
+    '^io\.helidon\.data\.jdbc\.JdbcBatchResultJmhBenchmark\.(discarded|inspected)$' \
+    -p rowCount=1,32,4096 -t 1 -f 3 -wi 5 -w 1s -i 5 -r 1s -foe true \
+    -jvmArgs '-Xms256m -Xmx256m -XX:+UseG1GC' -prof gc -rf json \
+    -rff tests/benchmark/jmh/target/jdbc-batch-result-baseline.json
+```
+
+Measure the selected baseline before changing result storage. Rebuild the changed runtime and rerun the identical benchmark
+with the same JDK, payloads, parameters, JVM settings, and measurement options. Use a separate JSON filename for each candidate.
+Record source revisions or content hashes for every runtime variant and the unchanged benchmark. When the harness changes,
+remeasure the baseline with that harness. Preserve existing local corrections when preparing a comparison baseline.
+
+Divide microseconds per invocation and `gc.alloc.rate.norm` bytes per invocation by `rowCount` to report the cost per item.
+Report costs per invocation for empty batches. Check variation across forks and extend runs when results are unstable.
+Compare the reading controls as well as `discarded` to see whether a change shifts work to `entries()` or indexed reads.
+Use separate measurements for retained or peak heap usage.
+
+Run controls for empty batches and short final submissions with `-p rowCount=0,129,4097`. Before measuring variants,
+check that every workload runs with `-f 0 -wi 0 -i 1 -r 20ms`. Use the full measurement settings to compare performance.
+Measure the reading controls on small and bulk inputs:
+
+```shell
+java -cp "$JDBC_BATCH_RESULT_CLASSPATH" org.openjdk.jmh.Main \
+    '^io\.helidon\.data\.jdbc\.JdbcBatchResultJmhBenchmark\.(totalOnly|firstEntry|repeatedEntries)$' \
+    -p configured=false -p batchSize=0 -p rowCount=1,4096 -t 1 -f 3 -wi 5 -w 1s -i 5 -r 1s \
+    -foe true -jvmArgs '-Xms256m -Xmx256m -XX:+UseG1GC' -prof gc -rf json \
+    -rff tests/benchmark/jmh/target/jdbc-batch-reading-baseline.json
+```
+
+Run the isolated control separately to avoid repeating it for configuration and submission settings that it does not use:
+
+```shell
+java -cp "$JDBC_BATCH_RESULT_CLASSPATH" org.openjdk.jmh.Main \
+    '^io\.helidon\.data\.jdbc\.JdbcBatchResultJmhBenchmark\.evidence$' \
+    -p configured=false -p batchSize=0 -p rowCount=1,32,4096 -t 1 -f 3 -wi 5 -w 1s -i 5 -r 1s \
+    -foe true -jvmArgs '-Xms256m -Xmx256m -XX:+UseG1GC' -prof gc -rf json \
+    -rff tests/benchmark/jmh/target/jdbc-batch-evidence-baseline.json
+```
+
 ## Messaging runtime
 
 The messaging benchmarks separate payload and batch construction, runtime dispatch, singleton-versus-batch

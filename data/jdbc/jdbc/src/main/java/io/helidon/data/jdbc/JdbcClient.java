@@ -15,9 +15,11 @@
  */
 package io.helidon.data.jdbc;
 
+import java.sql.JDBCType;
 import java.util.List;
 import java.util.Objects;
 import java.util.Optional;
+import java.util.OptionalLong;
 import java.util.function.Consumer;
 import java.util.function.Supplier;
 
@@ -99,7 +101,7 @@ public interface JdbcClient extends RuntimeType.Api<JdbcClientConfig> {
      * one {@link java.sql.PreparedStatement}. Helidon does not parse database
      * grammar, split scripts, or validate statement boundaries specific to a
      * database. The supported contract therefore requires exactly one SQL
-     * statement. SQL scripts, batches, compound or multiple statement strings
+     * statement. SQL scripts, compound or multiple statement strings
      * specific to a JDBC driver, stored procedure calls, SQL that controls
      * transactions, and commands that change connection or session state,
      * including auto-commit mode, are not supported.
@@ -193,6 +195,171 @@ public interface JdbcClient extends RuntimeType.Api<JdbcClientConfig> {
     }
 
     /**
+     * Binds one batch item on the thread that started the batch.
+     *
+     * @param <T> The application supplies items of this type.
+     */
+    @Api.Incubating
+    @FunctionalInterface
+    interface BatchBinder<T> {
+        /**
+         * Assigns every physical JDBC parameter position exactly once for this item.
+         *
+         * @param bindings The view must not be {@code null}. It is valid only while this callback is running
+         *                 and on the thread that invoked it.
+         * @param item The item supplies application values and must not be {@code null}.
+         * @throws NullPointerException The binding view or item is null.
+         */
+        void bind(BatchBindings bindings, T item);
+    }
+
+    /**
+     * Captures one item's parameter values. Only the calling thread may use this view while the binder callback runs.
+     */
+    @Api.Incubating
+    interface BatchBindings {
+        /**
+         * Binds a supported scalar at one physical JDBC parameter position.
+         * Binding copies byte arrays and SQL date, time, and timestamp values, preserving timestamp nanoseconds.
+         *
+         * @param index The position starts at one.
+         * @param value The scalar value must not be null.
+         * @return This view supports further assignments.
+         * @throws NullPointerException The value is null.
+         * @throws IllegalArgumentException The position is out of range or already assigned, or the scalar type is unsupported.
+         * @throws IllegalStateException The callback has ended or the call is on another thread.
+         */
+        BatchBindings bind(int index, Object value);
+
+        /**
+         * Binds one scalar to every position for the given input name.
+         * {@link JdbcClient#prepare(String)} takes names from SQL markers.
+         * {@link JdbcClient#prepare(String, List)} can also name positional inputs.
+         * All destination positions are validated before any assignment. A position assigned through both
+         * a name and an index is a duplicate assignment.
+         * Mutable values are copied as described by {@link #bind(int, Object)}.
+         *
+         * @param name The name identifies a logical input without a colon prefix.
+         * @param value The scalar value must not be null.
+         * @return This view supports further assignments.
+         * @throws NullPointerException The name or value is null.
+         * @throws IllegalArgumentException The name is unknown or ambiguous, a position is assigned, or the type is unsupported.
+         * @throws IllegalStateException The callback has ended, the call is on another thread, or no prepared definition exists.
+         * @throws UnsupportedOperationException The provider does not support named batch bindings.
+         */
+        @Api.Since("28.0.0")
+        default BatchBindings bind(String name, Object value) {
+            Objects.requireNonNull(name, "The bind name must not be null.");
+            Objects.requireNonNull(value, "The bind value must not be null.");
+            throw new UnsupportedOperationException("This JDBC provider does not support named batch bindings.");
+        }
+
+        /**
+         * Captures an explicitly typed SQL NULL.
+         * The provider rejects {@code NULL}, {@code REF_CURSOR}, {@code ARRAY}, {@code DISTINCT},
+         * {@code JAVA_OBJECT}, {@code REF}, and {@code STRUCT}.
+         *
+         * @param index The position starts at one.
+         * @param type The standard JDBC type must support a null without a database type name.
+         * @return This view supports further assignments.
+         * @throws NullPointerException The type is null.
+         * @throws IllegalArgumentException The position is out of range or already assigned, or the JDBC type is unsupported.
+         * @throws IllegalStateException The callback has ended or the call is on another thread.
+         */
+        BatchBindings bindNull(int index, JDBCType type);
+
+        /**
+         * Binds a typed SQL NULL to every position for the given input name.
+         * This method uses the same name resolution and duplicate assignment checks as {@link #bind(String, Object)}.
+         * It accepts the same JDBC types as {@link #bindNull(int, JDBCType)}.
+         *
+         * @param name The name identifies a logical input without a colon prefix.
+         * @param type The standard JDBC type must support a null without a database type name.
+         * @return This view supports further assignments.
+         * @throws NullPointerException The name or type is null.
+         * @throws IllegalArgumentException The name is unknown or ambiguous, a position is assigned, or the type is unsupported.
+         * @throws IllegalStateException The callback has ended, the call is on another thread, or no prepared definition exists.
+         * @throws UnsupportedOperationException The provider does not support named batch bindings.
+         */
+        @Api.Since("28.0.0")
+        default BatchBindings bindNull(String name, JDBCType type) {
+            Objects.requireNonNull(name, "The bind name must not be null.");
+            Objects.requireNonNull(type, "The JDBC type must not be null.");
+            throw new UnsupportedOperationException("This JDBC provider does not support named batch bindings.");
+        }
+    }
+
+    /**
+     * Holds immutable execution outcomes independently of the input items and JDBC resources.
+     * A successful batch contains only {@link Status#EXACT_COUNT} or {@link Status#SUCCESS_NO_INFO} entries.
+     * Use the transaction outcome to determine whether changes were committed or rolled back.
+     */
+    @Api.Incubating
+    interface BatchResult {
+        /**
+         * Returns an immutable list of outcomes in the order Helidon encountered the input items.
+         *
+         * @return Each captured item has one entry.
+         */
+        List<Entry> entries();
+
+        /**
+         * Returns the total number of affected rows when every item has an exact count and the sum fits in a {@code long}.
+         *
+         * @return An empty batch has an exact total of zero. The optional is empty if the total is unknown or overflows.
+         */
+        OptionalLong totalUpdateCount();
+
+        /**
+         * Describes the outcome information available for a batch item.
+         */
+        enum Status {
+            /**
+             * The driver reported an exact nonnegative count.
+             */
+            EXACT_COUNT,
+            /**
+             * Execution succeeded without an exact count.
+             */
+            SUCCESS_NO_INFO,
+            /**
+             * The driver explicitly reported failure.
+             */
+            EXECUTE_FAILED,
+            /**
+             * The available counts leave this item's execution outcome unknown.
+             */
+            NOT_REPORTED
+        }
+
+        /**
+         * Provides the input position, execution status, and optional update count for one batch item.
+         */
+        interface Entry {
+            /**
+             * Returns the input item position, starting at zero.
+             *
+             * @return The index equals the position of this entry in {@link BatchResult#entries()}.
+             */
+            int itemIndex();
+
+            /**
+             * Returns this item's execution status based on the available counts.
+             *
+             * @return The status describes execution without establishing commit or rollback.
+             */
+            Status status();
+
+            /**
+             * Returns the number of rows affected by this item when the driver reports an exact count.
+             *
+             * @return The count is present only for {@link Status#EXACT_COUNT} and may be zero.
+             */
+            OptionalLong updateCount();
+        }
+    }
+
+    /**
      * Describes one prepared JDBC operation.
      * <p>
      * Bind positions use JDBC indexes, which start at one. The stage accepts
@@ -200,6 +367,73 @@ public interface JdbcClient extends RuntimeType.Api<JdbcClientConfig> {
      */
     @Api.Incubating
     interface Statement {
+
+        /**
+         * Executes a prepared DML batch after capturing all parameter values.
+         * Helidon traverses the source once and calls the binder once per item before acquiring JDBC resources.
+         * The application owns the source and is responsible for closing it if needed. Use a finite, bounded source
+         * because Helidon holds all bindings and copies of bound mutable values in memory for execution.
+         * <p>
+         * Starting capture consumes the statement, including for empty input or a capture failure.
+         * Empty input returns an empty result with an exact total of zero and uses no binder calls or JDBC resources.
+         * Source and callback failures propagate unchanged. If the statement has ordinary bindings, Helidon rejects the
+         * batch before capture and leaves the statement available for ordinary execution.
+         * <p>
+         * The batch uses any applicable existing transaction. Successful nonempty batches make one JDBC submission.
+         * Helidon creates no transaction and performs no retries. A fresh statement from {@link JdbcClient#prepare(String)}
+         * or {@link JdbcClient#prepare(String, List)} supports the same operation. Named bindings use the names in that
+         * definition. Indexed bindings use physical JDBC positions.
+         *
+         * @param items The source supplies items in encounter order. Each item must not be {@code null}.
+         * @param binder The callback binds every physical position exactly once for each item.
+         * @param <T> The type represents an application item.
+         * @return The result contains immutable outcomes for every captured item.
+         * @throws NullPointerException A source, binder, or item is null.
+         * @throws IllegalStateException The stage is consumed or an item does not bind every physical position.
+         * @throws IllegalArgumentException The statement already has bindings or a captured binding is invalid.
+         * @throws JdbcBatchException JDBC setup, execution, or cleanup fails, or the driver returns invalid counts.
+         * @throws UnsupportedOperationException The provider does not support batching.
+         */
+        default <T> BatchResult executeBatch(Iterable<T> items, BatchBinder<? super T> binder) {
+            Objects.requireNonNull(items, "The batch source must not be null.");
+            Objects.requireNonNull(binder, "The batch binder must not be null.");
+            throw new UnsupportedOperationException("This JDBC provider does not support batch execution.");
+        }
+
+        /**
+         * Executes a batch in order, with at most {@code batchSize} parameter sets per JDBC submission.
+         * This overload follows the capture, binding, statement lifetime, and ownership rules of
+         * {@link #executeBatch(Iterable, BatchBinder)}, including for empty input.
+         * <p>
+         * Nonempty input uses one connection lease and one prepared statement. Helidon adds each item once and submits
+         * only groups that contain items.
+         * A submission failure stops later submissions. The result indexes items across the entire input and preserves
+         * the outcomes of completed submissions and any counts attributable to items in the failed submission.
+         * <p>
+         * The size limits each JDBC submission. Helidon still captures all bindings at once and uses the same transaction
+         * for all submissions when a transaction applies. Partition the input yourself to limit capture memory or use
+         * separate transaction boundaries.
+         *
+         * @param items The source supplies items in encounter order. Each item must not be {@code null}.
+         * @param batchSize The maximum number of parameter sets per JDBC submission must be greater than zero.
+         * @param binder The callback binds every physical position exactly once for each item.
+         * @param <T> The type represents an application item.
+         * @return The result contains immutable outcomes for every captured item.
+         * @throws NullPointerException A source, binder, or item is null.
+         * @throws IllegalArgumentException The size is not positive, the statement already has bindings,
+         *                                  or a captured binding is invalid.
+         * @throws IllegalStateException The stage is consumed or an item does not bind every physical position.
+         * @throws JdbcBatchException JDBC setup, execution, clearing, or cleanup fails, or the driver returns invalid counts.
+         * @throws UnsupportedOperationException The provider does not support explicit batch submission sizing.
+         */
+        default <T> BatchResult executeBatch(Iterable<T> items, int batchSize, BatchBinder<? super T> binder) {
+            Objects.requireNonNull(items, "The batch source must not be null.");
+            Objects.requireNonNull(binder, "The batch binder must not be null.");
+            if (batchSize < 1) {
+                throw new IllegalArgumentException("The batch size must be greater than zero.");
+            }
+            throw new UnsupportedOperationException("This JDBC provider does not support explicit batch submission sizing.");
+        }
 
         /**
          * Binds a supported scalar value that is not {@code null}.
@@ -214,7 +448,7 @@ public interface JdbcClient extends RuntimeType.Api<JdbcClientConfig> {
         Statement bind(int index, Object value);
 
         /**
-         * Binds a supported nonnull scalar to every physical position of a logical input.
+         * Binds a supported scalar value that is not {@code null} to every physical position of a logical input.
          * All destination slots are validated before any assignment.
          *
          * @param name The name identifies a logical input without a colon.

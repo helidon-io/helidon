@@ -17,6 +17,7 @@
 package io.helidon.codegen.test.codegen.use;
 
 import java.io.IOException;
+import java.io.StringWriter;
 import java.io.UncheckedIOException;
 import java.io.Writer;
 import java.net.URL;
@@ -24,6 +25,7 @@ import java.net.URLClassLoader;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.List;
+import java.util.Map;
 import java.util.Set;
 import java.util.stream.Stream;
 
@@ -502,6 +504,41 @@ public class TypeNameContentCodegenTest {
                 //...
                 """.formatted(expectedAnnotationLiteral, expectedLiteral, expectedLiteral)));
         assertClassGenerated(result, "AnnotatedString");
+    }
+
+    @Test
+    void qualifiesEnclosingTypeHiddenByInheritedMember() throws IOException {
+        TypeName entry = TypeName.builder(TypeName.create(Map.Entry.class))
+                .addTypeArgument(TypeNames.STRING)
+                .addTypeArgument(TypeNames.STRING)
+                .build();
+        var writer = new StringWriter();
+        ClassModel.builder()
+                .packageName(PACKAGE_NAME)
+                .name("GeneratedMapEntry")
+                .addInterface(PACKAGE_NAME + ".MapEntryContract")
+                .qualifyType(TypeNames.MAP)
+                .addMethod(method -> method.name("accept").addParameter(parameter -> parameter.name("entry").type(entry)))
+                .build()
+                .write(writer);
+
+        TestCompiler.Result result = TestCompiler.builder()
+                .currentRelease()
+                .printDiagnostics(false)
+                .addSource(PACKAGE_PATH + "/MapEntryContract.java", """
+                        package %s;
+
+                        public interface MapEntryContract {
+                            record Map() { }
+
+                            void accept(java.util.Map.Entry<String, String> entry);
+                        }
+                        """.formatted(PACKAGE_NAME))
+                .addSource(PACKAGE_PATH + "/GeneratedMapEntry.java", writer.toString())
+                .build()
+                .compile();
+        assertThat("The generated override must compile with an inherited Map type.\n" + result.diagnostics(),
+                   result.success(), is(true));
     }
 
     private static Stream<Arguments> annotationStrings() {

@@ -192,10 +192,11 @@ List<String> names = jdbcClient.create("""
         .list();
 ```
 
-Each bound value must be a nonnull
-[supported scalar type](declarative.md#supported-scalar-types). Because the
-imperative API does not support typed null bindings, an operation that needs SQL
-`NULL` includes it in the SQL and uses a separate statement for that case.
+`Statement.bind` requires a non-null
+[supported scalar value](declarative.md#supported-scalar-types). If an ordinary
+operation needs SQL `NULL`, use a separate statement with `NULL` in the SQL.
+For batches, use `BatchBindings.bindNull` with an explicit JDBC type. See
+[Batch Processing](batch.md#imperative-applications).
 
 Parameter markers represent values rather than SQL structure. Identifiers,
 operators, and sort directions remain values selected and controlled by the

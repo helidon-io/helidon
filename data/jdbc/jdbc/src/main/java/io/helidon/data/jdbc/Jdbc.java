@@ -48,8 +48,9 @@ public final class Jdbc {
      */
     public enum ExecutionType {
         /**
-         * Allows code generation to infer query or update behavior from the method
-         * signature and its JDBC annotations.
+         * Infers query, update, or batch execution from the method signature and its JDBC annotations.
+         * The return type must be exactly {@link JdbcClient.BatchResult} to infer batch execution.
+         * Row mapping and generated keys can select another operation. Batch sources alone do not select batch execution.
          */
         AUTO,
 
@@ -61,7 +62,37 @@ public final class Jdbc {
         /**
          * Executes the statement as an update.
          */
-        UPDATE
+        UPDATE,
+
+        /**
+         * Submits captured parameter sets as a prepared DML batch.
+         * The statement can use literal or configured SQL. The method must return {@code void} or
+         * {@link JdbcClient.BatchResult}. Select {@code BATCH} explicitly for a {@code void} method.
+         * {@link #AUTO} can infer {@code BATCH} from an exact {@link JdbcClient.BatchResult} return type.
+         * Use a separate operation for generated keys or row mapping.
+         */
+        BATCH
+    }
+
+    /**
+     * Limits the number of parameter sets in each JDBC batch submission.
+     * Use a positive value on a method that already resolves to {@link ExecutionType#BATCH}.
+     * The limit applies to literal and configured SQL.
+     * <p>
+     * Helidon holds all captured bindings in memory before acquiring JDBC resources. All submissions share one
+     * connection and prepared statement and follow the same transaction rules as an unsized batch. Without this
+     * annotation, a successful nonempty batch makes one JDBC submission.
+     */
+    @Target(ElementType.METHOD)
+    @Retention(RetentionPolicy.CLASS)
+    public @interface BatchSize {
+
+        /**
+         * Returns the maximum number of parameter sets in one JDBC submission.
+         *
+         * @return The maximum must be greater than zero.
+         */
+        int value();
     }
 
     /**
@@ -92,16 +123,18 @@ public final class Jdbc {
      * such as {@code "${application.orders.find}"}, with an optional SQL default.
      * Literal and configured SQL support named, positional, or no markers and must
      * not mix marker styles. Named markers match effective
-     * {@link io.helidon.data.Data.Param} aliases or reliable Java parameter names.
+     * {@link io.helidon.data.Data.Param} aliases, reliable Java parameter names, or
+     * flat record component names for batch inputs.
      * A method with any explicit or inherited alias requires named SQL. Positional
      * markers bind arguments in declaration order with an exact marker count.
+     * Batch methods expand record sources into scalar inputs in record component order.
      * <p>
      * A repository invocation supplies the SQL, after rewriting any named bind
      * markers, to the driver as one {@link java.sql.PreparedStatement}. Helidon
      * validates the repository method and bind markers but does not parse
      * database grammar, split scripts, or validate statement boundaries
      * specific to a database. The literal or configured SQL must therefore describe
-     * exactly one SQL statement. SQL scripts, batches, compound or multiple statement
+     * exactly one SQL statement. SQL scripts, compound or multiple statement
      * strings specific to a JDBC driver, stored procedure calls, SQL that
      * controls transactions, and commands that change connection or session
      * state, including auto-commit mode, are not supported.
@@ -133,7 +166,8 @@ public final class Jdbc {
          * A reference uses the owning registry's root configuration at repository activation.
          * Resolved SQL remains fixed until a new repository is created. Named or positional
          * markers are supported, but they must not be mixed. Positional markers bind method
-         * arguments in declaration order. Methods with effective {@link io.helidon.data.Data.Param}
+         * arguments in declaration order, expanding batch record sources in component order.
+         * Methods with effective {@link io.helidon.data.Data.Param}
          * aliases require named markers. SQL and inline defaults are trusted application input.
          * Inline defaults remain visible in source, classfiles, and generated literals.
          *
