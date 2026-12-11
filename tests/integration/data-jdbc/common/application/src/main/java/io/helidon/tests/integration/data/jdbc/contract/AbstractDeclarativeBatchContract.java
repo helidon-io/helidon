@@ -25,6 +25,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Optional;
+import java.util.OptionalLong;
 import java.util.Set;
 import java.util.function.BiFunction;
 
@@ -43,6 +44,7 @@ import io.helidon.transaction.TxException;
 import org.junit.jupiter.api.Test;
 
 import static org.hamcrest.CoreMatchers.is;
+import static org.hamcrest.CoreMatchers.not;
 import static org.hamcrest.CoreMatchers.sameInstance;
 import static org.hamcrest.MatcherAssert.assertThat;
 import static org.junit.jupiter.api.Assertions.assertThrows;
@@ -112,7 +114,8 @@ public abstract class AbstractDeclarativeBatchContract extends AbstractJdbcBatch
             assertThat("The " + mode + " batch must accept empty input.",
                        execute.apply(List.of(), new long[0]).totalUpdateCount().orElseThrow(), is(0L));
             List<String> names = List.of("adapter-" + mode + "-one", "adapter-" + mode + "-two");
-            assertThrows(IllegalArgumentException.class, () -> execute.apply(names, new long[] {1}));
+            assertThrows(IllegalArgumentException.class, () -> execute.apply(names, new long[] {1}),
+                         "The " + mode + " batch must reject unequal sources.");
             assertThat("The " + mode + " batch must reject unequal sources before writing.",
                        fixture.committedByName(names.getFirst()), is(Optional.empty()));
             assertThat("The " + mode + " batch must update both aligned items.",
@@ -131,7 +134,7 @@ public abstract class AbstractDeclarativeBatchContract extends AbstractJdbcBatch
                            execute.apply(List.of("adapter-rollback-one", "adapter-rollback-two"), new long[] {1, 2})
                                    .totalUpdateCount().orElseThrow(), is(2L));
                 throw expected;
-            }));
+            }), "The " + mode + " batch must propagate the failure that rolls back the transaction.");
             assertThat("The " + mode + " batch must preserve the application failure.",
                        failure.getCause(), sameInstance(expected));
             assertThat("The " + mode + " batch must leave the first committed row unchanged after rollback.",
@@ -209,40 +212,55 @@ public abstract class AbstractDeclarativeBatchContract extends AbstractJdbcBatch
     @Test
     protected final void sizedConfiguredRepositoriesExecuteSupportedShapesAndRejectLateAlignmentFailures() {
         for (String variant : List.of("", "reordered/", "positional/")) {
+            String scenario = "The sized batch with " + configurationName(variant) + " SQL";
             restartBatch(batchConfiguration(variant));
             BatchRepository repository = service(BatchRepository.class);
             DatabaseFixture fixture = service(DatabaseFixture.class);
-            assertThat(repository.sizedConfigured(oneShot(List.of("sized-config-one", "sized-config-two", "sized-config-three")),
-                                                 null).entries().size(), is(3));
-            assertThat(fixture.committedByName("sized-config-three").orElseThrow().email(), is(Optional.empty()));
+            assertThat(scenario + " must insert all three items.",
+                       repository.sizedConfigured(oneShot(List.of("sized-config-one", "sized-config-two", "sized-config-three")),
+                                                  null).entries().size(), is(3));
+            assertThat(scenario + " must commit the final insert with a null email.",
+                       fixture.committedByName("sized-config-three").map(ContactView::email), is(Optional.of(Optional.empty())));
             repository.sizedSet(new LinkedHashSet<>(List.of("sized-set-one", "sized-set-two", "sized-set-three")));
-            assertThat(fixture.committedByName("sized-set-three").isPresent(), is(true));
-            assertThat(repository.sizedRecords(oneShot(List.of(new BatchRepository.Change("sized-record-one", null, 1),
-                    new BatchRepository.Change("sized-record-two", "two@example.test", 2),
-                    new BatchRepository.Change("sized-record-last", null, 1))).iterator()).entries().size(), is(3));
-            assertThat(repository.sizedArrays(new String[] {"first@example.test", null, "last@example.test"}, 1, 2, 1)
+            assertThat(scenario + " must commit the final set item.",
+                       fixture.committedByName("sized-set-three"), not(Optional.empty()));
+            assertThat(scenario + " must return all three record outcomes.",
+                       repository.sizedRecords(oneShot(List.of(new BatchRepository.Change("sized-record-one", null, 1),
+                               new BatchRepository.Change("sized-record-two", "two@example.test", 2),
+                               new BatchRepository.Change("sized-record-last", null, 1))).iterator()).entries().size(), is(3));
+            assertThat(scenario + " must return all three array outcomes.",
+                       repository.sizedArrays(new String[] {"first@example.test", null, "last@example.test"}, 1, 2, 1)
                                .entries().size(), is(3));
-            assertThat(repository.sizedDuplicates(oneShot(List.of(new BatchRepository.Replacement("sized-renamed-one"),
-                    new BatchRepository.Replacement("sized-renamed-two"),
-                    new BatchRepository.Replacement("sized-renamed-three"))),
-                    List.of(new BatchRepository.Expected(1, "sized-record-last"),
-                            new BatchRepository.Expected(1, "sized-renamed-one"),
-                            new BatchRepository.Expected(1, "sized-renamed-two")).iterator()).entries().size(), is(3));
-            assertThat(fixture.committedByName("sized-renamed-three").orElseThrow().id(), is(1L));
-            assertThat(repository.sizedAliases(
-                    oneShot(List.of("sized-alias-one", "sized-alias-two", "sized-alias-last")).iterator(),
-                    null, 1, 2, 1).entries().size(), is(3));
+            assertThat(scenario + " must return all three outcomes for duplicate component names.",
+                       repository.sizedDuplicates(oneShot(List.of(new BatchRepository.Replacement("sized-renamed-one"),
+                               new BatchRepository.Replacement("sized-renamed-two"),
+                               new BatchRepository.Replacement("sized-renamed-three"))),
+                               List.of(new BatchRepository.Expected(1, "sized-record-last"),
+                                       new BatchRepository.Expected(1, "sized-renamed-one"),
+                                       new BatchRepository.Expected(1, "sized-renamed-two")).iterator()).entries().size(), is(3));
+            assertThat(scenario + " must commit the last rename for contact 1.",
+                       fixture.committedByName("sized-renamed-three").map(ContactView::id), is(Optional.of(1L)));
+            assertThat(scenario + " must return all three outcomes for aliased inputs.",
+                       repository.sizedAliases(
+                               oneShot(List.of("sized-alias-one", "sized-alias-two", "sized-alias-last")).iterator(),
+                               null, 1, 2, 1).entries().size(), is(3));
             assertThrows(IllegalArgumentException.class,
                     () -> repository.sizedArrays(new String[] {"invalid-one", "invalid-two", "invalid-three", "invalid-four"},
-                                                  1, 2, 1));
-            assertThat(fixture.committedByName("sized-alias-last").orElseThrow().email(), is(Optional.empty()));
-            assertThat(repository.sizedConfigured(oneShot(List.of()), null).totalUpdateCount().orElseThrow(), is(0L));
-            assertThat(repository.sizedArrays(new String[0], new long[0]).totalUpdateCount().orElseThrow(), is(0L));
+                                                  1, 2, 1), scenario + " must reject unequal arrays.");
+            assertThat(scenario + " must leave the stored email unchanged after rejecting unequal arrays.",
+                       fixture.committedByName("sized-alias-last").map(ContactView::email), is(Optional.of(Optional.empty())));
+            assertThat(scenario + " must report zero for an empty iterable.",
+                       repository.sizedConfigured(oneShot(List.of()), null).totalUpdateCount(), is(OptionalLong.of(0)));
+            assertThat(scenario + " must report zero for empty arrays.",
+                       repository.sizedArrays(new String[0], new long[0]).totalUpdateCount(), is(OptionalLong.of(0)));
             assertThrows(NullPointerException.class, () -> repository.sizedRecords(
                     Arrays.asList(new BatchRepository.Change("invalid-first", null, 1),
-                                  new BatchRepository.Change("invalid-second", null, 2), null).iterator()));
-            assertThat(fixture.committedByName("invalid-first"), is(Optional.empty()));
-            assertThat(fixture.committedByName("invalid-second"), is(Optional.empty()));
+                                  new BatchRepository.Change("invalid-second", null, 2), null).iterator()),
+                         scenario + " must reject a null record after the first two items.");
+            assertThat(scenario + " must leave the first record uncommitted after capture fails.",
+                       fixture.committedByName("invalid-first"), is(Optional.empty()));
+            assertThat(scenario + " must leave the second record uncommitted after capture fails.",
+                       fixture.committedByName("invalid-second"), is(Optional.empty()));
         }
     }
 
@@ -274,43 +292,70 @@ public abstract class AbstractDeclarativeBatchContract extends AbstractJdbcBatch
     @Test
     protected final void configuredRepositoriesLoadYamlAcrossAllSupportedSourceShapes() {
         for (String variant : List.of("", "reordered/", "positional/")) {
+            String scenario = "The batch with " + configurationName(variant) + " SQL";
             restartBatch(batchConfiguration(variant));
             BatchRepository repository = service(BatchRepository.class);
             DatabaseFixture fixture = service(DatabaseFixture.class);
-            assertThat(repository.configuredInsert(oneShot(List.of("configured-one", "configured-two")), null)
+            assertThat(scenario + " must return two insert outcomes.",
+                       repository.configuredInsert(oneShot(List.of("configured-one", "configured-two")), null)
                                .entries().size(), is(2));
-            assertThat(fixture.committedByName("configured-one").orElseThrow().email(), is(Optional.empty()));
-            assertThat(repository.configuredAuto(oneShot(List.of("configured-auto")), "auto@example.test")
+            assertThat(scenario + " must commit the first insert with a null email.",
+                       fixture.committedByName("configured-one").map(ContactView::email), is(Optional.of(Optional.empty())));
+            assertThat(scenario + " must infer a batch and return one outcome.",
+                       repository.configuredAuto(oneShot(List.of("configured-auto")), "auto@example.test")
                                .entries().size(), is(1));
             repository.configuredVoid(oneShot(List.of("configured-void")), null);
-            assertThat(fixture.committedByName("configured-void").isPresent(), is(true));
-            assertThat(repository.configuredSet(new LinkedHashSet<>(List.of("set-z", "set-a"))).entries().size(), is(2));
-            assertThat(client().create("SELECT NAME FROM CONTACT WHERE NAME LIKE 'set-%' ORDER BY ID")
+            assertThat(scenario + " must commit the insert from a void method.",
+                       fixture.committedByName("configured-void"), not(Optional.empty()));
+            assertThat(scenario + " must return outcomes for both set items.",
+                       repository.configuredSet(new LinkedHashSet<>(List.of("set-z", "set-a"))).entries().size(), is(2));
+            assertThat(scenario + " must insert set items in encounter order.",
+                       client().create("SELECT NAME FROM CONTACT WHERE NAME LIKE 'set-%' ORDER BY ID")
                                .map(String.class).list(), is(List.of("set-z", "set-a")));
-            assertThat(repository.configuredRecords(oneShot(List.of(new BatchRepository.Change("record-one", null, 1),
-                    new BatchRepository.Change("record-two", "two@example.test", 2))).iterator()).entries().size(), is(2));
-            assertThat(fixture.committedByName("record-one").orElseThrow().email(), is(Optional.empty()));
-            assertThat(repository.configuredArrays(new String[] {"one@example.test", null}, 1, 2).entries().size(), is(2));
-            assertThat(repository.configuredDuplicates(oneShot(List.of(new BatchRepository.Replacement("renamed"))),
-                    oneShot(List.of(new BatchRepository.Expected(1, "record-one"))).iterator()).entries().size(), is(1));
-            assertThat(fixture.committedByName("renamed").orElseThrow().id(), is(1L));
-            assertThat(repository.configuredAligned(oneShot(List.of(new BatchRepository.Change("aligned", null, 1))),
-                    oneShot(List.of(new BatchRepository.Rename("excluded", 1))).iterator()).entries().size(), is(1));
-            assertThat(repository.configuredAliases(oneShot(List.of("aliased")).iterator(), null, 2).entries().size(), is(1));
-            assertThat(repository.configuredInherited(oneShot(List.of("inherited")), null).entries().size(), is(1));
-            assertThat(repository.configuredWithoutNames(oneShot(List.of("without-metadata")), null).entries().size(), is(1));
-            assertThat(fixture.committedByName("without-metadata").orElseThrow().email(), is(Optional.empty()));
-            assertThat(repository.configuredBinary(oneShot(Arrays.asList(new byte[] {3, 4}, null)), 1).entries().size(), is(2));
-            assertThat(client().create("SELECT BYTES_VALUE FROM SCALAR_VALUE WHERE ID = 1").map(byte[].class).optional(),
+            assertThat(scenario + " must return outcomes for both records.",
+                       repository.configuredRecords(oneShot(List.of(new BatchRepository.Change("record-one", null, 1),
+                               new BatchRepository.Change("record-two", "two@example.test", 2))).iterator()).entries().size(),
+                       is(2));
+            assertThat(scenario + " must commit the first record with a null email.",
+                       fixture.committedByName("record-one").map(ContactView::email), is(Optional.of(Optional.empty())));
+            assertThat(scenario + " must return outcomes for both array items.",
+                       repository.configuredArrays(new String[] {"one@example.test", null}, 1, 2).entries().size(), is(2));
+            assertThat(scenario + " must bind records with duplicate component names.",
+                       repository.configuredDuplicates(oneShot(List.of(new BatchRepository.Replacement("renamed"))),
+                               oneShot(List.of(new BatchRepository.Expected(1, "record-one"))).iterator()).entries().size(),
+                       is(1));
+            assertThat(scenario + " must commit the rename for contact 1.",
+                       fixture.committedByName("renamed").map(ContactView::id), is(Optional.of(1L)));
+            assertThat(scenario + " must align both record sources.",
+                       repository.configuredAligned(oneShot(List.of(new BatchRepository.Change("aligned", null, 1))),
+                               oneShot(List.of(new BatchRepository.Rename("excluded", 1))).iterator()).entries().size(), is(1));
+            assertThat(scenario + " must bind explicit aliases.",
+                       repository.configuredAliases(oneShot(List.of("aliased")).iterator(), null, 2).entries().size(), is(1));
+            assertThat(scenario + " must bind inherited inputs.",
+                       repository.configuredInherited(oneShot(List.of("inherited")), null).entries().size(), is(1));
+            assertThat(scenario + " must bind inputs without retained Java parameter names.",
+                       repository.configuredWithoutNames(oneShot(List.of("without-metadata")), null).entries().size(), is(1));
+            assertThat(scenario + " must commit the input without parameter names with a null email.",
+                       fixture.committedByName("without-metadata").map(ContactView::email), is(Optional.of(Optional.empty())));
+            assertThat(scenario + " must return outcomes for both binary inputs.",
+                       repository.configuredBinary(oneShot(Arrays.asList(new byte[] {3, 4}, null)), 1).entries().size(), is(2));
+            assertThat(scenario + " must store SQL NULL for the last binary input.",
+                       client().create("SELECT BYTES_VALUE FROM SCALAR_VALUE WHERE ID = 1").map(byte[].class).optional(),
                        is(Optional.empty()));
-            assertThat(repository.configuredBinaryConstant(new long[] {1}, new byte[] {5, 6}).entries().size(), is(1));
-            assertThat(client().create("SELECT BYTES_VALUE FROM SCALAR_VALUE WHERE ID = 1").map(byte[].class).one(),
+            assertThat(scenario + " must return an outcome for a binary constant.",
+                       repository.configuredBinaryConstant(new long[] {1}, new byte[] {5, 6}).entries().size(), is(1));
+            assertThat(scenario + " must store the binary constant.",
+                       client().create("SELECT BYTES_VALUE FROM SCALAR_VALUE WHERE ID = 1").map(byte[].class).one(),
                        is(new byte[] {5, 6}));
-            assertThat(repository.configuredBytes((byte) 7, (byte) 8).entries().size(), is(2));
-            assertThat(client().create("SELECT BYTE_VALUE FROM SCALAR_VALUE WHERE ID = 1").map(Byte.class).one(), is((byte) 8));
-            assertThat(repository.configuredScalars(oneShot(List.of(new ScalarChange(1, null, null, null, null, null,
-                    null, null, null)))).entries().size(), is(1));
-            assertThat(client().create("SELECT TIMESTAMP_VALUE FROM SCALAR_VALUE WHERE ID = 1")
+            assertThat(scenario + " must return outcomes for both byte arguments.",
+                       repository.configuredBytes((byte) 7, (byte) 8).entries().size(), is(2));
+            assertThat(scenario + " must store the last byte argument.",
+                       client().create("SELECT BYTE_VALUE FROM SCALAR_VALUE WHERE ID = 1").map(Byte.class).one(), is((byte) 8));
+            assertThat(scenario + " must return an outcome for the record containing null values.",
+                       repository.configuredScalars(oneShot(List.of(new ScalarChange(1, null, null, null, null, null,
+                               null, null, null)))).entries().size(), is(1));
+            assertThat(scenario + " must store SQL NULL for the timestamp component.",
+                       client().create("SELECT TIMESTAMP_VALUE FROM SCALAR_VALUE WHERE ID = 1")
                                .map(Timestamp.class).optional(), is(Optional.empty()));
         }
     }
@@ -321,23 +366,31 @@ public abstract class AbstractDeclarativeBatchContract extends AbstractJdbcBatch
     @Test
     protected final void configuredCaptureRejectsUnequalAndFailedSourcesBeforeExecution() {
         for (String variant : List.of("", "reordered/", "positional/")) {
+            String scenario = "The batch with " + configurationName(variant) + " SQL";
             restartBatch(batchConfiguration(variant));
             BatchRepository repository = service(BatchRepository.class);
             DatabaseFixture fixture = service(DatabaseFixture.class);
-            assertThat(repository.configuredInsert(oneShot(List.of()), null).totalUpdateCount().orElseThrow(), is(0L));
-            assertThat(repository.configuredRecords(List.<BatchRepository.Change>of().iterator())
-                               .totalUpdateCount().orElseThrow(), is(0L));
-            assertThat(repository.configuredArrays(new String[0], new long[0]).totalUpdateCount().orElseThrow(), is(0L));
-            assertThat(repository.configuredDuplicates(oneShot(List.of()), List.<BatchRepository.Expected>of().iterator())
-                               .totalUpdateCount().orElseThrow(), is(0L));
+            assertThat(scenario + " must report zero for an empty iterable.",
+                       repository.configuredInsert(oneShot(List.of()), null).totalUpdateCount(), is(OptionalLong.of(0)));
+            assertThat(scenario + " must report zero for an empty record iterator.",
+                       repository.configuredRecords(List.<BatchRepository.Change>of().iterator()).totalUpdateCount(),
+                       is(OptionalLong.of(0)));
+            assertThat(scenario + " must report zero for empty arrays.",
+                       repository.configuredArrays(new String[0], new long[0]).totalUpdateCount(), is(OptionalLong.of(0)));
+            assertThat(scenario + " must report zero when both record sources are empty.",
+                       repository.configuredDuplicates(oneShot(List.of()), List.<BatchRepository.Expected>of().iterator())
+                               .totalUpdateCount(), is(OptionalLong.of(0)));
             assertThrows(IllegalArgumentException.class,
-                    () -> repository.configuredArrays(new String[] {"prefix@example.test", "late@example.test"}, 1));
+                    () -> repository.configuredArrays(new String[] {"prefix@example.test", "late@example.test"}, 1),
+                         scenario + " must reject unequal arrays.");
             assertThrows(IllegalArgumentException.class,
                     () -> repository.configuredDuplicates(oneShot(List.of(new BatchRepository.Replacement("prefix"))),
-                            List.<BatchRepository.Expected>of().iterator()));
-            assertThrows(NullPointerException.class, () -> repository.configuredInsert(null, null));
+                            List.<BatchRepository.Expected>of().iterator()), scenario + " must reject unequal record sources.");
+            assertThrows(NullPointerException.class, () -> repository.configuredInsert(null, null),
+                         scenario + " must reject a null source.");
             assertThrows(NullPointerException.class,
-                    () -> repository.configuredRecords(Arrays.asList((BatchRepository.Change) null).iterator()));
+                    () -> repository.configuredRecords(Arrays.asList((BatchRepository.Change) null).iterator()),
+                         scenario + " must reject a null record element.");
             IllegalStateException failure = new IllegalStateException("The configured batch source failed.");
             Iterable<String> broken = () -> new Iterator<>() {
                 private int position;
@@ -355,12 +408,19 @@ public abstract class AbstractDeclarativeBatchContract extends AbstractJdbcBatch
                     throw failure;
                 }
             };
-            assertThat(assertThrows(IllegalStateException.class, () -> repository.configuredInsert(broken, null)),
-                       sameInstance(failure));
-            assertThat(fixture.committedByName("configured-prefix"), is(Optional.empty()));
-            assertThat(fixture.committedByName("alpha").orElseThrow().email(), is(Optional.of("alpha@example.test")));
-            assertThat(repository.configuredInsert(oneShot(List.of("configured-reused")), null).entries().size(), is(1));
-            assertThat(fixture.committedByName("configured-reused").isPresent(), is(true));
+            IllegalStateException caught = assertThrows(IllegalStateException.class,
+                                                        () -> repository.configuredInsert(broken, null),
+                                                        scenario + " must propagate the source failure.");
+            assertThat(scenario + " must preserve the source exception.", caught, sameInstance(failure));
+            assertThat(scenario + " must leave the captured prefix uncommitted.",
+                       fixture.committedByName("configured-prefix"), is(Optional.empty()));
+            assertThat(scenario + " must preserve the email after rejecting unequal arrays.",
+                       fixture.committedByName("alpha").map(ContactView::email),
+                       is(Optional.of(Optional.of("alpha@example.test"))));
+            assertThat(scenario + " must return one outcome when reused after capture fails.",
+                       repository.configuredInsert(oneShot(List.of("configured-reused")), null).entries().size(), is(1));
+            assertThat(scenario + " must commit the later invocation.",
+                       fixture.committedByName("configured-reused"), not(Optional.empty()));
         }
     }
 
@@ -388,9 +448,11 @@ public abstract class AbstractDeclarativeBatchContract extends AbstractJdbcBatch
             values.put(scenario.getKey(), scenario.getValue());
             restartBatch(Config.just(ConfigSources.create(values)));
             assertThrows(IllegalArgumentException.class,
-                    () -> service(BatchRepository.class).configuredInsert(forbidden, null));
+                    () -> service(BatchRepository.class).configuredInsert(forbidden, null),
+                    "Invalid SQL at " + scenario.getKey() + " must fail before traversing the source.");
             assertThrows(IllegalArgumentException.class,
-                    () -> service(BatchRepository.class).configuredInsert(List.of(), null));
+                    () -> service(BatchRepository.class).configuredInsert(List.of(), null),
+                    "Invalid SQL at " + scenario.getKey() + " must fail even with empty input.");
         }
         restartBatch(clean);
         assertThrows(DataException.class, () -> service(BatchRepository.Required.class).insert(forbidden));
@@ -411,10 +473,12 @@ public abstract class AbstractDeclarativeBatchContract extends AbstractJdbcBatch
         for (String shape : List.of("object", "list")) {
             Config invalid = Config.just(ConfigSources.classpath("configured-batches/invalid-" + shape + "/application.yaml"),
                     ConfigSources.create(clean.asMap().get()));
-            assertThat(invalid.get("application.batches.insert").type(),
+            assertThat("The fixture must supply a configuration " + shape + ".",
+                       invalid.get("application.batches.insert").type(),
                        is(shape.equals("object") ? Config.Type.OBJECT : Config.Type.LIST));
             restartBatch(invalid);
-            assertThrows(DataException.class, () -> service(BatchRepository.class).configuredInsert(List.of(), null));
+            assertThrows(DataException.class, () -> service(BatchRepository.class).configuredInsert(List.of(), null),
+                         "A configuration " + shape + " must fail even with empty input.");
         }
     }
 
@@ -424,53 +488,75 @@ public abstract class AbstractDeclarativeBatchContract extends AbstractJdbcBatch
     @Test
     protected final void configuredTransactionsPreserveCommittedStateAndLaterReuse() {
         for (String variant : List.of("", "reordered/", "positional/")) {
+            String scenario = "The batch with " + configurationName(variant) + " SQL";
             restartBatch(batchConfiguration(variant));
             BatchRepository repository = service(BatchRepository.class);
             DatabaseFixture fixture = service(DatabaseFixture.class);
             transactions().transaction(Tx.Type.REQUIRED, () -> repository.configuredInsert(List.of("configured-commit"), null));
-            assertThat(fixture.committedByName("configured-commit").isPresent(), is(true));
+            assertThat(scenario + " must commit in a REQUIRED transaction.",
+                       fixture.committedByName("configured-commit"), not(Optional.empty()));
             assertThrows(TxException.class, () -> transactions().transaction(Tx.Type.REQUIRED, () -> {
                 repository.configuredInsert(List.of("configured-rollback"), null);
                 throw new IllegalStateException("Roll back the configured batch.");
-            }));
-            assertThat(fixture.committedByName("configured-rollback"), is(Optional.empty()));
+            }), scenario + " must propagate the failure that rolls back the transaction.");
+            assertThat(scenario + " must leave the insert uncommitted after rollback.",
+                       fixture.committedByName("configured-rollback"), is(Optional.empty()));
             JdbcBatchException partial = assertThrows(JdbcBatchException.class,
-                    () -> repository.configuredInsert(Arrays.asList("batch-before", null, "batch-after"), null));
-            assertThat(partial.result().entries().size(), is(3));
-            assertThat(List.of("batch-before", "batch-after").stream()
+                    () -> repository.configuredInsert(Arrays.asList("batch-before", null, "batch-after"), null),
+                    scenario + " must report a constraint failure outside a transaction.");
+            assertThat(scenario + " must retain an outcome for every item after partial failure.",
+                       partial.result().entries().size(), is(3));
+            assertThat(scenario + " must retain the rows committed by the driver after partial failure.",
+                       List.of("batch-before", "batch-after").stream()
                     .filter(name -> fixture.committedByName(name).isPresent()).toList(), is(committedAfterPartialFailure()));
             assertThrows(TxException.class, () -> transactions().transaction(Tx.Type.REQUIRED, () -> {
                 repository.configuredInsert(List.of("configured-joined"), null);
                 assertThrows(TxException.class, () -> transactions().transaction(Tx.Type.REQUIRED,
-                        () -> repository.configuredInsert(Arrays.asList("configured-partial", null), null)));
+                        () -> repository.configuredInsert(Arrays.asList("configured-partial", null), null)),
+                             scenario + " must propagate the failure from the joined transaction.");
                 return null;
-            }));
-            assertThat(fixture.committedByName("configured-joined"), is(Optional.empty()));
-            assertThat(fixture.committedByName("configured-partial"), is(Optional.empty()));
+            }), scenario + " must mark the outer transaction for rollback after the joined failure.");
+            assertThat(scenario + " must roll back the earlier insert after the joined failure.",
+                       fixture.committedByName("configured-joined"), is(Optional.empty()));
+            assertThat(scenario + " must leave no committed prefix from the joined batch.",
+                       fixture.committedByName("configured-partial"), is(Optional.empty()));
             transactions().transaction(Tx.Type.REQUIRED, () -> {
                 repository.configuredInsert(List.of("configured-caught"), null);
-                assertThrows(JdbcBatchException.class, () -> repository.configuredInsert(Arrays.asList((String) null), null));
+                assertThrows(JdbcBatchException.class, () -> repository.configuredInsert(Arrays.asList((String) null), null),
+                             scenario + " must report the failure caught inside the owning transaction.");
                 return null;
             });
-            assertThat(fixture.committedByName("configured-caught").isPresent(), is(!constraintFailureAbortsTransaction()));
+            assertThat(scenario + " must leave the earlier insert committed only if the driver allows it.",
+                       fixture.committedByName("configured-caught"),
+                       constraintFailureAbortsTransaction() ? is(Optional.empty()) : not(Optional.empty()));
             for (Tx.Type type : List.of(Tx.Type.REQUIRED, Tx.Type.SUPPORTED, Tx.Type.MANDATORY,
                                        Tx.Type.NEW, Tx.Type.UNSUPPORTED)) {
                 String name = "configured-" + type;
-                assertThrows(TxException.class, () -> transactions().transaction(Tx.Type.REQUIRED, () -> {
+                String propagation = scenario + " using " + type;
+                IllegalStateException rollback = new IllegalStateException("Roll back the outer configured batch scope.");
+                TxException failure = assertThrows(TxException.class, () -> transactions().transaction(Tx.Type.REQUIRED, () -> {
                     repository.configuredInsert(List.of(name + "-outer"), null);
                     transactions().transaction(type, () -> repository.configuredInsert(List.of(name), null));
-                    throw new IllegalStateException("Roll back the outer configured batch scope.");
-                }));
-                assertThat(fixture.committedByName(name + "-outer"), is(Optional.empty()));
-                assertThat(fixture.committedByName(name).isPresent(), is(type == Tx.Type.NEW || type == Tx.Type.UNSUPPORTED));
+                    throw rollback;
+                }), propagation + " must reach the deliberate outer rollback.");
+                assertThat(propagation + " must preserve the deliberate rollback cause.",
+                           failure.getCause(), sameInstance(rollback));
+                assertThat(propagation + " must roll back the outer insert.",
+                           fixture.committedByName(name + "-outer"), is(Optional.empty()));
+                boolean independent = type == Tx.Type.NEW || type == Tx.Type.UNSUPPORTED;
+                assertThat(propagation + " must commit the inner insert only when it executes independently.",
+                           fixture.committedByName(name), independent ? not(Optional.empty()) : is(Optional.empty()));
             }
             assertThrows(TxException.class, () -> transactions().transaction(Tx.Type.MANDATORY,
-                    () -> repository.configuredInsert(List.of("configured-mandatory"), null)));
+                    () -> repository.configuredInsert(List.of("configured-mandatory"), null)),
+                         scenario + " must reject MANDATORY without an existing transaction.");
             assertThrows(TxException.class, () -> transactions().transaction(Tx.Type.REQUIRED,
                     () -> transactions().transaction(Tx.Type.NEVER,
-                            () -> repository.configuredInsert(List.of("configured-never"), null))));
+                            () -> repository.configuredInsert(List.of("configured-never"), null))),
+                         scenario + " must reject NEVER inside an existing transaction.");
             transactions().transaction(Tx.Type.NEVER, () -> repository.configuredInsert(List.of("configured-reuse"), null));
-            assertThat(fixture.committedByName("configured-reuse").isPresent(), is(true));
+            assertThat(scenario + " must commit the later NEVER invocation.",
+                       fixture.committedByName("configured-reuse"), not(Optional.empty()));
         }
     }
 
@@ -484,20 +570,26 @@ public abstract class AbstractDeclarativeBatchContract extends AbstractJdbcBatch
         JdbcClient.BatchResult imperative = client().create("INSERT INTO CONTACT (NAME, EMAIL) VALUES (?, ?)")
                 .executeBatch(List.of("imperative-one", "imperative-two"),
                         (bindings, name) -> bindings.bind(1, name).bindNull(2, JDBCType.VARCHAR));
-        int mode = 0;
-        for (BiFunction<List<String>, String, JdbcClient.BatchResult> execute
-                : List.<BiFunction<List<String>, String, JdbcClient.BatchResult>>of(
-                        repository::insert, repository::insertAuto, repository::insertExplicit)) {
-            List<String> names = List.of("mode-" + mode + "-one", "mode-" + mode + "-two");
+        List<Map.Entry<String, BiFunction<List<String>, String, JdbcClient.BatchResult>>> modes = List.of(
+                Map.entry("inferred", repository::insert),
+                Map.entry("auto", repository::insertAuto),
+                Map.entry("explicit", repository::insertExplicit));
+        for (var mode : modes) {
+            var execute = mode.getValue();
+            String scenario = "The " + mode.getKey() + " batch";
+            List<String> names = List.of("mode-" + mode.getKey() + "-one", "mode-" + mode.getKey() + "-two");
             JdbcClient.BatchResult result = execute.apply(names, null);
-            assertThat(result.totalUpdateCount(), is(imperative.totalUpdateCount()));
-            assertThat(result.entries().stream().map(JdbcClient.BatchResult.Entry::status).toList(),
+            assertThat(scenario + " must match the imperative update count.",
+                       result.totalUpdateCount(), is(imperative.totalUpdateCount()));
+            assertThat(scenario + " must match the imperative item statuses.",
+                       result.entries().stream().map(JdbcClient.BatchResult.Entry::status).toList(),
                        is(imperative.entries().stream().map(JdbcClient.BatchResult.Entry::status).toList()));
             for (String name : names) {
-                assertThat(fixture.committedByName(name).orElseThrow().email(), is(Optional.empty()));
+                assertThat(scenario + " must commit " + name + " with a null email.",
+                           fixture.committedByName(name).map(ContactView::email), is(Optional.of(Optional.empty())));
             }
-            assertThat(execute.apply(List.of(), null).totalUpdateCount().orElseThrow(), is(0L));
-            mode++;
+            assertThat(scenario + " must report zero for empty input.",
+                       execute.apply(List.of(), null).totalUpdateCount(), is(OptionalLong.of(0)));
         }
     }
 
@@ -674,6 +766,11 @@ public abstract class AbstractDeclarativeBatchContract extends AbstractJdbcBatch
         });
         assertThat(fixture.committedByName("alias-before-caught").isPresent(), is(!constraintFailureAbortsTransaction()));
     }
+
+    private static String configurationName(String variant) {
+        return variant.isEmpty() ? "default" : variant.substring(0, variant.length() - 1);
+    }
+
     private Config batchConfiguration(String variant) {
         Map<String, String> values = new HashMap<>(service(Config.class).asMap().get());
         values.putAll(Config.just(ConfigSources.classpath("configured-batches/" + variant + "application.yaml")).asMap().get());
