@@ -218,6 +218,7 @@ public class TcpClientConnection implements ClientConnection {
 
 
         if (tls.enabled()) {
+            ((ClientSocket) socket).startTls();
             List<SNIServerName> serverNamesOverride = connectionKey.serverNamesOverride();
             SSLSocket sslSocket = serverNamesOverride == null
                     ? tls.createSocket(tcpProtocolIds,

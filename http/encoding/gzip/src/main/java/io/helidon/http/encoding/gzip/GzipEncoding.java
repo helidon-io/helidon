@@ -20,7 +20,6 @@ import java.io.IOException;
 import java.io.OutputStream;
 import java.io.UncheckedIOException;
 import java.util.Set;
-import java.util.zip.GZIPInputStream;
 import java.util.zip.GZIPOutputStream;
 
 import io.helidon.common.Api;
@@ -78,7 +77,7 @@ public class GzipEncoding implements ContentEncoding {
     public ContentDecoder decoder() {
         return network -> {
             try {
-                return new GZIPInputStream(network);
+                return new GzipInputStream(network);
             } catch (IOException e) {
                 throw new UncheckedIOException(e);
             }

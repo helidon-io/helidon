@@ -56,6 +56,7 @@ public final class TlsNioSocket extends NioSocket {
     private ByteBuffer peerNetData;
     private ByteBuffer replayNetData;
     private boolean closed;
+    private boolean inboundClosed;
 
     private volatile PeerInfo localPeer;
     private volatile PeerInfo remotePeer;
@@ -187,6 +188,9 @@ public final class TlsNioSocket extends NioSocket {
 
     @Override
     public byte[] get() {
+        if (inboundClosed && engine.getUseClientMode()) {
+            return null;
+        }
         try {
             idle = false;
             if (!peerAppDataReady) {
@@ -199,7 +203,8 @@ public final class TlsNioSocket extends NioSocket {
 
                 if (status == SSLEngineResult.Status.CLOSED) {
                     doClosure();
-                    return appBytes();
+                    byte[] bytes = appBytes();
+                    return engine.getUseClientMode() && bytes.length == 0 ? null : bytes;
                 }
 
                 SSLEngineResult.HandshakeStatus handshakeStatus = result.getHandshakeStatus();
@@ -393,6 +398,9 @@ public final class TlsNioSocket extends NioSocket {
         SSLEngineResult result;
         SSLEngineResult.Status status;
         if (closed) {
+            if (engine.getUseClientMode() && !inboundClosed) {
+                throw new SSLException("TLS input closed without receiving close_notify");
+            }
             throw new DataReader.InsufficientDataAvailableException();
         }
         boolean needData;
@@ -415,6 +423,9 @@ public final class TlsNioSocket extends NioSocket {
                     x = read(peerNetData);
                 } while (x == 0);
                 if (x == -1) {
+                    if (engine.getUseClientMode()) {
+                        throw new SSLException("TLS transport closed without receiving close_notify");
+                    }
                     throw new DataReader.InsufficientDataAvailableException();
                 }
                 peerNetData.flip();
@@ -438,7 +449,7 @@ public final class TlsNioSocket extends NioSocket {
                 needData = false;
             } else if (status == SSLEngineResult.Status.CLOSED) {
                 closed = true;
-                peerAppData.flip();
+                inboundClosed = true;
                 return result;
             }
         } while (status != SSLEngineResult.Status.OK);

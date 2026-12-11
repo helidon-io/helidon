@@ -329,10 +329,10 @@ public class Proxy {
             throw new IllegalArgumentException("Resolved target belongs to a different proxy policy");
         }
         if (route.direct()) {
-            return connect(new Socket(), target.localAddress(), target.peerAddress(), socketOptions);
+            return connect(new ClientSocket(), target.localAddress(), target.peerAddress(), socketOptions);
         }
         if (route.systemProxyType() != null) {
-            Socket socket = new Socket(new java.net.Proxy(route.systemProxyType(), target.peerAddress()));
+            Socket socket = new ClientSocket(new java.net.Proxy(route.systemProxyType(), target.peerAddress()));
             return connect(socket, target.localAddress(), target.destinationAddress(), socketOptions);
         }
         return connectToProxy(webClient, target, this);
@@ -753,7 +753,7 @@ public class Proxy {
                            SocketOptions socketOptions,
                            boolean tls) {
                 try {
-                    Socket socket = new Socket();
+                    Socket socket = new ClientSocket();
                     socketOptions.configureSocket(socket);
                     socket.connect(targetAddress, (int) socketOptions.connectTimeout().toMillis());
                     return socket;
@@ -783,7 +783,7 @@ public class Proxy {
                     return NONE.connect(webClient, proxy, targetAddress, socketOptions, tls);
                 }
                 try {
-                    Socket socket = new Socket(proxies.get(0));
+                    Socket socket = new ClientSocket(proxies.get(0));
                     socketOptions.configureSocket(socket);
                     socket.connect(targetAddress, (int) socketOptions.connectTimeout().toMillis());
                     return socket;
