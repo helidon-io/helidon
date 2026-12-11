@@ -20,6 +20,7 @@ import java.io.UncheckedIOException;
 import java.net.SocketException;
 import java.net.SocketTimeoutException;
 import java.nio.charset.StandardCharsets;
+import java.time.Duration;
 import java.util.Map;
 import java.util.Optional;
 import java.util.concurrent.CountDownLatch;
@@ -37,6 +38,7 @@ import io.helidon.common.buffers.DataWriter;
 import io.helidon.common.concurrency.limits.FixedLimit;
 import io.helidon.common.concurrency.limits.Limit;
 import io.helidon.common.concurrency.limits.LimitAlgorithm;
+import io.helidon.common.concurrency.limits.ThroughputLimit;
 import io.helidon.common.socket.HelidonSocket;
 import io.helidon.common.socket.PeerInfo;
 import io.helidon.common.socket.SocketWriter;
@@ -392,6 +394,44 @@ class Http1ConnectionTest {
 
         assertThat("A timeout during header parsing prevents handler dispatch", handled.get(), is(0));
         verifyZeroInteractions(upgrader);
+    }
+
+    @Test
+    void writeTimeoutDuringUpgradeSelectionPreservesThroughputForNextRequest() throws InterruptedException {
+        byte[] request = "GET / HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\nUpgrade: test\r\n\r\n"
+                .getBytes(StandardCharsets.US_ASCII);
+        ThroughputLimit limit = ThroughputLimit.builder().amount(1).clock(() -> 0L).build();
+        AtomicInteger handled = new AtomicInteger();
+        Router router = Router.builder()
+                .addRouting(HttpRouting.builder().get("/", (_, res) -> {
+                    handled.incrementAndGet();
+                    res.send("done");
+                }))
+                .build();
+        DataWriter writer = mock(DataWriter.class);
+        ConnectionContext ctx = connectionContext(DataReader.create(() -> request), writer, DirectHandlers.create(),
+                                                  router, ConnectionObservation.noop());
+        when(ctx.listenerContext().config()).thenReturn(WebServer.builder()
+                                                               .writeTimeout(Duration.ofSeconds(1))
+                                                               .buildPrototype());
+        AtomicBoolean timedOut = new AtomicBoolean();
+        when(ctx.writeTimedOut()).thenAnswer(_ -> timedOut.get());
+        Http1RoutedUpgrader upgrader = mock(Http1RoutedUpgrader.class);
+        Http1RoutedUpgrade selected = mock(Http1RoutedUpgrade.class);
+        var connection = new Http1Connection(ctx, Http1Config.create(), Map.of("test", upgrader));
+        when(upgrader.routedUpgrade(any(), any(), any())).thenAnswer(_ -> {
+            timedOut.set(true);
+            connection.onWriteTimeout();
+            return Optional.of(selected);
+        });
+
+        connection.handle(limit);
+        verify(upgrader).routedUpgrade(any(), any(), any());
+        verifyZeroInteractions(selected, writer);
+
+        createConnection(DataReader.create(() -> CONNECTION_CLOSE_REQUEST), mock(DataWriter.class),
+                         DirectHandlers.create(), router).handle(limit);
+        assertThat("The next healthy request can use the only permit in the throughput window", handled.get(), is(1));
     }
 
     @ParameterizedTest
