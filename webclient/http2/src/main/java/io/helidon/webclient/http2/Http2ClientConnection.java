@@ -1549,7 +1549,7 @@ public class Http2ClientConnection {
     }
 
     private static final class ConnectionWriter extends Http2ConnectionWriter {
-        private ConnectionWriter(SocketContext context, DataWriter writer) {
+        private ConnectionWriter(HelidonSocket context, DataWriter writer) {
             super(context, writer, List.of());
         }
 
