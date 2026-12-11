@@ -33,7 +33,7 @@ class LimitHandlers {
     }
 
     interface LimiterHandler extends SemaphoreLimit {
-        Optional<Token> tryAcquireToken(boolean wait);
+        Optional<Token> tryAcquireToken(boolean wait, LimitCancellation cancellation);
     }
 
     static class NoOpSemaphoreHandler implements LimiterHandler {
@@ -52,7 +52,7 @@ class LimitHandlers {
         };
 
         @Override
-        public Optional<Token> tryAcquireToken(boolean wait) {
+        public Optional<Token> tryAcquireToken(boolean wait, LimitCancellation cancellation) {
             return Optional.of(TOKEN);
         }
 
@@ -92,14 +92,27 @@ class LimitHandlers {
         }
 
         @Override
-        public Optional<Token> tryAcquireToken(boolean wait) {
+        public Optional<Token> tryAcquireToken(boolean wait, LimitCancellation cancellation) {
             if (queueLength > 0 && semaphore.getQueueLength() >= queueLength) {
                 // this is an estimate - we do not promise to be precise here
                 return Optional.empty();
             }
 
             try {
-                return wait ? tryAcquireWithWait() : tryAcquireWithoutWait();
+                if (!wait) {
+                    return tryAcquireWithoutWait();
+                }
+                if (cancellation == null) {
+                    return tryAcquireWithWait();
+                }
+                if (!cancellation.register()) {
+                    return Optional.empty();
+                }
+                try {
+                    return tryAcquireWithWait();
+                } finally {
+                    cancellation.unregister();
+                }
             } catch (InterruptedException e) {
                 Thread.currentThread().interrupt();
                 return Optional.empty();

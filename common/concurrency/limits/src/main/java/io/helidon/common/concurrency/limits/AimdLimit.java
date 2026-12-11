@@ -123,6 +123,11 @@ public class AimdLimit implements LimitAlgorithm, Limit, RuntimeType.Api<AimdLim
     }
 
     @Override
+    public Outcome tryAcquireOutcome(LimitCancellation cancellation) {
+        return aimdLimitImpl.tryAcquireOutcome(cancellation);
+    }
+
+    @Override
     public String name() {
         return config.name();
     }

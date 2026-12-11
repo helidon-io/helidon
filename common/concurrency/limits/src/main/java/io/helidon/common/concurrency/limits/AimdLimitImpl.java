@@ -17,6 +17,7 @@
 package io.helidon.common.concurrency.limits;
 
 import java.io.Serial;
+import java.util.Objects;
 import java.util.Optional;
 import java.util.concurrent.Callable;
 import java.util.concurrent.Semaphore;
@@ -96,7 +97,11 @@ class AimdLimitImpl extends LimitBase {
     }
 
     Outcome tryAcquireOutcome(boolean wait) {
-        return doTryAcquireOutcome(wait);
+        return doTryAcquireOutcome(wait, null);
+    }
+
+    Outcome tryAcquireOutcome(LimitCancellation cancellation) {
+        return doTryAcquireOutcome(true, Objects.requireNonNull(cancellation));
     }
 
     Outcome run(Runnable runnable) throws Exception {
@@ -125,8 +130,8 @@ class AimdLimitImpl extends LimitBase {
     }
 
     @Override
-    protected Outcome doTryAcquireOutcome(boolean wait) {
-        Optional<LimitAlgorithm.Token> token = handler.tryAcquireToken(false);
+    protected Outcome doTryAcquireOutcome(boolean wait, LimitCancellation cancellation) {
+        Optional<LimitAlgorithm.Token> token = handler.tryAcquireToken(false, null);
 
         if (token.isPresent()) {
             return Outcome.immediateAcceptance(originName,
@@ -136,7 +141,7 @@ class AimdLimitImpl extends LimitBase {
         Outcome outcome;
         if (wait && queueLength > 0) {
             long startWait = clock.get();
-            token = handler.tryAcquireToken(true);
+            token = handler.tryAcquireToken(true, cancellation);
             long endWait = clock.get();
             if (token.isPresent()) {
                 outcome = Outcome.deferredAcceptance(originName,
