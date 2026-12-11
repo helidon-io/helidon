@@ -35,7 +35,12 @@ final class BatchCollisionRepository {
      *
      * @param <T> The repository supplies the concrete scalar type.
      */
+    @SuppressWarnings("checkstyle:ConstantName")
     interface AliasContract<T> {
+        // Together these fields hide both names for the generated null checks.
+        int Objects = 1;
+        int java = 2;
+
         // These parameter names exercise collisions with generated Java names.
         @SuppressWarnings("checkstyle:ParameterName")
         @Jdbc.Statement("INSERT INTO T VALUES (:payload, :IntStream, :JDBCType, :GeneratedJdbcData, :data__Objects, :payload)")
@@ -54,7 +59,18 @@ final class BatchCollisionRepository {
      *
      * @param <T> The concrete repository supplies the scalar type.
      */
+    @SuppressWarnings("checkstyle:ConstantName")
     interface ConfiguredParent<T> {
+        // These fields hide the static calls in the configured constructor and batch adapter.
+        int Objects = 1;
+        int IntStream = 2;
+        int JDBCType = 3;
+        int GeneratedJdbcData = 4;
+        int List = 5;
+        int Config = 6;
+        int java = 7;
+        int io = 8;
+
         // These parameter names exercise collisions with generated Java names.
         @SuppressWarnings("checkstyle:ParameterName")
         @Jdbc.Statement("${app.adapter-types:INSERT INTO T VALUES (:payload, :IntStream, :JDBCType, "
