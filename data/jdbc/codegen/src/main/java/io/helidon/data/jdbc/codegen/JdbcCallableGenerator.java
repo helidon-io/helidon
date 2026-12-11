@@ -85,8 +85,14 @@ final class JdbcCallableGenerator {
                     // Read scalars before cursors. Locals preserve record constructor order.
                     List<JdbcCallablePlan.Output> ordered = new ArrayList<>(call.components());
                     ordered.sort(Comparator.comparing(output -> output.type().equals("REF_CURSOR")));
+                    int nextOutputIndex = 1;
                     for (JdbcCallablePlan.Output output : ordered) {
-                        String local = unique("__helidonOutput", names);
+                        String local;
+                        // Continue after each attempt so earlier occupied names are checked only once.
+                        do {
+                            local = nextOutputIndex == 1 ? "__helidonOutput" : "__helidonOutput" + nextOutputIndex;
+                            nextOutputIndex++;
+                        } while (!names.add(local));
                         locals.put(output, local);
                         method.addContent(renderType.apply(output.valueType())).addContent(" ").addContent(local)
                                 .addContent(" = ");
