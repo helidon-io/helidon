@@ -211,6 +211,22 @@ class GzipDecoderTest {
     }
 
     @Test
+    void retainsUncheckedFailureAfterTrailingBytes() throws IOException {
+        var failure = new IllegalStateException("Source framing failed");
+        var data = new ByteArrayInputStream(concat(member("complete"), new byte[600]));
+        var source = new SequenceInputStream(data, new InputStream() {
+            @Override
+            public int read() {
+                throw failure;
+            }
+        });
+        try (var decoded = GzipEncoding.create().decoder().apply(source)) {
+            assertThat(assertThrows(IllegalStateException.class, decoded::readAllBytes), sameInstance(failure));
+            assertThat(assertThrows(IllegalStateException.class, decoded::read), sameInstance(failure));
+        }
+    }
+
+    @Test
     void propagatesSourceFailureAfterTrailingBytes() throws IOException {
         byte[] trailing = new byte[4096];
         Arrays.fill(trailing, (byte) 'x');
