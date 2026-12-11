@@ -44,6 +44,7 @@ import io.helidon.common.buffers.BufferData;
 import io.helidon.common.buffers.DataReader;
 import io.helidon.common.buffers.DataWriter;
 import io.helidon.common.socket.SocketContext;
+import io.helidon.common.socket.TlsNioSocket;
 import io.helidon.http.WritableHeaders;
 import io.helidon.http.http2.ConnectionFlowControl;
 import io.helidon.http.http2.FlowControl;
@@ -289,6 +290,9 @@ public class Http2ClientConnection {
                                    Http2FrameListener recvListener) {
         // The peer can tighten MAX_CONCURRENT_STREAMS in its first SETTINGS frame.
         awaitInitialSettings();
+        if (ctx instanceof TlsNioSocket tls && tls.isInboundDone()) {
+            throw new IllegalStateException("TLS input is closed");
+        }
         if (!reserveStream()) {
             if (peerMaxConcurrentStreams == 0) {
                 close();

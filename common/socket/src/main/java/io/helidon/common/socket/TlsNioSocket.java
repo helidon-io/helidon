@@ -293,6 +293,15 @@ public final class TlsNioSocket extends NioSocket {
         idle = true;
     }
 
+    /**
+     * Whether the TLS engine can no longer receive application data from the peer.
+     *
+     * @return whether TLS input has ended
+     */
+    public boolean isInboundDone() {
+        return engine.isInboundDone();
+    }
+
     @Override
     public boolean isConnected() {
         if (closed || inboundClosed || !super.isConnected()) {
@@ -549,6 +558,10 @@ public final class TlsNioSocket extends NioSocket {
             return;
         }
         ensureHandshakeBeforeWrite();
+        // A client cannot receive a response after peer closure. Check once per write so an active write can finish.
+        if (engine.getUseClientMode() && isInboundDone()) {
+            throw new SSLException("TLS input is closed");
+        }
         while (!buffer.consumed()) {
             myAppData.clear();
             buffer.writeTo(myAppData, buffer.available());

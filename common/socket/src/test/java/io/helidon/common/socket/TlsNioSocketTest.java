@@ -17,6 +17,7 @@
 package io.helidon.common.socket;
 
 import java.io.IOException;
+import java.io.UncheckedIOException;
 import java.net.Socket;
 import java.net.SocketAddress;
 import java.net.SocketOption;
@@ -48,6 +49,7 @@ import static org.junit.jupiter.api.Assertions.assertArrayEquals;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNull;
+import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.Mockito.doAnswer;
@@ -74,60 +76,12 @@ class TlsNioSocketTest {
 
     @Test
     void tls13PeerHalfCloseWaitsForActiveWrite() throws Exception {
-        var channel = new BlockingSocketChannel(new byte[] {0x15});
-        SSLEngine engine = mock(SSLEngine.class);
-        SSLSession session = mock(SSLSession.class);
-        var halfClose = new CountDownLatch(1);
-        var handshakeStatus = SSLEngineResult.HandshakeStatus.NOT_HANDSHAKING;
-        when(engine.getSession()).thenReturn(session);
-        when(engine.getHandshakeStatus()).thenReturn(handshakeStatus);
-        when(session.getPacketBufferSize()).thenReturn(1);
-        when(session.getApplicationBufferSize()).thenReturn(1);
-        when(session.getProtocol()).thenAnswer(invocation -> {
-            halfClose.countDown();
-            return "TLSv1.3";
-        });
-        when(engine.wrap(any(ByteBuffer.class), any(ByteBuffer.class))).thenAnswer(invocation -> {
-            ByteBuffer src = invocation.getArgument(0);
-            ByteBuffer dst = invocation.getArgument(1);
-            dst.put(src.get());
-            return new SSLEngineResult(SSLEngineResult.Status.OK, handshakeStatus, 1, 1);
-        });
-        when(engine.unwrap(any(ByteBuffer.class), any(ByteBuffer.class)))
-                .thenReturn(new SSLEngineResult(SSLEngineResult.Status.CLOSED, handshakeStatus, 1, 0));
+        verifyPeerHalfClose(false);
+    }
 
-        var socket = TlsNioSocket.server(channel, engine, "channel", "listener");
-        var write = new FutureTask<Void>(() -> socket.write(BufferData.create(new byte[] {1})), null);
-        var read = new FutureTask<>(() -> {
-            byte[] data = socket.get();
-            assertThat("response bytes written when the reader returned", channel.bytesWritten, is(1));
-            return data;
-        });
-        Thread writer = Thread.ofPlatform().unstarted(write);
-        Thread reader = Thread.ofPlatform().unstarted(read);
-        try {
-            writer.start();
-            assertThat("response reached the gated channel write", channel.awaitWriteStarted(), is(true));
-            reader.start();
-            assertThat("reader processed the peer half-close", halfClose.await(5, TimeUnit.SECONDS), is(true));
-            // Let the reader either return EOF or wait. The channel write is held throughout this observation.
-            long start = System.nanoTime();
-            while (!read.isDone()) {
-                Thread.State state = reader.getState();
-                if (state == Thread.State.WAITING || state == Thread.State.TIMED_WAITING) {
-                    break;
-                }
-                assertThat("time waiting for the reader to settle (ns)",
-                           System.nanoTime() - start, lessThan(TimeUnit.SECONDS.toNanos(5)));
-                reader.join(1);
-            }
-        } finally {
-            channel.allowWriteToFinish();
-            writer.join(5000);
-            reader.join(5000);
-        }
-        write.get(5, TimeUnit.SECONDS);
-        assertThat("reader reports EOF after the write", read.get(5, TimeUnit.SECONDS), nullValue());
+    @Test
+    void tls13ClientRejectsNextWriteAfterPeerClosure() throws Exception {
+        verifyPeerHalfClose(true);
     }
 
     @Test
@@ -353,6 +307,75 @@ class TlsNioSocketTest {
 
         assertFalse(socket.isConnected());
         assertTrue(channel.blockingModeRestored());
+    }
+
+    private static void verifyPeerHalfClose(boolean client) throws Exception {
+        var channel = new BlockingSocketChannel(new byte[] {0x15});
+        SSLEngine engine = mock(SSLEngine.class);
+        SSLSession session = mock(SSLSession.class);
+        var halfClose = new CountDownLatch(1);
+        var handshakeStatus = SSLEngineResult.HandshakeStatus.NOT_HANDSHAKING;
+        when(engine.getSession()).thenReturn(session);
+        when(engine.getUseClientMode()).thenReturn(client);
+        when(engine.getHandshakeStatus()).thenReturn(handshakeStatus);
+        when(session.getPacketBufferSize()).thenReturn(1);
+        when(session.getApplicationBufferSize()).thenReturn(1);
+        when(session.getProtocol()).thenAnswer(_ -> {
+            halfClose.countDown();
+            return "TLSv1.3";
+        });
+        when(engine.wrap(any(ByteBuffer.class), any(ByteBuffer.class))).thenAnswer(invocation -> {
+            ByteBuffer src = invocation.getArgument(0);
+            ByteBuffer dst = invocation.getArgument(1);
+            dst.put(src.get());
+            return new SSLEngineResult(SSLEngineResult.Status.OK, handshakeStatus, 1, 1);
+        });
+        when(engine.unwrap(any(ByteBuffer.class), any(ByteBuffer.class))).thenAnswer(_ -> {
+            when(engine.isInboundDone()).thenReturn(true);
+            return new SSLEngineResult(SSLEngineResult.Status.CLOSED, handshakeStatus, 1, 0);
+        });
+
+        var socket = client ? TlsNioSocket.client(channel, engine, "channel")
+                : TlsNioSocket.server(channel, engine, "channel", "listener");
+        var write = new FutureTask<Void>(() -> socket.write(BufferData.create(new byte[] {1, 2})), null);
+        var read = new FutureTask<>(() -> {
+            byte[] data = socket.get();
+            assertThat("bytes written when the reader returned", channel.bytesWritten, is(2));
+            return data;
+        });
+        Thread writer = Thread.ofPlatform().unstarted(write);
+        Thread reader = Thread.ofPlatform().unstarted(read);
+        try {
+            writer.start();
+            assertThat("response reached the gated channel write", channel.awaitWriteStarted(), is(true));
+            reader.start();
+            assertThat("reader processed the peer half-close", halfClose.await(5, TimeUnit.SECONDS), is(true));
+            assertThat("TLS input ended while the active write is blocked", socket.isInboundDone(), is(true));
+            // Let the reader either return EOF or wait. The channel write is held throughout this observation.
+            long start = System.nanoTime();
+            while (!read.isDone()) {
+                Thread.State state = reader.getState();
+                if (state == Thread.State.WAITING || state == Thread.State.TIMED_WAITING) {
+                    break;
+                }
+                assertThat("time waiting for the reader to settle (ns)",
+                           System.nanoTime() - start, lessThan(TimeUnit.SECONDS.toNanos(5)));
+                reader.join(1);
+            }
+        } finally {
+            channel.allowWriteToFinish();
+            writer.join(5000);
+            reader.join(5000);
+        }
+        write.get(5, TimeUnit.SECONDS);
+        assertThat("reader reports EOF after the write", read.get(5, TimeUnit.SECONDS), nullValue());
+        if (client) {
+            assertThrows(UncheckedIOException.class, () -> socket.write(BufferData.create(new byte[] {3})));
+            assertThat("bytes written after rejected client write", channel.bytesWritten, is(2));
+        } else {
+            socket.write(BufferData.create(new byte[] {3}));
+            assertThat("server can finish its response after peer closure", channel.bytesWritten, is(3));
+        }
     }
 
     private static TlsNioSocket closingClient(byte[] applicationBytes) throws IOException {
