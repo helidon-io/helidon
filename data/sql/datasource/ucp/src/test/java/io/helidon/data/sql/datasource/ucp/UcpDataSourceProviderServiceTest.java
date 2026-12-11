@@ -29,7 +29,7 @@ import static org.hamcrest.CoreMatchers.sameInstance;
 import static org.hamcrest.MatcherAssert.assertThat;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.mockito.Mockito.mock;
-import static org.mockito.Mockito.verifyZeroInteractions;
+import static org.mockito.Mockito.verifyNoInteractions;
 import static org.mockito.Mockito.when;
 
 class UcpDataSourceProviderServiceTest {
@@ -48,7 +48,7 @@ class UcpDataSourceProviderServiceTest {
                    is(List.of(Set.of(Qualifier.createNamed("unused")), Set.of(Qualifier.createNamed("orders")))));
         var selected = (PoolDataSource) registrations.get(1).get();
         assertThat(selected.getURL(), is("jdbc:oracle:thin:@orders"));
-        verifyZeroInteractions(unusedConfig);
+        verifyNoInteractions(unusedConfig);
         assertThat(assertThrows(IllegalStateException.class, registrations.getFirst()::get), sameInstance(constructionFailure));
         assertThat(registrations.get(1).get(), sameInstance(selected));
     }

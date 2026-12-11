@@ -67,18 +67,18 @@ import static org.hamcrest.Matchers.contains;
 import static org.hamcrest.Matchers.empty;
 import static org.hamcrest.Matchers.hasSize;
 import static org.junit.jupiter.api.Assertions.assertThrows;
-import static org.mockito.Matchers.any;
-import static org.mockito.Matchers.anyBoolean;
-import static org.mockito.Matchers.anyInt;
-import static org.mockito.Matchers.anyString;
+import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.anyBoolean;
+import static org.mockito.ArgumentMatchers.anyInt;
+import static org.mockito.ArgumentMatchers.anyString;
 import static org.mockito.Mockito.doThrow;
 import static org.mockito.Mockito.inOrder;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
+import static org.mockito.Mockito.verifyNoInteractions;
 import static org.mockito.Mockito.verifyNoMoreInteractions;
-import static org.mockito.Mockito.verifyZeroInteractions;
 import static org.mockito.Mockito.when;
 
 class DataSourceHealthCheckTest {
@@ -106,12 +106,15 @@ class DataSourceHealthCheckTest {
                 .health(health -> health.enabled(true).query(query).queryTimeout(Duration.ofSeconds(3))
                         .type(HealthCheckType.LIVENESS));
         assertThat(DataSourceConfig.builder().provider(provider).build().health(), is(defaults));
-        for (var builder : List.of(configured, typed, nested)) {
+        for (var entry : List.of(Map.entry("Configuration", configured), Map.entry("Typed policy", typed),
+                                 Map.entry("Nested builder", nested))) {
+            String phase = entry.getKey();
+            var builder = entry.getValue();
             DataSourceConfig owner = builder.build();
-            assertThat(owner.health(), is(policy.build()));
-            assertThat(builder.toString(), not(containsString("POLICY_SQL_CANARY")));
-            assertThat(owner.toString(), not(containsString("POLICY_SQL_CANARY")));
-            assertThat(owner.health().query(), is(query));
+            assertThat(phase, owner.health(), is(policy.build()));
+            assertThat(phase, builder.toString(), not(containsString("POLICY_SQL_CANARY")));
+            assertThat(phase, owner.toString(), not(containsString("POLICY_SQL_CANARY")));
+            assertThat(phase, owner.health().query(), is(query));
         }
         assertThat(policy.toString(), containsString("query=****"));
         assertThat(policy.build().toString(), not(containsString("POLICY_SQL_CANARY")));
@@ -125,36 +128,37 @@ class DataSourceHealthCheckTest {
         DataSource source = mock(DataSource.class);
         for (Map<String, String> obsolete : List.of(Map.<String, String>of(), Map.of("name", "legacy-db"),
                 Map.of("name", " "), Map.of("name.child", "legacy-db"), Map.of("name.0", "legacy-db"))) {
+            String phase = "The obsolete naming configuration is " + obsolete + ".";
             Map<String, String> values = new HashMap<>(obsolete);
             values.putAll(Map.of("enabled", "true", "query", "SELECT 'SQL_CANARY'", "query-timeout", "PT3S",
                     "type", "liveness"));
             DataSourceHealthConfig policy = DataSourceHealthConfig.create(Config.just(ConfigSources.create(values)));
             DataSourceHealthConfig expected = DataSourceHealthConfig.builder().enabled(true).query("SELECT 'SQL_CANARY'")
                     .queryTimeout(Duration.ofSeconds(3)).type(HealthCheckType.LIVENESS).build();
-            assertThat(policy, is(expected));
-            assertThat(policy.toString(), not(containsString("legacy-db")));
-            assertThat(policy.toString(), not(containsString("SQL_CANARY")));
+            assertThat(phase, policy, is(expected));
+            assertThat(phase, policy.toString(), not(containsString("legacy-db")));
+            assertThat(phase, policy.toString(), not(containsString("SQL_CANARY")));
             Map<String, String> ownerValues = new HashMap<>();
             values.forEach((key, value) -> ownerValues.put("health." + key, value));
             ownerValues.put("name", "logical");
             DataSourceConfig definition = DataSourceConfig.builder()
                     .config(Config.just(ConfigSources.create(ownerValues))).name("orders")
                     .provider(mock(ProviderConfig.class)).build();
-            assertThat(definition.health(), is(policy));
-            assertThat(definition.toString(), not(containsString("SQL_CANARY")));
+            assertThat(phase, definition.health(), is(policy));
+            assertThat(phase, definition.toString(), not(containsString("SQL_CANARY")));
             ServiceRegistry registry = sourceRegistry(source, "orders");
             List<HealthCheck> checks = new DataSourceHealthCheckFactory(() -> List.of(definition), registry)
                     .services().stream().map(service -> service.get()).toList();
-            assertThat("The obsolete naming configuration is " + obsolete + ".", checks, hasSize(1));
+            assertThat(phase, checks, hasSize(1));
             var check = (DataSourceHealthCheck) checks.getFirst();
-            assertThat(check.name(), is("orders"));
-            assertThat(check.prototype().query(), is(policy.query()));
-            assertThat(check.prototype().queryTimeout(), is(policy.queryTimeout()));
-            assertThat(check.type(), is(policy.type()));
+            assertThat(phase, check.name(), is("orders"));
+            assertThat(phase, check.prototype().query(), is(policy.query()));
+            assertThat(phase, check.prototype().queryTimeout(), is(policy.queryTimeout()));
+            assertThat(phase, check.type(), is(policy.type()));
             DataSourceHealthConfig nameOnly = DataSourceHealthConfig.create(Config.just(ConfigSources.create(obsolete)));
-            assertThat(nameOnly, is(DataSourceHealthConfig.create()));
+            assertThat(phase, nameOnly, is(DataSourceHealthConfig.create()));
         }
-        verifyZeroInteractions(source);
+        verifyNoInteractions(source);
     }
 
     /**
@@ -168,11 +172,13 @@ class DataSourceHealthCheckTest {
                                   "SELECT 1; SELECT 2", "SELECT 1; 'x'", "SELECT /* unfinished",
                                   "# MySQL comment\nSELECT 1", "SELECT 1; # MySQL comment",
                                   "SELECT 1; /* outer /* nested */ */", "--comment\nSELECT 1")) {
-            assertThrows(IllegalArgumentException.class, () -> probe(source, sql, Duration.ofSeconds(2)));
+            assertThrows(IllegalArgumentException.class, () -> probe(source, sql, Duration.ofSeconds(2)),
+                         "The validation SQL is " + sql + ".");
         }
         for (Duration timeout : List.of(Duration.ZERO, Duration.ofSeconds(-1), Duration.ofMillis(1500),
                                         Duration.ofSeconds((long) Integer.MAX_VALUE + 1))) {
-            assertThrows(IllegalArgumentException.class, () -> probe(source, "SELECT 1", timeout));
+            assertThrows(IllegalArgumentException.class, () -> probe(source, "SELECT 1", timeout),
+                         "The timeout is " + timeout + ".");
         }
         for (String sql : List.of("SELECT 1", " /* comment */ select 1; -- end\n", "SELECT '?;:x'", "SELECT $$?;:x$$",
                                   "SELECT q'[?;:x]'", "SELECT nq'[?;:x]'", "SELECT `?`, \":x\"", "SELECT 1 /* ? */",
@@ -186,7 +192,7 @@ class DataSourceHealthCheckTest {
         }
         assertThrows(NullPointerException.class, () -> probe(source, "", null));
         assertThrows(NullPointerException.class, () -> probe(null, "", Duration.ZERO));
-        verifyZeroInteractions(source);
+        verifyNoInteractions(source);
     }
 
     /**
@@ -199,16 +205,17 @@ class DataSourceHealthCheckTest {
                 "SELECT /*! SQL_CANARY */ 1", "SELECT 1 /*!99999 SQL_CANARY */",
                 "SELECT 1; /*! SELECT 2 */", "SELECT /*! ? :secret ; */ 1")) {
             IllegalArgumentException failure = assertThrows(IllegalArgumentException.class,
-                    () -> DataSourceHealthCheck.builder().dataSource(source).query(sql).build());
-            assertThat(failure.getMessage(), not(containsString("SQL_CANARY")));
+                    () -> DataSourceHealthCheck.builder().dataSource(source).query(sql).build(),
+                    "The validation SQL is " + sql + ".");
+            assertThat("The validation SQL is " + sql + ".", failure.getMessage(), not(containsString("SQL_CANARY")));
         }
         for (String sql : List.of("/* ordinary */ SELECT 1 /* ordinary */; -- ordinary\n",
                 "SELECT /*+ ordinary_hint */ 1", "SELECT '/*! EXPLAIN */'", "SELECT $$/*! EXPLAIN */$$",
                 "SELECT q'[/*! EXPLAIN */]'", "SELECT `/*!`, \"/*!\"")) {
             var check = DataSourceHealthCheck.builder().dataSource(source).query(sql).build();
-            assertThat(check.prototype().query(), is(sql));
+            assertThat("The validation SQL is " + sql + ".", check.prototype().query(), is(sql));
         }
-        verifyZeroInteractions(source);
+        verifyNoInteractions(source);
     }
 
     /**
@@ -219,7 +226,7 @@ class DataSourceHealthCheckTest {
         Fixture fixture = fixture();
         when(fixture.rows().next()).thenReturn(true, true, false);
         DataSourceHealthCheck probe = probe(fixture.source(), "SELECT 1;", Duration.ofSeconds(3));
-        verifyZeroInteractions(fixture.source());
+        verifyNoInteractions(fixture.source());
         assertThat(probe.call().status(), is(HealthCheckResponse.Status.UP));
         assertThat(probe.call().status(), is(HealthCheckResponse.Status.UP));
         verify(fixture.source(), times(2)).getConnection();
@@ -485,23 +492,25 @@ class DataSourceHealthCheckTest {
         var programmatic = DataSourceHealthCheck.builder().dataSource(source).query(query).name("source-db")
                 .queryTimeout(Duration.ofSeconds(3)).type(HealthCheckType.LIVENESS);
         assertThat(configured.buildPrototype(), is(programmatic.buildPrototype()));
-        for (var builder : List.of(configured, programmatic)) {
-            assertThat(builder.toString(), containsString("query=****"));
-            assertThat(builder.toString(), containsString("dataSource=****"));
-            assertThat(builder.toString(), not(containsString("SQL_LITERAL_CANARY")));
-            assertThat(builder.toString(), not(containsString("SOURCE_CREDENTIAL_CANARY")));
+        for (var entry : List.of(Map.entry("Configuration", configured), Map.entry("Programmatic", programmatic))) {
+            String phase = entry.getKey();
+            var builder = entry.getValue();
+            assertThat(phase, builder.toString(), containsString("query=****"));
+            assertThat(phase, builder.toString(), containsString("dataSource=****"));
+            assertThat(phase, builder.toString(), not(containsString("SQL_LITERAL_CANARY")));
+            assertThat(phase, builder.toString(), not(containsString("SOURCE_CREDENTIAL_CANARY")));
             var check = builder.build();
-            assertThat(check.prototype().query(), is(query));
-            assertThat(check.prototype().dataSource(), sameInstance(source));
-            assertThat(check.prototype().toString(), not(containsString("SQL_LITERAL_CANARY")));
-            assertThat(check.prototype().toString(), not(containsString("SOURCE_CREDENTIAL_CANARY")));
+            assertThat(phase, check.prototype().query(), is(query));
+            assertThat(phase, check.prototype().dataSource(), sameInstance(source));
+            assertThat(phase, check.prototype().toString(), not(containsString("SQL_LITERAL_CANARY")));
+            assertThat(phase, check.prototype().toString(), not(containsString("SOURCE_CREDENTIAL_CANARY")));
         }
         assertThrows(IllegalArgumentException.class, () -> DataSourceHealthCheck.builder().dataSource(source).name(" ").build());
         assertThrows(NullPointerException.class, () -> DataSourceHealthCheck.create((DataSourceHealthCheckConfig) null));
         assertThrows(NullPointerException.class,
                      () -> DataSourceHealthCheck.create((Consumer<DataSourceHealthCheckConfig.Builder>) null));
         assertThrows(Errors.ErrorMessagesException.class, () -> DataSourceHealthCheck.builder().build());
-        verifyZeroInteractions(source);
+        verifyNoInteractions(source);
     }
 
     /**
@@ -541,7 +550,7 @@ class DataSourceHealthCheckTest {
                 () -> new DataSourceHealthCheckFactory(() -> configurations(invalid), registry).services());
         assertThat(failure.getMessage(), not(containsString("CONFIG_CANARY")));
         assertThat(failure.getCause(), is((Throwable) null));
-        verifyZeroInteractions(registry);
+        verifyNoInteractions(registry);
     }
 
     /**
@@ -565,17 +574,18 @@ class DataSourceHealthCheckTest {
             values.put(prefix + ".provider.hikari.connection-test-query", "SELECT 3");
             Config config = Config.just(ConfigSources.create(values));
             assertThrows(IllegalStateException.class,
-                         () -> new DataSourceHealthCheckFactory(() -> configurations(config), missing).services());
+                         () -> new DataSourceHealthCheckFactory(() -> configurations(config), missing).services(),
+                         "The source configuration path is " + prefix + ".");
             var services = new DataSourceHealthCheckFactory(() -> configurations(config), registry).services();
             assertThat("The source configuration path is " + prefix + ".", services, hasSize(1));
             assertThat("The source configuration path is " + prefix + ".", services.getFirst().qualifiers(), empty());
             var check = (DataSourceHealthCheck) services.getFirst().get();
-            assertThat(check.name(), is("orders"));
-            assertThat(check.type(), is(HealthCheckType.LIVENESS));
-            assertThat(check.prototype().query(), is("SELECT 2"));
-            assertThat(check.prototype().dataSource(), sameInstance(source));
+            assertThat("The source configuration path is " + prefix + ".", check.name(), is("orders"));
+            assertThat("The source configuration path is " + prefix + ".", check.type(), is(HealthCheckType.LIVENESS));
+            assertThat("The source configuration path is " + prefix + ".", check.prototype().query(), is("SELECT 2"));
+            assertThat("The source configuration path is " + prefix + ".", check.prototype().dataSource(), sameInstance(source));
         }
-        verifyZeroInteractions(source);
+        verifyNoInteractions(source);
         Config invalid = Config.just(ConfigSources.create(Map.of("data.sources.sql.0.name", "orders",
                 "data.sources.sql.0.health.enabled", "true",
                 "data.sources.sql.0.health.query-timeout", "CONFIG_CANARY")));
@@ -583,7 +593,7 @@ class DataSourceHealthCheckTest {
                 () -> new DataSourceHealthCheckFactory(() -> configurations(invalid), registry).services());
         assertThat(failure.getMessage(), not(containsString("CONFIG_CANARY")));
         assertThat(failure.getCause(), is((Throwable) null));
-        verifyZeroInteractions(source);
+        verifyNoInteractions(source);
     }
 
     /**
@@ -610,16 +620,18 @@ class DataSourceHealthCheckTest {
         DataSourceConfig disabled = DataSourceConfig.builder(preferred).health(DataSourceHealthConfig.create()).build();
         ServiceRegistry unresolved = mock(ServiceRegistry.class);
         assertThat(new DataSourceHealthCheckFactory(() -> List.of(disabled, shadowed), unresolved).services(), empty());
-        verifyZeroInteractions(unresolved);
+        verifyNoInteractions(unresolved);
         for (DataSourceHealthConfig invalid : List.of(
                 DataSourceHealthConfig.builder().enabled(true).query("UPDATE invalid").build(),
                 DataSourceHealthConfig.builder().enabled(true).query("/*!50700 EXPLAIN */ SELECT 1").build(),
                 DataSourceHealthConfig.builder().enabled(true).queryTimeout(Duration.ZERO).build())) {
+            String phase = "The policy query is " + invalid.query()
+                    + " and the timeout is " + invalid.queryTimeout() + ".";
             DataSourceConfig definition = DataSourceConfig.builder(preferred).health(invalid).build();
             assertThrows(IllegalArgumentException.class,
-                         () -> new DataSourceHealthCheckFactory(() -> List.of(definition), registry).services());
+                         () -> new DataSourceHealthCheckFactory(() -> List.of(definition), registry).services(), phase);
         }
-        verifyZeroInteractions(source);
+        verifyNoInteractions(source);
     }
 
     /**
@@ -645,7 +657,7 @@ class DataSourceHealthCheckTest {
         LinkageError fatal = new LinkageError("FATAL_CANARY");
         doThrow(fatal).when(registry).first(DataSource.class, Qualifier.createNamed("orders"));
         assertThat(assertThrows(LinkageError.class, factory::services), sameInstance(fatal));
-        verifyZeroInteractions(source);
+        verifyNoInteractions(source);
     }
 
     /**
@@ -663,7 +675,7 @@ class DataSourceHealthCheckTest {
         try {
             HealthCheck a = first.registry().all(HealthCheck.class).getFirst();
             HealthCheck b = second.registry().all(HealthCheck.class).getFirst();
-            verifyZeroInteractions(healthy.source(), broken);
+            verifyNoInteractions(healthy.source(), broken);
             assertThat(a.call().status(), is(HealthCheckResponse.Status.UP));
             assertThat(b.call().status(), is(HealthCheckResponse.Status.DOWN));
             GlobalServiceRegistry.registry(first.registry());
@@ -685,6 +697,7 @@ class DataSourceHealthCheckTest {
     @Test
     void selectedDatasourceConfigurationOwnsHealthPolicy() {
         for (boolean enabled : List.of(false, true)) {
+            String phase = "The health enabled setting is " + enabled + ".";
             DataSource source = mock(DataSource.class);
             var manager = ServiceRegistryManager.create(ServiceRegistryConfig.builder()
                     .discoverServices(false).discoverServicesFromServiceLoader(false)
@@ -707,11 +720,11 @@ class DataSourceHealthCheckTest {
                 assertThat("The data source health enabled setting is " + enabled + ".", checks, hasSize(enabled ? 1 : 0));
                 if (enabled) {
                     var check = (DataSourceHealthCheck) checks.getFirst();
-                    assertThat(check.name(), is("orders"));
-                    assertThat(check.prototype().query(), is("SELECT 2"));
-                    assertThat(check.prototype().dataSource(), sameInstance(source));
+                    assertThat(phase, check.name(), is("orders"));
+                    assertThat(phase, check.prototype().query(), is("SELECT 2"));
+                    assertThat(phase, check.prototype().dataSource(), sameInstance(source));
                 }
-                verifyZeroInteractions(source);
+                verifyNoInteractions(source);
             } finally {
                 manager.shutdown();
             }

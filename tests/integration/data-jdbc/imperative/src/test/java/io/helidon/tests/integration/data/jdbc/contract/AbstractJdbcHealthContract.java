@@ -89,8 +89,8 @@ import static org.hamcrest.Matchers.everyItem;
 import static org.hamcrest.Matchers.hasSize;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.mockito.AdditionalAnswers.delegatesTo;
-import static org.mockito.Matchers.any;
-import static org.mockito.Matchers.anyBoolean;
+import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.anyBoolean;
 import static org.mockito.Mockito.doAnswer;
 import static org.mockito.Mockito.doReturn;
 import static org.mockito.Mockito.doThrow;
@@ -291,7 +291,7 @@ public abstract class AbstractJdbcHealthContract {
             workers.add(driver);
             // The direct probe confirms that this driver cancels the locked query in auto-commit mode.
             // The future deadline only bounds the test wait.
-            assertQueryCancellation(driver.get(20, TimeUnit.SECONDS));
+            assertQueryCancellation(driver.get(20, TimeUnit.SECONDS), "Direct JDBC execution");
             List<HealthCheck> checks = List.of(
                     JdbcClientHealthCheck.builder().client(checkedClient)
                             .query(timeoutQuery).queryTimeout(Duration.ofSeconds(1)).build(),
@@ -306,7 +306,7 @@ public abstract class AbstractJdbcHealthContract {
                            is(HealthCheckResponse.Status.DOWN));
                 assertThat("The timeout check is " + check.name() + ".", response.details(), anEmptyMap());
                 assertThat("Execution failure for " + check.name(), executionFailure.get(), notNullValue());
-                assertQueryCancellation(executionFailure.get());
+                assertQueryCancellation(executionFailure.get(), "The timeout check is " + check.name() + ".");
             }
         } catch (Exception | Error failure) {
             primary = failure;
@@ -653,6 +653,7 @@ public abstract class AbstractJdbcHealthContract {
     @Test
     protected void replacementClientOwnsItsHealthPolicy() throws Exception {
         for (boolean enabled : List.of(false, true)) {
+            String phase = "The health enabled setting is " + enabled + ".";
             Map<String, String> values = namedHealthConfiguration();
             values.put("data.clients.jdbc.0.name", "orders");
             values.put("data.clients.jdbc.0.data-source", "shared");
@@ -672,29 +673,29 @@ public abstract class AbstractJdbcHealthContract {
                 int before = acquisitions.size();
                 List<HealthCheck> checks = manager.registry().all(HealthCheck.class);
                 assertThat("The replacement health enabled setting is " + enabled + ".", checks, hasSize(enabled ? 2 : 1));
-                assertThat(manager.registry().get(JdbcClient.class, name, provider), sameInstance(replacement));
-                assertThat(acquisitions.size(), is(before));
+                assertThat(phase, manager.registry().get(JdbcClient.class, name, provider), sameInstance(replacement));
+                assertThat(phase, acquisitions.size(), is(before));
                 if (enabled) {
                     var check = (JdbcClientHealthCheck) checks.stream()
                             .filter(candidate -> candidate instanceof JdbcClientHealthCheck).findFirst().orElseThrow();
-                    assertThat(check.prototype().client(), sameInstance(replacement));
-                    assertThat(check.prototype().query(), is(query().replace("1", "2")));
-                    assertThat(check.prototype().queryTimeout(), is(Duration.ofSeconds(3)));
-                    assertThat(check.type(), is(HealthCheckType.LIVENESS));
+                    assertThat(phase, check.prototype().client(), sameInstance(replacement));
+                    assertThat(phase, check.prototype().query(), is(query().replace("1", "2")));
+                    assertThat(phase, check.prototype().queryTimeout(), is(Duration.ofSeconds(3)));
+                    assertThat(phase, check.type(), is(HealthCheckType.LIVENESS));
                 }
                 var observer = HealthObserver.builder().useSystemServices(true).build();
                 WebServer server = WebServer.builder().host("127.0.0.1").port(0).featuresDiscoverServices(false)
                         .addFeature(ObserveFeature.just(observer)).build().start();
                 try {
                     Http1Client http = Http1Client.builder().baseUri("http://127.0.0.1:" + server.port()).build();
-                    assertStatus(http, "/observe/health/ready/orders", 404);
-                    assertStatus(http, "/observe/health/ready/replacement", 404);
-                    assertStatus(http, "/observe/health/check/orders", enabled ? 204 : 404);
-                    assertStatus(http, "/observe/health/live/orders", enabled ? 204 : 404);
-                    assertStatus(http, "/observe/health/check/replacement-db", 404);
-                    assertStatus(http, "/observe/health/ready/shared", 204);
-                    assertStatus(http, "/observe/health/", 204);
-                    assertThat(acquisitions.size(), is(before + (enabled ? 5 : 2)));
+                    assertStatus(http, "/observe/health/ready/orders", 404, phase);
+                    assertStatus(http, "/observe/health/ready/replacement", 404, phase);
+                    assertStatus(http, "/observe/health/check/orders", enabled ? 204 : 404, phase);
+                    assertStatus(http, "/observe/health/live/orders", enabled ? 204 : 404, phase);
+                    assertStatus(http, "/observe/health/check/replacement-db", 404, phase);
+                    assertStatus(http, "/observe/health/ready/shared", 204, phase);
+                    assertStatus(http, "/observe/health/", 204, phase);
+                    assertThat(phase, acquisitions.size(), is(before + (enabled ? 5 : 2)));
                 } finally {
                     server.stop();
                 }
@@ -704,9 +705,9 @@ public abstract class AbstractJdbcHealthContract {
                     verify(acquisition, never()).commit();
                     verify(acquisition, never()).rollback();
                 }
-                assertThat(replacement.create(query()).map(row -> row.get(1, Integer.class)).one(), is(1));
-                assertThat(pool.isClosed(), is(false));
-                assertThat(pool.getHikariPoolMXBean().getActiveConnections(), is(0));
+                assertThat(phase, replacement.create(query()).map(row -> row.get(1, Integer.class)).one(), is(1));
+                assertThat(phase, pool.isClosed(), is(false));
+                assertThat(phase, pool.getHikariPoolMXBean().getActiveConnections(), is(0));
             } finally {
                 manager.shutdown();
             }
@@ -719,6 +720,7 @@ public abstract class AbstractJdbcHealthContract {
     @Test
     protected void sourceOnlyEnablementDoesNotCreateClientProbes() throws Exception {
         for (boolean explicitlyDisabled : List.of(false, true)) {
+            String phase = "The explicit client disablement flag is " + explicitlyDisabled + ".";
             Map<String, String> values = namedHealthConfiguration();
             values.put("data.clients.jdbc.0.name", "pokemon");
             values.put("data.clients.jdbc.0.data-source", "shared");
@@ -732,29 +734,33 @@ public abstract class AbstractJdbcHealthContract {
                 Services.setNamed(DataSource.class, source, "shared");
                 List<HealthCheck> checks = manager.registry().all(HealthCheck.class);
                 assertThat("The explicit client disablement flag is " + explicitlyDisabled + ".", checks, hasSize(1));
-                assertThat(checks.getFirst().name(), is("shared"));
-                assertThat(((DataSourceHealthCheck) checks.getFirst()).prototype().dataSource(), sameInstance(source));
+                assertThat(phase, checks.getFirst().name(), is("shared"));
+                assertThat(phase, ((DataSourceHealthCheck) checks.getFirst()).prototype().dataSource(), sameInstance(source));
                 JdbcClient managed = manager.registry().getNamed(JdbcClient.class, "pokemon");
-                assertThat(managed.prototype().health().enabled(), is(false));
+                assertThat(phase, managed.prototype().health().enabled(), is(false));
                 JdbcClient.builder().name("unregistered").dataSource(source)
                         .health(health -> health.enabled(true)).build();
                 assertThat("The explicit client disablement flag is " + explicitlyDisabled + ".",
                            manager.registry().all(HealthCheck.class), hasSize(1));
                 var provider = manager.registry().get(ObserveFeatureProvider.class);
-                List<ObserveFeature> features = List.of(provider.create(Config.empty(), "observe", manager.registry()),
-                        ObserveFeature.just(HealthObserver.builder().useSystemServices(true).build()));
-                for (ObserveFeature feature : features) {
+                var features = List.of(
+                        Map.entry("configured observer", provider.create(Config.empty(), "observe", manager.registry())),
+                        Map.entry("explicit observer",
+                                  ObserveFeature.just(HealthObserver.builder().useSystemServices(true).build())));
+                for (var entry : features) {
+                    String observerPhase = phase + " Using the " + entry.getKey() + ".";
+                    ObserveFeature feature = entry.getValue();
                     int before = acquisitions.size();
                     WebServer server = WebServer.builder().host("127.0.0.1").port(0).featuresDiscoverServices(false)
                             .addFeature(feature).build().start();
                     try {
                         Http1Client http = Http1Client.builder().baseUri("http://127.0.0.1:" + server.port()).build();
-                        assertStatus(http, "/observe/health/ready/shared", 204);
-                        assertStatus(http, "/observe/health/check/shared", 204);
-                        assertStatus(http, "/observe/health/check/pokemon", 404);
-                        assertStatus(http, "/observe/health/check/unregistered", 404);
-                        assertStatus(http, "/observe/health/ready", 204);
-                        assertThat(acquisitions.size(), is(before + 3));
+                        assertStatus(http, "/observe/health/ready/shared", 204, observerPhase);
+                        assertStatus(http, "/observe/health/check/shared", 204, observerPhase);
+                        assertStatus(http, "/observe/health/check/pokemon", 404, observerPhase);
+                        assertStatus(http, "/observe/health/check/unregistered", 404, observerPhase);
+                        assertStatus(http, "/observe/health/ready", 204, observerPhase);
+                        assertThat(observerPhase, acquisitions.size(), is(before + 3));
                     } finally {
                         server.stop();
                     }
@@ -908,20 +914,21 @@ public abstract class AbstractJdbcHealthContract {
                             .addFeature(feature).build().start();
                     try {
                         Http1Client http = Http1Client.builder().baseUri("http://127.0.0.1:" + server.port()).build();
-                        assertNamedQuery(http, "/observe/health/ready/orders", qualifiedSql);
-                        assertNamedQuery(http, "/observe/health/check/orders", preferQualified ? qualifiedSql : namedSql);
+                        assertNamedQuery(http, "/observe/health/ready/orders", qualifiedSql, 204, phase + path);
+                        assertNamedQuery(http, "/observe/health/check/orders",
+                                         preferQualified ? qualifiedSql : namedSql, 204, phase + path);
                         if (preferQualified) {
-                            assertStatus(http, "/observe/health/live/orders", 404);
+                            assertStatus(http, "/observe/health/live/orders", 404, phase + path);
                         } else {
-                            assertNamedQuery(http, "/observe/health/live/orders", namedSql);
+                            assertNamedQuery(http, "/observe/health/live/orders", namedSql, 204, phase + path);
                         }
                         int beforeAggregate = acquisitions.size();
-                        assertStatus(http, "/observe/health/ready", 204);
+                        assertStatus(http, "/observe/health/ready", 204, phase + path);
                         assertThat(phase + path + " in aggregate readiness", acquisitions.size(), is(beforeAggregate + 1));
-                        assertStatus(http, "/observe/health/", 204);
+                        assertStatus(http, "/observe/health/", 204, phase + path);
                         assertThat(phase + path + " in aggregate health", acquisitions.size(),
                                    is(beforeAggregate + 1 + expected.size()));
-                        assertStatus(http, "/observe/health/check", 404);
+                        assertStatus(http, "/observe/health/check", 404, phase + path);
                     } finally {
                         server.stop();
                     }
@@ -1080,9 +1087,10 @@ public abstract class AbstractJdbcHealthContract {
         assertThat(pool.getHikariPoolMXBean().getActiveConnections(), is(0));
     }
 
-    private static void assertQueryCancellation(SQLException failure) {
+    private static void assertQueryCancellation(SQLException failure, String phase) {
         if (!(failure instanceof SQLTimeoutException)) {
-            assertThat("The driver must report query cancellation. It reported " + failure, failure.getSQLState(), is("57014"));
+            assertThat(phase + " The driver must report query cancellation. It reported " + failure,
+                       failure.getSQLState(), is("57014"));
         }
     }
 
@@ -1118,8 +1126,12 @@ public abstract class AbstractJdbcHealthContract {
     }
 
     private static void assertStatus(Http1Client http, String path, int status) {
+        assertStatus(http, path, status, "Health route");
+    }
+
+    private static void assertStatus(Http1Client http, String path, int status, String phase) {
         try (Http1ClientResponse response = http.get(path).request()) {
-            assertThat(path, response.status().code(), is(status));
+            assertThat(phase + " " + path, response.status().code(), is(status));
         }
     }
 
@@ -1131,15 +1143,19 @@ public abstract class AbstractJdbcHealthContract {
     }
 
     private void assertNamedQuery(Http1Client http, String path, String sql) throws SQLException {
-        assertNamedQuery(http, path, sql, 204);
+        assertNamedQuery(http, path, sql, 204, "Health route");
     }
 
     private void assertNamedQuery(Http1Client http, String path, String sql, int status) throws SQLException {
+        assertNamedQuery(http, path, sql, status, "Health route");
+    }
+
+    private void assertNamedQuery(Http1Client http, String path, String sql, int status, String phase) throws SQLException {
         int before = acquisitions.size();
-        assertStatus(http, path, status);
+        assertStatus(http, path, status, phase);
         // Tie the route to its own acquisition. A healthy response alone cannot identify the SQL that ran.
         List<Connection> records = List.copyOf(acquisitions);
-        assertThat("Acquisition records after " + path, records, hasSize(before + 1));
+        assertThat(phase + " Acquisition records after " + path, records, hasSize(before + 1));
         verify(records.get(before)).prepareStatement(sql);
     }
 
@@ -1160,13 +1176,15 @@ public abstract class AbstractJdbcHealthContract {
     }
 
     private void verifyConcurrentProbes(boolean clientCheck, boolean failOne) throws Exception {
-        assertThat("Concurrency pool acquisition timeout in milliseconds", pool.getConnectionTimeout(),
+        String phase = (clientCheck ? "JDBC client check" : "Datasource check")
+                + (failOne ? " with one injected acquisition failure" : " with all acquisitions expected to succeed");
+        assertThat(phase + ": Pool acquisition timeout in milliseconds", pool.getConnectionTimeout(),
                    is(POOL_ACQUISITION_TIMEOUT_MILLIS));
         // Establish all three physical connections before starting the workers.
         try (Connection _ = pool.getConnection(); Connection _ = pool.getConnection(); Connection _ = pool.getConnection()) {
-            assertThat("Connections available to the workers", pool.getHikariPoolMXBean().getTotalConnections(), is(3));
+            assertThat(phase + ": Connections available to the workers", pool.getHikariPoolMXBean().getTotalConnections(), is(3));
         }
-        assertThat("Idle connections available before launching workers", pool.getHikariPoolMXBean().getIdleConnections(), is(3));
+        assertThat(phase + ": Idle connections before launching workers", pool.getHikariPoolMXBean().getIdleConnections(), is(3));
         int peerCount = failOne ? 2 : 3;
         CountDownLatch entered = new CountDownLatch(peerCount);
         CountDownLatch release = new CountDownLatch(1);
@@ -1207,7 +1225,6 @@ public abstract class AbstractJdbcHealthContract {
                 ? JdbcClientHealthCheck.builder().client(JdbcClient.builder().dataSource(coordinated).build())
                         .query(sql).build()
                 : DataSourceHealthCheck.builder().dataSource(coordinated).query(sql).build();
-        String phase = check.name() + " with " + peerCount + " successful probes";
         var executor = Executors.newFixedThreadPool(3);
         List<Future<HealthCheckResponse>> peers = new ArrayList<>();
         List<Future<?>> workers = new ArrayList<>();
@@ -1262,11 +1279,13 @@ public abstract class AbstractJdbcHealthContract {
             verify(connection, never()).commit();
             verify(connection, never()).rollback();
         }
-        assertThat(client.create(query()).map(row -> row.get(1, Integer.class)).one(), is(1));
+        assertThat(phase + ": Ordinary query result after completion",
+                   client.create(query()).map(row -> row.get(1, Integer.class)).one(), is(1));
     }
 
     private void verifyUnsafeProbeFailures(boolean clientCheck) throws Exception {
         for (String fault : List.of("mode", "timeout", "traversal", "cleanup")) {
+            String phase = (clientCheck ? "JDBC client check" : "Datasource check") + " with fault " + fault;
             try (Connection physical = pool.getConnection()) {
                 if (fault.equals("mode")) {
                     physical.setAutoCommit(false);
@@ -1296,12 +1315,12 @@ public abstract class AbstractJdbcHealthContract {
                 var failed = clientCheck
                         ? probe(JdbcClient.builder().dataSource(failingSource).build(), query(), Duration.ofSeconds(2))
                         : probe(failingSource, query(), Duration.ofSeconds(2));
-                assertThat(fault, failed.getAsBoolean(), is(false));
+                assertThat(phase, failed.getAsBoolean(), is(false));
                 verify(connection, never()).setAutoCommit(anyBoolean());
                 verify(connection, never()).commit();
                 verify(connection, never()).rollback();
             }
-            assertThat(probe(client, query(), Duration.ofSeconds(2)).getAsBoolean(), is(true));
+            assertThat(phase, probe(client, query(), Duration.ofSeconds(2)).getAsBoolean(), is(true));
         }
     }
 

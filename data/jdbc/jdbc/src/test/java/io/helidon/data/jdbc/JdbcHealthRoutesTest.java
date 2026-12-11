@@ -60,7 +60,7 @@ import static org.hamcrest.CoreMatchers.sameInstance;
 import static org.hamcrest.MatcherAssert.assertThat;
 import static org.hamcrest.Matchers.contains;
 import static org.junit.jupiter.api.Assertions.assertThrows;
-import static org.mockito.Matchers.anyString;
+import static org.mockito.ArgumentMatchers.anyString;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.when;
 
@@ -107,6 +107,7 @@ class JdbcHealthRoutesTest {
     @Test
     void duplicateDefaultPathsPreserveObserverSelection() {
         for (boolean datasource : new boolean[] {false, true}) {
+            String phase = datasource ? "Datasource check" : "JDBC client check";
             acquisitionCount.set(0);
             HealthCheck first = datasource
                     ? DataSourceHealthCheck.builder().dataSource(source).build()
@@ -118,20 +119,20 @@ class JdbcHealthRoutesTest {
                     ? JdbcClientHealthCheck.builder().client(client).name(first.name()).type(HealthCheckType.LIVENESS).build()
                     : DataSourceHealthCheck.builder().dataSource(source).name(first.name())
                             .type(HealthCheckType.LIVENESS).build();
-            assertThat(first.name(), is(second.name()));
+            assertThat(phase, first.name(), is(second.name()));
             WebServer server = WebServer.builder().host("127.0.0.1").port(0).featuresDiscoverServices(false)
                     .addFeature(ObserveFeature.just(HealthObserver.builder().useSystemServices(false)
                             .addCheck(live).addCheck(first).addCheck(second).build())).build().start();
             try {
                 Http1Client http = Http1Client.builder().baseUri("http://127.0.0.1:" + server.port()).build();
-                assertStatus(http, "/observe/health/ready/" + first.path(), 204);
-                assertStatus(http, "/observe/health/check/" + first.path(), 204);
-                assertStatus(http, "/observe/health/live/" + first.path(), 204);
-                assertThat(acquisitionCount.get(), is(3));
-                assertStatus(http, "/observe/health/ready", 503);
-                assertThat(acquisitionCount.get(), is(5));
-                assertStatus(http, "/observe/health/", 503);
-                assertThat(acquisitionCount.get(), is(8));
+                assertStatus(http, "/observe/health/ready/" + first.path(), 204, phase);
+                assertStatus(http, "/observe/health/check/" + first.path(), 204, phase);
+                assertStatus(http, "/observe/health/live/" + first.path(), 204, phase);
+                assertThat(phase, acquisitionCount.get(), is(3));
+                assertStatus(http, "/observe/health/ready", 503, phase);
+                assertThat(phase, acquisitionCount.get(), is(5));
+                assertStatus(http, "/observe/health/", 503, phase);
+                assertThat(phase, acquisitionCount.get(), is(8));
             } finally {
                 server.stop();
             }
@@ -235,19 +236,21 @@ class JdbcHealthRoutesTest {
             assertThat(acquisitionCount.get(), is(0));
             var configured = new ObserveFeatureProvider().create(Config.empty(), "observe", manager.registry());
             var explicit = ObserveFeature.just(HealthObserver.builder().useSystemServices(true).build());
-            for (ObserveFeature feature : List.of(configured, explicit)) {
+            for (var entry : List.of(Map.entry("Configured observer", configured), Map.entry("Explicit observer", explicit))) {
+                String phase = entry.getKey();
+                ObserveFeature feature = entry.getValue();
                 int before = acquisitionCount.get();
                 WebServer server = WebServer.builder().host("127.0.0.1").port(0).featuresDiscoverServices(false)
                         .addFeature(feature).build().start();
                 try {
                     Http1Client http = Http1Client.builder().baseUri("http://127.0.0.1:" + server.port()).build();
-                    assertStatus(http, "/observe/health/ready/orders", 204);
-                    assertStatus(http, "/observe/health/check/orders", 204);
-                    assertStatus(http, "/observe/health/ready", 204);
-                    assertStatus(http, "/observe/health/", 204);
-                    assertStatus(http, "/observe/health/live/orders", 404);
-                    assertStatus(http, "/observe/health/check", 404);
-                    assertThat(acquisitionCount.get(), is(before + 4));
+                    assertStatus(http, "/observe/health/ready/orders", 204, phase);
+                    assertStatus(http, "/observe/health/check/orders", 204, phase);
+                    assertStatus(http, "/observe/health/ready", 204, phase);
+                    assertStatus(http, "/observe/health/", 204, phase);
+                    assertStatus(http, "/observe/health/live/orders", 404, phase);
+                    assertStatus(http, "/observe/health/check", 404, phase);
+                    assertThat(phase, acquisitionCount.get(), is(before + 4));
                 } finally {
                     server.stop();
                 }
@@ -372,6 +375,7 @@ class JdbcHealthRoutesTest {
         for (var entry : cases.entrySet()) {
             List<Qualifier> qualifiers = entry.getKey();
             String name = entry.getValue();
+            String phase = "The qualifiers are " + qualifiers + ".";
             var manager = ServiceRegistryManager.create(ServiceRegistryConfig.builder()
                     .discoverServices(false).discoverServicesFromServiceLoader(false)
                     .addServiceDescriptor(JdbcHealthCheckFactory__ServiceDescriptor.INSTANCE)
@@ -388,11 +392,11 @@ class JdbcHealthRoutesTest {
                         .build().start();
                 try {
                     Http1Client http = Http1Client.builder().baseUri("http://127.0.0.1:" + server.port()).build();
-                    assertStatus(http, "/observe/health/ready/" + name, 204);
-                    assertStatus(http, "/observe/health/check/" + name, 204);
-                    assertStatus(http, "/observe/health/live/process", 204);
-                    assertStatus(http, "/observe/health/check/zulu", 404);
-                    assertStatus(http, "/observe/health/check/" + (name.equals("alpha") ? "logical-name" : "alpha"), 404);
+                    assertStatus(http, "/observe/health/ready/" + name, 204, phase);
+                    assertStatus(http, "/observe/health/check/" + name, 204, phase);
+                    assertStatus(http, "/observe/health/live/process", 204, phase);
+                    assertStatus(http, "/observe/health/check/zulu", 404, phase);
+                    assertStatus(http, "/observe/health/check/" + (name.equals("alpha") ? "logical-name" : "alpha"), 404, phase);
                 } finally {
                     server.stop();
                 }
@@ -437,12 +441,17 @@ class JdbcHealthRoutesTest {
     }
 
     private static void assertStatus(Http1Client http, String path, int status) {
+        assertStatus(http, path, status, "Health route");
+    }
+
+    private static void assertStatus(Http1Client http, String path, int status, String phase) {
         try (Http1ClientResponse response = http.get(path).request()) {
-            assertThat(path, response.status().code(), is(status));
+            assertThat(phase + " " + path, response.status().code(), is(status));
         }
     }
 
     private void verifyRoutes(boolean datasource) throws Exception {
+        String phase = datasource ? "Datasource check" : "JDBC client check";
         acquisitionCount.set(0);
         HealthCheck check = datasource
                 ? DataSourceHealthCheck.builder().dataSource(source).query("SELECT 1").name("database").build()
@@ -468,12 +477,12 @@ class JdbcHealthRoutesTest {
                 .addFeature(ObserveFeature.just(observer)).build().start();
         try {
             Http1Client http = Http1Client.builder().baseUri("http://127.0.0.1:" + server.port()).build();
-            assertStatus(http, "/observe/health/ready/database", 204);
-            assertStatus(http, "/observe/health/check/database", 204);
-            assertThat(acquisitionCount.get(), is(2));
-            assertStatus(http, "/observe/health/ready", 503);
-            assertThat(acquisitionCount.get(), is(3));
-            assertStatus(http, "/observe/health/check", 404);
+            assertStatus(http, "/observe/health/ready/database", 204, phase);
+            assertStatus(http, "/observe/health/check/database", 204, phase);
+            assertThat(phase, acquisitionCount.get(), is(2));
+            assertStatus(http, "/observe/health/ready", 503, phase);
+            assertThat(phase, acquisitionCount.get(), is(3));
+            assertStatus(http, "/observe/health/check", 404, phase);
         } finally {
             server.stop();
         }
@@ -499,22 +508,22 @@ class JdbcHealthRoutesTest {
                         .addCheck(live).addCheck(broken).addCheck(unexpected).build())).build().start();
         try {
             Http1Client http = Http1Client.builder().baseUri("http://127.0.0.1:" + server.port()).build();
-            assertStatus(http, "/observe/health/ready/database", 404);
-            assertStatus(http, "/observe/health/live/database", 200);
-            assertStatus(http, "/observe/health/check/database", 200);
+            assertStatus(http, "/observe/health/ready/database", 404, phase);
+            assertStatus(http, "/observe/health/live/database", 200, phase);
+            assertStatus(http, "/observe/health/check/database", 200, phase);
             try (Http1ClientResponse response = http.get("/observe/health/check/broken").request()) {
-                assertThat(response.status().code(), is(503));
+                assertThat(phase, response.status().code(), is(503));
                 String body = response.as(String.class);
-                assertThat(body, not(containsString("MISSING")));
-                assertThat(body, containsString("DOWN"));
-                assertThat(body, not(containsString("ERROR")));
+                assertThat(phase, body, not(containsString("MISSING")));
+                assertThat(phase, body, containsString("DOWN"));
+                assertThat(phase, body, not(containsString("ERROR")));
             }
             try (Http1ClientResponse response = http.get("/observe/health/check/unexpected").request()) {
-                assertThat(response.status().code(), is(500));
+                assertThat(phase, response.status().code(), is(500));
                 String body = response.as(String.class);
-                assertThat(body, containsString("ERROR"));
-                assertThat(body, not(containsString("Observer application failure.")));
-                assertThat(body, not(containsString("IllegalStateException")));
+                assertThat(phase, body, containsString("ERROR"));
+                assertThat(phase, body, not(containsString("Observer application failure.")));
+                assertThat(phase, body, not(containsString("IllegalStateException")));
             }
         } finally {
             server.stop();

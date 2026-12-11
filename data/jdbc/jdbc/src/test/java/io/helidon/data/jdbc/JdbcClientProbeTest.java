@@ -33,9 +33,9 @@ import static org.hamcrest.CoreMatchers.is;
 import static org.hamcrest.CoreMatchers.sameInstance;
 import static org.hamcrest.MatcherAssert.assertThat;
 import static org.junit.jupiter.api.Assertions.assertThrows;
-import static org.mockito.Matchers.any;
-import static org.mockito.Matchers.anyBoolean;
-import static org.mockito.Matchers.anyString;
+import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.anyBoolean;
+import static org.mockito.ArgumentMatchers.anyString;
 import static org.mockito.Mockito.doNothing;
 import static org.mockito.Mockito.doReturn;
 import static org.mockito.Mockito.doThrow;
@@ -44,7 +44,7 @@ import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
-import static org.mockito.Mockito.verifyZeroInteractions;
+import static org.mockito.Mockito.verifyNoInteractions;
 import static org.mockito.Mockito.when;
 
 class JdbcClientProbeTest {
@@ -64,7 +64,7 @@ class JdbcClientProbeTest {
         assertThrows(NullPointerException.class, () -> probe(custom, null, Duration.ZERO));
         assertThrows(NullPointerException.class, () -> probe(client, "", null));
         assertThrows(NullPointerException.class, () -> probe(null, "", Duration.ZERO));
-        verifyZeroInteractions(source, custom);
+        verifyNoInteractions(source, custom);
     }
 
     /**
@@ -76,7 +76,7 @@ class JdbcClientProbeTest {
         when(fixture.rows().next()).thenReturn(true, true, false);
         BooleanSupplier probe = probe(JdbcTestClients.create(fixture.source()),
                                                              "SELECT 1;", Duration.ofSeconds(3));
-        verifyZeroInteractions(fixture.source());
+        verifyNoInteractions(fixture.source());
         assertThat(probe.getAsBoolean(), is(true));
         assertThat(probe.getAsBoolean(), is(true));
         verify(fixture.source(), times(2)).getConnection();
@@ -135,7 +135,7 @@ class JdbcClientProbeTest {
         JdbcClientConfig config = JdbcClientConfig.builder().dataSource(fixture.source()).buildPrototype();
         JdbcClient client = new JdbcClientImpl(config, fixture.source(), provider, JdbcClientConfigSupport.cachePolicy(config));
         BooleanSupplier probe = probe(client, "SELECT 1", Duration.ofSeconds(2));
-        verifyZeroInteractions(provider, fixture.source());
+        verifyNoInteractions(provider, fixture.source());
 
         assertThat(probe.getAsBoolean(), is(true));
         assertThat(probe.getAsBoolean(), is(true));
@@ -164,12 +164,12 @@ class JdbcClientProbeTest {
         JdbcClientConfig config = JdbcClientConfig.builder().dataSource(fixture.source()).buildPrototype();
         JdbcClient client = new JdbcClientImpl(config, fixture.source(), provider, JdbcClientConfigSupport.cachePolicy(config));
         JdbcClientHealthCheck check = JdbcClientHealthCheck.builder().client(client).build();
-        verifyZeroInteractions(provider, fixture.source());
+        verifyNoInteractions(provider, fixture.source());
 
         HealthCheckResponse response = check.call();
         assertThat(response.status(), is(HealthCheckResponse.Status.DOWN));
         assertThat(response.details(), is(Map.of()));
-        verifyZeroInteractions(fixture.source(), fixture.connection(), fixture.statement(), fixture.rows());
+        verifyNoInteractions(fixture.source(), fixture.connection(), fixture.statement(), fixture.rows());
 
         doNothing().when(provider).checkProbeContext();
         assertThat(check.call().status(), is(HealthCheckResponse.Status.UP));
@@ -198,7 +198,7 @@ class JdbcClientProbeTest {
         assertThat(assertThrows(OutOfMemoryError.class, probe::getAsBoolean), sameInstance(fatal));
         verify(provider).checkProbeContext();
         verify(provider, never()).acquire(any());
-        verifyZeroInteractions(fixture.source(), fixture.connection(), fixture.statement(), fixture.rows());
+        verifyNoInteractions(fixture.source(), fixture.connection(), fixture.statement(), fixture.rows());
     }
 
     /**
@@ -215,10 +215,10 @@ class JdbcClientProbeTest {
         manager.begin("foreign-id");
         try {
             assertThat(probe.getAsBoolean(), is(false));
-            verifyZeroInteractions(fixture.source());
+            verifyNoInteractions(fixture.source());
             assertThrows(IllegalStateException.class, () -> manager.suspend("wrong-id"));
             assertThat(probe.getAsBoolean(), is(false));
-            verifyZeroInteractions(fixture.source());
+            verifyNoInteractions(fixture.source());
         } finally {
             manager.rollback("foreign-id");
             manager.end();
@@ -228,7 +228,7 @@ class JdbcClientProbeTest {
         try {
             assertThrows(IllegalStateException.class, () -> manager.suspend("wrong-id"));
             assertThat(probe.getAsBoolean(), is(false));
-            verifyZeroInteractions(fixture.source());
+            verifyNoInteractions(fixture.source());
         } finally {
             manager.rollback("local-id");
             manager.end();

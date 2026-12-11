@@ -67,12 +67,12 @@ import static org.hamcrest.Matchers.empty;
 import static org.hamcrest.Matchers.everyItem;
 import static org.hamcrest.Matchers.hasSize;
 import static org.junit.jupiter.api.Assertions.assertThrows;
-import static org.mockito.Matchers.anyString;
+import static org.mockito.ArgumentMatchers.anyString;
 import static org.mockito.Mockito.doThrow;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
-import static org.mockito.Mockito.verifyZeroInteractions;
+import static org.mockito.Mockito.verifyNoInteractions;
 import static org.mockito.Mockito.when;
 
 class JdbcClientHealthCheckTest {
@@ -107,16 +107,19 @@ class JdbcClientHealthCheckTest {
                 .health(health -> health.enabled(true).query(query).queryTimeout(Duration.ofSeconds(3))
                         .type(HealthCheckType.LIVENESS));
         assertThat(JdbcClientConfig.builder().dataSource(source).buildPrototype().health(), is(defaults));
-        for (var builder : List.of(configured, typed, nested)) {
+        for (var entry : List.of(Map.entry("Configuration", configured), Map.entry("Typed policy", typed),
+                                 Map.entry("Nested builder", nested))) {
+            String phase = entry.getKey();
+            var builder = entry.getValue();
             JdbcClientConfig owner = builder.buildPrototype();
-            assertThat(owner.health(), is(policy.build()));
-            assertThat(builder.toString(), not(containsString("POLICY_SQL_CANARY")));
-            assertThat(owner.toString(), not(containsString("POLICY_SQL_CANARY")));
-            assertThat(owner.health().query(), is(query));
+            assertThat(phase, owner.health(), is(policy.build()));
+            assertThat(phase, builder.toString(), not(containsString("POLICY_SQL_CANARY")));
+            assertThat(phase, owner.toString(), not(containsString("POLICY_SQL_CANARY")));
+            assertThat(phase, owner.health().query(), is(query));
         }
         assertThat(policy.toString(), containsString("query=****"));
         assertThat(policy.build().toString(), not(containsString("POLICY_SQL_CANARY")));
-        verifyZeroInteractions(source);
+        verifyNoInteractions(source);
     }
 
     /**
@@ -127,38 +130,39 @@ class JdbcClientHealthCheckTest {
         DataSource source = mock(DataSource.class);
         for (Map<String, String> obsolete : List.of(Map.<String, String>of(), Map.of("name", "legacy-db"),
                 Map.of("name", " "), Map.of("name.child", "legacy-db"), Map.of("name.0", "legacy-db"))) {
+            String phase = "The obsolete naming configuration is " + obsolete + ".";
             Map<String, String> values = new HashMap<>(obsolete);
             values.putAll(Map.of("enabled", "true", "query", "SELECT 'SQL_CANARY'", "query-timeout", "PT3S",
                     "type", "liveness"));
             JdbcClientHealthConfig policy = JdbcClientHealthConfig.create(Config.just(ConfigSources.create(values)));
             JdbcClientHealthConfig expected = JdbcClientHealthConfig.builder().enabled(true).query("SELECT 'SQL_CANARY'")
                     .queryTimeout(Duration.ofSeconds(3)).type(HealthCheckType.LIVENESS).build();
-            assertThat(policy, is(expected));
-            assertThat(policy.toString(), not(containsString("legacy-db")));
-            assertThat(policy.toString(), not(containsString("SQL_CANARY")));
+            assertThat(phase, policy, is(expected));
+            assertThat(phase, policy.toString(), not(containsString("legacy-db")));
+            assertThat(phase, policy.toString(), not(containsString("SQL_CANARY")));
             Map<String, String> ownerValues = new HashMap<>();
             values.forEach((key, value) -> ownerValues.put("health." + key, value));
             ownerValues.put("name", "logical");
             JdbcClient client = JdbcClient.builder().config(Config.just(ConfigSources.create(ownerValues)))
                     .dataSource(source).build();
-            assertThat(client.prototype().health(), is(policy));
-            assertThat(client.prototype().toString(), not(containsString("SQL_CANARY")));
+            assertThat(phase, client.prototype().health(), is(policy));
+            assertThat(phase, client.prototype().toString(), not(containsString("SQL_CANARY")));
             var manager = clientRegistry(() -> List.of(registered(client, "orders")), List.of());
             try {
                 List<HealthCheck> checks = manager.registry().all(HealthCheck.class);
-                assertThat("The obsolete naming configuration is " + obsolete + ".", checks, hasSize(1));
+                assertThat(phase, checks, hasSize(1));
                 var check = (JdbcClientHealthCheck) checks.getFirst();
-                assertThat(check.name(), is("orders"));
-                assertThat(check.prototype().query(), is(policy.query()));
-                assertThat(check.prototype().queryTimeout(), is(policy.queryTimeout()));
-                assertThat(check.type(), is(policy.type()));
+                assertThat(phase, check.name(), is("orders"));
+                assertThat(phase, check.prototype().query(), is(policy.query()));
+                assertThat(phase, check.prototype().queryTimeout(), is(policy.queryTimeout()));
+                assertThat(phase, check.type(), is(policy.type()));
             } finally {
                 manager.shutdown();
             }
             JdbcClientHealthConfig nameOnly = JdbcClientHealthConfig.create(Config.just(ConfigSources.create(obsolete)));
-            assertThat(nameOnly, is(JdbcClientHealthConfig.create()));
+            assertThat(phase, nameOnly, is(JdbcClientHealthConfig.create()));
         }
-        verifyZeroInteractions(source);
+        verifyNoInteractions(source);
     }
 
     /**
@@ -188,7 +192,7 @@ class JdbcClientHealthCheckTest {
         assertThrows(NullPointerException.class,
                      () -> JdbcClientHealthCheck.create((Consumer<JdbcClientHealthCheckConfig.Builder>) null));
         assertThrows(Errors.ErrorMessagesException.class, () -> JdbcClientHealthCheck.builder().build());
-        verifyZeroInteractions(source);
+        verifyNoInteractions(source);
     }
 
     /**
@@ -200,16 +204,18 @@ class JdbcClientHealthCheckTest {
         DataSource source = mock(DataSource.class);
         JdbcClient client = JdbcClient.builder().dataSource(source).build();
         Config config = Config.just(ConfigSources.create(Map.of("query", query)));
-        for (var builder : List.of(JdbcClientHealthCheck.builder().client(client).query(query),
-                                   JdbcClientHealthCheck.builder().client(client).config(config))) {
-            assertThat(builder.toString(), containsString("query=****"));
-            assertThat(builder.toString(), not(containsString("HEALTH_SQL_LITERAL_CANARY")));
+        for (var entry : List.of(Map.entry("Programmatic", JdbcClientHealthCheck.builder().client(client).query(query)),
+                                 Map.entry("Configuration", JdbcClientHealthCheck.builder().client(client).config(config)))) {
+            String phase = entry.getKey();
+            var builder = entry.getValue();
+            assertThat(phase, builder.toString(), containsString("query=****"));
+            assertThat(phase, builder.toString(), not(containsString("HEALTH_SQL_LITERAL_CANARY")));
             JdbcClientHealthCheck check = builder.build();
-            assertThat(check.prototype().toString(), containsString("query=****"));
-            assertThat(check.prototype().toString(), not(containsString("HEALTH_SQL_LITERAL_CANARY")));
-            assertThat(check.prototype().query(), is(query));
+            assertThat(phase, check.prototype().toString(), containsString("query=****"));
+            assertThat(phase, check.prototype().toString(), not(containsString("HEALTH_SQL_LITERAL_CANARY")));
+            assertThat(phase, check.prototype().query(), is(query));
         }
-        verifyZeroInteractions(source);
+        verifyNoInteractions(source);
     }
 
     /**
@@ -248,8 +254,8 @@ class JdbcClientHealthCheckTest {
             try {
                 assertThat("Discovery must remain disabled for configuration " + values + ".",
                            manager.registry().all(HealthCheck.class), empty());
-                assertThat(activations.get(), is(1));
-                verifyZeroInteractions(source);
+                assertThat("The client configuration is " + values + ".", activations.get(), is(1));
+                verifyNoInteractions(source);
             } finally {
                 manager.shutdown();
             }
@@ -275,6 +281,7 @@ class JdbcClientHealthCheckTest {
         JdbcClient original = JdbcClient.builder().name("original").dataSource(source)
                 .health(health -> health.enabled(true).query("SELECT 2")).build();
         for (boolean enabled : List.of(false, true)) {
+            String phase = "The health enabled setting is " + enabled + ".";
             JdbcClient replacement = JdbcClient.builder().name("replacement").dataSource(source)
                     .health(health -> health.enabled(enabled).query("SELECT 3")
                             .queryTimeout(Duration.ofSeconds(4)).type(HealthCheckType.LIVENESS)).build();
@@ -288,13 +295,13 @@ class JdbcClientHealthCheckTest {
                 assertThat("The replacement health enabled setting is " + enabled + ".", checks, hasSize(enabled ? 1 : 0));
                 if (enabled) {
                     var check = (JdbcClientHealthCheck) checks.getFirst();
-                    assertThat(check.prototype().client(), sameInstance(replacement));
-                    assertThat(check.name(), is("orders"));
-                    assertThat(check.prototype().query(), is("SELECT 3"));
-                    assertThat(check.prototype().queryTimeout(), is(Duration.ofSeconds(4)));
-                    assertThat(check.type(), is(HealthCheckType.LIVENESS));
+                    assertThat(phase, check.prototype().client(), sameInstance(replacement));
+                    assertThat(phase, check.name(), is("orders"));
+                    assertThat(phase, check.prototype().query(), is("SELECT 3"));
+                    assertThat(phase, check.prototype().queryTimeout(), is(Duration.ofSeconds(4)));
+                    assertThat(phase, check.type(), is(HealthCheckType.LIVENESS));
                 }
-                verifyZeroInteractions(source);
+                verifyNoInteractions(source);
             } finally {
                 manager.shutdown();
             }
@@ -307,7 +314,7 @@ class JdbcClientHealthCheckTest {
         } finally {
             manager.shutdown();
         }
-        verifyZeroInteractions(source);
+        verifyNoInteractions(source);
     }
 
     /**
@@ -324,7 +331,7 @@ class JdbcClientHealthCheckTest {
         try {
             assertThat(manager.registry().all(HealthCheck.class), empty());
             assertThrows(IllegalArgumentException.class, () -> JdbcClientHealthCheck.builder().client(custom).build());
-            verifyZeroInteractions(custom, source);
+            verifyNoInteractions(custom, source);
         } finally {
             manager.shutdown();
         }
@@ -338,6 +345,7 @@ class JdbcClientHealthCheckTest {
         DataSource original = mock(DataSource.class);
         DataSource selected = mock(DataSource.class);
         for (boolean enabled : List.of(false, true)) {
+            String phase = "The health enabled setting is " + enabled + ".";
             Config root = Config.just(ConfigSources.create(Map.of("data.clients.jdbc.0.name", "orders",
                     "data.clients.jdbc.0.health.enabled", Boolean.toString(!enabled))));
             var manager = registry(root, original);
@@ -349,17 +357,17 @@ class JdbcClientHealthCheckTest {
                 assertThat("The replacement health enabled setting is " + enabled + ".", checks, hasSize(enabled ? 1 : 0));
                 if (enabled) {
                     var check = (JdbcClientHealthCheck) checks.getFirst();
-                    assertThat(check.name(), is("orders"));
-                    assertThat(check.prototype().query(), is("SELECT 3"));
-                    assertThat(check.prototype().client(), sameInstance(replacement));
+                    assertThat(phase, check.name(), is("orders"));
+                    assertThat(phase, check.prototype().query(), is("SELECT 3"));
+                    assertThat(phase, check.prototype().client(), sameInstance(replacement));
                 }
-                assertThat(manager.registry().get(JdbcClient.class, Qualifier.createNamed("orders"), PROVIDER),
+                assertThat(phase, manager.registry().get(JdbcClient.class, Qualifier.createNamed("orders"), PROVIDER),
                            sameInstance(replacement));
             } finally {
                 manager.shutdown();
             }
         }
-        verifyZeroInteractions(original, selected);
+        verifyNoInteractions(original, selected);
     }
 
     /**
@@ -407,7 +415,7 @@ class JdbcClientHealthCheckTest {
             Error fatal = new OutOfMemoryError("Fatal client resolution failure.");
             doThrow(fatal).when(unavailable).get();
             assertThat(assertThrows(OutOfMemoryError.class, factory::services), sameInstance(fatal));
-            verifyZeroInteractions(source);
+            verifyNoInteractions(source);
         } finally {
             manager.shutdown();
         }
@@ -441,7 +449,7 @@ class JdbcClientHealthCheckTest {
                 assertThat(attempt, warning.getParameters(), is(new Object[] {PreferredClients.class.getCanonicalName()}));
                 assertThat(attempt, warning.getThrown(), is((Throwable) null));
             }
-            verifyZeroInteractions(source);
+            verifyNoInteractions(source);
         } finally {
             logger.removeHandler(handler);
             manager.shutdown();
@@ -468,7 +476,7 @@ class JdbcClientHealthCheckTest {
                 manager.shutdown();
             }
         }
-        verifyZeroInteractions(source);
+        verifyNoInteractions(source);
     }
 
     @Test
@@ -484,7 +492,7 @@ class JdbcClientHealthCheckTest {
             assertThat(assertThrows(IllegalStateException.class, () -> manager.registry().get(HEALTH_CLIENTS)),
                        sameInstance(providerFailure));
             assertThat(manager.registry().all(HealthCheck.class), empty());
-            verifyZeroInteractions(source);
+            verifyNoInteractions(source);
         } finally {
             manager.shutdown();
         }
@@ -510,7 +518,7 @@ class JdbcClientHealthCheckTest {
             assertThat(manager.registry().get(JdbcClient.class, Qualifier.createNamed("billing")), sameInstance(billing));
             assertThat(manager.registry().all(HealthCheck.class).stream().map(HealthCheck::name).toList(),
                        contains("billing"));
-            verifyZeroInteractions(source);
+            verifyNoInteractions(source);
         } finally {
             manager.shutdown();
         }
@@ -528,7 +536,7 @@ class JdbcClientHealthCheckTest {
             Services.addNamed(JdbcClient.class, 250, billing, "billing");
             List<HealthCheck> checks = manager.registry().all(HealthCheck.class);
             assertThat(checks.stream().map(HealthCheck::name).toList(), contains("orders", "billing"));
-            verifyZeroInteractions(source);
+            verifyNoInteractions(source);
         } finally {
             manager.shutdown();
         }
@@ -558,7 +566,7 @@ class JdbcClientHealthCheckTest {
         try {
             HealthCheck a = first.registry().all(HealthCheck.class).getFirst();
             HealthCheck b = second.registry().all(HealthCheck.class).getFirst();
-            verifyZeroInteractions(healthy, broken);
+            verifyNoInteractions(healthy, broken);
             assertThat(a.call().status(), is(HealthCheckResponse.Status.UP));
             assertThat(b.call().status(), is(HealthCheckResponse.Status.DOWN));
             GlobalServiceRegistry.registry(second.registry());
@@ -595,14 +603,16 @@ class JdbcClientHealthCheckTest {
                        is(List.of("orders", "orders", "other", "replacement")));
             assertThat(((JdbcClientHealthCheck) checks.getFirst()).prototype().client(), sameInstance(unqualified));
             for (HealthCheck check : checks.subList(1, checks.size())) {
-                assertThat(((JdbcClientHealthCheck) check).prototype().client(), sameInstance(preferred));
-                assertThat(((JdbcClientHealthCheck) check).prototype().query(), is("SELECT 3"));
+                assertThat("The check name is " + check.name() + ".",
+                           ((JdbcClientHealthCheck) check).prototype().client(), sameInstance(preferred));
+                assertThat("The check name is " + check.name() + ".",
+                           ((JdbcClientHealthCheck) check).prototype().query(), is("SELECT 3"));
             }
             assertThat(manager.registry().get(JdbcClient.class, Qualifier.createNamed("orders"), PROVIDER),
                        sameInstance(preferred));
             assertThat(new JdbcHealthCheckFactory(manager.registry()).services().stream()
                     .map(check -> check.qualifiers()).toList(), everyItem(empty()));
-            verifyZeroInteractions(source);
+            verifyNoInteractions(source);
         } finally {
             manager.shutdown();
         }
@@ -622,27 +632,27 @@ class JdbcClientHealthCheckTest {
         var named = Service.QualifiedInstance.create(namedClient, Qualifier.createNamed("orders"));
         for (boolean providerPreferred : List.of(false, true)) {
             for (boolean equalWeights : List.of(false, true)) {
+                String phase = "The provider preference flag is " + providerPreferred
+                        + " and the equal weights flag is " + equalWeights + ".";
                 var first = providerPreferred ? qualified : named;
                 var second = providerPreferred ? named : qualified;
                 var manager = equalWeights ? clientRegistry(() -> List.of(first, second), List.of())
                         : clientRegistry(() -> List.of(first), List.of(second));
                 try {
-                    assertThat(manager.registry().get(JdbcClient.class, Qualifier.createNamed("orders")),
+                    assertThat(phase, manager.registry().get(JdbcClient.class, Qualifier.createNamed("orders")),
                                sameInstance(providerPreferred ? providerClient : namedClient));
-                    assertThat(manager.registry().get(JdbcClient.class, Qualifier.createNamed("orders"), PROVIDER),
+                    assertThat(phase, manager.registry().get(JdbcClient.class, Qualifier.createNamed("orders"), PROVIDER),
                                sameInstance(providerClient));
                     List<HealthCheck> checks = manager.registry().all(HealthCheck.class);
-                    assertThat("The provider preference flag is " + providerPreferred
-                                       + " and the equal weights flag is " + equalWeights + ".",
-                               checks, hasSize(providerPreferred ? 1 : 2));
-                    assertThat(checks.stream().map(check -> ((JdbcClientHealthCheck) check).prototype().client()).toList(),
+                    assertThat(phase, checks, hasSize(providerPreferred ? 1 : 2));
+                    assertThat(phase, checks.stream().map(check -> ((JdbcClientHealthCheck) check).prototype().client()).toList(),
                                is(providerPreferred ? List.of(providerClient) : List.of(namedClient, providerClient)));
-                    assertThat(checks.stream().map(HealthCheck::name).toList(),
+                    assertThat(phase, checks.stream().map(HealthCheck::name).toList(),
                                is(providerPreferred ? List.of("orders") : List.of("orders", "orders")));
-                    assertThat(checks.stream().map(HealthCheck::type).toList(),
+                    assertThat(phase, checks.stream().map(HealthCheck::type).toList(),
                                is(providerPreferred ? List.of(HealthCheckType.READINESS)
                                           : List.of(HealthCheckType.LIVENESS, HealthCheckType.READINESS)));
-                    verifyZeroInteractions(source);
+                    verifyNoInteractions(source);
                 } finally {
                     manager.shutdown();
                 }
@@ -675,16 +685,18 @@ class JdbcClientHealthCheckTest {
                 JdbcClientHealthConfig.builder().enabled(true).query("UPDATE invalid").build(),
                 JdbcClientHealthConfig.builder().enabled(true).query("/*!50700 EXPLAIN */ SELECT 1").build(),
                 JdbcClientHealthConfig.builder().enabled(true).queryTimeout(Duration.ZERO).build())) {
+            String phase = "The policy query is " + invalid.query()
+                    + " and the timeout is " + invalid.queryTimeout() + ".";
             JdbcClient client = JdbcClient.builder().dataSource(source).health(invalid).build();
             manager = clientRegistry(() -> List.of(registered(client, "orders")), List.of());
             try {
                 var factory = new JdbcHealthCheckFactory(manager.registry());
-                assertThrows(IllegalArgumentException.class, factory::services);
+                assertThrows(IllegalArgumentException.class, factory::services, phase);
             } finally {
                 manager.shutdown();
             }
         }
-        verifyZeroInteractions(source);
+        verifyNoInteractions(source);
     }
 
     private static Service.QualifiedInstance<JdbcClient> registered(JdbcClient client, String name) {

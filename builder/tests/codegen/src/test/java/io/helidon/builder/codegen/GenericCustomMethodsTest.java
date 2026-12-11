@@ -16,20 +16,104 @@
 
 package io.helidon.builder.codegen;
 
+import java.io.IOException;
+import java.nio.file.Files;
 import java.util.List;
+import java.util.Map;
 
+import io.helidon.builder.api.Option;
 import io.helidon.builder.api.Prototype;
 import io.helidon.codegen.apt.AptProcessor;
 import io.helidon.codegen.testing.TestCompiler;
 import io.helidon.common.Builder;
+import io.helidon.common.mapper.OptionalValue;
+import io.helidon.config.Config;
+import io.helidon.config.metadata.Configured;
 
+import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.ValueSource;
 
+import static org.hamcrest.CoreMatchers.containsString;
 import static org.hamcrest.CoreMatchers.is;
+import static org.hamcrest.CoreMatchers.startsWith;
 import static org.hamcrest.MatcherAssert.assertThat;
+import static org.hamcrest.Matchers.greaterThanOrEqualTo;
+import static org.hamcrest.Matchers.matchesPattern;
 
 class GenericCustomMethodsTest {
+    /**
+     * Verifies explicit generated boundaries and their documentation, including checks before inherited copy delegation.
+     */
+    @Test
+    void testConfiguredFactoryAndCopyNullContracts() throws IOException {
+        var compiler = TestCompiler.builder()
+                .currentRelease()
+                .addClasspath(List.of(Prototype.class, Option.class, Builder.class, OptionalValue.class,
+                                      Config.class, Configured.class))
+                .addProcessor(AptProcessor::new)
+                .build();
+        var parentResult = TestCompiler.builder().from(compiler)
+                .addSource("ParentBlueprint.java", """
+                        package example;
+                        import io.helidon.builder.api.Option;
+                        import io.helidon.builder.api.Prototype;
+                        /**
+                         * Defines the configured parent used to verify copy delegation.
+                         */
+                        @Prototype.Blueprint
+                        @Prototype.Configured
+                        interface ParentBlueprint {
+                            @Option.Configured
+                            @Option.Default("SELECT 1")
+                            String query();
+                        }
+                        """)
+                .addSource("GenericBlueprint.java", """
+                        package example;
+                        import io.helidon.builder.api.Prototype;
+                        /**
+                         * Defines a generic prototype used to verify factory validation.
+                         */
+                        @Prototype.Blueprint
+                        interface GenericBlueprint<T> {
+                            T value();
+                        }
+                        """)
+                .build().compile();
+        assertThat(parentResult.diagnostics().toString(), parentResult.success(), is(true));
+        // Compile the child separately so the generator reads the parent from compiled classes.
+        var result = TestCompiler.builder().from(compiler)
+                .addClasspathEntry(parentResult.classOutput())
+                .addSource("PolicyBlueprint.java", """
+                        package example;
+                        import io.helidon.builder.api.Option;
+                        import io.helidon.builder.api.Prototype;
+                        /**
+                         * Defines a policy with a primitive discovery flag.
+                         */
+                        @Prototype.Blueprint
+                        @Prototype.Configured
+                        interface PolicyBlueprint extends Parent {
+                            @Option.Configured
+                            @Option.DefaultBoolean(false)
+                            boolean enabled();
+                        }
+                        """)
+                .build().compile();
+        assertThat(result.diagnostics().toString(), result.success(), is(true));
+        String policy = Files.readString(result.sourceOutput().resolve("example/Policy.java"));
+        for (var entry : Map.of("builder(Policy instance)", "instance",
+                                "create(Config config)", "config",
+                                "from(Policy prototype)", "prototype",
+                                "from(Policy.BuilderBase", "builder").entrySet()) {
+            assertNullContract(policy, entry.getKey(), entry.getValue());
+        }
+        String generic = Files.readString(parentResult.sourceOutput().resolve("example/Generic.java"));
+        assertNullContract(generic, "builder(Generic<T> instance)", "instance");
+        assertNullContract(generic, "from(Generic<T> prototype)", "prototype");
+    }
+
     @ParameterizedTest
     @ValueSource(strings = {"<OWNER>", ""})
     void testRuntimeFactoryCompiles(String ownerTypeParameters) {
@@ -171,5 +255,19 @@ class GenericCustomMethodsTest {
                 .compile();
 
         assertThat(result.diagnostics().toString(), result.success(), is(true));
+    }
+
+    private static void assertNullContract(String source, String signature, String parameter) {
+        int declaration = source.indexOf(signature);
+        assertThat("The generated source must declare " + signature + ".", declaration, greaterThanOrEqualTo(0));
+        int comment = source.lastIndexOf("/**", declaration);
+        assertThat(signature, comment, greaterThanOrEqualTo(0));
+        assertThat(signature, source.substring(comment, declaration), containsString("@throws java.lang.NullPointerException"));
+        int commentEnd = source.indexOf("*/", comment);
+        assertThat(signature, source.substring(commentEnd + 2, declaration),
+                   matchesPattern("\\s*(?:@Override\\s+)?(?:public|static)\\s+[^;{}]*"));
+        int body = source.indexOf('{', declaration);
+        assertThat(signature, source.substring(body + 1).stripLeading(),
+                   startsWith("Objects.requireNonNull(" + parameter + ");"));
     }
 }

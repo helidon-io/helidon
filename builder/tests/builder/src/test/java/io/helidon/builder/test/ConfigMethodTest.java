@@ -1,5 +1,5 @@
 /*
- * Copyright (c) 2023 Oracle and/or its affiliates.
+ * Copyright (c) 2023, 2026 Oracle and/or its affiliates.
  *
  * Licensed under the Apache License, Version 2.0 (the "License");
  * you may not use this file except in compliance with the License.
@@ -16,6 +16,8 @@
 
 package io.helidon.builder.test;
 
+import java.util.Map;
+
 import io.helidon.builder.test.testsubjects.ConfigMethod;
 import io.helidon.builder.test.testsubjects.ConfigOptionalMethod;
 import io.helidon.common.Errors;
@@ -29,6 +31,7 @@ import static io.helidon.common.testing.junit5.OptionalMatcher.optionalEmpty;
 import static io.helidon.common.testing.junit5.OptionalMatcher.optionalValue;
 import static org.hamcrest.CoreMatchers.containsString;
 import static org.hamcrest.CoreMatchers.is;
+import static org.hamcrest.CoreMatchers.sameInstance;
 import static org.hamcrest.MatcherAssert.assertThat;
 import static org.hamcrest.Matchers.hasSize;
 import static org.junit.jupiter.api.Assertions.assertThrows;
@@ -67,5 +70,39 @@ class ConfigMethodTest {
                                                                             () -> ConfigMethod.builder().build());
         assertThat(fail.getMessages(), hasSize(1));
         assertThat(fail.getMessage(), containsString("\"config\" must not be null"));
+    }
+
+    @Test
+    void nullUpdatesPreserveConfiguredValues() {
+        var builder = ConfigOptionalMethod.builder().config(config).key("retained");
+        ConfigOptionalMethod prototype = builder.build();
+        var updates = Map.<String, Runnable>of(
+                "Creating from configuration", () -> ConfigOptionalMethod.create(null),
+                "Creating from a prototype", () -> ConfigOptionalMethod.builder(null),
+                "Copying a prototype", () -> builder.from((ConfigOptionalMethod) null),
+                "Copying a builder", () -> builder.from((ConfigOptionalMethod.BuilderBase<?, ?>) null),
+                "Setting configuration", () -> builder.config(null),
+                "Setting the key", () -> builder.key(null));
+        for (var update : updates.entrySet()) {
+            assertThrows(NullPointerException.class, update.getValue()::run, update.getKey());
+            assertThat(update.getKey(), builder.build(), is(prototype));
+            assertThat(update.getKey(), builder.config(), optionalValue(sameInstance(config)));
+        }
+    }
+
+    @Test
+    void copiesRetainConfiguredValues() {
+        var builder = ConfigOptionalMethod.builder().config(config).key("retained");
+        ConfigOptionalMethod prototype = builder.build();
+        var copies = Map.of("Copying through the factory", ConfigOptionalMethod.builder(prototype).build(),
+                            "Copying a prototype", ConfigOptionalMethod.builder().from(prototype).build(),
+                            "Copying a builder", ConfigOptionalMethod.builder().from(builder).build());
+        builder.key("changed");
+        assertThat(prototype.key(), is("retained"));
+        for (var entry : copies.entrySet()) {
+            ConfigOptionalMethod copy = entry.getValue();
+            assertThat(entry.getKey(), copy, is(prototype));
+            assertThat(entry.getKey(), copy.config(), optionalValue(sameInstance(config)));
+        }
     }
 }
