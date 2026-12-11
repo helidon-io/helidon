@@ -1,5 +1,5 @@
 /*
- * Copyright (c) 2022, 2023 Oracle and/or its affiliates.
+ * Copyright (c) 2022, 2026 Oracle and/or its affiliates.
  *
  * Licensed under the Apache License, Version 2.0 (the "License");
  * you may not use this file except in compliance with the License.
@@ -18,40 +18,25 @@ package io.helidon.webserver.tests.websocket;
 
 import java.net.URI;
 import java.net.http.HttpClient;
+import java.net.http.WebSocket;
+import java.nio.ByteBuffer;
 import java.time.Duration;
 import java.util.concurrent.TimeUnit;
 
-import io.helidon.webserver.testing.junit5.ServerTest;
-import io.helidon.webserver.testing.junit5.SetUpRoute;
-import io.helidon.webserver.Router;
 import io.helidon.webserver.WebServer;
 import io.helidon.webserver.websocket.WsRouting;
 
-import org.junit.jupiter.api.MethodOrderer;
 import org.junit.jupiter.api.Test;
-import org.junit.jupiter.api.TestMethodOrder;
 
-@ServerTest
-@TestMethodOrder(MethodOrderer.MethodName.class)
+import static io.helidon.webserver.tests.websocket.WsAction.Operation.RCV;
+import static io.helidon.webserver.tests.websocket.WsAction.OperationType.BINARY;
+import static io.helidon.webserver.tests.websocket.WsAction.OperationType.TEXT;
+import static java.nio.charset.StandardCharsets.UTF_8;
+import static org.hamcrest.CoreMatchers.is;
+import static org.hamcrest.MatcherAssert.assertThat;
+
 class WsConversationTest {
     private static final long WAIT_SECONDS = 10L;
-    private static WsConversationService service;
-
-    private final int port;
-    private final HttpClient client;
-
-    WsConversationTest(WebServer server) {
-        port = server.port();
-        client = HttpClient.newBuilder()
-                .connectTimeout(Duration.ofSeconds(WAIT_SECONDS))
-                .build();
-    }
-
-    @SetUpRoute
-    static void router(Router.RouterBuilder<?> router) {
-        service = new WsConversationService();
-        router.addRouting(WsRouting.builder().endpoint("/conversation", service));
-    }
 
     @Test
     void testConversation1() throws Exception {
@@ -60,22 +45,57 @@ class WsConversationTest {
 
     @Test
     void testConversation100() throws Exception {
-        testConversation(WsConversation.createRandom(100));
+        testConversation(WsConversation.createRandom(100, 100));
     }
 
     @Test
     void testConversation1000() throws Exception {
-        testConversation(WsConversation.createRandom(1000));
+        testConversation(WsConversation.createRandom(1000, 1000));
     }
 
-    private void testConversation(WsConversation conversation) throws Exception {
-        service.conversation(conversation);
-        WsConversationClient.WsConversationListener listener = new WsConversationClient.WsConversationListener();
-        java.net.http.WebSocket socket = client.newWebSocketBuilder()
-                .buildAsync(URI.create("ws://localhost:" + port + "/conversation"), listener)
-                .get(WAIT_SECONDS, TimeUnit.SECONDS);
-        try (WsConversationClient client = new WsConversationClient(socket, listener, conversation.dual())) {
-            client.run();
+    @Test
+    void textCallbacksAssembleCompleteMessages() {
+        var listener = new WsConversationClient.WsConversationListener();
+        listener.onText(null, "first", false);
+        assertThat(listener.received.isEmpty(), is(true));
+        listener.onText(null, "second", true);
+        assertThat(listener.received.remove(), is(new WsAction(RCV, TEXT, "firstsecond")));
+        listener.onText(null, "third", true);
+        assertThat(listener.received.remove(), is(new WsAction(RCV, TEXT, "third")));
+    }
+
+    @Test
+    void binaryCallbacksAssembleBytesBeforeDecoding() {
+        var listener = new WsConversationClient.WsConversationListener();
+        byte[] bytes = "a€b".getBytes(UTF_8);
+        listener.onBinary(null, ByteBuffer.wrap(bytes, 0, 2), false);
+        assertThat(listener.received.isEmpty(), is(true));
+        listener.onBinary(null, ByteBuffer.wrap(bytes, 2, bytes.length - 2), true);
+        assertThat(listener.received.remove(), is(new WsAction(RCV, BINARY, "a€b")));
+        listener.onBinary(null, ByteBuffer.wrap("next".getBytes(UTF_8)), true);
+        assertThat(listener.received.remove(), is(new WsAction(RCV, BINARY, "next")));
+    }
+
+    private static void testConversation(WsConversation conversation) throws Exception {
+        var service = new WsConversationService(conversation);
+        WebServer server = WebServer.builder()
+                .port(0)
+                .addRouting(WsRouting.builder().endpoint("/conversation", service))
+                .build()
+                .start();
+        try (HttpClient httpClient = HttpClient.newBuilder()
+                .connectTimeout(Duration.ofSeconds(WAIT_SECONDS))
+                .build()) {
+            var listener = new WsConversationClient.WsConversationListener();
+            WebSocket socket = httpClient.newWebSocketBuilder()
+                    .buildAsync(URI.create("ws://localhost:" + server.port() + "/conversation"), listener)
+                    .get(WAIT_SECONDS, TimeUnit.SECONDS);
+            try (var client = new WsConversationClient(socket, listener, conversation.dual())) {
+                client.run();
+                service.await();
+            }
+        } finally {
+            server.stop();
         }
     }
 }
