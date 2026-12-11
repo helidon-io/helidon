@@ -21,6 +21,8 @@ import java.io.ByteArrayOutputStream;
 import java.io.FilterInputStream;
 import java.io.IOException;
 import java.io.InputStream;
+import java.io.OutputStream;
+import java.io.SequenceInputStream;
 import java.io.UncheckedIOException;
 import java.net.URI;
 import java.nio.charset.StandardCharsets;
@@ -47,6 +49,7 @@ import java.util.zip.GZIPInputStream;
 import java.util.zip.GZIPOutputStream;
 import java.util.zip.InflaterInputStream;
 
+import io.helidon.common.GenericType;
 import io.helidon.common.Size;
 import io.helidon.common.buffers.BufferData;
 import io.helidon.common.buffers.DataReader;
@@ -54,25 +57,41 @@ import io.helidon.common.buffers.DataWriter;
 import io.helidon.common.context.Context;
 import io.helidon.common.socket.HelidonSocket;
 import io.helidon.common.socket.PeerInfo;
+import io.helidon.config.Config;
 import io.helidon.http.ClientRequestHeaders;
 import io.helidon.http.ClientResponseHeaders;
 import io.helidon.http.HeaderNames;
 import io.helidon.http.HeaderValues;
+import io.helidon.http.Headers;
+import io.helidon.http.HttpTransportObserver;
+import io.helidon.http.HttpTransportObserver.ConnectionObservation;
+import io.helidon.http.HttpTransportObserver.ConnectionOutcome;
+import io.helidon.http.HttpTransportObserver.Direction;
+import io.helidon.http.HttpTransportObserver.HandshakeObservation;
+import io.helidon.http.HttpTransportObserver.Initiator;
+import io.helidon.http.HttpTransportObserver.StreamObservation;
+import io.helidon.http.HttpTransportObserver.StreamOutcome;
 import io.helidon.http.Method;
 import io.helidon.http.Status;
 import io.helidon.http.WritableHeaders;
 import io.helidon.http.http1.Http1ConnectionListener;
+import io.helidon.http.media.EntityReader;
 import io.helidon.http.media.MediaContext;
+import io.helidon.http.media.MediaSupport;
 import io.helidon.http.media.ReadableEntity;
+import io.helidon.http.media.multipart.MultiPart;
+import io.helidon.http.media.multipart.MultiPartSupport;
 import io.helidon.webclient.api.ClientConnection;
 import io.helidon.webclient.api.ClientUri;
 import io.helidon.webclient.api.HttpClientConfig;
+import io.helidon.webclient.api.HttpTransportObserverSupport.ConnectionObservationContext;
 import io.helidon.webclient.api.WebClientServiceRequest;
 import io.helidon.webclient.api.WebClientServiceResponse;
 
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.CsvSource;
+import org.junit.jupiter.params.provider.EnumSource;
 import org.junit.jupiter.params.provider.ValueSource;
 
 import static io.helidon.common.testing.http.junit5.HttpHeaderMatcher.hasHeader;
@@ -84,6 +103,19 @@ import static org.hamcrest.Matchers.lessThanOrEqualTo;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 
 class Http1ClientResponseImplTest {
+    private static final String MULTIPART_BOUNDARY = "test-boundary";
+    private static final String MULTIPART_CONTENT_TYPE = "multipart/form-data; boundary=" + MULTIPART_BOUNDARY;
+    private static final String MULTIPART_PAYLOAD = "--" + MULTIPART_BOUNDARY + "\r\n"
+            + "Content-Disposition: form-data; name=part\r\n"
+            + "Content-Type: text/plain\r\n\r\n"
+            + "OK\r\n"
+            + "--" + MULTIPART_BOUNDARY + "--\r\n";
+    private static final String MULTIPART_CHUNK = Integer.toHexString(MULTIPART_PAYLOAD.length())
+            + "\r\n" + MULTIPART_PAYLOAD + "\r\n";
+    private static final MediaContext MULTIPART_CONTEXT = MediaContext.builder()
+            .mediaSupportsDiscoverServices(false)
+            .addMediaSupport(MultiPartSupport.create(Config.empty()))
+            .build();
 
     @ParameterizedTest
     @ValueSource(booleans = {false, true})
@@ -272,6 +304,394 @@ class Http1ClientResponseImplTest {
         assertThat(connection.reader().available(), is(0));
         assertThat(connection.releaseCount(), is(1));
         assertThat(connection.closeCount(), is(0));
+    }
+
+    @Test
+    void lazyReaderCloseCompletesBufferedChunkedTrailersAndReleasesConnection() throws IOException {
+        var connection = new TestConnection(bufferedReaderWithoutFurtherReads("2\r\nOK\r\n0\r\nX-Test: value\r\n\r\n"));
+        var context = MediaContext.builder()
+                .mediaSupportsDiscoverServices(false)
+                .addMediaSupport(new LazyStreamSupport())
+                .build();
+        try (var response = chunkedResponse(connection, true, Http1ClientProtocolConfig.create(), context)) {
+            try (FilterInputStream lazy = response.as(FilterInputStream.class)) {
+                assertThat(lazy.readNBytes(2), is("OK".getBytes(StandardCharsets.US_ASCII)));
+                assertThat("Response remains owned before the lazy result closes", connection.releaseCount(), is(0));
+            }
+            assertThat(response.trailers(), hasHeader(HeaderNames.create("X-Test"), "value"));
+            assertThat(connection.reader().available(), is(0));
+            assertThat("Buffered terminal framing permits reuse", connection.releaseCount(), is(1));
+            assertThat(connection.closeCount(), is(0));
+        }
+        assertThat(connection.releaseCount(), is(1));
+    }
+
+    @Test
+    void fullMultipartIterationReadsAdvertisedChunkedTrailersFromNextFragment() {
+        var fragments = List.of(MULTIPART_CHUNK, "0\r\nX-Test: value\r\n\r\n");
+        var reads = new AtomicInteger();
+        DataReader reader = DataReader.create(() -> {
+            int index = reads.getAndIncrement();
+            return index < fragments.size() ? fragments.get(index).getBytes(StandardCharsets.US_ASCII) : null;
+        });
+        var connection = new TestConnection(reader);
+        try (var response = chunkedResponse(connection,
+                                            advertisedMultipartTrailers(),
+                                            Http1ClientProtocolConfig.create(),
+                                            MULTIPART_CONTEXT);
+             MultiPart parts = response.as(MultiPart.class)) {
+            assertThat(parts.next().as(String.class), is("OK"));
+            assertThat("The terminal chunk remains unread until multipart iteration ends", reads.get(), is(1));
+            assertThat(parts.hasNext(), is(false));
+            assertThat(response.trailers(), hasHeader(HeaderNames.create("X-Test"), "value"));
+            assertThat(reads.get(), is(fragments.size()));
+            assertThat(connection.releaseCount(), is(1));
+            assertThat(connection.closeCount(), is(0));
+        }
+    }
+
+    @ParameterizedTest
+    @EnumSource(MultipartBody.class)
+    void fullMultipartIterationReadsTrailersOnlyAfterConsumingWireEntity(MultipartBody body) throws IOException {
+        String trailers = "0\r\nX-Test: value\r\n\r\n";
+        List<String> fragments = switch (body) {
+            case REPLACEMENT -> List.of();
+            case REPLACEMENT_AFTER_PREFIX -> List.of("1\r\nX\r\n");
+            case REPLACEMENT_WITH_BUFFERED_TRAILERS -> List.of("1\r\nX\r\n" + trailers);
+            case REPLACEMENT_WITH_EMPTY_WIRE_BODY -> List.of(trailers);
+            case FORWARDING -> List.of(MULTIPART_CHUNK, trailers);
+            case PREBUFFERED_WITH_DELAYED_TRAILERS -> List.of(MULTIPART_CHUNK);
+            case PREBUFFERED_WITH_BUFFERED_TRAILERS -> List.of(MULTIPART_CHUNK + trailers);
+        };
+        var reads = new AtomicInteger();
+        DataReader reader = DataReader.create(() -> {
+            int next = reads.getAndIncrement();
+            if (next >= fragments.size()) {
+                throw new AssertionError("Unexpected transport read for " + body);
+            }
+            return fragments.get(next).getBytes(StandardCharsets.US_ASCII);
+        });
+        if (body == MultipartBody.REPLACEMENT_WITH_EMPTY_WIRE_BODY) {
+            reader.pullData();
+        }
+        var connection = new TestConnection(reader);
+        var serviceRequest = new TestServiceRequest(Method.GET);
+        var wireHeaders = advertisedMultipartTrailers();
+        var serviceResponse = Http1CallChainBase.createServiceResponse(
+                new Http1ClientImpl(null, Http1ClientConfig.builder().buildPrototype()),
+                serviceRequest,
+                connection,
+                Status.OK_200,
+                wireHeaders,
+                new CompletableFuture<>(),
+                null);
+        InputStream original = serviceResponse.inputStream().orElseThrow();
+        if (body == MultipartBody.REPLACEMENT_AFTER_PREFIX || body == MultipartBody.REPLACEMENT_WITH_BUFFERED_TRAILERS) {
+            assertThat(original.read(), is((int) 'X'));
+        }
+        var responseHeaders = wireHeaders;
+        InputStream entityStream = switch (body) {
+            case REPLACEMENT, REPLACEMENT_AFTER_PREFIX, REPLACEMENT_WITH_BUFFERED_TRAILERS, REPLACEMENT_WITH_EMPTY_WIRE_BODY -> {
+                responseHeaders = ClientResponseHeaders.create(WritableHeaders.create()
+                        .set(HeaderNames.CONTENT_TYPE, MULTIPART_CONTENT_TYPE)
+                        .set(HeaderNames.CONTENT_LENGTH, Integer.toString(MULTIPART_PAYLOAD.length())));
+                yield new ByteArrayInputStream(MULTIPART_PAYLOAD.getBytes(StandardCharsets.US_ASCII)) {
+                    @Override
+                    public int read(byte[] bytes, int offset, int length) {
+                        if (length > 0 && available() == 0) {
+                            throw new AssertionError("Read past the replacement's closing multipart delimiter");
+                        }
+                        return super.read(bytes, offset, length);
+                    }
+                };
+            }
+            case FORWARDING -> original;
+            case PREBUFFERED_WITH_DELAYED_TRAILERS, PREBUFFERED_WITH_BUFFERED_TRAILERS -> {
+                byte[] prefetched = original.readNBytes(MULTIPART_PAYLOAD.length());
+                assertThat(new String(prefetched, StandardCharsets.US_ASCII), is(MULTIPART_PAYLOAD));
+                yield new SequenceInputStream(new ByteArrayInputStream(prefetched), original);
+            }
+        };
+        boolean expectTrailers = body == MultipartBody.FORWARDING
+                || body == MultipartBody.PREBUFFERED_WITH_BUFFERED_TRAILERS
+                || body == MultipartBody.REPLACEMENT_WITH_BUFFERED_TRAILERS
+                || body == MultipartBody.REPLACEMENT_WITH_EMPTY_WIRE_BODY;
+        var representationCloses = new AtomicInteger();
+        var representation = new FilterInputStream(entityStream) {
+            @Override
+            public void close() throws IOException {
+                representationCloses.incrementAndGet();
+                super.close();
+            }
+        };
+        var complete = new CompletableFuture<Void>();
+        try (var response = new Http1ClientResponseImpl(HttpClientConfig.builder().build(),
+                                                        Http1ClientProtocolConfig.create(),
+                                                        Status.OK_200,
+                                                        Method.GET,
+                                                        serviceRequest.headers(),
+                                                        responseHeaders,
+                                                        (ClientConnection) serviceResponse.connection(),
+                                                        representation,
+                                                        MULTIPART_CONTEXT,
+                                                        ClientUri.create(URI.create("http://localhost/test")),
+                                                        complete,
+                                                        serviceResponse,
+                                                        null);
+             MultiPart parts = response.as(MultiPart.class)) {
+            assertThat(parts.next().as(String.class), is("OK"));
+            assertThat(parts.hasNext(), is(false));
+            assertThat("Full MIME iteration completes the response", complete.isDone(), is(true));
+            if (expectTrailers) {
+                assertThat(response.trailers(), hasHeader(HeaderNames.create("X-Test"), "value"));
+            } else {
+                assertThat("Completing the multipart body leaves delayed trailers unread", response.trailers().size(), is(0));
+            }
+        }
+        assertThat(reads.get(), is(fragments.size()));
+        assertThat(representationCloses.get(), is(1));
+        assertThat(connection.closeCount(), is(expectTrailers ? 0 : 1));
+        assertThat(connection.releaseCount(), is(expectTrailers ? 1 : 0));
+    }
+
+    @ParameterizedTest
+    @CsvSource({"GET, ''", "GET, 'chunked, gzip'", "CONNECT, chunked"})
+    void fullMultipartIterationUsesWireFramingForTrailerCompletion(String method, String transferEncoding) {
+        var connection = new TestConnection(bufferedReaderWithoutFurtherReads(MULTIPART_PAYLOAD));
+        var wireHeaders = WritableHeaders.create();
+        if (!transferEncoding.isEmpty()) {
+            wireHeaders.add(HeaderNames.TRANSFER_ENCODING, transferEncoding);
+            wireHeaders.add(HeaderNames.TRAILER, "X-Test");
+        }
+        try (var response = networkResponse(connection,
+                                            Method.create(method),
+                                            ClientResponseHeaders.create(wireHeaders),
+                                            advertisedMultipartTrailers(),
+                                            Http1ClientProtocolConfig.create(),
+                                            MULTIPART_CONTEXT);
+             MultiPart parts = response.as(MultiPart.class)) {
+            assertThat(parts.next().as(String.class), is("OK"));
+            assertThat(parts.hasNext(), is(false));
+            assertThat("Non-chunked wire framing retires the connection on multipart completion",
+                       connection.closeCount(), is(1));
+            assertThat(connection.releaseCount(), is(0));
+        }
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"", "epilogue\r\n"})
+    void fullMultipartIterationRetiresChunkedResponseWithEpilogue(String bufferedSuffix) {
+        // The epilogue is either still on the wire or already buffered by the multipart reader.
+        String prefix = Integer.toHexString(MULTIPART_PAYLOAD.length() + "epilogue".length())
+                + "\r\n" + MULTIPART_PAYLOAD + bufferedSuffix;
+        var connection = new TestConnection(bufferedReaderWithoutFurtherReads(prefix));
+        try (var response = chunkedResponse(connection,
+                                            advertisedMultipartTrailers(),
+                                            Http1ClientProtocolConfig.create(),
+                                            MULTIPART_CONTEXT);
+             MultiPart parts = response.as(MultiPart.class)) {
+            assertThat(parts.next().as(String.class), is("OK"));
+            assertThat(parts.hasNext(), is(false));
+            assertThat("Closing before terminal framing arrives retires the connection", connection.releaseCount(), is(0));
+            assertThat(connection.closeCount(), is(1));
+        }
+    }
+
+    @Test
+    void fullMultipartIterationRetiresChunkedResponseBeforeReadingNextChunkPayload() {
+        var reads = new AtomicInteger();
+        DataReader reader = DataReader.create(() -> switch (reads.getAndIncrement()) {
+            case 0 -> MULTIPART_CHUNK.getBytes(StandardCharsets.US_ASCII);
+            case 1 -> "8\r\n".getBytes(StandardCharsets.US_ASCII);
+            default -> throw new AssertionError("Multipart completion must not read the next chunk payload");
+        });
+        var connection = new TestConnection(reader);
+        try (var response = chunkedResponse(connection,
+                                            advertisedMultipartTrailers(),
+                                            Http1ClientProtocolConfig.create(),
+                                            MULTIPART_CONTEXT);
+             MultiPart parts = response.as(MultiPart.class)) {
+            assertThat(parts.next().as(String.class), is("OK"));
+            assertThat("The next chunk header is in a separate fragment", reads.get(), is(1));
+            assertThat(parts.hasNext(), is(false));
+            assertThat("Multipart completion reads only the next chunk size", reads.get(), is(2));
+            assertThat("Multipart completion retires the connection", connection.closeCount(), is(1));
+        }
+        assertThat(connection.closeCount(), is(1));
+        assertThat(connection.releaseCount(), is(0));
+    }
+
+    @ParameterizedTest(name = "truncated={0}, observed={1}")
+    @CsvSource({"false, false", "false, true", "true, false", "true, true"})
+    void fullMultipartIterationRetiresChunkedResponseWhenNextChunkSizeIsInvalid(boolean truncated, boolean observed) {
+        var reads = new AtomicInteger();
+        DataReader reader = DataReader.create(() -> switch (reads.getAndIncrement()) {
+            case 0 -> MULTIPART_CHUNK.getBytes(StandardCharsets.US_ASCII);
+            case 1 -> (truncated ? "0\r" : "invalid\r\n").getBytes(StandardCharsets.US_ASCII);
+            case 2 -> {
+                if (truncated) {
+                    yield null;
+                }
+                throw new AssertionError("Multipart completion read past the invalid size line");
+            }
+            default -> throw new AssertionError("Multipart completion read past the truncated size line");
+        });
+        var connection = new TestConnection(reader);
+        var transport = new TestConnectionObservation();
+        if (observed) {
+            connection.httpTransportObserver((_, _, _) -> transport);
+        }
+        try (var response = chunkedResponse(connection,
+                                            advertisedMultipartTrailers(),
+                                            Http1ClientProtocolConfig.create(),
+                                            MULTIPART_CONTEXT);
+             MultiPart parts = response.as(MultiPart.class)) {
+            assertThat(parts.next().as(String.class), is("OK"));
+            assertThat("The next chunk header is in a separate fragment", reads.get(), is(1));
+            Class<? extends RuntimeException> expectedFailure = truncated
+                    ? DataReader.InsufficientDataAvailableException.class
+                    : IllegalArgumentException.class;
+            assertThrows(expectedFailure, parts::hasNext);
+            assertThat("Invalid chunk framing retires the connection", connection.closeCount(), is(1));
+        }
+        assertThat(connection.closeCount(), is(1));
+        assertThat(connection.releaseCount(), is(0));
+        assertThat(transport.streamOutcomes, is(observed ? List.of(StreamOutcome.ERROR) : List.of()));
+        assertThat(transport.connectionOutcomes, is(observed ? List.of(ConnectionOutcome.ERROR) : List.of()));
+    }
+
+    @Test
+    void lazyReaderCloseRetiresChunkedResponseWhenNextChunkIsUnavailable() throws IOException {
+        var connection = new TestConnection(bufferedReaderWithoutFurtherReads("2\r\nOK\r\n"));
+        var context = MediaContext.builder()
+                .mediaSupportsDiscoverServices(false)
+                .addMediaSupport(new LazyStreamSupport())
+                .build();
+        try (var response = chunkedResponse(connection, true, Http1ClientProtocolConfig.create(), context)) {
+            try (FilterInputStream lazy = response.as(FilterInputStream.class)) {
+                assertThat(lazy.readNBytes(2), is("OK".getBytes(StandardCharsets.US_ASCII)));
+                assertThat(connection.releaseCount(), is(0));
+                assertThat(connection.closeCount(), is(0));
+            }
+            assertThat("Pending chunk framing prevents reuse", connection.releaseCount(), is(0));
+            assertThat("Lazy cleanup retires the connection without reading the next chunk",
+                       connection.closeCount(), is(1));
+        }
+        assertThat(connection.closeCount(), is(1));
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"data", "da", ""})
+    void lazyReaderCloseDiscardsFixedLengthInputBeforeDrainingDecorator(String buffered) throws IOException {
+        var connection = new TestConnection(bufferedReaderWithoutFurtherReads(buffered));
+        var serviceRequest = new TestServiceRequest(Method.GET);
+        var headers = contentLengthHeaders();
+        var serviceResponse = Http1CallChainBase.createServiceResponse(
+                new Http1ClientImpl(null, Http1ClientConfig.builder().buildPrototype()),
+                serviceRequest,
+                connection,
+                Status.OK_200,
+                headers,
+                new CompletableFuture<>(),
+                null);
+        var decoratorCloses = new AtomicInteger();
+        InputStream decorated = new FilterInputStream(serviceResponse.inputStream().orElseThrow()) {
+            @Override
+            public void close() throws IOException {
+                decoratorCloses.incrementAndGet();
+                assertThat("The connection is retired before decorator cleanup", connection.closeCount(), is(1));
+                assertThat("The decorator retains no pooled connection", connection.releaseCount(), is(0));
+                assertThat("Discarded wire input is exhausted before decorator cleanup", in.read(), is(-1));
+                super.close();
+            }
+        };
+        var context = MediaContext.builder()
+                .mediaSupportsDiscoverServices(false)
+                .addMediaSupport(new LazyStreamSupport())
+                .build();
+        var completed = new CompletableFuture<Void>();
+        try (var response = new Http1ClientResponseImpl(HttpClientConfig.builder().build(),
+                                                        Http1ClientProtocolConfig.create(),
+                                                        Status.OK_200,
+                                                        Method.GET,
+                                                        serviceRequest.headers(),
+                                                        headers,
+                                                        (ClientConnection) serviceResponse.connection(),
+                                                        decorated,
+                                                        context,
+                                                        ClientUri.create(URI.create("http://localhost/test")),
+                                                        completed,
+                                                        serviceResponse,
+                                                        null)) {
+            try (FilterInputStream _ = response.as(FilterInputStream.class)) {
+                assertThat("An untouched lazy reader retains the response", completed.isDone(), is(false));
+            }
+            assertThat(completed.isDone(), is(true));
+            assertThat("Unread fixed-length response is retired", connection.closeCount(), is(1));
+            assertThat("The connection is never returned to the pool", connection.releaseCount(), is(0));
+        }
+        assertThat(decoratorCloses.get(), is(1));
+        assertThat(connection.closeCount(), is(1));
+        assertThat(connection.releaseCount(), is(0));
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void closingUniteratedCloseDelimitedMultipartDiscardsWireBeforeDecoratorCleanup(boolean observed) {
+        var connection = new TestConnection(DataReader.create(() -> {
+            throw new AssertionError("Closing an uniterated multipart must not read from the transport");
+        }));
+        if (observed) {
+            connection.httpTransportObserver((_, _, _) -> new TestConnectionObservation());
+        }
+        var observation = Http1TransportObservation.open(connection);
+        var serviceRequest = new TestServiceRequest(Method.GET);
+        var headers = ClientResponseHeaders.create(WritableHeaders.create()
+                .set(HeaderNames.CONTENT_TYPE, "multipart/form-data; boundary=test-boundary"));
+        var serviceResponse = Http1CallChainBase.createServiceResponse(
+                new Http1ClientImpl(null, Http1ClientConfig.builder().buildPrototype()),
+                serviceRequest,
+                connection,
+                Status.OK_200,
+                headers,
+                new CompletableFuture<>(),
+                observation);
+        var decoratorCloses = new AtomicInteger();
+        InputStream decorated = new FilterInputStream(serviceResponse.inputStream().orElseThrow()) {
+            @Override
+            public void close() throws IOException {
+                decoratorCloses.incrementAndGet();
+                assertThat("The decorator sees EOF on the discarded wire input",
+                           in.transferTo(OutputStream.nullOutputStream()), is(0L));
+                super.close();
+            }
+        };
+        var context = MediaContext.builder()
+                .mediaSupportsDiscoverServices(false)
+                .addMediaSupport(MultiPartSupport.create(Config.empty()))
+                .build();
+        var completed = new CompletableFuture<Void>();
+        try (var response = new Http1ClientResponseImpl(HttpClientConfig.builder().build(),
+                                                        Http1ClientProtocolConfig.create(),
+                                                        Status.OK_200,
+                                                        Method.GET,
+                                                        serviceRequest.headers(),
+                                                        headers,
+                                                        connection,
+                                                        decorated,
+                                                        context,
+                                                        ClientUri.create(URI.create("http://localhost/test")),
+                                                        completed,
+                                                        serviceResponse,
+                                                        observation);
+             MultiPart parts = response.as(MultiPart.class)) {
+            assertThat("Creating a lazy multipart retains the response", completed.isDone(), is(false));
+            parts.close();
+            assertThat("Closing the multipart completes the response", completed.isDone(), is(true));
+        }
+        assertThat(decoratorCloses.get(), is(1));
+        assertThat(connection.closeCount(), is(1));
+        assertThat(connection.releaseCount(), is(0));
     }
 
     @Test
@@ -1147,34 +1567,65 @@ class Http1ClientResponseImplTest {
     private static Http1ClientResponseImpl chunkedResponse(TestConnection connection,
                                                           boolean advertised,
                                                           Http1ClientProtocolConfig protocolConfig) {
+        return chunkedResponse(connection, advertised, protocolConfig, MediaContext.create());
+    }
+
+    private static Http1ClientResponseImpl chunkedResponse(TestConnection connection,
+                                                          boolean advertised,
+                                                          Http1ClientProtocolConfig protocolConfig,
+                                                          MediaContext context) {
         WritableHeaders<?> headers = WritableHeaders.create();
         headers.add(HeaderValues.TRANSFER_ENCODING_CHUNKED);
         if (advertised) {
             headers.add(HeaderNames.TRAILER, "X-Test");
         }
-        ClientResponseHeaders responseHeaders = ClientResponseHeaders.create(headers);
-        TestServiceRequest serviceRequest = new TestServiceRequest(Method.GET);
+        return chunkedResponse(connection, ClientResponseHeaders.create(headers), protocolConfig, context);
+    }
+
+    private static Http1ClientResponseImpl chunkedResponse(TestConnection connection,
+                                                          ClientResponseHeaders responseHeaders,
+                                                          Http1ClientProtocolConfig protocolConfig,
+                                                          MediaContext context) {
+        return networkResponse(connection, Method.GET, responseHeaders, responseHeaders, protocolConfig, context);
+    }
+
+    private static Http1ClientResponseImpl networkResponse(TestConnection connection,
+                                                          Method method,
+                                                          ClientResponseHeaders wireHeaders,
+                                                          ClientResponseHeaders responseHeaders,
+                                                          Http1ClientProtocolConfig protocolConfig,
+                                                          MediaContext context) {
+        var serviceRequest = new TestServiceRequest(method);
+        var observation = Http1TransportObservation.open(connection);
         WebClientServiceResponse serviceResponse = Http1CallChainBase.createServiceResponse(
                 new Http1ClientImpl(null, Http1ClientConfig.builder().buildPrototype()),
                 serviceRequest,
                 connection,
                 Status.OK_200,
-                responseHeaders,
+                wireHeaders,
                 new CompletableFuture<>(),
-                null);
+                observation);
         return new Http1ClientResponseImpl(HttpClientConfig.builder().build(),
                                            protocolConfig,
                                            Status.OK_200,
-                                           Method.GET,
+                                           method,
                                            serviceRequest.headers(),
                                            responseHeaders,
                                            (ClientConnection) serviceResponse.connection(),
                                            serviceResponse.inputStream().orElseThrow(),
-                                           MediaContext.create(),
+                                           context,
                                            ClientUri.create(URI.create("http://localhost/test")),
                                            new CompletableFuture<>(),
                                            serviceResponse,
-                                           null);
+                                           observation);
+    }
+
+    private static ClientResponseHeaders advertisedMultipartTrailers() {
+        var headers = WritableHeaders.create();
+        headers.add(HeaderValues.TRANSFER_ENCODING_CHUNKED);
+        headers.add(HeaderNames.TRAILER, "X-Test");
+        headers.add(HeaderNames.CONTENT_TYPE, MULTIPART_CONTENT_TYPE);
+        return ClientResponseHeaders.create(headers);
     }
 
     private static InputStream decoder(boolean gzip, boolean truncated, Runnable whenSourceCloses) throws IOException {
@@ -1269,6 +1720,51 @@ class Http1ClientResponseImplTest {
         return ClientResponseHeaders.create(headers);
     }
 
+    private enum MultipartBody {
+        REPLACEMENT,
+        REPLACEMENT_AFTER_PREFIX,
+        REPLACEMENT_WITH_BUFFERED_TRAILERS,
+        REPLACEMENT_WITH_EMPTY_WIRE_BODY,
+        FORWARDING,
+        PREBUFFERED_WITH_DELAYED_TRAILERS,
+        PREBUFFERED_WITH_BUFFERED_TRAILERS
+    }
+
+    private static final class LazyStreamSupport implements MediaSupport {
+        @Override
+        public String name() {
+            return "lazy-stream";
+        }
+
+        @Override
+        public String type() {
+            return "lazy-stream";
+        }
+
+        @Override
+        public <T> ReaderResponse<T> reader(GenericType<T> type, Headers requestHeaders, Headers responseHeaders) {
+            if (type.rawType() != FilterInputStream.class) {
+                return ReaderResponse.unsupported();
+            }
+            return new ReaderResponse<>(SupportLevel.SUPPORTED, () -> new EntityReader<>() {
+                @Override
+                public boolean streaming() {
+                    return true;
+                }
+
+                @Override
+                public T read(GenericType<T> type, InputStream stream, Headers headers) {
+                    return type.cast(new FilterInputStream(stream) { });
+                }
+
+                @Override
+                public T read(GenericType<T> type, InputStream stream, Headers requestHeaders, Headers responseHeaders) {
+                    return read(type, stream, responseHeaders);
+                }
+            });
+        }
+    }
+
     private static final class ReadBufferTrackingInputStream extends FilterInputStream {
         private final Set<byte[]> buffers = Collections.newSetFromMap(new IdentityHashMap<>());
         private int requestedSize;
@@ -1360,11 +1856,12 @@ class Http1ClientResponseImplTest {
         }
     }
 
-    private static final class TestConnection implements ClientConnection {
+    private static final class TestConnection implements ClientConnection, ConnectionObservationContext {
         private final AtomicInteger releaseCount = new AtomicInteger();
         private final AtomicInteger closeCount = new AtomicInteger();
         private final DataReader reader;
         private final RuntimeException closeFailure;
+        private ConnectionObservation observation = ConnectionObservation.noop();
 
         private TestConnection() {
             this(DataReader.create(() -> null), null);
@@ -1416,12 +1913,53 @@ class Http1ClientResponseImplTest {
             }
         }
 
+        @Override
+        public void httpTransportObserver(HttpTransportObserver observer) {
+            observation = observer.connectionOpened(HttpTransportObserver.Role.CLIENT,
+                                                    HttpTransportObserver.TRANSPORT_TCP,
+                                                    HttpTransportObserver.Handshake.NONE);
+        }
+
+        @Override
+        public ConnectionObservation httpTransportObservation() {
+            return observation;
+        }
+
+        @Override
+        public void httpTransportOutcome(ConnectionOutcome outcome) {
+            observation.close(outcome);
+        }
+
         private int releaseCount() {
             return releaseCount.get();
         }
 
         private int closeCount() {
             return closeCount.get();
+        }
+    }
+
+    private static final class TestConnectionObservation implements ConnectionObservation {
+        private final List<StreamOutcome> streamOutcomes = new ArrayList<>();
+        private final List<ConnectionOutcome> connectionOutcomes = new ArrayList<>();
+
+        @Override
+        public HandshakeObservation handshakeStarted() {
+            return HandshakeObservation.noop();
+        }
+
+        @Override
+        public void protocolSelected(String protocol) {
+        }
+
+        @Override
+        public StreamObservation streamOpened(Direction direction, Initiator initiator) {
+            return streamOutcomes::add;
+        }
+
+        @Override
+        public void close(ConnectionOutcome outcome) {
+            connectionOutcomes.add(outcome);
         }
     }
 

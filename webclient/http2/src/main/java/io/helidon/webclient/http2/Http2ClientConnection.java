@@ -1278,7 +1278,11 @@ public class Http2ClientConnection {
         if (LOGGER.isLoggable(DEBUG)) {
             ctx.log(LOGGER, DEBUG, "%d: received data for stream %d", 0, streamId);
         }
-        stream.push(frameData);
+        if (!stream.push(frameData)) {
+            // Cancellation won after the receive windows were charged. Retire the stream credit with the stream.
+            connectionFlowControl.incrementInboundConnectionWindowSize(frameHeader.length());
+            logDroppedFrame(Http2FrameType.DATA, streamId);
+        }
     }
 
     private void restoreDiscardedConnectionCredit(Http2FrameHeader frameHeader) {

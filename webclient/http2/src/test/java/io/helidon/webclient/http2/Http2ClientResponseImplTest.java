@@ -234,12 +234,12 @@ class Http2ClientResponseImplTest {
         }, entityCompletions::incrementAndGet, requestHeaders, responseHeaders, MediaContext.create(), 1024);
         var owner = mock(HttpClientResponse.class);
         when(owner.entity()).thenReturn(entity);
-        when(owner.inputStream()).thenReturn(entity.inputStream());
-        var resource = new Http2CallChainBase.Http1ResponseResource(owner);
+        when(owner.headers()).thenReturn(responseHeaders);
+        var resource = new Http2CallChainBase.Http1ResponseResource(owner, entity);
         var completed = new CompletableFuture<Void>();
         var responseCompletions = new AtomicInteger();
         completed.thenRun(responseCompletions::incrementAndGet);
-        var response = response(owner.inputStream(), completed, resource, resource::closeResource);
+        var response = response(resource.inputStream(), completed, resource, resource::closeResource);
         if (exhaustFirstBuffer) {
             assertThat(response.entity().inputStream().read(), is((int) 'a'));
         }

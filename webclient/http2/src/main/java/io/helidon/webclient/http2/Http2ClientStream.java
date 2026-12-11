@@ -16,6 +16,7 @@
 
 package io.helidon.webclient.http2;
 
+import java.io.InputStream;
 import java.io.UncheckedIOException;
 import java.time.Duration;
 import java.util.Set;
@@ -27,6 +28,8 @@ import java.util.concurrent.locks.ReentrantLock;
 import io.helidon.common.Api;
 import io.helidon.common.buffers.BufferData;
 import io.helidon.common.socket.SocketContext;
+import io.helidon.http.ClientResponseTrailers;
+import io.helidon.http.HeaderNames;
 import io.helidon.http.HeaderValues;
 import io.helidon.http.Headers;
 import io.helidon.http.HttpTransportObserver.StreamObservation;
@@ -96,10 +99,16 @@ public class Http2ClientStream implements Http2Stream, ReleasableResource {
     private boolean continue100Received;
     private volatile boolean inboundEndQueued;
     private volatile boolean locallyReset;
+    private boolean advertisedTrailers;
+    private CompletableFuture<Void> cancellationCleanup;
+    private CompletableFuture<ClientResponseTrailers> responseTrailers;
+    private long remainingContentLength = -1;
 
     // streamId and buffer can only be created when we are locked in the stream id sequence
     private int streamId;
     private StreamBuffer buffer;
+    private InputStream responseInputStream;
+    private EntityReadTrackingStream decodedInputStream;
     private volatile StreamObservation transportObservation;
     private boolean transportLocalEnd;
     private boolean transportRemoteEnd;
@@ -191,15 +200,30 @@ public class Http2ClientStream implements Http2Stream, ReleasableResource {
                                              + streamId + " in IDLE state");
         }
         remoteReset(rstStream.errorCode());
-        updateState(Http2StreamState.checkAndGetState(this.state,
-                                                      Http2FrameType.RST_STREAM,
-                                                      false,
-                                                      false,
-                                                      false));
-        close();
-        StreamBuffer buffer = this.buffer;
-        if (buffer != null) {
-            buffer.fail(new Http2Exception(rstStream.errorCode(), "Reset of " + streamId + " stream received"));
+        int discardedDataLength = 0;
+        inboundStateLock.lock();
+        try {
+            updateState(Http2StreamState.checkAndGetState(this.state, Http2FrameType.RST_STREAM, false, false, false));
+            if (buffer != null) {
+                var failure = new Http2Exception(rstStream.errorCode(), "Reset of " + streamId + " stream received");
+                if (readState == ReadState.END || locallyReset
+                        || (inboundEndQueued && rstStream.errorCode() == Http2ErrorCode.NO_ERROR)) {
+                    buffer.fail(failure);
+                } else {
+                    discardedDataLength = buffer.failAndDiscard(failure);
+                    // A reader may have dequeued these bytes but not yet claimed their credit in data().
+                    if (discardedDataLength != 0 && inboundFailure == null) {
+                        inboundFailure = failure;
+                    }
+                }
+            }
+        } finally {
+            inboundStateLock.unlock();
+        }
+        try {
+            restoreDiscardedConnectionCredit(discardedDataLength);
+        } finally {
+            close();
         }
         return false;
     }
@@ -234,15 +258,41 @@ public class Http2ClientStream implements Http2Stream, ReleasableResource {
     public void data(Http2FrameHeader header, BufferData data, boolean endOfStream) {
         inboundStateLock.lock();
         try {
-            updateState(Http2StreamState.checkAndGetState(this.state, header.type(), false, endOfStream, false));
-            readState = readState.check(endOfStream ? ReadState.END : ReadState.DATA);
-            if (endOfStream) {
-                remoteEnd();
+            throwIfInboundFailed();
+            if (locallyReset) {
+                throw new Http2Exception(Http2ErrorCode.CANCEL, "HTTP/2 response stream was cancelled");
             }
-            incrementInboundWindowSizeLocked(header.length());
+            Http2StreamState nextState = Http2StreamState.checkAndGetState(this.state,
+                                                                           header.type(),
+                                                                           false,
+                                                                           endOfStream,
+                                                                           false);
+            ReadState nextReadState = readState.check(endOfStream ? ReadState.END : ReadState.DATA);
+            if (remainingContentLength > 0) {
+                try {
+                    remainingContentLength -= dataContentLength(header, data);
+                } catch (Http2Exception _) {
+                    // An unreliable byte count must not change how ordinary DATA reads handle padding.
+                    remainingContentLength = -1;
+                }
+            }
+            // Transfer credit ownership before callbacks that may close the stream.
             buffer.dataProcessed(header.length());
+            try {
+                updateState(nextState);
+                readState = nextReadState;
+                if (endOfStream) {
+                    remoteEnd();
+                }
+            } finally {
+                incrementInboundWindowSizeLocked(header.length());
+            }
         } finally {
             inboundStateLock.unlock();
+        }
+        if (endOfStream && advertisedTrailers) {
+            // END_STREAM on DATA means the advertised trailer fields were omitted.
+            trailers.complete(WritableHeaders.create());
         }
     }
 
@@ -310,6 +360,52 @@ public class Http2ClientStream implements Http2Stream, ReleasableResource {
         return trailers;
     }
 
+    CompletableFuture<ClientResponseTrailers> responseTrailers() {
+        return responseTrailers;
+    }
+
+    // On overlap, response cleanup must wait for both the credit refund and the trailer result exposed to services.
+    CompletableFuture<Void> cancelIfTrailersPending(Throwable readFailure) {
+        return cancel(readFailure, true);
+    }
+
+    private CompletableFuture<Void> cancel(Throwable readFailure, boolean onlyIfTrailersPending) {
+        Throwable trailerFailure = null;
+        inboundStateLock.lock();
+        try {
+            if (cancellationCleanup != null) {
+                if (onlyIfTrailersPending && (!cancellationCleanup.isDone() || !responseTrailers.isDone())) {
+                    return CompletableFuture.allOf(cancellationCleanup, responseTrailers);
+                }
+                return null;
+            }
+            if (advertisedTrailers && !trailers.isDone() && readState != ReadState.END) {
+                cancellationCleanup = new CompletableFuture<>();
+                trailerFailure = inboundFailure == null ? readFailure : inboundFailure;
+                if (trailerFailure == null && buffer != null) {
+                    trailerFailure = buffer.failure();
+                }
+                if (trailerFailure == null) {
+                    trailerFailure = new Http2Exception(Http2ErrorCode.CANCEL, "HTTP/2 response stream was cancelled");
+                }
+            } else if (onlyIfTrailersPending) {
+                return null;
+            }
+        } finally {
+            inboundStateLock.unlock();
+        }
+        try {
+            resetAndDiscardInbound();
+        } finally {
+            // A synchronous trailer callback can wait on a sibling response that needs the discarded DATA credit.
+            if (trailerFailure != null) {
+                cancellationCleanup.complete(null);
+                trailers.completeExceptionally(trailerFailure);
+            }
+        }
+        return null;
+    }
+
     /**
      * Determines whether the response can expose an entity. HEAD and 304 responses
      * have no entity even when empty DATA frames are needed to end the stream.
@@ -329,7 +425,23 @@ public class Http2ClientStream implements Http2Stream, ReleasableResource {
      * Cancels this client stream.
      */
     public void cancel() {
-        reset(Http2ErrorCode.CANCEL);
+        cancel(null, false);
+    }
+
+    private void resetAndDiscardInbound() {
+        try {
+            reset(Http2ErrorCode.CANCEL);
+        } catch (RuntimeException | Error failure) {
+            try {
+                discardCancelledInbound();
+            } catch (RuntimeException | Error discardFailure) {
+                if (discardFailure != failure) {
+                    failure.addSuppressed(discardFailure);
+                }
+            }
+            throw failure;
+        }
+        discardCancelledInbound();
     }
 
     /**
@@ -417,11 +529,12 @@ public class Http2ClientStream implements Http2Stream, ReleasableResource {
     }
 
     /**
-     * Push data or header frame in to stream buffer.
+     * Push a DATA frame into the stream buffer.
      *
-     * @param frameData data or header frame
+     * @param frameData DATA frame
+     * @return whether the frame was queued
      */
-    void push(Http2FrameData frameData) {
+    boolean push(Http2FrameData frameData) {
         if (LOGGER.isLoggable(DEBUG)) {
             ctx.log(LOGGER, DEBUG, "%d: received frame of type %s, pushing to buffer", streamId, frameData.header().type());
         }
@@ -429,7 +542,7 @@ public class Http2ClientStream implements Http2Stream, ReleasableResource {
         if ((frameData.header().flags() & Http2Flag.END_OF_STREAM) != 0) {
             remoteEnd();
         }
-        buffer.push(frameData);
+        return buffer.push(frameData);
     }
 
     boolean prepareInboundData(Http2FrameData frameData) {
@@ -443,7 +556,7 @@ public class Http2ClientStream implements Http2Stream, ReleasableResource {
         if (inboundEndQueued || currentReadState != ReadState.DATA) {
             throw invalidInboundDataState(currentReadState);
         }
-        if (responseNoContent && dataContentLength(frameData) != 0) {
+        if (responseNoContent && dataContentLength(frameData.header(), frameData.data()) != 0) {
             failResponseContent();
             return false;
         }
@@ -521,6 +634,26 @@ public class Http2ClientStream implements Http2Stream, ReleasableResource {
         } finally {
             inboundStateLock.unlock();
         }
+    }
+
+    boolean entityFullyRead() {
+        return readState == ReadState.END;
+    }
+
+    InputStream responseInputStream() {
+        return responseInputStream;
+    }
+
+    void responseInputStream(InputStream responseInputStream) {
+        this.responseInputStream = responseInputStream;
+    }
+
+    EntityReadTrackingStream decodedInputStream() {
+        return decodedInputStream;
+    }
+
+    void decodedInputStream(EntityReadTrackingStream decodedInputStream) {
+        this.decodedInputStream = decodedInputStream;
     }
 
     /**
@@ -728,8 +861,45 @@ public class Http2ClientStream implements Http2Stream, ReleasableResource {
      * @return the data frame
      */
     public Http2FrameData readOne(Duration pollTimeout) {
-        StreamBuffer.InboundItem inboundItem = buffer.poll(pollTimeout);
+        return processInbound(buffer.poll(pollTimeout));
+    }
 
+    boolean readPendingTrailers(boolean waitForTrailers) {
+        if (!advertisedTrailers) {
+            return false;
+        }
+        if (remainingContentLength > 0) {
+            // A closing MIME boundary can precede HTTP entity bytes such as an epilogue.
+            return entityFullyRead();
+        }
+        long deadline = System.nanoTime() + timeout.toNanos();
+        while (expectsEntityData()) {
+            Duration remainingTimeout = Duration.ZERO;
+            if (waitForTrailers) {
+                long remaining = deadline - System.nanoTime();
+                if (remaining <= 0) {
+                    throw new StreamTimeoutException(this, streamId, timeout);
+                }
+                remainingTimeout = Duration.ofNanos(remaining);
+            } else if (!inboundEndQueued) {
+                // Leave nonterminal frames queued for cancellation when the original response is still open.
+                return false;
+            }
+            StreamBuffer.InboundItem item = buffer.pollFraming(remainingTimeout);
+            if ((item == null && !waitForTrailers) || hasPayload(item)) {
+                return false;
+            }
+            processInbound(item);
+        }
+        return entityFullyRead();
+    }
+
+    static boolean hasPayload(StreamBuffer.InboundItem item) {
+        return item instanceof StreamBuffer.InboundData data
+                && dataContentLength(data.frameData().header(), data.frameData().data()) != 0;
+    }
+
+    private Http2FrameData processInbound(StreamBuffer.InboundItem inboundItem) {
         if (inboundItem != null) {
             return switch (inboundItem) {
             case StreamBuffer.InboundData inboundData -> {
@@ -930,7 +1100,23 @@ public class Http2ClientStream implements Http2Stream, ReleasableResource {
         this.continue100Received = false;
         this.responseNoContent = headRequest || headers.status() == Status.NOT_MODIFIED_304;
         this.hasEntity = !endOfStream;
+        this.advertisedTrailers = headers.httpHeaders().contains(HeaderNames.TRAILER);
+        if (advertisedTrailers) {
+            responseTrailers = trailers.thenApply(ClientResponseTrailers::create);
+        }
+        if (advertisedTrailers && hasEntity && !responseNoContent) {
+            try {
+                remainingContentLength = headers.httpHeaders().contentLength().orElse(-1);
+            } catch (IllegalArgumentException _) {
+                // Use the declaration only to avoid waiting for trailers while body bytes remain.
+                remainingContentLength = -1;
+            }
+        }
         if (endOfStream) {
+            if (advertisedTrailers) {
+                // Initial HEADERS ended the response. Run dependent callbacks off the connection reader.
+                trailers.completeAsync(WritableHeaders::create, Thread::startVirtualThread);
+            }
             remoteEnd();
         }
     }
@@ -1019,13 +1205,13 @@ public class Http2ClientStream implements Http2Stream, ReleasableResource {
         close(false);
     }
 
-    private static int dataContentLength(Http2FrameData frameData) {
-        int length = frameData.data().available();
-        if (frameData.header().flags(Http2FrameTypes.DATA).padded()) {
-            if (length == 0 || (frameData.data().get(0) & 0xFF) >= length) {
+    private static int dataContentLength(Http2FrameHeader header, BufferData data) {
+        int length = data.available();
+        if (header.flags(Http2FrameTypes.DATA).padded()) {
+            if (length == 0 || (data.get(0) & 0xFF) >= length) {
                 throw new Http2Exception(Http2ErrorCode.PROTOCOL, "Invalid DATA padding");
             }
-            length -= (frameData.data().get(0) & 0xFF) + 1;
+            length -= (data.get(0) & 0xFF) + 1;
         }
         return length;
     }
@@ -1109,6 +1295,27 @@ public class Http2ClientStream implements Http2Stream, ReleasableResource {
             transportObservation.close(outcome);
         } finally {
             inboundStateLock.unlock();
+        }
+    }
+
+    private void discardCancelledInbound() {
+        int discardedDataLength;
+        inboundStateLock.lock();
+        try {
+            if (!locallyReset || buffer == null) {
+                return;
+            }
+            var failure = new Http2Exception(Http2ErrorCode.CANCEL, "HTTP/2 response stream was cancelled");
+            discardedDataLength = buffer.failAndDiscard(failure);
+        } finally {
+            inboundStateLock.unlock();
+        }
+        restoreDiscardedConnectionCredit(discardedDataLength);
+    }
+
+    private void restoreDiscardedConnectionCredit(int discardedDataLength) {
+        if (discardedDataLength != 0 && !connection.transportClosed()) {
+            connection.flowControl().incrementInboundConnectionWindowSize(discardedDataLength);
         }
     }
 

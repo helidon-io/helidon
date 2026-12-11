@@ -16,7 +16,9 @@
 
 package io.helidon.webclient.http2;
 
+import java.io.FilterInputStream;
 import java.io.IOException;
+import java.io.InputStream;
 import java.io.UncheckedIOException;
 import java.net.InetAddress;
 import java.nio.charset.StandardCharsets;
@@ -24,6 +26,7 @@ import java.time.Duration;
 import java.util.List;
 import java.util.Optional;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.CompletionException;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.ExecutorService;
@@ -32,7 +35,9 @@ import java.util.concurrent.LinkedBlockingQueue;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
+import java.util.function.BiFunction;
 
 import io.helidon.common.Size;
 import io.helidon.common.buffers.BufferData;
@@ -81,6 +86,7 @@ import io.helidon.webclient.api.WebClientServiceResponse;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.CsvSource;
+import org.junit.jupiter.params.provider.ValueSource;
 import org.mockito.ArgumentCaptor;
 import org.mockito.InOrder;
 
@@ -2344,7 +2350,8 @@ class Http2ClientConnectionTest {
                                                              stream,
                                                              new CompletableFuture<>(),
                                                              status,
-                                                             ClientResponseHeaders.create(headers.httpHeaders()));
+                                                             ClientResponseHeaders.create(headers.httpHeaders()),
+                                                             true);
             assertThat(outputStreamResponse.headers().get(HeaderNames.CONTENT_LENGTH).get(), is("123"));
             assertThat(outputStreamResponse.inputStream().isPresent(), is(false));
 
@@ -2589,6 +2596,365 @@ class Http2ClientConnectionTest {
 
             secondStream.close();
             connection.close();
+        }
+    }
+
+    @ParameterizedTest(name = "termination: {0}, queued end: {1}")
+    @CsvSource({"peer reset, none", "peer reset, DATA", "peer reset, HEADERS", "stream.cancel, none", "response.close, none"})
+    void multipartTrailerCancellationRestoresQueuedConnectionCreditExactlyOnce(String termination, String queuedEnd)
+            throws Exception {
+        boolean peerReset = termination.equals("peer reset");
+        try (MockedConnectionTestContext test = new MockedConnectionTestContext()) {
+            test.offerInbound(settingsFrame(2));
+            Http2ClientConnection connection = test.createConnection(false);
+            Http2ClientStream multipartStream = connection.createStream(STREAM_CONFIG);
+            Http2ClientStream siblingStream = connection.createStream(STREAM_CONFIG);
+            try {
+                multipartStream.writeHeaders(requestHeaders(), true);
+                siblingStream.writeHeaders(requestHeaders(), true);
+                Http2Headers.DynamicTable inboundTable =
+                        Http2Headers.DynamicTable.create(Http2Setting.HEADER_TABLE_SIZE.defaultValue());
+                Http2HuffmanEncoder huffman = Http2HuffmanEncoder.create();
+                Http2Headers headers = Http2Headers.create(WritableHeaders.create()
+                        .set(HeaderNames.CONTENT_TYPE, "multipart/form-data; boundary=boundary")
+                        .set(HeaderNames.TRAILER, "x-result"))
+                        .status(Status.OK_200);
+                test.offerInbound(encodedHeaderFrame(multipartStream.streamId(), headers, inboundTable, huffman));
+                assertThat(multipartStream.readHeaders().status(), is(Status.OK_200));
+
+                long initialWindow = connection.flowControl().incrementInboundConnectionWindowSize(0);
+                String mime = "--boundary\r\n"
+                        + "Content-Disposition: form-data; name=part\r\n\r\n"
+                        + "body\r\n--boundary--\r\n";
+                byte[] mimeBytes = mime.getBytes(StandardCharsets.US_ASCII);
+                Http2FrameData mimeData = dataFrame(multipartStream.streamId(), mimeBytes, false);
+                assertThat(connection.handle(mimeData.header(), mimeData.data()), is(true));
+                assertThat(multipartStream.read().readString(mimeBytes.length, StandardCharsets.US_ASCII), is(mime));
+                assertThat("Consumed MIME DATA returns its own credit",
+                           connection.flowControl().incrementInboundConnectionWindowSize(0), is(initialWindow));
+                test.writtenFrames.clear();
+
+                Http2FrameData epilogue = paddedDataFrame(multipartStream.streamId(),
+                                                         "epilogue".getBytes(StandardCharsets.US_ASCII),
+                                                         false,
+                                                         7);
+                Http2FrameData queuedPadding = paddedDataFrame(multipartStream.streamId(), BufferData.EMPTY_BYTES,
+                                                               queuedEnd.equals("DATA"), 11);
+                assertThat(connection.handle(epilogue.header(), epilogue.data()), is(true));
+                assertThat(connection.handle(queuedPadding.header(), queuedPadding.data()), is(true));
+                if (queuedEnd.equals("HEADERS")) {
+                    Http2FrameData trailingHeaders = encodedHeaderFrame(multipartStream.streamId(), encodedTrailers(),
+                                                                       inboundTable, huffman, true);
+                    assertThat(connection.handle(trailingHeaders.header(), trailingHeaders.data()), is(true));
+                }
+                int discardedBytes = epilogue.header().length() + queuedPadding.header().length();
+
+                assertThat("Payload after MIME completion stops the trailer wait",
+                           multipartStream.readPendingTrailers(true), is(false));
+                assertThat("Framing inspection leaves the epilogue and padding queued",
+                           connection.flowControl().incrementInboundConnectionWindowSize(0), is(initialWindow - discardedBytes));
+                assertThat("The advertised trailer future is still pending", multipartStream.trailers().isDone(), is(false));
+                byte[] siblingEntity = "sibling".getBytes(StandardCharsets.US_ASCII);
+                if (peerReset) {
+                    Http2FrameData reset = new Http2RstStream(Http2ErrorCode.INTERNAL)
+                            .toFrameData(null, multipartStream.streamId(), Http2Flag.NoFlags.create());
+                    assertThat(connection.handle(reset.header(), reset.data()), is(true));
+                    assertThat("The peer reset immediately refunds all queued DATA",
+                               connection.flowControl().incrementInboundConnectionWindowSize(0), is(initialWindow));
+                    Http2Exception failure = assertThrows(Http2Exception.class, multipartStream::read);
+                    assertThat(failure.code(), is(Http2ErrorCode.INTERNAL));
+                } else {
+                    var trailers = multipartStream.trailers();
+                    var callback = trailers.handle((ignored, failure) -> {
+                        assertThat(failure, instanceOf(Http2Exception.class));
+                        assertThat(((Http2Exception) failure).code(), is(Http2ErrorCode.CANCEL));
+                        long resetsSent = test.writtenFrames.stream()
+                                .map(frame -> {
+                                    byte[] header = new byte[Http2FrameHeader.LENGTH];
+                                    for (int i = 0; i < header.length; i++) {
+                                        header[i] = (byte) frame.get(i);
+                                    }
+                                    return Http2FrameHeader.create(BufferData.create(header));
+                                })
+                                .filter(it -> it.type() == Http2FrameType.RST_STREAM && it.streamId() == multipartStream.streamId())
+                                .count();
+                        assertThat("The cancellation reset is written before the trailer callback", resetsSent, is(1L));
+                        assertThat("Connection credit is restored before the trailer callback",
+                                   connection.flowControl().incrementInboundConnectionWindowSize(0), is(initialWindow));
+                        test.offerInbound(encodedHeaderFrame(siblingStream.streamId(),
+                                                             encodedResponseHeaders(false), inboundTable, huffman));
+                        return siblingStream.readHeaders().status();
+                    });
+                    if (termination.equals("response.close")) {
+                        publicResponse(test, multipartStream, headers, new CompletableFuture<>(), (input, _) -> input).close();
+                    } else {
+                        multipartStream.cancel();
+                    }
+                    assertThat("Direct cancellation settles the advertised trailer future", trailers.isCompletedExceptionally(),
+                               is(true));
+                    var failure = assertThrows(CompletionException.class, trailers::join);
+                    assertThat(failure.getCause(), instanceOf(Http2Exception.class));
+                    assertThat(((Http2Exception) failure.getCause()).code(), is(Http2ErrorCode.CANCEL));
+                    assertThat("Sibling HEADERS are readable in the trailer callback", callback.join(), is(Status.OK_200));
+                    multipartStream.close();
+                }
+                assertThat("The stream reset restores the full discarded connection credit",
+                           connection.flowControl().incrementInboundConnectionWindowSize(0), is(initialWindow));
+                multipartStream.close();
+                assertThat("Repeated close must not return credit again",
+                           connection.flowControl().incrementInboundConnectionWindowSize(0), is(initialWindow));
+
+                int resets = 0;
+                int updates = 0;
+                int returnedCredit = 0;
+                for (BufferData written : test.writtenFrames) {
+                    Http2FrameHeader header = Http2FrameHeader.create(written);
+                    if (header.type() == Http2FrameType.RST_STREAM) {
+                        assertThat(header.streamId(), is(multipartStream.streamId()));
+                        assertThat(Http2RstStream.create(written).errorCode(), is(Http2ErrorCode.CANCEL));
+                        resets++;
+                    } else {
+                        assertThat(header.type(), is(Http2FrameType.WINDOW_UPDATE));
+                        assertThat("A reset stream restores connection credit only", header.streamId(), is(0));
+                        returnedCredit += Http2WindowUpdate.create(written).windowSizeIncrement();
+                        updates++;
+                    }
+                }
+                assertThat("Only local cancellation writes a stream reset", resets, is(peerReset ? 0 : 1));
+                assertThat("The discarded DATA is refunded in one update", updates, is(1));
+                assertThat("Exactly the discarded DATA frame bytes are returned on the wire",
+                           returnedCredit, is(discardedBytes));
+
+                if (peerReset) {
+                    test.offerInbound(encodedHeaderFrame(siblingStream.streamId(),
+                                                         encodedResponseHeaders(false), inboundTable, huffman));
+                    assertThat(siblingStream.readHeaders().status(), is(Status.OK_200));
+                }
+                test.offerInbound(dataFrame(siblingStream.streamId(), siblingEntity, true));
+                assertThat(siblingStream.read().readString(siblingEntity.length, StandardCharsets.US_ASCII), is("sibling"));
+                assertThat(siblingStream.read().available(), is(0));
+                assertThat(connection.flowControl().incrementInboundConnectionWindowSize(0), is(initialWindow));
+            } finally {
+                multipartStream.close();
+                siblingStream.close();
+                connection.close();
+            }
+        }
+    }
+
+    private static Http2ClientResponseImpl publicResponse(MockedConnectionTestContext test,
+                                                          Http2ClientStream stream,
+                                                          Http2Headers headers,
+                                                          CompletableFuture<WebClientServiceResponse> serviceComplete,
+                                                          BiFunction<InputStream, WebClientServiceResponse, InputStream> decorate) {
+        var responseComplete = new CompletableFuture<Void>();
+        var chain = new Http2CallEntityChain(test.client, mock(Http2ClientRequestImpl.class), new CompletableFuture<>(),
+                                             serviceComplete, BufferData.EMPTY_BYTES);
+        chain.stream(stream);
+        var serviceResponse = Http2CallChainBase.createServiceResponse(mock(WebClientServiceRequest.class),
+                                                                      test.clientConfig,
+                                                                      stream,
+                                                                      serviceComplete,
+                                                                      Status.OK_200,
+                                                                      ClientResponseHeaders.create(headers.httpHeaders()),
+                                                                      false);
+        responseComplete.thenRun(() -> serviceComplete.complete(serviceResponse));
+        return new Http2ClientResponseImpl(test.clientConfig, "h2", serviceResponse.status(), null,
+                                           serviceResponse.headers(), serviceResponse.trailers(),
+                                           decorate.apply(serviceResponse.inputStream().orElseThrow(), serviceResponse),
+                                           null, null, stream,
+                                           responseComplete, chain::closeResponse, Long.MAX_VALUE, false, null);
+    }
+
+    @ParameterizedTest(name = "reentrant response close: {0}")
+    @ValueSource(booleans = {false, true})
+    void overlappingResponseCloseWaitsForCancellationCleanup(boolean reentrant) throws Exception {
+        try (MockedConnectionTestContext test = new MockedConnectionTestContext()) {
+            var responseRef = new AtomicReference<Http2ClientResponseImpl>();
+            var closeDuringReset = new AtomicBoolean();
+            var cleanupDuringReset = new AtomicBoolean();
+            var serviceComplete = new CompletableFuture<WebClientServiceResponse>();
+            var decoratorCloses = new AtomicInteger();
+            if (reentrant) {
+                when(test.client.sendListener()).thenReturn(new Http2FrameListener() {
+                    @Override
+                    public void frame(SocketContext ctx, int streamId, Http2RstStream reset) {
+                        responseRef.get().close();
+                        cleanupDuringReset.set(decoratorCloses.get() != 0 || serviceComplete.isDone());
+                        closeDuringReset.set(true);
+                    }
+                });
+            }
+
+            test.offerInbound(settingsFrame(1));
+            Http2ClientConnection connection = test.createConnection(false);
+            Http2ClientStream stream = connection.createStream(STREAM_CONFIG);
+            try {
+                stream.writeHeaders(requestHeaders(), true);
+                var headers = Http2Headers.create(WritableHeaders.create().set(HeaderNames.TRAILER, "x-result")).status(Status.OK_200);
+                var inboundTable = Http2Headers.DynamicTable.create(Http2Setting.HEADER_TABLE_SIZE.defaultValue());
+                test.offerInbound(encodedHeaderFrame(stream.streamId(), headers, inboundTable, Http2HuffmanEncoder.create()));
+                assertThat(stream.readHeaders().status(), is(Status.OK_200));
+
+                long initialWindow = connection.flowControl().incrementInboundConnectionWindowSize(0);
+                Http2FrameData queued = dataFrame(stream.streamId(), new byte[] {'x'}, false);
+                assertThat(connection.handle(queued.header(), queued.data()), is(true));
+                assertThat(connection.flowControl().incrementInboundConnectionWindowSize(0), is(initialWindow - 1));
+
+                var decoratorWindow = new AtomicReference<Long>();
+                var decoratorTrailersSettled = new AtomicBoolean();
+                Http2ClientResponseImpl response = publicResponse(test, stream, headers, serviceComplete, (input, service) ->
+                        new FilterInputStream(input) {
+                            @Override
+                            public void close() throws IOException {
+                                decoratorCloses.incrementAndGet();
+                                decoratorWindow.set(connection.flowControl().incrementInboundConnectionWindowSize(0));
+                                decoratorTrailersSettled.set(service.trailers().isCompletedExceptionally());
+                                super.close();
+                            }
+                        });
+                responseRef.set(response);
+                var serviceCalls = new AtomicInteger();
+                var serviceChecked = serviceComplete.thenAccept(service -> {
+                    serviceCalls.incrementAndGet();
+                    assertThat("Service completion sees refunded connection credit",
+                               connection.flowControl().incrementInboundConnectionWindowSize(0), is(initialWindow));
+                    assertThat("Service completion sees settled mapped trailers", service.trailers().isCompletedExceptionally(),
+                               is(true));
+                    var failure = assertThrows(CompletionException.class, service.trailers()::join);
+                    assertThat(failure.getCause(), instanceOf(Http2Exception.class));
+                    assertThat(((Http2Exception) failure.getCause()).code(), is(Http2ErrorCode.CANCEL));
+                });
+
+                if (reentrant) {
+                    CompletableFuture.runAsync(stream::cancel).get(TEST_WAIT_TIMEOUT.toMillis(), TimeUnit.MILLISECONDS);
+                    assertThat("The reset listener called response.close()", closeDuringReset.get(), is(true));
+                    assertThat("Reentrant close leaves callbacks pending inside the reset listener", cleanupDuringReset.get(), is(false));
+                } else {
+                    var blockedReset = test.blockNextWriteNow();
+                    var cancel = CompletableFuture.runAsync(stream::cancel);
+                    try {
+                        assertThat(blockedReset.awaitEntered(), is(true));
+                        CompletableFuture.runAsync(response::close).get(TEST_WAIT_TIMEOUT.toMillis(), TimeUnit.MILLISECONDS);
+                        assertThat("Concurrent close leaves the decorator open while reset is blocked", decoratorCloses.get(), is(0));
+                        assertThat("Concurrent close leaves the service pending while reset is blocked", serviceComplete.isDone(),
+                                   is(false));
+                    } finally {
+                        blockedReset.release();
+                        cancel.get(TEST_WAIT_TIMEOUT.toMillis(), TimeUnit.MILLISECONDS);
+                    }
+                }
+
+                serviceChecked.get(TEST_WAIT_TIMEOUT.toMillis(), TimeUnit.MILLISECONDS);
+                long deadline = System.nanoTime() + TEST_WAIT_TIMEOUT.toNanos();
+                while (connection.stream(stream.streamId()) != null && System.nanoTime() < deadline) {
+                    Thread.sleep(1);
+                }
+                assertThat("Deferred response close removes the stream from the connection",
+                           connection.stream(stream.streamId()), nullValue());
+                assertThat("Decorator cleanup sees refunded connection credit", decoratorWindow.get(), is(initialWindow));
+                assertThat("Decorator cleanup sees settled mapped trailers", decoratorTrailersSettled.get(), is(true));
+                response.close();
+                assertThat(decoratorCloses.get(), is(1));
+                assertThat(serviceCalls.get(), is(1));
+            } finally {
+                stream.close();
+                connection.close();
+            }
+        }
+    }
+
+    @ParameterizedTest(name = "known content length: {0}")
+    @ValueSource(booleans = {false, true})
+    void multipartTrailerProbeDoesNotCountPaddingAsKnownBodyBytes(boolean knownContentLength) {
+        try (MockedConnectionTestContext test = new MockedConnectionTestContext()) {
+            test.offerInbound(settingsFrame(1));
+            Http2ClientConnection connection = test.createConnection(false);
+            Http2ClientStream stream = connection.createStream(STREAM_CONFIG);
+            try {
+                stream.writeHeaders(requestHeaders(), true);
+                String multipart = "--boundary\r\n"
+                        + "Content-Disposition: form-data; name=part\r\n\r\n"
+                        + "body\r\n--boundary--\r\n";
+                byte[] multipartBytes = multipart.getBytes(StandardCharsets.US_ASCII);
+                var headers = WritableHeaders.create()
+                        .set(HeaderNames.CONTENT_TYPE, "multipart/form-data; boundary=boundary")
+                        .set(HeaderNames.TRAILER, "x-result");
+                if (knownContentLength) {
+                    headers.set(HeaderNames.CONTENT_LENGTH, Integer.toString(multipartBytes.length + 1));
+                }
+                Http2Headers.DynamicTable inboundTable =
+                        Http2Headers.DynamicTable.create(Http2Setting.HEADER_TABLE_SIZE.defaultValue());
+                test.offerInbound(encodedHeaderFrame(stream.streamId(),
+                                                     Http2Headers.create(headers).status(Status.OK_200),
+                                                     inboundTable,
+                                                     Http2HuffmanEncoder.create()));
+                assertThat(stream.readHeaders().status(), is(Status.OK_200));
+
+                long initialWindow = connection.flowControl().incrementInboundConnectionWindowSize(0);
+                Http2FrameData mimeData = paddedDataFrame(stream.streamId(), multipartBytes, false, 7);
+                assertThat(connection.handle(mimeData.header(), mimeData.data()), is(true));
+                BufferData received = stream.readOne(TEST_WAIT_TIMEOUT).data();
+                received.skip(1); // DATA pad length field
+                assertThat(received.readString(multipartBytes.length, StandardCharsets.US_ASCII), is(multipart));
+                assertThat(connection.flowControl().incrementInboundConnectionWindowSize(0), is(initialWindow));
+
+                Http2FrameData padding = paddedDataFrame(stream.streamId(), BufferData.EMPTY_BYTES, false, 5);
+                Http2FrameData epilogue = dataFrame(stream.streamId(), new byte[] {'E'}, false);
+                assertThat(connection.handle(padding.header(), padding.data()), is(true));
+                assertThat(connection.handle(epilogue.header(), epilogue.data()), is(true));
+
+                assertThat("An epilogue prevents trailer completion", stream.readPendingTrailers(true), is(false));
+                int expectedQueuedBytes = epilogue.header().length() + (knownContentLength ? padding.header().length() : 0);
+                assertThat("A known remaining body byte must prevent the probe from reading the padding-only frame",
+                           connection.flowControl().incrementInboundConnectionWindowSize(0),
+                           is(initialWindow - expectedQueuedBytes));
+            } finally {
+                stream.cancel();
+                stream.close();
+                connection.close();
+            }
+        }
+    }
+
+    @Test
+    void nonblockingMultipartCompletionProcessesQueuedTrailers() {
+        try (MockedConnectionTestContext test = new MockedConnectionTestContext()) {
+            test.offerInbound(settingsFrame(1));
+            Http2ClientConnection connection = test.createConnection(false);
+            Http2ClientStream stream = connection.createStream(STREAM_CONFIG);
+            try {
+                stream.writeHeaders(requestHeaders(), true);
+                var resultTrailer = HeaderNames.create("x-result");
+                var headers = Http2Headers.create(WritableHeaders.create().set(HeaderNames.TRAILER, resultTrailer.defaultCase()))
+                        .status(Status.OK_200);
+                Http2Headers.DynamicTable inboundTable =
+                        Http2Headers.DynamicTable.create(Http2Setting.HEADER_TABLE_SIZE.defaultValue());
+                test.offerInbound(encodedHeaderFrame(stream.streamId(), headers, inboundTable, Http2HuffmanEncoder.create()));
+                assertThat(stream.readHeaders().status(), is(Status.OK_200));
+                assertThat("The probe returns immediately while trailers are pending", stream.readPendingTrailers(false), is(false));
+
+                long initialWindow = connection.flowControl().incrementInboundConnectionWindowSize(0);
+                Http2FrameData padding = paddedDataFrame(stream.streamId(), BufferData.EMPTY_BYTES, false, 5);
+                assertThat(connection.handle(padding.header(), padding.data()), is(true));
+                long windowWithQueuedPadding = initialWindow - padding.header().length();
+                assertThat(connection.flowControl().incrementInboundConnectionWindowSize(0), is(windowWithQueuedPadding));
+
+                assertThat("The no-wait probe returns with no queued end of stream", stream.readPendingTrailers(false), is(false));
+                assertThat("The no-wait probe leaves nonterminal padding queued",
+                           connection.flowControl().incrementInboundConnectionWindowSize(0), is(windowWithQueuedPadding));
+                assertThat(stream.trailers().isDone(), is(false));
+                stream.pushTrailers(Http2Headers.create(WritableHeaders.create().set(resultTrailer, "complete")), true);
+
+                assertThat("The probe processes queued padding and trailing HEADERS", stream.readPendingTrailers(false), is(true));
+                assertThat("Processing the completed queue returns the padding credit",
+                           connection.flowControl().incrementInboundConnectionWindowSize(0), is(initialWindow));
+                assertThat(stream.trailers().join().get(resultTrailer).get(), is("complete"));
+            } finally {
+                stream.cancel();
+                stream.close();
+                connection.close();
+            }
         }
     }
 
@@ -3045,8 +3411,9 @@ class Http2ClientConnectionTest {
         }
     }
 
-    @Test
-    void pseudoHeaderInTrailersRestoresConnectionWindowForDequeuedData() throws Exception {
+    @ParameterizedTest(name = "termination: {0}")
+    @ValueSource(strings = {"invalid trailers", "local cancellation", "peer reset"})
+    void streamFailureRestoresConnectionWindowForDequeuedData(String termination) throws Exception {
         try (MockedConnectionTestContext test = new MockedConnectionTestContext()) {
             CountDownLatch dataDequeued = new CountDownLatch(1);
             CountDownLatch resumeEntityReader = new CountDownLatch(1);
@@ -3083,6 +3450,7 @@ class Http2ClientConnectionTest {
             assertThat(stream.readHeaders().status(), is(Status.OK_200));
 
             long initialConnectionWindow = connection.flowControl().incrementInboundConnectionWindowSize(0);
+            test.writtenFrames.clear();
             byte[] entityBytes = "hello".getBytes(StandardCharsets.UTF_8);
             CompletableFuture<BufferData> entity = CompletableFuture.supplyAsync(() -> {
                 entityReaderThread.set(Thread.currentThread());
@@ -3092,22 +3460,49 @@ class Http2ClientConnectionTest {
                 test.offerInbound(dataFrame(stream.streamId(), entityBytes, false));
                 assertThat(dataDequeued.await(TEST_WAIT_TIMEOUT.toMillis(), TimeUnit.MILLISECONDS), is(true));
 
-                Http2Headers trailers = encodedTrailers().path("/forbidden");
-                test.offerInbound(encodedHeaderFrame(stream.streamId(), trailers, inboundTable, huffman, true));
-
-                ExecutionException trailersFailure = assertThrows(
-                        ExecutionException.class,
-                        () -> stream.trailers().get(TEST_WAIT_TIMEOUT.toMillis(), TimeUnit.MILLISECONDS));
-                assertThat(trailersFailure.getCause(), instanceOf(Http2Exception.class));
-                assertThat(((Http2Exception) trailersFailure.getCause()).code(), is(Http2ErrorCode.PROTOCOL));
-                assertThat(connection.flowControl().incrementInboundConnectionWindowSize(0), is(initialConnectionWindow));
+                assertThat("Dequeued DATA still holds connection credit until it is processed",
+                           connection.flowControl().incrementInboundConnectionWindowSize(0),
+                           is(initialConnectionWindow - entityBytes.length));
+                Http2ErrorCode failureCode;
+                if (termination.equals("local cancellation")) {
+                    stream.cancel();
+                    stream.close();
+                    failureCode = Http2ErrorCode.CANCEL;
+                } else if (termination.equals("peer reset")) {
+                    failureCode = Http2ErrorCode.INTERNAL;
+                    Http2FrameData reset = new Http2RstStream(failureCode)
+                            .toFrameData(null, stream.streamId(), Http2Flag.NoFlags.create());
+                    assertThat(connection.handle(reset.header(), reset.data()), is(true));
+                } else {
+                    Http2Headers trailers = encodedTrailers().path("/forbidden");
+                    test.offerInbound(encodedHeaderFrame(stream.streamId(), trailers, inboundTable, huffman, true));
+                    ExecutionException trailersFailure = assertThrows(
+                            ExecutionException.class,
+                            () -> stream.trailers().get(TEST_WAIT_TIMEOUT.toMillis(), TimeUnit.MILLISECONDS));
+                    assertThat(trailersFailure.getCause(), instanceOf(Http2Exception.class));
+                    assertThat(((Http2Exception) trailersFailure.getCause()).code(), is(Http2ErrorCode.PROTOCOL));
+                    failureCode = Http2ErrorCode.PROTOCOL;
+                }
+                assertThat("The failed stream returns the outstanding credit",
+                           connection.flowControl().incrementInboundConnectionWindowSize(0), is(initialConnectionWindow));
 
                 resumeEntityReader.countDown();
                 ExecutionException entityFailure = assertThrows(
                         ExecutionException.class,
                         () -> entity.get(TEST_WAIT_TIMEOUT.toMillis(), TimeUnit.MILLISECONDS));
                 assertThat(entityFailure.getCause(), instanceOf(Http2Exception.class));
-                assertThat(((Http2Exception) entityFailure.getCause()).code(), is(Http2ErrorCode.PROTOCOL));
+                assertThat(((Http2Exception) entityFailure.getCause()).code(), is(failureCode));
+                assertThat("Resuming the reader does not return the same credit again",
+                           connection.flowControl().incrementInboundConnectionWindowSize(0), is(initialConnectionWindow));
+                if (termination.equals("peer reset")) {
+                    stream.close();
+                    assertThat("The peer reset produces exactly one credit update", test.writtenFrames.size(), is(1));
+                    BufferData written = test.writtenFrames.remove();
+                    Http2FrameHeader header = Http2FrameHeader.create(written);
+                    assertThat(header.type(), is(Http2FrameType.WINDOW_UPDATE));
+                    assertThat(header.streamId(), is(0));
+                    assertThat(Http2WindowUpdate.create(written).windowSizeIncrement(), is(entityBytes.length));
+                }
             } finally {
                 resumeEntityReader.countDown();
                 stream.close();

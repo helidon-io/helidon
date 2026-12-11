@@ -27,6 +27,8 @@ import io.helidon.common.GenericType;
  * This type can be used with {@code ReadableEntity#as(Class)}.
  * The built-in multipart reader transfers ownership of its input stream to the returned message and closes
  * it when iteration completes. Use try-with-resources when processing can stop before the last part.
+ * When a WebClient response advertises trailers, the final {@link #hasNext()} call can wait for them
+ * even after the last part has been read. If the configured read timeout expires, the call fails.
  * Closing the message closes its retained input stream without iterating the remaining parts itself.
  * The stream's close behavior still applies: closing a nested multipart message drains the enclosing part
  * through its boundary, which can read additional input, and leaves the outer message available for further iteration.
@@ -54,10 +56,14 @@ public abstract class MultiPart implements Iterator<ReadablePart>, AutoCloseable
      * Afterwards {@link #hasNext()} returns {@code false} and {@link #next()} throws
      * {@link java.util.NoSuchElementException}. Repeated calls have no effect, including after a close failure.
      *
+     * <p>
+     * If the message owns a WebClient response whose HTTP/2 stream is already being cancelled, this method
+     * can return before response cleanup finishes. The client logs any failure during deferred cleanup.
+     * <p>
      * The default implementation does nothing to preserve compatibility with existing subclasses.
      * Subclasses that own resources must override this method to release them and stop iteration.
      *
-     * @throws java.io.UncheckedIOException if closing the built-in reader's input stream fails
+     * @throws java.io.UncheckedIOException if closing the built-in reader's input stream fails during this call
      */
     @Override
     public void close() {

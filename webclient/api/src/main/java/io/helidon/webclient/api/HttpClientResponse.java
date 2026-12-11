@@ -73,8 +73,10 @@ public interface HttpClientResponse extends AutoCloseable, ClientResponseBase {
     /**
      * Closes the response.
      * This may have no impact on the underlying connection.
-     * Response is implicitly closed if the entity is fully read (either through {@link #entity()} or
-     * through {@link #inputStream()}.
+     * Reading the entire entity through {@link #entity()} or {@link #inputStream()} implicitly closes the response.
+     * <p>
+     * If cancellation of this HTTP/2 stream is already in progress, this method can return before
+     * response cleanup finishes. The client logs any failure during deferred cleanup.
      */
     @Override
     void close();

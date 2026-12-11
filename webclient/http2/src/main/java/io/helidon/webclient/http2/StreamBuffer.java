@@ -44,6 +44,15 @@ class StreamBuffer {
     }
 
     InboundItem poll(Duration timeout) {
+        return poll(timeout, false);
+    }
+
+    // Preserve queued payload-bearing frames. A zero timeout probes only framing already available.
+    InboundItem pollFraming(Duration timeout) {
+        return poll(timeout, true);
+    }
+
+    private InboundItem poll(Duration timeout, boolean framingOnly) {
         RuntimeException failure = this.failure;
         if (failure != null) {
             throw failure;
@@ -52,6 +61,9 @@ class StreamBuffer {
             // Block deque thread when queue is empty
             // avoid CPU burning
             if (!dequeSemaphore.tryAcquire(timeout.toMillis(), TimeUnit.MILLISECONDS)) {
+                if (framingOnly && timeout.isZero()) {
+                    return null;
+                }
                 throw new StreamTimeoutException(stream, streamId, timeout);
             }
         } catch (InterruptedException e) {
@@ -63,32 +75,41 @@ class StreamBuffer {
             if (failure != null) {
                 throw failure;
             }
+            InboundItem item = buffer.peek();
+            if (framingOnly && Http2ClientStream.hasPayload(item)) {
+                // Leave payload queued so cancellation returns its flow-control credit.
+                dequeSemaphore.release();
+                return item;
+            }
             return buffer.poll();
         } finally {
             streamLock.unlock();
         }
     }
 
-    void push(Http2FrameData frameData) {
-        push(new InboundData(frameData));
+    boolean push(Http2FrameData frameData) {
+        return push(new InboundData(frameData));
     }
 
     void pushTrailers(Http2Headers headers, boolean endOfStream) {
         push(new InboundTrailers(headers, endOfStream));
     }
 
-    private void push(InboundItem item) {
+    private boolean push(InboundItem item) {
         try {
             streamLock.lock();
+            if (failure != null) {
+                return false;
+            }
             buffer.add(item);
             if (item instanceof InboundData inboundData) {
                 unprocessedDataLength.addAndGet(inboundData.frameData().header().length());
             }
         } finally {
             streamLock.unlock();
-            // Release deque threads
-            dequeSemaphore.release();
         }
+        dequeSemaphore.release();
+        return true;
     }
 
     void fail(RuntimeException failure) {
@@ -101,6 +122,10 @@ class StreamBuffer {
             streamLock.unlock();
             dequeSemaphore.release();
         }
+    }
+
+    RuntimeException failure() {
+        return failure;
     }
 
     int failAndDiscard(RuntimeException failure) {

@@ -106,6 +106,29 @@ class HeadersClientTest {
                             res.write(DATA);
                             res.end();
                         }
+                        case "/no-trailer-upload" -> req.body(body -> res.end(body.result()));
+                        case "/omitted-trailers" -> {
+                            res.putHeader(HeaderNames.TRAILER.defaultCase(), TRAILER_HEADER.name());
+                            if (req.method().equals(HttpMethod.POST)) {
+                                req.body(body -> {
+                                    // Subsequent end() writes empty terminal DATA because no trailers were added.
+                                    res.write(body.result());
+                                    res.end();
+                                });
+                            } else {
+                                // A nonempty end() writes terminal DATA when no trailers were added.
+                                res.end(DATA);
+                            }
+                        }
+                        case "/empty-omitted-trailers" -> req.body(body -> {
+                            if (req.method().equals(HttpMethod.POST)
+                                    && (!body.succeeded() || !DATA.equals(body.result().toString()))) {
+                                res.setStatusCode(400).end();
+                                return;
+                            }
+                            // With no body or trailers, Vert.x ends the stream on the initial HEADERS.
+                            res.putHeader(HeaderNames.TRAILER.defaultCase(), TRAILER_HEADER.name()).end();
+                        });
                         case "/cont-in" -> {
                             for (int i = 0; i < 500; i++) {
                                 res.headers().add("test-header-" + i, DATA);
@@ -371,6 +394,69 @@ class HeadersClientTest {
     }
 
     @Test
+    void outputStreamResponseWithoutTrailerHeaderReturnsEmptyTrailers() {
+        try (Http2ClientResponse res = CLIENT
+                .post("/no-trailer-upload")
+                .priorKnowledge(true)
+                .outputStream(output -> {
+                    output.write(DATA.getBytes(StandardCharsets.UTF_8));
+                    output.close();
+                })) {
+            assertThat(res.protocolId(), is(Http2Client.PROTOCOL_ID));
+            assertThat(res.status(), is(Status.OK_200));
+            assertThat("The response does not advertise trailers", res.headers().contains(HeaderNames.TRAILER), is(false));
+            assertThat("The full response echoes the streamed request", res.as(String.class), is(DATA));
+            assertThat(res.trailers().size(), is(0));
+        }
+    }
+
+    @Test
+    void regularResponseWithOmittedAdvertisedTrailersReturnsEmpty() {
+        try (Http2ClientResponse res = CLIENT
+                .get("/omitted-trailers")
+                .priorKnowledge(true)
+                .request()) {
+            assertAdvertisedTrailersOmitted(res);
+        }
+    }
+
+    @Test
+    void outputStreamResponseWithOmittedAdvertisedTrailersReturnsEmpty() {
+        try (Http2ClientResponse res = CLIENT
+                .post("/omitted-trailers")
+                .priorKnowledge(true)
+                .outputStream(output -> {
+                    output.write(DATA.getBytes(StandardCharsets.UTF_8));
+                    output.close();
+                })) {
+            assertAdvertisedTrailersOmitted(res);
+        }
+    }
+
+    @Test
+    void terminalResponseHeadersWithOmittedAdvertisedTrailersReturnEmpty() {
+        try (Http2ClientResponse res = CLIENT
+                .get("/empty-omitted-trailers")
+                .priorKnowledge(true)
+                .request()) {
+            assertEmptyResponseWithAdvertisedTrailers(res);
+        }
+    }
+
+    @Test
+    void outputStreamTerminalResponseHeadersWithOmittedAdvertisedTrailersReturnEmpty() {
+        try (Http2ClientResponse res = CLIENT
+                .post("/empty-omitted-trailers")
+                .priorKnowledge(true)
+                .outputStream(output -> {
+                    output.write(DATA.getBytes(StandardCharsets.UTF_8));
+                    output.close();
+                })) {
+            assertEmptyResponseWithAdvertisedTrailers(res);
+        }
+    }
+
+    @Test
     void trailerHeaderContinuation() {
         try (Http2ClientResponse res = CLIENT
                 .method(Method.GET)
@@ -440,5 +526,23 @@ class HeadersClientTest {
             String actual = res.as(String.class);
             assertThat(List.of(actual.split("\\n")), containsInAnyOrder(expected.toArray(new String[0])));
         }
+    }
+
+    private static void assertAdvertisedTrailersOmitted(Http2ClientResponse response) {
+        assertThat(response.protocolId(), is(Http2Client.PROTOCOL_ID));
+        assertThat(response.status(), is(Status.OK_200));
+        assertThat(response.headers().get(HeaderNames.TRAILER).get(), is(TRAILER_HEADER.name()));
+        assertThat("The entire response body must remain available", response.as(String.class), is(DATA));
+        assertThat("An orderly DATA end without trailers completes the advertised trailer result",
+                   response.trailers().size(), is(0));
+    }
+
+    private static void assertEmptyResponseWithAdvertisedTrailers(Http2ClientResponse response) {
+        assertThat(response.protocolId(), is(Http2Client.PROTOCOL_ID));
+        assertThat(response.status(), is(Status.OK_200));
+        assertThat(response.headers().get(HeaderNames.TRAILER).get(), is(TRAILER_HEADER.name()));
+        assertThat("Terminal initial headers expose no entity", response.entity().hasEntity(), is(false));
+        assertThat("An orderly HEADERS end without trailers completes the advertised trailer result",
+                   response.trailers().size(), is(0));
     }
 }

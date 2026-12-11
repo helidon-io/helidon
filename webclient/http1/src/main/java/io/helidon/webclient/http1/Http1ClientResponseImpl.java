@@ -16,8 +16,10 @@
 
 package io.helidon.webclient.http1;
 
+import java.io.Closeable;
 import java.io.IOException;
 import java.io.InputStream;
+import java.io.UncheckedIOException;
 import java.lang.System.Logger.Level;
 import java.time.Duration;
 import java.util.List;
@@ -78,6 +80,7 @@ class Http1ClientResponseImpl implements Http1ClientResponse {
     private final ClientResponseHeaders responseHeaders;
     private final InputStream inputStream;
     private final InputStream wireInputStream;
+    private final EntityReadTrackingStream originalEntityStream;
     private final MediaContext mediaContext;
     private final CompletableFuture<Void> whenComplete;
     private final Http1TransportObservation transportObservation;
@@ -94,6 +97,7 @@ class Http1ClientResponseImpl implements Http1ClientResponse {
     private final ClientConnection connection;
     private final LazyValue<Headers> trailers;
     private boolean entityRequested;
+    private boolean originalEntityRead;
     private long entityLength;
     private boolean entityFullyRead = false;
     private boolean invalidNoEntityChunkedFraming;
@@ -180,6 +184,8 @@ class Http1ClientResponseImpl implements Http1ClientResponse {
             this.hasTrailers = false;
             this.trailerNames = List.of();
         }
+        this.originalEntityStream = hasTrailers && entityLength == ENTITY_LENGTH_CHUNKED
+                && inputStream != wireInputStream ? Http1CallChainBase.entityReadTracker(wireInputStream) : null;
     }
 
     static ClientConnection closeOnRelease(ClientConnection connection) {
@@ -225,7 +231,7 @@ class Http1ClientResponseImpl implements Http1ClientResponse {
             try {
                 if (closeConnectionOnClose
                         || headers().containsToken(HeaderValues.CONNECTION_CLOSE)
-                        || Http1CallChainBase.isChunkedEntityDiscarded(wireInputStream)
+                        || Http1CallChainBase.isEntityDiscarded(wireInputStream)
                         || entityLength == ENTITY_LENGTH_CLOSE_DELIMITED) {
                     closeConnection();
                 } else {
@@ -315,7 +321,7 @@ class Http1ClientResponseImpl implements Http1ClientResponse {
     }
 
     private Headers doReadTrailers() {
-        if (Http1CallChainBase.isChunkedEntityDiscarded(wireInputStream)) {
+        if (Http1CallChainBase.isEntityDiscarded(wireInputStream)) {
             // A service discarded the upstream body; its retired connection has no readable trailer section.
             return ClientResponseTrailers.create();
         }
@@ -430,14 +436,70 @@ class Http1ClientResponseImpl implements Http1ClientResponse {
                 requestHeaders,
                 responseHeaders,
                 mediaContext,
-                protocolConfig.maxBufferedEntitySize().toBytes());
+                protocolConfig.maxBufferedEntitySize().toBytes(),
+                this::closeStreamingEntity);
+    }
+
+    private void closeStreamingEntity(Runnable closeStream, boolean completed) {
+        try {
+            if (!closed.get() && canCompleteStreamingEntity(completed)) {
+                try (Closeable _ = () -> {
+                    if (!closed.get()) {
+                        entityFullyRead();
+                    }
+                }) {
+                    // Buffered wire trailers do not establish EOF on an independent replacement body.
+                    if (originalEntityStream == null || originalEntityRead) {
+                        closeStream.run();
+                    }
+                }
+                return;
+            }
+            discardStreamingEntity();
+        } catch (IOException e) {
+            throw new UncheckedIOException(e);
+        }
+    }
+
+    private boolean canCompleteStreamingEntity(boolean completed) {
+        if (Http1CallChainBase.canCompleteEntityWithoutReading(wireInputStream)) {
+            return true;
+        }
+        if (!completed || !hasTrailers || entityLength != ENTITY_LENGTH_CHUNKED) {
+            return false;
+        }
+        // A replacement or fully buffered decorator can finish without reading the original decoded entity.
+        if (inputStream != wireInputStream && !originalEntityRead) {
+            return false;
+        }
+        try {
+            return Http1CallChainBase.readPendingFinalChunk(wireInputStream);
+        } catch (RuntimeException | Error failure) {
+            try (Closeable _ = this::discardStreamingEntity) {
+                if (transportObservation != null) {
+                    transportObservation.fail(failure);
+                }
+            } catch (IOException | RuntimeException | Error closeFailure) {
+                if (closeFailure != failure) {
+                    failure.addSuppressed(closeFailure);
+                }
+            }
+            throw failure;
+        }
+    }
+
+    private void discardStreamingEntity() throws IOException {
+        try (InputStream _ = wireInputStream == inputStream ? null : wireInputStream;
+             Closeable _ = this::closeInputStream) {
+            Http1CallChainBase.discardEntity(wireInputStream);
+            close();
+        }
     }
 
     private void entityFullyRead() {
         try {
             closeInputStream();
-            if (entityLength == ENTITY_LENGTH_CHUNKED && wireInputStream != null && wireInputStream != inputStream) {
-                // A buffering service need not delegate close to the original decoder; the transport body closes at most once.
+            if (wireInputStream != null && wireInputStream != inputStream) {
                 wireInputStream.close();
             }
             if (hasTrailers || entityLength == ENTITY_LENGTH_CHUNKED) {
@@ -503,7 +565,12 @@ class Http1ClientResponseImpl implements Http1ClientResponse {
             BufferData bufferData = BufferData.create(bytes, 0, length).clear();
             stagingBytes = bytes;
             stagingBuffer = bufferData;
+            EntityReadTrackingStream tracked = originalEntityRead ? null : originalEntityStream;
+            long originalBytes = tracked == null ? 0 : tracked.bytesRead();
             int bytesRead = bufferData.readFrom(inputStream);
+            if (tracked != null && tracked.bytesRead() != originalBytes) {
+                originalEntityRead = true;
+            }
             if (bytesRead == -1) {
                 clearStagingBuffer();
                 return null;
