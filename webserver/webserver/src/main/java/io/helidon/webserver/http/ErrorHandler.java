@@ -30,8 +30,11 @@ import io.helidon.common.Api;
 public interface ErrorHandler<T extends Throwable> {
     /**
      * Error handling consumer.
-     * Do not throw an exception from an error handler, it would make this error handler invalid and the exception would be
-     * ignored.
+     * An error handler may throw an {@link io.helidon.http.HttpException} to select the status and headers of the error
+     * response. The replacement exception uses default error handling without invoking another registered error handler.
+     * Rethrowing the original exception leaves it to default error handling.
+     * A {@link io.helidon.webserver.CloseConnectionException} propagates to the transport. Other exceptions cause
+     * default error handling of the original failure.
      * <p>
      * The response retains the status configured before the failure. The error handler is responsible for configuring or
      * deliberately retaining an appropriate status before sending a replacement response.

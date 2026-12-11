@@ -421,6 +421,7 @@ public class Http1Connection implements ServerConnection, InterruptableTask<Void
                 .cause(exception)
                 .type(EventType.BAD_REQUEST)
                 .status(exception.status());
+        exception.headers().forEach(builder::header);
         if (prologue != null && headers != null) {
             builder.request(DirectTransportRequest.create(prologue, headers));
         }

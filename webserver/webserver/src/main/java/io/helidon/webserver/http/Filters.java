@@ -96,10 +96,10 @@ public final class Filters implements ServerLifecycle {
                 response.commit();
             }
         } catch (Throwable e) {
-            if (e == chain.filterHandlerFailure) {
+            if (e == chain.errorHandlingFailure) {
                 throw e;
             }
-            errorHandlers.handleFailure(ctx, request, response, e);
+            errorHandlers.handleFailure(ctx, request, response, e, false);
         }
     }
 
@@ -110,7 +110,7 @@ public final class Filters implements ServerLifecycle {
         private final Callable<Void> routingExecutor;
         private final RoutingRequest request;
         private final RoutingResponse response;
-        private Throwable filterHandlerFailure;
+        private Throwable errorHandlingFailure;
 
         private FilterChainImpl(ConnectionContext ctx,
                                 ErrorHandlers errorHandlers,
@@ -143,9 +143,11 @@ public final class Filters implements ServerLifecycle {
                         throw e;
                     }
                     try {
-                        errorHandlers.handleFailure(ctx, request, response, e);
+                        // HTTP/1 drains unread content after routing, once enclosing filters have released their permits.
+                        boolean deferEntityCleanup = request.prologue().protocolVersion().equals("1.1");
+                        errorHandlers.handleFailure(ctx, request, response, e, deferEntityCleanup);
                     } catch (Throwable failure) {
-                        filterHandlerFailure = failure;
+                        errorHandlingFailure = failure;
                         throw failure;
                     }
                     return;
@@ -161,7 +163,12 @@ public final class Filters implements ServerLifecycle {
                                             Status.INTERNAL_SERVER_ERROR_500);
                 }
             } else {
-                errorHandlers.runWithErrorHandling(ctx, request, response, routingExecutor);
+                try {
+                    errorHandlers.runWithErrorHandling(ctx, request, response, routingExecutor);
+                } catch (Throwable failure) {
+                    errorHandlingFailure = failure;
+                    throw failure;
+                }
                 if (!response.isSent()) {
                     // intentionally not using InternalServerException, as we do not have a cause
                     throw new HttpException("Routing finished but response was not sent. Helidon WebServer does not support "

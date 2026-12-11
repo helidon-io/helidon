@@ -30,7 +30,7 @@ import io.helidon.webserver.ListenerContext;
 
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
-import org.junit.jupiter.params.provider.ValueSource;
+import org.junit.jupiter.params.provider.CsvSource;
 
 import static org.hamcrest.MatcherAssert.assertThat;
 import static org.hamcrest.Matchers.is;
@@ -64,10 +64,10 @@ class FiltersTest {
         assertThat(handlersInvoked.get(), is(0));
     }
 
-    @ParameterizedTest
-    @ValueSource(booleans = {false, true})
-    void declinedBadRequestHandlerRunsOnceBeforeTransportFallback(boolean rethrow) {
-        var failure = new BadRequestException("Rejected by filter");
+    @ParameterizedTest(name = "fromRoute={0}, rethrow={1}")
+    @CsvSource({"false, false", "false, true", "true, false", "true, true"})
+    void declinedBadRequestHandlerRunsOnceBeforeTransportFallback(boolean fromRoute, boolean rethrow) {
+        var failure = new BadRequestException("Bad request");
         var invocations = new AtomicInteger();
         ErrorHandler<BadRequestException> handler = (_, _, _) -> {
             invocations.incrementAndGet();
@@ -77,7 +77,8 @@ class FiltersTest {
         };
         Filter enclosing = (chain, _, _) -> chain.proceed();
         var filters = Filters.create(ErrorHandlers.create(Map.of(BadRequestException.class, handler)),
-                                     List.of(enclosing, enclosing, throwingFilter(failure)));
+                                     fromRoute ? List.of(enclosing, enclosing)
+                                             : List.of(enclosing, enclosing, throwingFilter(failure)));
         var context = mock(ConnectionContext.class);
         var listener = mock(ListenerContext.class);
         when(context.listenerContext()).thenReturn(listener);
@@ -85,7 +86,10 @@ class FiltersTest {
         var response = mock(RoutingResponse.class);
         when(response.resetEntity()).thenReturn(true);
 
-        var thrown = assertThrows(BadRequestException.class, () -> filters.filter(context, request(), response, () -> null));
+        var thrown = assertThrows(BadRequestException.class, () -> filters.filter(context, request(), response, () -> {
+            assertThat("Only the route-origin case reaches routing", fromRoute, is(true));
+            throw failure;
+        }));
         assertThat(thrown, sameInstance(failure));
         assertThat("The handler is not redispatched by enclosing filters", invocations.get(), is(1));
     }

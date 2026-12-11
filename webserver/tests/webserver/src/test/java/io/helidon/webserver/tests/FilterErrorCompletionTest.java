@@ -19,16 +19,20 @@ package io.helidon.webserver.tests;
 import java.io.IOException;
 import java.io.UncheckedIOException;
 import java.nio.charset.StandardCharsets;
+import java.util.List;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 
+import io.helidon.http.BadRequestException;
 import io.helidon.http.ForbiddenException;
+import io.helidon.http.HeaderValues;
 import io.helidon.http.Status;
 import io.helidon.webclient.http1.Http1Client;
 import io.helidon.webserver.WebServer;
 
+import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.ValueSource;
 
@@ -36,6 +40,29 @@ import static org.hamcrest.MatcherAssert.assertThat;
 import static org.hamcrest.Matchers.is;
 
 class FilterErrorCompletionTest {
+    @Test
+    void mappedBadRequestPreservesResponseHeader() {
+        var header = HeaderValues.create("X-Mapped-Error", "bad-request");
+        var server = WebServer.builder().port(-1).routing(routing -> {
+            routing.error(ForbiddenException.class, (_, _, _) -> {
+                throw new BadRequestException("Mapped by handler").header(header);
+            });
+            routing.get("/", (_, _) -> {
+                throw new ForbiddenException("Forbidden");
+            });
+        }).build().start();
+        try {
+            var client = Http1Client.builder().baseUri("http://localhost:" + server.port()).build();
+            try (var response = client.get().request()) {
+                assertThat(response.status(), is(Status.BAD_REQUEST_400));
+                assertThat(response.headers().values(header.headerName()), is(List.of("bad-request")));
+                response.entity().consume();
+            }
+        } finally {
+            server.stop();
+        }
+    }
+
     @ParameterizedTest
     @ValueSource(booleans = {false, true})
     void enclosingFilterObservesCompletedErrorResponse(boolean registeredHandler) throws InterruptedException {

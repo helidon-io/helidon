@@ -1069,8 +1069,12 @@ As with the standard handlers, the error handler must either
   });
   ```
 
-Exceptions thrown from error handlers are not error handled, and will end up in
-an `InternalServerError`.
+An error handler may throw an `HttpException` to map the original failure to a different
+HTTP status and response headers. For example, a handler for `ForbiddenException` can
+throw `NotFoundException` to return 404. The replacement uses default error handling
+without invoking another registered error handler. Rethrowing the original exception
+uses default error handling for that exception. A `CloseConnectionException` propagates
+to the transport. Other exceptions from the error handler fall back to the original failure.
 
 ### Default Error Handling
 
