@@ -18,12 +18,18 @@ package io.helidon.common.concurrency.limits;
 
 import java.io.Serial;
 import java.time.Duration;
+import java.util.List;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.FutureTask;
 import java.util.concurrent.Semaphore;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
+
+import io.helidon.metrics.api.MeterRegistry;
+import io.helidon.metrics.api.MetricsConfig;
+import io.helidon.metrics.api.MetricsFactory;
+import io.helidon.service.registry.Services;
 
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
@@ -57,6 +63,7 @@ class LimitCancellationTest {
     @EnumSource(Kind.class)
     void cancellationBeforeContendedAdmissionPreventsWaiting(Kind kind) {
         Limit limit = kind.create(new Semaphore(1));
+        MeterRegistry meters = meters(limit);
         var held = (LimitAlgorithm.Outcome.Accepted) limit.tryAcquireOutcome(true);
         LimitCancellation cancellation = LimitCancellation.create();
         cancellation.cancel();
@@ -64,9 +71,15 @@ class LimitCancellationTest {
             var outcome = assertTimeoutPreemptively(TEST_TIMEOUT, () -> limit.tryAcquireOutcome(cancellation));
 
             assertThat(outcome.disposition(), is(LimitAlgorithm.Outcome.Disposition.REJECTED));
-            assertThat(outcome.timing(), is(LimitAlgorithm.Outcome.Timing.DEFERRED));
+            assertThat("Cancellation before waiting is an immediate rejection",
+                       outcome.timing(),
+                       is(LimitAlgorithm.Outcome.Timing.IMMEDIATE));
+            assertThat("Cancellation records one rejected acquisition",
+                       meters.gauge(limit.name() + "_rejected_requests", List.of()).orElseThrow().value().intValue(),
+                       is(1));
         } finally {
             held.token().ignore();
+            meters.close();
         }
     }
 
@@ -108,29 +121,38 @@ class LimitCancellationTest {
                 .maxLimit(1)
                 .queueLength(1)
                 .queueTimeout(QUEUE_TIMEOUT)
+                .enableMetrics(true)
                 .clock(() -> {
+                    // The held token reads the clock first. The registered queue wait reads it next.
                     if (clockCalls.incrementAndGet() == 2) {
                         startingWait.countDown();
                     }
                     return 0L;
                 })
                 .build();
+        MeterRegistry meters = meters(limit);
         var held = (LimitAlgorithm.Outcome.Accepted) limit.tryAcquireOutcome(true);
         LimitCancellation cancellation = LimitCancellation.create();
         var acquisition = new FutureTask<>(() -> limit.tryAcquireOutcome(cancellation));
         Thread waiter = Thread.ofVirtual().start(acquisition);
         try {
-            assertThat("AIMD admission reached its queue path", startingWait.await(5, TimeUnit.SECONDS), is(true));
+            assertThat("AIMD admission started its registered queue wait",
+                       startingWait.await(5, TimeUnit.SECONDS),
+                       is(true));
 
             cancellation.cancel();
 
             var outcome = acquisition.get(5, TimeUnit.SECONDS);
             assertThat(outcome.disposition(), is(LimitAlgorithm.Outcome.Disposition.REJECTED));
             assertThat(outcome.timing(), is(LimitAlgorithm.Outcome.Timing.DEFERRED));
+            assertThat("Cancellation records one rejected acquisition",
+                       meters.gauge(limit.name() + "_rejected_requests", List.of()).orElseThrow().value().intValue(),
+                       is(1));
         } finally {
             waiter.interrupt();
             waiter.join(TEST_TIMEOUT);
             held.token().ignore();
+            meters.close();
         }
     }
 
@@ -197,6 +219,12 @@ class LimitCancellationTest {
         assertThat("Pre-cancelled admission does not interrupt the caller", Thread.interrupted(), is(false));
     }
 
+    private static MeterRegistry meters(Limit limit) {
+        MeterRegistry meters = Services.get(MetricsFactory.class).createMeterRegistry(MetricsConfig.create());
+        limit.init(Limit.InitializationContext.create("cancellation", List.of(), () -> meters));
+        return meters;
+    }
+
     private static final class WaitingSemaphore extends Semaphore {
         @Serial
         private static final long serialVersionUID = 1L;
@@ -250,11 +278,13 @@ class LimitCancellationTest {
             return switch (this) {
                 case FIXED -> FixedLimit.builder()
                         .semaphore(semaphore)
+                        .enableMetrics(true)
                         .queueLength(1)
                         .queueTimeout(QUEUE_TIMEOUT)
                         .build();
                 case THROUGHPUT -> ThroughputLimit.builder()
                         .semaphore(semaphore)
+                        .enableMetrics(true)
                         .amount(1)
                         .duration(Duration.ofDays(1))
                         .clock(() -> 0L)
@@ -262,6 +292,7 @@ class LimitCancellationTest {
                         .queueTimeout(QUEUE_TIMEOUT)
                         .build();
                 case AIMD -> AimdLimit.builder()
+                        .enableMetrics(true)
                         .initialLimit(1)
                         .minLimit(1)
                         .maxLimit(1)

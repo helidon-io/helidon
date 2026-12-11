@@ -132,26 +132,16 @@ abstract class SemaphoreLimitBase extends LimitBase implements Limit {
 
     @Override
     protected Outcome doTryAcquireOutcome(boolean wait, LimitCancellation cancellation) {
-        Optional<LimitAlgorithm.Token> token = handler.tryAcquireToken(false, null);
+        Optional<LimitAlgorithm.Token> token = handler.tryAcquireToken();
 
         if (token.isPresent()) {
             return Outcome.immediateAcceptance(originName, type(), token.get());
 
         }
         if (wait && queueLength > 0) {
-            long startWait = clock.get();
-            token = handler.tryAcquireToken(true, cancellation);
-            long endWait = clock.get();
-            if (token.isPresent()) {
-                metrics.updateWaitTime(startWait, endWait);
-                return Outcome.deferredAcceptance(originName,
-                                                  type(),
-                                                  token.get(),
-                                                  startWait,
-                                                  endWait);
-            }
-            rejectedRequests.getAndIncrement();
-            return Outcome.deferredRejection(originName, type(), startWait, endWait);
+            Outcome outcome = handler.awaitOutcome(originName, type(), clock, cancellation);
+            metrics.recordQueuedOutcome(outcome);
+            return outcome;
         }
         rejectedRequests.getAndIncrement();
         return Outcome.immediateRejection(originName, type());

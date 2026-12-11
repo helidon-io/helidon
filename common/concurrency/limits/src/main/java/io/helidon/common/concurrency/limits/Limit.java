@@ -36,6 +36,8 @@ public interface Limit extends LimitAlgorithm, NamedService {
     /**
      * Try to acquire a token, allowing a pending acquisition to be cancelled.
      * Built-in limits register for cancellation only when immediate admission fails and queueing is enabled.
+     * If cancellation prevents a wait from starting, the rejection is immediate. If cancellation interrupts an
+     * active wait, the rejection is deferred.
      * An accepted outcome can still be returned when cancellation races with admission.
      * Callers must complete or release every accepted token, including after cancellation.
      * <p>
