@@ -102,6 +102,8 @@ class Http2CallOutputStreamChain extends Http2CallChainBase {
                                                                  whenComplete());
         try {
             streamHandler.handle(outputStream);
+        } catch (RequestUploadStoppedException _) {
+            // The peer completed its response and stopped further request content.
         } catch (IOException e) {
             throw new UncheckedIOException(e);
         } catch (OutputStreamInterruptedException e) {
@@ -363,6 +365,7 @@ class Http2CallOutputStreamChain extends Http2CallChainBase {
 
         @Override
         public void write(byte[] b, int off, int len) throws IOException {
+            checkUploadStopped();
             if (interrupted) {
                 //If this OS was interrupted, it becomes NOOP.
                 return;
@@ -429,6 +432,14 @@ class Http2CallOutputStreamChain extends Http2CallChainBase {
                                               + "bytes");
             }
             stream.writeData(buffer, false);
+            checkUploadStopped();
+        }
+
+        private void checkUploadStopped() {
+            if (stream.requestStopped()) {
+                closed = true;
+                throw new RequestUploadStoppedException();
+            }
         }
 
         private void sendHeader() {
@@ -559,6 +570,9 @@ class Http2CallOutputStreamChain extends Http2CallChainBase {
             throw RedirectionProcessor.maxRedirectsReached(originalRequest.maxRedirects());
         }
 
+    }
+
+    private static class RequestUploadStoppedException extends RuntimeException {
     }
 
 

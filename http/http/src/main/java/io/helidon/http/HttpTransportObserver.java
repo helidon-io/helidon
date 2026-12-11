@@ -182,8 +182,10 @@ public interface HttpTransportObserver {
      * Stream termination outcome.
      *
      * <p>{@link #REJECTED} takes precedence over {@link #RESET} when a stream is refused before application processing,
-     * including when the refusal is conveyed using reset signaling. {@link #RESET} applies to other explicit resets,
-     * and {@link #CANCELLED} applies when the stream lifecycle is cancelled without a reset or stream failure.
+     * including when the refusal is conveyed using reset signaling. After a complete HTTP/2 application response,
+     * a successful {@code RST_STREAM(NO_ERROR)} that stops the remaining upload yields {@link #COMPLETED}.
+     * {@link #RESET} applies to other explicit resets, and {@link #CANCELLED} applies when the stream lifecycle
+     * is cancelled without a reset or stream failure.
      */
     enum StreamOutcome {
         /**
@@ -195,7 +197,7 @@ public interface HttpTransportObserver {
          */
         REJECTED,
         /**
-         * Stream was explicitly reset without known rejection semantics.
+         * Stream was explicitly reset for a reason other than the rejection or completion described above.
          */
         RESET,
         /**
