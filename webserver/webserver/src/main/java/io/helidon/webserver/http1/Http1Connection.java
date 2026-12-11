@@ -112,6 +112,8 @@ public class Http1Connection implements ServerConnection, InterruptableTask<Void
     private long currentEntitySizeRead;
     private HttpPrologue currentPrologue;
     private WritableHeaders<?> currentHeaders;
+    private int currentChunkRemaining;
+    private boolean chunkTerminatorPending;
 
     private volatile Thread myThread;
     private volatile boolean canRun = true;
@@ -177,7 +179,8 @@ public class Http1Connection implements ServerConnection, InterruptableTask<Void
                 recvListener.prologue(ctx, prologue);
                 currentEntitySize = 0;
                 currentEntitySizeRead = 0;
-
+                currentChunkRemaining = 0;
+                chunkTerminatorPending = false;
                 if (http1Config.validatePrologue()) {
                     validatePrologue(prologue);
                 }
@@ -352,6 +355,8 @@ public class Http1Connection implements ServerConnection, InterruptableTask<Void
     void reset() {
         currentEntitySize = 0;
         currentEntitySizeRead = 0;
+        currentChunkRemaining = 0;
+        chunkTerminatorPending = false;
     }
 
     // Package-private for deterministic tests of immediate 100-Continue writer failures.
@@ -677,33 +682,44 @@ public class Http1Connection implements ServerConnection, InterruptableTask<Void
     }
 
     private BufferData readNextChunk(HttpPrologue prologue, WritableHeaders<?> headers) {
-        // chunk length processing
-        String hex = reader.readLine();
-        int chunkLength = ParserHelper.parseNonNegative(hex, 16, INVALID_SIZE_EXCEPTION_SUPPLIER);
+        if (currentChunkRemaining == 0) {
+            if (chunkTerminatorPending) {
+                if (!reader.startsWithNewLine()) {
+                    throw invalidRequestFraming(prologue, headers, "Invalid chunk terminator");
+                }
+                reader.skip(2);
+                chunkTerminatorPending = false;
+            }
+            String hex = reader.readLine();
+            int chunkLength = ParserHelper.parseNonNegative(hex, 16, INVALID_SIZE_EXCEPTION_SUPPLIER);
 
-        currentEntitySizeRead += chunkLength;
-        if (maxPayloadSize != -1 && currentEntitySizeRead > maxPayloadSize) {
-            throw RequestException.builder()
-                    .type(EventType.BAD_REQUEST)
-                    .status(Status.REQUEST_ENTITY_TOO_LARGE_413)
-                    .request(DirectTransportRequest.create(prologue, headers))
-                    .setKeepAlive(false)
-                    .build();
-        }
-        // read chunk
-        if (chunkLength == 0) {
-            String end = reader.readLine();
-            if (!end.isEmpty()) {
+            currentEntitySizeRead += chunkLength;
+            if (maxPayloadSize != -1 && currentEntitySizeRead > maxPayloadSize) {
                 throw RequestException.builder()
                         .type(EventType.BAD_REQUEST)
-                        .message("Invalid terminating chunk")
+                        .status(Status.REQUEST_ENTITY_TOO_LARGE_413)
+                        .request(DirectTransportRequest.create(prologue, headers))
+                        .setKeepAlive(false)
                         .build();
             }
-            return null;
+            if (chunkLength == 0) {
+                if (reader.startsWithNewLine()) {
+                    reader.skip(2);
+                } else {
+                    // Consume trailer fields separately from the request headers.
+                    http1headers.readHeaders(prologue);
+                }
+                return null;
+            }
+            currentChunkRemaining = chunkLength;
         }
-        BufferData nextChunkData = reader.readBuffer(chunkLength);
-        reader.skip(2); // skip \r\n after the chunk
-        return nextChunkData;
+        // A wire chunk can be much larger than the transport buffer. Deliver available bytes before pulling more.
+        reader.ensureAvailable();
+        int toRead = Math.min(currentChunkRemaining, Math.min(reader.available(), 8192));
+        BufferData data = reader.readBuffer(toRead);
+        currentChunkRemaining -= toRead;
+        chunkTerminatorPending = currentChunkRemaining == 0;
+        return data;
     }
 
     private BufferData readLengthEntity() {
