@@ -370,6 +370,10 @@ public class Http1Connection implements ServerConnection, InterruptableTask<Void
         if (permitCancellation != null) {
             permitCancellation.cancel();
         }
+        ServerConnection upgraded = upgradeConnection;
+        if (upgraded != null) {
+            upgraded.onWriteTimeout();
+        }
     }
 
     @Override

@@ -28,6 +28,8 @@ import io.helidon.common.concurrency.limits.FixedLimit;
 import io.helidon.http.Headers;
 import io.helidon.http.HttpPrologue;
 import io.helidon.webserver.ConnectionContext;
+import io.helidon.webserver.ListenerConfig;
+import io.helidon.webserver.ListenerContext;
 import io.helidon.websocket.WsCloseCodes;
 import io.helidon.websocket.WsCloseException;
 import io.helidon.websocket.WsListener;
@@ -156,6 +158,9 @@ class WsConnectionErrorTest {
             return null;
         }).when(writer).writeNow(any(BufferData.class));
         ConnectionContext ctx = mock(ConnectionContext.class);
+        ListenerContext listenerContext = mock(ListenerContext.class);
+        when(listenerContext.config()).thenReturn(mock(ListenerConfig.class));
+        when(ctx.listenerContext()).thenReturn(listenerContext);
         when(ctx.dataReader()).thenReturn(reader);
         when(ctx.dataWriter()).thenReturn(writer);
         return WsConnection.create(ctx,

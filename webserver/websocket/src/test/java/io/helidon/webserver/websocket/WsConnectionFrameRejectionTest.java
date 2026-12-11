@@ -38,6 +38,8 @@ import io.helidon.http.Headers;
 import io.helidon.http.HttpPrologue;
 import io.helidon.webserver.CloseConnectionException;
 import io.helidon.webserver.ConnectionContext;
+import io.helidon.webserver.ListenerConfig;
+import io.helidon.webserver.ListenerContext;
 import io.helidon.webserver.ServerConnectionException;
 import io.helidon.websocket.WsCloseCodes;
 import io.helidon.websocket.WsCloseException;
@@ -300,6 +302,9 @@ class WsConnectionFrameRejectionTest {
 
     private static WsConnection connection(DataReader reader, DataWriter writer, WsListener listener) {
         ConnectionContext ctx = mock(ConnectionContext.class);
+        ListenerContext listenerContext = mock(ListenerContext.class);
+        when(listenerContext.config()).thenReturn(mock(ListenerConfig.class));
+        when(ctx.listenerContext()).thenReturn(listenerContext);
         when(ctx.dataReader()).thenReturn(reader);
         when(ctx.dataWriter()).thenReturn(writer);
         return WsConnection.create(ctx,

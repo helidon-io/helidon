@@ -37,6 +37,7 @@ import io.helidon.common.buffers.DataWriter;
 import io.helidon.common.concurrency.limits.FixedLimit;
 import io.helidon.common.concurrency.limits.Limit;
 import io.helidon.common.concurrency.limits.LimitAlgorithm;
+import io.helidon.common.concurrency.limits.LimitCancellation;
 import io.helidon.common.concurrency.limits.LimitException;
 import io.helidon.common.socket.HelidonSocket;
 import io.helidon.common.socket.SocketWriter;
@@ -48,6 +49,7 @@ import io.helidon.webserver.ConnectionContext;
 import io.helidon.webserver.ListenerConfig;
 import io.helidon.webserver.ListenerContext;
 import io.helidon.webserver.ServerConnectionException;
+import io.helidon.webserver.WebServer;
 import io.helidon.websocket.WsCloseCodes;
 import io.helidon.websocket.WsCloseException;
 import io.helidon.websocket.WsListener;
@@ -69,6 +71,8 @@ import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.Mockito.doAnswer;
 import static org.mockito.Mockito.doThrow;
 import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.verify;
+import static org.mockito.Mockito.verifyNoMoreInteractions;
 import static org.mockito.Mockito.when;
 
 class WsConnectionTest {
@@ -115,6 +119,57 @@ class WsConnectionTest {
     @Test
     void writeTimeoutDuringRejectedFrameAdmissionSkipsCloseWrite() throws Exception {
         verifyTimeoutDuringAdmission(true);
+    }
+
+    @Test
+    void configuredWriteTimeoutDropsPermitAcquiredDuringTimeout() {
+        BufferData frames = BufferData.growing(32);
+        writeMaskedTextFrame(frames, 0x01, true, "queued");
+        AtomicReference<byte[]> inbound = new AtomicReference<>(frames.readBytes());
+        AtomicInteger messages = new AtomicInteger();
+        WsListener listener = new WsListener() {
+            @Override
+            public void onMessage(WsSession session, String text, boolean last) {
+                messages.incrementAndGet();
+            }
+        };
+        CapturingDataWriter writer = new CapturingDataWriter();
+        ConnectionContext ctx = mock(ConnectionContext.class);
+        ListenerContext listenerContext = mock(ListenerContext.class);
+        when(listenerContext.config()).thenReturn(WebServer.builder().writeTimeout(Duration.ofSeconds(1)).buildPrototype());
+        when(ctx.listenerContext()).thenReturn(listenerContext);
+        when(ctx.dataReader()).thenReturn(DataReader.create(() -> inbound.getAndSet(null)));
+        when(ctx.dataWriter()).thenReturn(writer);
+        AtomicBoolean timedOut = new AtomicBoolean();
+        when(ctx.writeTimedOut()).thenAnswer(_ -> timedOut.get());
+        WsConnection connection = WsConnection.create(ctx,
+                                                      mock(HttpPrologue.class),
+                                                      mock(Headers.class),
+                                                      "key",
+                                                      listener,
+                                                      WsConfig.create());
+        Limit limit = mock(Limit.class);
+        LimitAlgorithm.Token openToken = mock(LimitAlgorithm.Token.class);
+        LimitAlgorithm.Token frameToken = mock(LimitAlgorithm.Token.class);
+        AtomicInteger acquisitions = new AtomicInteger();
+        when(limit.tryAcquireOutcome(any(LimitCancellation.class))).thenAnswer(_ -> {
+            if (acquisitions.getAndIncrement() == 0) {
+                return LimitAlgorithm.Outcome.immediateAcceptance("test", "test", openToken);
+            }
+            timedOut.set(true);
+            connection.onWriteTimeout();
+            return LimitAlgorithm.Outcome.immediateAcceptance("test", "test", frameToken);
+        });
+
+        CloseConnectionException failure = assertThrows(CloseConnectionException.class, () -> connection.handle(limit));
+
+        assertAll(
+                () -> assertThat(failure.getCause(), instanceOf(SocketTimeoutException.class)),
+                () -> assertThat("Frame callback is skipped after cancellation", messages.get(), is(0)),
+                () -> assertThat("No close frame is written after timeout", writer.data.get(), is(nullValue())));
+        verify(openToken).success();
+        verify(frameToken).dropped();
+        verifyNoMoreInteractions(openToken, frameToken);
     }
 
     @Test
@@ -561,6 +616,9 @@ class WsConnectionTest {
                                                  WsListener listener,
                                                  WsConfig wsConfig) {
         ConnectionContext ctx = mock(ConnectionContext.class);
+        ListenerContext listenerContext = mock(ListenerContext.class);
+        when(listenerContext.config()).thenReturn(mock(ListenerConfig.class));
+        when(ctx.listenerContext()).thenReturn(listenerContext);
         when(ctx.dataReader()).thenReturn(dataReader);
         when(ctx.dataWriter()).thenReturn(dataWriter);
         return WsConnection.create(ctx,

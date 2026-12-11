@@ -23,6 +23,7 @@ import java.nio.charset.StandardCharsets;
 import java.time.Duration;
 import java.time.ZonedDateTime;
 import java.util.Optional;
+import java.util.concurrent.Callable;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.locks.Lock;
 import java.util.concurrent.locks.ReentrantLock;
@@ -30,7 +31,10 @@ import java.util.concurrent.locks.ReentrantLock;
 import io.helidon.common.Api;
 import io.helidon.common.buffers.BufferData;
 import io.helidon.common.buffers.DataReader;
+import io.helidon.common.concurrency.limits.IgnoreTaskException;
 import io.helidon.common.concurrency.limits.Limit;
+import io.helidon.common.concurrency.limits.LimitAlgorithm;
+import io.helidon.common.concurrency.limits.LimitCancellation;
 import io.helidon.common.concurrency.limits.LimitException;
 import io.helidon.common.socket.SocketContext;
 import io.helidon.common.socket.SocketWriterException;
@@ -64,6 +68,7 @@ public class WsConnection implements ServerConnection, WsSession {
     private final String wsKey;
     private final WsListener listener;
     private final WsConfig wsConfig;
+    private final LimitCancellation permitCancellation;
 
     private final BufferData sendBuffer = BufferData.growing(1024);
     private final DataReader dataReader;
@@ -114,6 +119,7 @@ public class WsConnection implements ServerConnection, WsSession {
         this.dataReader = ctx.dataReader();
         this.lastRequestTimestamp = DateTime.timestamp();
         this.wsConfig = wsConfig;
+        this.permitCancellation = ctx.listenerContext().config().writeTimeout().isPresent() ? LimitCancellation.create() : null;
     }
 
     /**
@@ -166,8 +172,18 @@ public class WsConnection implements ServerConnection, WsSession {
         myThread = Thread.currentThread();
 
         try {
-            limit.run(() -> listener.onOpen(this));
+            if (permitCancellation == null) {
+                limit.run(() -> listener.onOpen(this));
+            } else {
+                checkWriteTimeout();
+                callWithinLimit(limit, () -> {
+                    checkWriteTimeout();
+                    listener.onOpen(this);
+                    return null;
+                });
+            }
         } catch (LimitException e) {
+            checkWriteTimeout();
             close(WsCloseCodes.TRY_AGAIN_LATER, "Too Many Concurrent Requests");
             return;
         } catch (CloseConnectionException e) {
@@ -185,7 +201,7 @@ public class WsConnection implements ServerConnection, WsSession {
             readingNetwork = false;
             lastRequestTimestamp = DateTime.timestamp();
             try {
-                boolean result = limit.call(() -> {
+                boolean result = callWithinLimit(limit, () -> {
                     checkWriteTimeout();
                     try {
                         return processFrame(frame);
@@ -198,7 +214,7 @@ public class WsConnection implements ServerConnection, WsSession {
                         listener.onClose(this, e.closeCode(), e.getMessage());
                         return false;
                     }
-                }).result();
+                });
                 if (!result) {
                     lastRequestTimestamp = DateTime.timestamp();
                     return;
@@ -335,6 +351,13 @@ public class WsConnection implements ServerConnection, WsSession {
     }
 
     @Override
+    public void onWriteTimeout() {
+        if (permitCancellation != null) {
+            permitCancellation.cancel();
+        }
+    }
+
+    @Override
     public void close(boolean interrupt) {
         // either way, finish
         this.canRun = false;
@@ -360,6 +383,28 @@ public class WsConnection implements ServerConnection, WsSession {
         if (ctx.writeTimedOut()) {
             throw new CloseConnectionException("WebSocket connection closed",
                                                new SocketTimeoutException("Socket write timed out"));
+        }
+    }
+
+    private <T> T callWithinLimit(Limit limit, Callable<T> task) throws Exception {
+        if (permitCancellation == null) {
+            return limit.call(task).result();
+        }
+        LimitAlgorithm.Outcome outcome = limit.tryAcquireOutcome(permitCancellation);
+        if (!(outcome instanceof LimitAlgorithm.Outcome.Accepted accepted)) {
+            throw new LimitException("Too many concurrent WebSocket requests", outcome);
+        }
+        LimitAlgorithm.Token token = accepted.token();
+        try {
+            T result = task.call();
+            token.success();
+            return result;
+        } catch (IgnoreTaskException e) {
+            token.ignore();
+            return e.handle();
+        } catch (Throwable e) {
+            token.dropped();
+            throw e;
         }
     }
 
