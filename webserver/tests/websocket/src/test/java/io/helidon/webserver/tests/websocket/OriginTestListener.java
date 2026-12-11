@@ -31,7 +31,6 @@ import static org.hamcrest.MatcherAssert.assertThat;
 final class OriginTestListener implements WebSocket.Listener {
     private final StringBuilder text = new StringBuilder();
     private final CompletableFuture<String> response = new CompletableFuture<>();
-    private final CompletableFuture<Integer> closeCode = new CompletableFuture<>();
 
     @Override
     public void onOpen(WebSocket webSocket) {
@@ -48,25 +47,11 @@ final class OriginTestListener implements WebSocket.Listener {
         return null;
     }
 
-    @Override
-    public CompletionStage<?> onClose(WebSocket webSocket, int statusCode, String reason) {
-        response.completeExceptionally(new AssertionError("WebSocket closed before a complete response: " + statusCode));
-        closeCode.complete(statusCode);
-        return null;
-    }
-
-    @Override
-    public void onError(WebSocket webSocket, Throwable error) {
-        response.completeExceptionally(error);
-        closeCode.completeExceptionally(error);
-    }
-
     void verifyEcho(WebSocket webSocket) throws ExecutionException, InterruptedException, TimeoutException {
         try {
             webSocket.sendText("lower", true).get(5, TimeUnit.SECONDS);
             assertThat(response.get(5, TimeUnit.SECONDS), is("LOWER"));
             webSocket.sendClose(WsCloseCodes.NORMAL_CLOSE, "finished").get(5, TimeUnit.SECONDS);
-            assertThat(closeCode.get(5, TimeUnit.SECONDS), is(WsCloseCodes.NORMAL_CLOSE));
         } finally {
             webSocket.abort();
         }

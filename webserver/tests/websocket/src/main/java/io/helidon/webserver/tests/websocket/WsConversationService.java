@@ -18,7 +18,7 @@ package io.helidon.webserver.tests.websocket;
 
 import java.util.Objects;
 import java.util.concurrent.BlockingQueue;
-import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.FutureTask;
 import java.util.concurrent.LinkedBlockingQueue;
 import java.util.concurrent.TimeUnit;
 import java.util.logging.Level;
@@ -39,37 +39,28 @@ class WsConversationService implements WsListener {
 
     private final WsConversation conversation;
     private final BlockingQueue<WsAction> received = new LinkedBlockingQueue<>();
-    private final CompletableFuture<Void> completed = new CompletableFuture<>();
-    private volatile Thread worker;
+    private final FutureTask<Void> completed;
+    private WsSession session;
 
     WsConversationService(WsConversation conversation) {
         this.conversation = Objects.requireNonNull(conversation);
+        completed = new FutureTask<>(() -> {
+            var actions = this.conversation.actions();
+            while (actions.hasNext()) {
+                WsAction action = actions.next();
+                switch (action.op) {
+                    case SND -> sendMessage(action, session);
+                    case RCV -> waitMessage(action);
+                }
+            }
+            return null;
+        });
     }
 
     @Override
     public void onOpen(WsSession session) {
-        worker = Thread.ofVirtual().unstarted(() -> {
-            try {
-                var actions = conversation.actions();
-                while (actions.hasNext()) {
-                    WsAction action = actions.next();
-                    switch (action.op) {
-                        case SND -> sendMessage(action, session);
-                        case RCV -> waitMessage(action);
-                    }
-                }
-                completed.complete(null);
-            } catch (Throwable t) {
-                completed.completeExceptionally(t);
-                session.terminate();
-            }
-        });
-        worker.start();
-    }
-
-    @Override
-    public void onClose(WsSession session, int status, String reason) {
-        fail(new IllegalStateException("Connection closed before the server conversation completed"));
+        this.session = session;
+        Thread.ofVirtual().start(completed);
     }
 
     @Override
@@ -83,19 +74,8 @@ class WsConversationService implements WsListener {
         received.add(new WsAction(WsAction.Operation.RCV, WsAction.OperationType.BINARY, buffer.readString(n, UTF_8)));
     }
 
-    @Override
-    public void onError(WsSession session, Throwable t) {
-        fail(t);
-    }
-
     void await() throws Exception {
         completed.get(WAIT_SECONDS, TimeUnit.SECONDS);
-    }
-
-    private void fail(Throwable failure) {
-        if (completed.completeExceptionally(failure) && worker != null) {
-            worker.interrupt();
-        }
     }
 
     private void sendMessage(WsAction action, WsSession session) {

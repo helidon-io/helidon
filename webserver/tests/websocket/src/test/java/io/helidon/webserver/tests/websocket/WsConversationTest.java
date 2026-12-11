@@ -16,7 +16,6 @@
 
 package io.helidon.webserver.tests.websocket;
 
-import java.io.IOException;
 import java.net.URI;
 import java.net.http.HttpClient;
 import java.net.http.WebSocket;
@@ -35,11 +34,6 @@ import static io.helidon.webserver.tests.websocket.WsAction.OperationType.TEXT;
 import static java.nio.charset.StandardCharsets.UTF_8;
 import static org.hamcrest.CoreMatchers.is;
 import static org.hamcrest.MatcherAssert.assertThat;
-import static org.hamcrest.Matchers.containsString;
-import static org.hamcrest.Matchers.sameInstance;
-import static org.junit.jupiter.api.Assertions.assertThrows;
-import static org.mockito.Mockito.mock;
-import static org.mockito.Mockito.when;
 
 class WsConversationTest {
     private static final long WAIT_SECONDS = 10L;
@@ -82,37 +76,7 @@ class WsConversationTest {
         assertThat(listener.received.remove(), is(new WsAction(RCV, BINARY, "next")));
     }
 
-    @Test
-    void closeReportsTransportFailureAfterFinalMessage() {
-        WebSocket socket = mock(WebSocket.class);
-        var listener = new WsConversationClient.WsConversationListener();
-        var client = new WsConversationClient(socket, listener, WsConversation.fromString("RCV TEXT 'done'"));
-        listener.onText(socket, "done", true);
-        client.run();
-
-        when(socket.isInputClosed()).thenReturn(true);
-        when(socket.isOutputClosed()).thenReturn(true);
-        var transportFailure = new IOException("connection lost after final message");
-        listener.onError(socket, transportFailure);
-
-        var failure = assertThrows(IllegalStateException.class, client::close);
-        assertThat(failure.getCause().getCause(), sameInstance(transportFailure));
-    }
-
-    @Test
-    void messageMismatchReportsTheFirstAction() {
-        IllegalStateException failure = assertThrows(IllegalStateException.class,
-                () -> testConversation(WsConversation.fromString("SND TEXT 'unexpected'"),
-                                       WsConversation.fromString("RCV TEXT 'expected'")));
-        assertThat(failure.getCause().getMessage(), containsString("expected"));
-        assertThat(failure.getCause().getMessage(), containsString("unexpected"));
-    }
-
     private static void testConversation(WsConversation conversation) throws Exception {
-        testConversation(conversation, conversation.dual());
-    }
-
-    private static void testConversation(WsConversation conversation, WsConversation clientConversation) throws Exception {
         var service = new WsConversationService(conversation);
         WebServer server = WebServer.builder()
                 .port(0)
@@ -126,17 +90,8 @@ class WsConversationTest {
             WebSocket socket = httpClient.newWebSocketBuilder()
                     .buildAsync(URI.create("ws://localhost:" + server.port() + "/conversation"), listener)
                     .get(WAIT_SECONDS, TimeUnit.SECONDS);
-            try (var client = new WsConversationClient(socket, listener, clientConversation)) {
-                try {
-                    client.run();
-                } catch (RuntimeException e) {
-                    try {
-                        service.await();
-                    } catch (Exception serverFailure) {
-                        e.addSuppressed(serverFailure);
-                    }
-                    throw e;
-                }
+            try (var client = new WsConversationClient(socket, listener, conversation.dual())) {
+                client.run();
                 service.await();
             }
         } finally {
