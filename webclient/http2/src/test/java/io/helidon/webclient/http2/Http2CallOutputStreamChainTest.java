@@ -20,8 +20,10 @@ import java.io.OutputStream;
 import java.net.URI;
 import java.nio.charset.StandardCharsets;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 
+import io.helidon.common.buffers.BufferData;
 import io.helidon.http.ClientRequestHeaders;
 import io.helidon.http.ClientResponseHeaders;
 import io.helidon.http.HeaderNames;
@@ -36,15 +38,71 @@ import io.helidon.webclient.api.HttpClientResponse;
 import io.helidon.webclient.api.WebClientServiceRequest;
 
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 
 import static org.hamcrest.MatcherAssert.assertThat;
 import static org.hamcrest.Matchers.is;
 import static org.junit.jupiter.api.Assertions.assertThrows;
+import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.anyBoolean;
+import static org.mockito.ArgumentMatchers.anyInt;
+import static org.mockito.Mockito.doAnswer;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.when;
 
 class Http2CallOutputStreamChainTest {
     private static final String BLOCKED_REDIRECT_MESSAGE = "Cross-origin redirect with request entity is disabled.";
+
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void completedResponseStopsOutputStreamHandler(boolean stoppedBeforeWrite) throws Exception {
+        var client = (Http2ClientImpl) Http2Client.create(builder -> builder.baseUri("http://localhost"));
+        var request = (Http2ClientRequestImpl) client.method(Method.POST).path("/");
+        var serviceRequest = mock(WebClientServiceRequest.class);
+        when(serviceRequest.method()).thenReturn(Method.POST);
+        when(serviceRequest.uri()).thenReturn(ClientUri.create(URI.create("http://localhost/")));
+        var stream = mock(Http2ClientStream.class);
+        var stopped = new AtomicBoolean(stoppedBeforeWrite);
+        when(stream.requestStopped()).thenAnswer(_ -> stopped.get());
+        doAnswer(_ -> {
+            stopped.set(true);
+            return null;
+        }).when(stream).writeData(any(BufferData.class), anyBoolean());
+        var headers = Http2Headers.create(WritableHeaders.create().add(HeaderNames.create("X-Mapped-Error"), "hidden"))
+                .status(Status.NOT_FOUND_404);
+        when(stream.readHeaders()).thenReturn(headers);
+        when(stream.hasEntity()).thenReturn(true);
+        byte[] responseBytes = "complete response".getBytes(StandardCharsets.UTF_8);
+        when(stream.read(anyInt())).thenReturn(BufferData.create(responseBytes), BufferData.empty());
+        var attemptedWrites = new AtomicInteger();
+        var completedWrites = new AtomicInteger();
+        var callbackFinished = new AtomicBoolean();
+        ClientRequest.OutputStreamHandler handler = output -> {
+            try (output) {
+                for (int i = 0; i < 3; i++) {
+                    attemptedWrites.incrementAndGet();
+                    output.write(new byte[] {1});
+                    completedWrites.incrementAndGet();
+                }
+            } finally {
+                callbackFinished.set(true);
+            }
+        };
+        var chain = new Http2CallOutputStreamChain(client, request, new CompletableFuture<>(),
+                                                  new CompletableFuture<>(), handler);
+
+        var response = chain.doProceed(serviceRequest, ClientRequestHeaders.create(WritableHeaders.create()), stream);
+
+        assertThat("The callback unwinds at the first stopped write", attemptedWrites.get(), is(1));
+        assertThat(completedWrites.get(), is(0));
+        assertThat(callbackFinished.get(), is(true));
+        assertThat(response.status(), is(Status.NOT_FOUND_404));
+        assertThat(response.headers().first(HeaderNames.create("X-Mapped-Error")).orElseThrow(), is("hidden"));
+        try (var input = response.inputStream().orElseThrow()) {
+            assertThat(input.readAllBytes(), is(responseBytes));
+        }
+    }
 
     @Test
     void fragmentIsNotWrittenToPathPseudoHeader() {

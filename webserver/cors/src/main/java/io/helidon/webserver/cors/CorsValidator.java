@@ -23,6 +23,7 @@ import java.util.Set;
 
 import io.helidon.http.HeaderNames;
 import io.helidon.http.Method;
+import io.helidon.http.Status;
 import io.helidon.webserver.http.ServerRequest;
 import io.helidon.webserver.http.ServerResponse;
 
@@ -76,7 +77,7 @@ class CorsValidator {
      *
      * @param req request
      * @param res response
-     * @return whether the check was a success, and we can invoke a (possible) endpoint
+     * @return whether to continue to the next filter or route
      */
     boolean checkOptions(ServerRequest req, ServerResponse res) {
         if (nonCorsRequest(req)) {
@@ -158,7 +159,10 @@ class CorsValidator {
         for (CorsPathValidator validator : validators) {
             var result = validator.preFlight(req, res);
             if (result.matched()) {
-                return result.shouldContinue();
+                if (result.shouldContinue()) {
+                    res.status(Status.OK_200).send();
+                }
+                return false;
             }
         }
         // this is for backward compatibility

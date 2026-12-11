@@ -149,7 +149,7 @@ HTTP/2 server configuration
 <td>
 <code>50</code>
 </td>
-<td>Maximum number of rapid client resets within the check period and server-side resets over the connection lifetime before GOAWAY is sent, or <code>-1</code> to disable both reset-count checks; fixed internal bounds still apply to frames received after the server has locally reset a stream</td>
+<td>Maximum number of rapid client resets within the check period or defensive server resets over the connection lifetime before GOAWAY is sent, excluding upload cleanup after a completed application response (use <code>-1</code> to disable both counts while retaining the fixed bounds on frames received after a local reset)</td>
 </tr>
 <tr>
 <td>

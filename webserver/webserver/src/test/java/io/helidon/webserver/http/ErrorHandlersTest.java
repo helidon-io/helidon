@@ -16,6 +16,7 @@
 
 package io.helidon.webserver.http;
 
+import java.io.IOException;
 import java.nio.charset.StandardCharsets;
 import java.util.Map;
 import java.util.Optional;
@@ -28,8 +29,12 @@ import io.helidon.common.uri.UriFragment;
 import io.helidon.common.uri.UriPath;
 import io.helidon.common.uri.UriQuery;
 import io.helidon.http.DirectHandler;
+import io.helidon.http.ForbiddenException;
+import io.helidon.http.HeaderValues;
+import io.helidon.http.HttpException;
 import io.helidon.http.HttpPrologue;
 import io.helidon.http.Method;
+import io.helidon.http.NotFoundException;
 import io.helidon.http.RequestException;
 import io.helidon.http.ServerResponseHeaders;
 import io.helidon.http.Status;
@@ -61,6 +66,7 @@ import static org.junit.jupiter.api.Assertions.assertAll;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.fail;
 import static org.mockito.Mockito.CALLS_REAL_METHODS;
+import static org.mockito.Mockito.doThrow;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.verify;
@@ -197,6 +203,40 @@ class ErrorHandlersTest {
     }
 
     @Test
+    void replacementHttpExceptionSelectsResponseStatusAndHeaders() {
+        testReplacementHttpException(new ForbiddenException("Forbidden"), new NotFoundException("Hidden resource"));
+    }
+
+    @Test
+    void replacementHttpExceptionOfSameClassSelectsResponseStatusAndHeaders() {
+        testReplacementHttpException(new HttpException("Forbidden", Status.FORBIDDEN_403),
+                                     new HttpException("Hidden resource", Status.NOT_FOUND_404));
+    }
+
+    @Test
+    void failedErrorResponseCommitPropagatesWithoutAnotherReset() {
+        var ctx = mock(ConnectionContext.class);
+        var listener = mock(ListenerContext.class);
+        when(ctx.listenerContext()).thenReturn(listener);
+        when(listener.contentEncodingContext()).thenReturn(mock(ContentEncodingContext.class));
+        var req = mock(RoutingRequest.class);
+        when(req.prologue()).thenReturn(HttpPrologue.create("HTTP/1.1", "HTTP", "1.1", Method.GET, "/", true));
+        var res = mock(RoutingResponse.class);
+        when(res.resetEntity()).thenReturn(true, false);
+        var failure = new CloseConnectionException("Commit failed", new IOException("Connection closed"));
+        doThrow(failure).when(res).commit();
+        ErrorHandler<ForbiddenException> handler = (_, response, _) -> response.send("Rejected");
+        var handlers = ErrorHandlers.create(Map.of(ForbiddenException.class, handler));
+
+        var thrown = assertThrows(CloseConnectionException.class, () -> handlers.runWithErrorHandling(ctx, req, res, () -> {
+            throw new ForbiddenException("Forbidden");
+        }));
+
+        assertAll(() -> assertThat(thrown, sameInstance(failure)),
+                  () -> verify(res).resetEntity());
+    }
+
+    @Test
     public void testCloseConnectionExceptionContainsCause() {
         ConnectionContext ctx = mock(ConnectionContext.class);
         when(ctx.listenerContext()).thenReturn(mock(ListenerContext.class));
@@ -260,6 +300,36 @@ class ErrorHandlersTest {
         } finally {
             logger.setLevel(previousLevel);
         }
+    }
+
+    private void testReplacementHttpException(HttpException original, HttpException replacement) {
+        var ctx = mock(ConnectionContext.class);
+        var listener = mock(ListenerContext.class);
+        when(ctx.listenerContext()).thenReturn(listener);
+        when(listener.config()).thenReturn(ListenerConfig.builder()
+                                                   .errorHandling(ErrorHandling.builder().includeEntity(true).build())
+                                                   .build());
+        when(listener.contentEncodingContext()).thenReturn(mock(ContentEncodingContext.class));
+        when(listener.directHandlers()).thenReturn(DirectHandlers.create());
+        var req = mock(RoutingRequest.class);
+        when(req.prologue()).thenReturn(HttpPrologue.create("HTTP/1.1", "HTTP", "1.1", Method.GET, "/", true));
+        when(req.content()).thenReturn(ReadableEntityBase.empty());
+        var res = mock(RoutingResponse.class);
+        when(res.resetEntity()).thenReturn(true);
+        when(res.headers()).thenReturn(ServerResponseHeaders.create());
+        replacement.header(HeaderValues.create("X-Mapped-Error", "hidden"));
+        ErrorHandler<HttpException> handler = (_, _, _) -> {
+            throw replacement;
+        };
+        var handlers = ErrorHandlers.create(Map.of(HttpException.class, handler));
+
+        handlers.runWithErrorHandling(ctx, req, res, () -> {
+            throw original;
+        });
+
+        verify(res).status(Status.NOT_FOUND_404);
+        verify(res).header(HeaderValues.create("X-Mapped-Error", "hidden"));
+        verify(res).send("Hidden resource".getBytes(StandardCharsets.UTF_8));
     }
 
     private void testNoHandler(ErrorHandlers handlers, Exception e, String message, boolean includeEntity) {

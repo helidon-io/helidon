@@ -88,14 +88,19 @@ public final class Filters implements ServerLifecycle {
             return;
         }
 
-        FilterChain chain = new FilterChainImpl(ctx, errorHandlers, filters, request, response, routingExecutor);
+        var chain = new FilterChainImpl(ctx, errorHandlers, filters, request, response, routingExecutor);
         request.path(new FilterRoutedPath(request.prologue().uriPath()));
-        errorHandlers.runWithErrorHandling(ctx, request, response, () -> executeFilters(chain));
-    }
-
-    private Void executeFilters(FilterChain chain) {
-        chain.proceed();
-        return null;
+        try {
+            chain.proceed();
+            if (response.hasEntity()) {
+                response.commit();
+            }
+        } catch (Throwable e) {
+            if (e == chain.errorHandlingFailure) {
+                throw e;
+            }
+            errorHandlers.handleFailure(ctx, request, response, e, false);
+        }
     }
 
     private static final class FilterChainImpl implements FilterChain {
@@ -105,6 +110,7 @@ public final class Filters implements ServerLifecycle {
         private final Callable<Void> routingExecutor;
         private final RoutingRequest request;
         private final RoutingResponse response;
+        private Throwable errorHandlingFailure;
 
         private FilterChainImpl(ConnectionContext ctx,
                                 ErrorHandlers errorHandlers,
@@ -129,7 +135,23 @@ public final class Filters implements ServerLifecycle {
                 var filter = filters.next();
 
                 FilterProceeder proceeder = new FilterProceeder(this);
-                filter.filter(proceeder, request, response);
+                try {
+                    filter.filter(proceeder, request, response);
+                } catch (HttpException e) {
+                    // Only dispatch exceptions thrown by this filter. Its downstream chain has its own error handling.
+                    if (e == proceeder.failure) {
+                        throw e;
+                    }
+                    try {
+                        // HTTP/1 drains unread content after routing, once enclosing filters have released their permits.
+                        boolean deferEntityCleanup = request.prologue().protocolVersion().equals("1.1");
+                        errorHandlers.handleFailure(ctx, request, response, e, deferEntityCleanup);
+                    } catch (Throwable failure) {
+                        errorHandlingFailure = failure;
+                        throw failure;
+                    }
+                    return;
+                }
                 if (!proceeder.proceeded && !response.isSent()) {
                     ctx.log(LOGGER,
                             System.Logger.Level.WARNING,
@@ -141,7 +163,12 @@ public final class Filters implements ServerLifecycle {
                                             Status.INTERNAL_SERVER_ERROR_500);
                 }
             } else {
-                errorHandlers.runWithErrorHandling(ctx, request, response, routingExecutor);
+                try {
+                    errorHandlers.runWithErrorHandling(ctx, request, response, routingExecutor);
+                } catch (Throwable failure) {
+                    errorHandlingFailure = failure;
+                    throw failure;
+                }
                 if (!response.isSent()) {
                     // intentionally not using InternalServerException, as we do not have a cause
                     throw new HttpException("Routing finished but response was not sent. Helidon WebServer does not support "
@@ -155,6 +182,7 @@ public final class Filters implements ServerLifecycle {
     private static class FilterProceeder implements FilterChain {
         private final FilterChain realChain;
         private boolean proceeded;
+        private HttpException failure;
 
         FilterProceeder(FilterChain realChain) {
             this.realChain = realChain;
@@ -163,7 +191,12 @@ public final class Filters implements ServerLifecycle {
         @Override
         public void proceed() {
             proceeded = true;
-            realChain.proceed();
+            try {
+                realChain.proceed();
+            } catch (HttpException e) {
+                failure = e;
+                throw e;
+            }
         }
     }
 
