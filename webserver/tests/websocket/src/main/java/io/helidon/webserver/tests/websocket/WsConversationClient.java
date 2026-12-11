@@ -43,6 +43,7 @@ class WsConversationClient implements Runnable, AutoCloseable {
     private final WebSocket socket;
     private final WsConversation conversation;
     private final WsConversationListener listener;
+    private boolean aborted;
 
     WsConversationClient(WebSocket socket, WsConversationListener listener, WsConversation conversation) {
         this.socket = socket;
@@ -64,7 +65,7 @@ class WsConversationClient implements Runnable, AutoCloseable {
 
     @Override
     public void close() {
-        if (socket.isInputClosed() && socket.isOutputClosed()) {
+        if (aborted) {
             return;
         }
         try {
@@ -73,7 +74,7 @@ class WsConversationClient implements Runnable, AutoCloseable {
             }
             listener.closed.get(WAIT_SECONDS, TimeUnit.SECONDS);
         } catch (Exception e) {
-            socket.abort();
+            abort();
             throw new IllegalStateException("Failed to close the conversation client", e);
         }
     }
@@ -102,9 +103,14 @@ class WsConversationClient implements Runnable, AutoCloseable {
                 throw new IllegalStateException("Client expected " + action + " but received " + r);
             }
         } catch (Exception e) {
-            socket.abort();
+            abort();
             throw new IllegalStateException("Failed while waiting for " + action, e);
         }
+    }
+
+    private void abort() {
+        aborted = true;
+        socket.abort();
     }
 
     static class WsConversationListener implements java.net.http.WebSocket.Listener {
