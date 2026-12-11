@@ -1499,7 +1499,7 @@ class JdbcBatchGenerationTest {
                                 if (new LegacyRepository__Jdbc(client).insert(List.of()).totalUpdateCount().orElseThrow() != 0) {
                                     throw new AssertionError("The older generated consumer must retain empty batch behavior.");
                                 }
-                                Mockito.verifyZeroInteractions(source);
+                                Mockito.verifyNoInteractions(source);
                                 JdbcClient.Statement statement = new LegacyStatement();
                                 try {
                                     statement.executeBatch(null, 0, null);

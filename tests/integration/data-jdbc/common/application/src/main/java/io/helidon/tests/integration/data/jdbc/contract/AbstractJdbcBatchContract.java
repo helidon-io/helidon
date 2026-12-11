@@ -31,6 +31,7 @@ import java.util.Arrays;
 import java.util.Iterator;
 import java.util.LinkedHashSet;
 import java.util.List;
+import java.util.Map;
 import java.util.NoSuchElementException;
 import java.util.Objects;
 import java.util.Optional;
@@ -50,6 +51,7 @@ import io.helidon.data.jdbc.JdbcClient;
 import io.helidon.service.registry.Qualifier;
 import io.helidon.service.registry.Service;
 import io.helidon.service.registry.ServiceRegistryManager;
+import io.helidon.tests.integration.data.jdbc.application.ContactView;
 import io.helidon.tests.integration.data.jdbc.declarative.repository.BatchRepository.ScalarChange;
 import io.helidon.tests.integration.data.jdbc.support.DatabaseFixture;
 import io.helidon.tests.integration.data.jdbc.support.TestConfigFactory;
@@ -63,6 +65,7 @@ import org.junit.jupiter.api.Test;
 
 import static org.hamcrest.CoreMatchers.instanceOf;
 import static org.hamcrest.CoreMatchers.is;
+import static org.hamcrest.CoreMatchers.not;
 import static org.hamcrest.CoreMatchers.sameInstance;
 import static org.hamcrest.MatcherAssert.assertThat;
 import static org.hamcrest.number.OrderingComparison.comparesEqualTo;
@@ -228,7 +231,7 @@ public abstract class AbstractJdbcBatchContract {
         assertThat(assertThrows(IllegalStateException.class, () -> insertSource(rows)), sameInstance(failure));
         assertThat(fixture.committedByName("source-prefix"), is(Optional.empty()));
         assertThat(insertSource(oneShot(List.of("source-reused"))).entries().size(), is(1));
-        assertThat(fixture.committedByName("source-reused").isPresent(), is(true));
+        assertThat(fixture.committedByName("source-reused"), not(Optional.empty()));
     }
 
     @Test
@@ -237,6 +240,7 @@ public abstract class AbstractJdbcBatchContract {
             boolean configured = variant.startsWith("configured");
             boolean sized = variant.endsWith("sized");
             for (int length : new int[] {1, 128}) {
+                String scenario = "Verify the " + variant + " batch with binary values of " + length + " bytes.";
                 byte[] value = new byte[length];
                 AtomicBoolean traversed = new AtomicBoolean();
                 Iterable<byte[]> values = () -> {
@@ -267,28 +271,28 @@ public abstract class AbstractJdbcBatchContract {
                 try {
                     client.create("INSERT INTO SCALAR_VALUE (ID) VALUES (2)").execute();
                     client.create("INSERT INTO SCALAR_VALUE (ID) VALUES (3)").execute();
-                    assertThat(storeRepeatedBinary(values, new long[] {2, 3}, configured, sized)
+                    assertThat(scenario, storeRepeatedBinary(values, new long[] {2, 3}, configured, sized)
                                        .totalUpdateCount().orElseThrow(), is(2L));
                     byte[] first = new byte[length];
                     byte[] second = new byte[length];
                     first[0] = 1;
                     second[0] = 2;
                     List<byte[]> stored = committedBinaryValues();
-                    assertThat(stored.get(0), is(first));
-                    assertThat(stored.get(1), is(second));
+                    assertThat(scenario, stored.get(0), is(first));
+                    assertThat(scenario, stored.get(1), is(second));
 
                     // Snapshot sharing must not change who completes the caller transaction.
                     assertThrows(TxException.class, () -> transactions.transaction(Tx.Type.REQUIRED, () -> {
                         storeRepeatedBinary(oneShot(List.of(new byte[] {7}, new byte[] {8})),
                                             new long[] {2, 3}, configured, sized);
                         throw new IllegalStateException("The application rejected the binary batch.");
-                    }));
+                    }), scenario);
                     List<byte[]> afterRollback = committedBinaryValues();
-                    assertThat(afterRollback.get(0), is(first));
-                    assertThat(afterRollback.get(1), is(second));
-                    assertThat(storeRepeatedBinary(oneShot(List.of(new byte[] {3})), new long[] {2}, configured, sized)
+                    assertThat(scenario, afterRollback.get(0), is(first));
+                    assertThat(scenario, afterRollback.get(1), is(second));
+                    assertThat(scenario, storeRepeatedBinary(oneShot(List.of(new byte[] {3})), new long[] {2}, configured, sized)
                                        .totalUpdateCount().orElseThrow(), is(1L));
-                    assertThat(committedBinaryValues().getFirst(), is(new byte[] {3}));
+                    assertThat(scenario, committedBinaryValues().getFirst(), is(new byte[] {3}));
                 } finally {
                     client.create("DELETE FROM SCALAR_VALUE WHERE ID IN (2, 3)").execute();
                 }
@@ -330,7 +334,9 @@ public abstract class AbstractJdbcBatchContract {
                 Class<?>[] types = {byte[].class, BigDecimal.class, LocalDate.class, LocalTime.class,
                                     LocalDateTime.class, Date.class, Time.class, Timestamp.class};
                 for (int i = 0; i < types.length; i++) {
-                    assertThat(row.optional(i + 1, types[i]), is(Optional.empty()));
+                    String scenario = "Verify typed null binding at position " + (i + 1)
+                            + " for Java type " + types[i].getTypeName() + ".";
+                    assertThat(scenario, row.optional(i + 1, types[i]), is(Optional.empty()));
                 }
                 return true;
             }).one();
@@ -343,19 +349,21 @@ public abstract class AbstractJdbcBatchContract {
     protected final void rejectsUnsupportedBindingsAndDefinitionsWithoutChangingStoredData() {
         for (Object unsupported : List.of(new Object(), List.of(1), Optional.of(1), new int[] {1}, 'x',
                                            OffsetDateTime.parse("2026-07-27T10:11:12Z"))) {
+            String scalarScenario = "Reject unsupported scalar type " + unsupported.getClass().getTypeName() + ".";
             assertThrows(IllegalArgumentException.class, () -> client.create("INSERT INTO CONTACT (NAME) VALUES (?)")
                     .executeBatch(List.of("unsupported"), (bindings, _) -> {
                         Objects.requireNonNull(bindings, "The batch bindings must not be null.");
                         bindings.bind(1, unsupported);
-                    }));
+                    }), scalarScenario);
         }
         for (JDBCType unsupported : List.of(JDBCType.NULL, JDBCType.REF_CURSOR, JDBCType.ARRAY, JDBCType.DISTINCT,
                                             JDBCType.JAVA_OBJECT, JDBCType.REF, JDBCType.STRUCT)) {
+            String nullScenario = "Reject unsupported JDBC null type " + unsupported + ".";
             assertThrows(IllegalArgumentException.class, () -> client.create("INSERT INTO CONTACT (NAME) VALUES (?)")
                     .executeBatch(List.of("unsupported"), (bindings, _) -> {
                         Objects.requireNonNull(bindings, "The batch bindings must not be null.");
                         bindings.bindNull(1, unsupported);
-                    }));
+                    }), nullScenario);
         }
         assertThrows(NullPointerException.class, () -> insertSource(null));
         assertThrows(NullPointerException.class, () -> client.create("INSERT INTO CONTACT (NAME) VALUES (?)")
@@ -365,20 +373,25 @@ public abstract class AbstractJdbcBatchContract {
         Iterable<String> forbidden = () -> {
             throw new AssertionError("Rejected definitions must not traverse batch inputs.");
         };
-        for (JdbcClient.Statement stage : List.of(client.prepare("INSERT INTO CONTACT (NAME) VALUES (?)").get(),
-                client.prepare("INSERT INTO CONTACT (NAME) VALUES (:name)", List.of("name")).get())) {
+        for (var definition : List.of(
+                Map.entry("positional", client.prepare("INSERT INTO CONTACT (NAME) VALUES (?)").get()),
+                Map.entry("named", client.prepare("INSERT INTO CONTACT (NAME) VALUES (:name)", List.of("name")).get()))) {
+            String scenario = "Verify rejection of prebound " + definition.getKey() + " statements.";
+            JdbcClient.Statement stage = definition.getValue();
             stage.bind(1, "prebound");
-            assertThrows(NullPointerException.class, () -> stage.executeBatch(forbidden, null));
+            assertThrows(NullPointerException.class, () -> stage.executeBatch(forbidden, null),
+                         scenario + " Reject a null binder.");
             assertThrows(IllegalArgumentException.class,
                     () -> stage.executeBatch(forbidden, (_, _) -> {
                         throw new AssertionError("Rejected definitions must not invoke the binder.");
-                    }));
-            assertThrows(IllegalArgumentException.class, () -> stage.executeBatch(List.of(), (_, _) -> { }));
+                    }), scenario + " Reject nonempty input before traversal.");
+            assertThrows(IllegalArgumentException.class, () -> stage.executeBatch(List.of(), (_, _) -> { }),
+                         scenario + " Reject empty input.");
         }
         assertThat(client.create("SELECT NAME FROM CONTACT ORDER BY ID").map(String.class).list(),
                    is(List.of("alpha", "beta")));
         insertSource(oneShot(List.of("after-rejection")));
-        assertThat(fixture.committedByName("after-rejection").isPresent(), is(true));
+        assertThat(fixture.committedByName("after-rejection"), not(Optional.empty()));
     }
 
     /**
@@ -387,15 +400,19 @@ public abstract class AbstractJdbcBatchContract {
     @Test
     protected final void executesPreparedBatchesFromApplicationYamlWithFreshStages() {
         for (String variant : List.of("", "reordered/", "positional/")) {
+            String scenario = "Verify SQL from configured-batches/" + variant + "application.yaml.";
             Supplier<JdbcClient.Statement> definition = preparedDefinition(variant);
-            assertThat(insertPrepared(definition, List.of(), null).totalUpdateCount().orElseThrow(), is(0L));
+            assertThat(scenario, insertPrepared(definition, List.of(), null).totalUpdateCount().orElseThrow(), is(0L));
             JdbcClient.BatchResult result = insertPrepared(definition, List.of("prepared-one", "prepared-two"), null);
-            assertThat(result.entries().size(), is(2));
-            assertThat(fixture.committedByName("prepared-one").orElseThrow().email(), is(Optional.empty()));
-            assertThat(fixture.committedByName("prepared-two").orElseThrow().email(), is(Optional.empty()));
-            assertThat(insertPrepared(definition, List.of("prepared-reused"), "email@example.test").entries().size(), is(1));
-            assertThat(fixture.committedByName("prepared-reused").orElseThrow().email(),
-                       is(Optional.of("email@example.test")));
+            assertThat(scenario, result.entries().size(), is(2));
+            assertThat(scenario, fixture.committedByName("prepared-one").map(ContactView::email),
+                       is(Optional.of(Optional.empty())));
+            assertThat(scenario, fixture.committedByName("prepared-two").map(ContactView::email),
+                       is(Optional.of(Optional.empty())));
+            assertThat(scenario,
+                       insertPrepared(definition, List.of("prepared-reused"), "email@example.test").entries().size(), is(1));
+            assertThat(scenario, fixture.committedByName("prepared-reused").map(ContactView::email),
+                       is(Optional.of(Optional.of("email@example.test"))));
             fixture.reset();
         }
     }
@@ -406,29 +423,31 @@ public abstract class AbstractJdbcBatchContract {
     @Test
     protected final void preparedBatchesPreserveTransactionOwnershipFailureEvidenceAndReuse() {
         for (String variant : List.of("", "reordered/", "positional/")) {
+            String scenario = "Verify SQL from configured-batches/" + variant + "application.yaml.";
             Supplier<JdbcClient.Statement> definition = preparedDefinition(variant);
             transactions.transaction(Tx.Type.REQUIRED,
                     () -> insertPrepared(definition, List.of("prepared-commit"), null));
-            assertThat(fixture.committedByName("prepared-commit").isPresent(), is(true));
+            assertThat(scenario, fixture.committedByName("prepared-commit"), not(Optional.empty()));
             assertThrows(TxException.class, () -> transactions.transaction(Tx.Type.REQUIRED, () -> {
                 insertPrepared(definition, List.of("prepared-rollback"), null);
                 throw new IllegalStateException("The application rejected the prepared batch.");
-            }));
-            assertThat(fixture.committedByName("prepared-rollback"), is(Optional.empty()));
+            }), scenario);
+            assertThat(scenario, fixture.committedByName("prepared-rollback"), is(Optional.empty()));
             JdbcBatchException failure = assertThrows(JdbcBatchException.class,
-                    () -> insertPrepared(definition, Arrays.asList("batch-before", null, "batch-after"), null));
-            assertThat(failure.result().entries().size(), is(3));
-            assertThat(List.of("batch-before", "batch-after").stream()
+                    () -> insertPrepared(definition, Arrays.asList("batch-before", null, "batch-after"), null), scenario);
+            assertThat(scenario, failure.result().entries().size(), is(3));
+            assertThat(scenario, List.of("batch-before", "batch-after").stream()
                     .filter(name -> fixture.committedByName(name).isPresent()).toList(), is(committedAfterPartialFailure()));
             transactions.transaction(Tx.Type.REQUIRED, () -> {
                 insertPrepared(definition, List.of("prepared-before-caught"), null);
-                assertThrows(JdbcBatchException.class, () -> insertPrepared(definition, Arrays.asList((String) null), null));
+                assertThrows(JdbcBatchException.class,
+                        () -> insertPrepared(definition, Arrays.asList((String) null), null), scenario);
                 return null;
             });
-            assertThat(fixture.committedByName("prepared-before-caught").isPresent(),
-                       is(!constraintFailureAbortsTransaction()));
+            assertThat(scenario, fixture.committedByName("prepared-before-caught"),
+                       constraintFailureAbortsTransaction() ? is(Optional.empty()) : not(Optional.empty()));
             insertPrepared(definition, List.of("prepared-after-failure"), null);
-            assertThat(fixture.committedByName("prepared-after-failure").isPresent(), is(true));
+            assertThat(scenario, fixture.committedByName("prepared-after-failure"), not(Optional.empty()));
             fixture.reset();
         }
     }
@@ -464,13 +483,13 @@ public abstract class AbstractJdbcBatchContract {
         assertThat(committed, is(committedAfterPartialFailure()));
         // A new operation verifies that failure did not strand the connection lease.
         insert(List.of("batch-reused"), null);
-        assertThat(fixture.committedByName("batch-reused").isPresent(), is(true));
+        assertThat(fixture.committedByName("batch-reused"), not(Optional.empty()));
     }
 
     @Test
     protected final void verifiesCommitRollbackAndEscapingJoinedFailureOutsideTransaction() {
         transactions.transaction(Tx.Type.REQUIRED, () -> insert(List.of("batch-commit"), null));
-        assertThat(fixture.committedByName("batch-commit").isPresent(), is(true));
+        assertThat(fixture.committedByName("batch-commit"), not(Optional.empty()));
         assertThrows(TxException.class, () -> transactions.transaction(Tx.Type.REQUIRED, () -> {
             insert(List.of("batch-rollback"), null);
             throw new IllegalStateException("Roll back the batch.");
@@ -519,7 +538,7 @@ public abstract class AbstractJdbcBatchContract {
                     }));
             return insert(List.of("batch-after-capture"), null);
         });
-        assertThat(fixture.committedByName("batch-after-capture").isPresent(), is(true));
+        assertThat(fixture.committedByName("batch-after-capture"), not(Optional.empty()));
     }
 
     @Test
@@ -538,8 +557,8 @@ public abstract class AbstractJdbcBatchContract {
             assertThat(prebound.execute(), is(1L));
             return null;
         });
-        assertThat(fixture.committedByName("batch-before-validation").isPresent(), is(true));
-        assertThat(fixture.committedByName("batch-after-validation").isPresent(), is(true));
+        assertThat(fixture.committedByName("batch-before-validation"), not(Optional.empty()));
+        assertThat(fixture.committedByName("batch-after-validation"), not(Optional.empty()));
         assertThat(fixture.committedByName("batch-incomplete"), is(Optional.empty()));
         assertThat(fixture.committedByName("batch-prebound"), is(Optional.empty()));
     }
@@ -551,15 +570,17 @@ public abstract class AbstractJdbcBatchContract {
     protected final void verifiesEveryPropagationUsingCommittedStateAfterOuterRollback() {
         for (Tx.Type type : List.of(Tx.Type.REQUIRED, Tx.Type.SUPPORTED, Tx.Type.MANDATORY, Tx.Type.NEW,
                                     Tx.Type.UNSUPPORTED)) {
+            String scenario = "Verify propagation " + type + " after outer rollback.";
             String name = "batch-propagation-" + type;
             assertThrows(TxException.class, () -> transactions.transaction(Tx.Type.REQUIRED, () -> {
                 insert(List.of(name + "-outer"), null);
                 transactions.transaction(type, () -> insert(List.of(name), null));
                 throw new IllegalStateException("Roll back the outer scope.");
-            }));
-            assertThat(fixture.committedByName(name + "-outer"), is(Optional.empty()));
+            }), scenario);
+            assertThat(scenario, fixture.committedByName(name + "-outer"), is(Optional.empty()));
             boolean independent = type == Tx.Type.NEW || type == Tx.Type.UNSUPPORTED;
-            assertThat(type.toString(), fixture.committedByName(name).isPresent(), is(independent));
+            assertThat(scenario, fixture.committedByName(name),
+                       independent ? not(Optional.empty()) : is(Optional.empty()));
         }
         assertThrows(TxException.class, () -> transactions.transaction(Tx.Type.MANDATORY,
                 () -> insert(List.of("batch-mandatory"), null)));
@@ -567,7 +588,7 @@ public abstract class AbstractJdbcBatchContract {
                 () -> transactions.transaction(Tx.Type.NEVER, () -> insert(List.of("batch-never"), null))));
         assertThat(fixture.committedByName("batch-never"), is(Optional.empty()));
         transactions.transaction(Tx.Type.NEVER, () -> insert(List.of("batch-never-independent"), null));
-        assertThat(fixture.committedByName("batch-never-independent").isPresent(), is(true));
+        assertThat(fixture.committedByName("batch-never-independent"), not(Optional.empty()));
     }
 
     /**
@@ -589,8 +610,8 @@ public abstract class AbstractJdbcBatchContract {
             assertThrows(JdbcBatchException.class, () -> insert(Arrays.asList((String) null), null));
             return null;
         });
-        assertThat(fixture.committedByName("batch-before-caught").isPresent(),
-                   is(!constraintFailureAbortsTransaction()));
+        assertThat(fixture.committedByName("batch-before-caught"),
+                   constraintFailureAbortsTransaction() ? is(Optional.empty()) : not(Optional.empty()));
     }
 
     /**
@@ -608,7 +629,9 @@ public abstract class AbstractJdbcBatchContract {
         JdbcClient.BatchResult result = insertSized(names);
         assertThat(result.entries().stream().map(JdbcClient.BatchResult.Entry::itemIndex).toList(), is(List.of(0, 1, 2, 3, 4)));
         for (String name : names) {
-            assertThat(fixture.committedByName(name).orElseThrow().email(), is(Optional.empty()));
+            String scenario = "Verify the committed row named " + name + ".";
+            assertThat(scenario, fixture.committedByName(name).map(ContactView::email),
+                       is(Optional.of(Optional.empty())));
         }
         assertThat(insertSized(List.of()).totalUpdateCount().orElseThrow(), is(0L));
     }
@@ -621,25 +644,28 @@ public abstract class AbstractJdbcBatchContract {
         assertThat(failure.result().entries().size(), is(5));
         assertThat(failure.result().entries().get(4).status(), is(JdbcClient.BatchResult.Status.NOT_REPORTED));
         assertThat(failure.result().totalUpdateCount(), is(OptionalLong.empty()));
-        assertThat(fixture.committedByName("sized-before-one").isPresent(), is(true));
-        assertThat(fixture.committedByName("sized-before-two").isPresent(), is(true));
+        assertThat(fixture.committedByName("sized-before-one"), not(Optional.empty()));
+        assertThat(fixture.committedByName("sized-before-two"), not(Optional.empty()));
         assertThat(fixture.committedByName("sized-never-submitted"), is(Optional.empty()));
         assertThat(insertSized(List.of("sized-reused")).entries().size(), is(1));
-        assertThat(fixture.committedByName("sized-reused").isPresent(), is(true));
+        assertThat(fixture.committedByName("sized-reused"), not(Optional.empty()));
     }
 
     @Test
     protected final void sizedSubmissionsRetainAllPropagationAndCompletionBoundaries() {
         for (Tx.Type type : List.of(Tx.Type.REQUIRED, Tx.Type.SUPPORTED, Tx.Type.MANDATORY, Tx.Type.NEW,
                                     Tx.Type.UNSUPPORTED)) {
+            String scenario = "Verify propagation " + type + " after outer rollback.";
             String prefix = "sized-" + type;
             assertThrows(TxException.class, () -> transactions.transaction(Tx.Type.REQUIRED, () -> {
                 transactions.transaction(type, () -> insertSized(List.of(prefix + "-one", prefix + "-two", prefix + "-three")));
                 throw new IllegalStateException("The application rejected the outer transaction.");
-            }));
+            }), scenario);
             boolean independent = type == Tx.Type.NEW || type == Tx.Type.UNSUPPORTED;
             for (String suffix : List.of("-one", "-two", "-three")) {
-                assertThat(type.toString(), fixture.committedByName(prefix + suffix).isPresent(), is(independent));
+                assertThat(scenario + " Verify row " + prefix + suffix + ".",
+                           fixture.committedByName(prefix + suffix),
+                           independent ? not(Optional.empty()) : is(Optional.empty()));
             }
         }
         assertThrows(TxException.class, () -> transactions.transaction(Tx.Type.MANDATORY,
@@ -647,7 +673,7 @@ public abstract class AbstractJdbcBatchContract {
         assertThrows(TxException.class, () -> transactions.transaction(Tx.Type.REQUIRED,
                 () -> transactions.transaction(Tx.Type.NEVER, () -> insertSized(List.of("sized-never")))));
         transactions.transaction(Tx.Type.NEVER, () -> insertSized(List.of("sized-never-independent")));
-        assertThat(fixture.committedByName("sized-never-independent").isPresent(), is(true));
+        assertThat(fixture.committedByName("sized-never-independent"), not(Optional.empty()));
         assertThrows(TxException.class, () -> transactions.transaction(Tx.Type.REQUIRED,
                 () -> transactions.transaction(Tx.Type.REQUIRED,
                         () -> insertSized(Arrays.asList("sized-joined-one", "sized-joined-two", null, "sized-joined-later")))));
@@ -658,13 +684,16 @@ public abstract class AbstractJdbcBatchContract {
                     () -> insertSized(Arrays.asList("sized-caught-one", "sized-caught-two", null)));
             return null;
         });
-        assertThat(fixture.committedByName("sized-caught-one").isPresent(), is(!constraintFailureAbortsTransaction()));
-        assertThat(fixture.committedByName("sized-caught-two").isPresent(), is(!constraintFailureAbortsTransaction()));
+        assertThat(fixture.committedByName("sized-caught-one"),
+                   constraintFailureAbortsTransaction() ? is(Optional.empty()) : not(Optional.empty()));
+        assertThat(fixture.committedByName("sized-caught-two"),
+                   constraintFailureAbortsTransaction() ? is(Optional.empty()) : not(Optional.empty()));
     }
 
     @Test
     protected final void sizedPreparedDefinitionsKeepNamedAndPositionalYamlLayouts() {
         for (String variant : List.of("", "reordered/", "positional/")) {
+            String scenario = "Verify SQL from configured-batches/" + variant + "application.yaml.";
             Supplier<JdbcClient.Statement> definition = preparedDefinition(variant);
             List<String> names = List.of("sized-prepared-" + variant + "one", "sized-prepared-" + variant + "two",
                                          "sized-prepared-" + variant + "three");
@@ -675,7 +704,9 @@ public abstract class AbstractJdbcBatchContract {
                         bindings.bind("name", name).bindNull("email", JDBCType.VARCHAR);
                     }));
             for (String name : names) {
-                assertThat(fixture.committedByName(name).orElseThrow().email(), is(Optional.empty()));
+                String rowScenario = scenario + " Verify the committed row named " + name + ".";
+                assertThat(rowScenario, fixture.committedByName(name).map(ContactView::email),
+                           is(Optional.of(Optional.empty())));
             }
         }
     }
