@@ -18,13 +18,11 @@ package io.helidon.webserver.tests.websocket;
 
 import java.net.URI;
 import java.net.http.HttpClient;
+import java.net.http.WebSocket;
 import java.net.http.WebSocketHandshakeException;
 import java.time.Duration;
-import java.util.LinkedList;
-import java.util.List;
 import java.util.Locale;
 import java.util.concurrent.CompletableFuture;
-import java.util.concurrent.CompletionStage;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
@@ -34,13 +32,11 @@ import io.helidon.webserver.WebServer;
 import io.helidon.webserver.testing.junit5.ServerTest;
 import io.helidon.webserver.testing.junit5.SetUpRoute;
 import io.helidon.webserver.websocket.WsRouting;
-import io.helidon.websocket.WsCloseCodes;
 import io.helidon.websocket.WsListener;
 import io.helidon.websocket.WsSession;
 
 import org.junit.jupiter.api.Test;
 
-import static org.hamcrest.CoreMatchers.hasItem;
 import static org.hamcrest.CoreMatchers.instanceOf;
 import static org.hamcrest.CoreMatchers.is;
 import static org.hamcrest.MatcherAssert.assertThat;
@@ -70,28 +66,14 @@ class WebSocketDefaultOriginTest {
     @Test
     void testMatchingHostAllowedByDefault() throws ExecutionException, InterruptedException, TimeoutException {
         int port = webServer.port();
-        List<String> received = new LinkedList<>();
-        CompletableFuture<Boolean> wsCompleted = new CompletableFuture<>();
+        OriginTestListener listener = new OriginTestListener();
 
-        java.net.http.WebSocket webSocket = client.newWebSocketBuilder()
+        WebSocket webSocket = client.newWebSocketBuilder()
                 .header("Origin", "http://localhost:" + port)
                 .buildAsync(URI.create("ws://localhost:" + port + "/single"),
-                            new java.net.http.WebSocket.Listener() {
-                                @Override
-                                public CompletionStage<?> onText(java.net.http.WebSocket webSocket,
-                                                                 CharSequence data,
-                                                                 boolean last) {
-                                    received.add(data.toString());
-                                    wsCompleted.complete(last);
-                                    return wsCompleted;
-                                }
-                            })
+                            listener)
                 .get(5, TimeUnit.SECONDS);
-        webSocket.sendText("lower", true);
-        webSocket.sendClose(WsCloseCodes.NORMAL_CLOSE, "finished");
-        Boolean wasLast = wsCompleted.get(5, TimeUnit.SECONDS);
-        assertThat(wasLast, is(true));
-        assertThat(received, hasItem("LOWER"));
+        listener.verifyEcho(webSocket);
     }
 
     /**
@@ -100,10 +82,10 @@ class WebSocketDefaultOriginTest {
     @Test
     void testCrossOriginRejectedByDefault() {
         int port = webServer.port();
-        CompletableFuture<java.net.http.WebSocket> future = client.newWebSocketBuilder()
+        CompletableFuture<WebSocket> future = client.newWebSocketBuilder()
                 .header("Origin", "http://example.com")
                 .buildAsync(URI.create("ws://localhost:" + port + "/single"),
-                            new java.net.http.WebSocket.Listener() {
+                            new WebSocket.Listener() {
                             });
 
         ExecutionException exception = assertThrows(ExecutionException.class,
@@ -117,7 +99,10 @@ class WebSocketDefaultOriginTest {
         return new WsListener() {
             @Override
             public void onMessage(WsSession session, String text, boolean last) {
-                session.send(text.toUpperCase(Locale.ROOT), true);
+                String response = text.toUpperCase(Locale.ROOT);
+                int middle = response.length() / 2;
+                session.send(response.substring(0, middle), false);
+                session.send(response.substring(middle), true);
             }
         };
     }
