@@ -29,6 +29,8 @@ import java.util.zip.ZipException;
  * Reads gzip members iteratively and returns each available decoded prefix.
  */
 final class GzipInputStream extends InflaterInputStream {
+    private static final int MAGIC_FIRST = 0x1f;
+    private static final int MAGIC_SECOND = 0x8b;
     private static final int HEADER_CRC = 2;
     private static final int EXTRA_FIELD = 4;
     private static final int FILE_NAME = 8;
@@ -43,9 +45,10 @@ final class GzipInputStream extends InflaterInputStream {
     GzipInputStream(InputStream input) throws IOException {
         super(Objects.requireNonNull(input), new Inflater(true), 512);
         try {
-            if (!readHeader()) {
-                throw new EOFException("Missing gzip header");
+            if (readRequiredByte() != MAGIC_FIRST || readRequiredByte() != MAGIC_SECOND) {
+                throw new ZipException("Invalid gzip header");
             }
+            readHeaderFields();
         } catch (IOException | RuntimeException | Error e) {
             inf.end();
             throw e;
@@ -101,29 +104,21 @@ final class GzipInputStream extends InflaterInputStream {
         supplyBufferedInput();
     }
 
-    private void nextMember() {
-        try {
-            if (readHeader()) {
-                inf.reset();
-                supplyBufferedInput();
-                return;
-            }
-        } catch (IOException e) {
-            // Match the JDK gzip decoder's treatment of non-member data following a complete member.
+    private void nextMember() throws IOException {
+        // Ignore trailing non-member data. Once the signature matches, the entire header is required.
+        if (readRawByte() != MAGIC_FIRST || readRawByte() != MAGIC_SECOND) {
+            finished = true;
+            return;
         }
-        finished = true;
+        readHeaderFields();
+        inf.reset();
+        supplyBufferedInput();
     }
 
-    private boolean readHeader() throws IOException {
+    private void readHeaderFields() throws IOException {
         checksum.reset();
-        int first = readRawByte();
-        if (first == -1) {
-            return false;
-        }
-        checksum.update(first);
-        if (first != 0x1f || readHeaderByte() != 0x8b) {
-            throw new ZipException("Invalid gzip header");
-        }
+        checksum.update(MAGIC_FIRST);
+        checksum.update(MAGIC_SECOND);
         if (readHeaderByte() != 8) {
             throw new ZipException("Unsupported gzip compression method");
         }
@@ -146,7 +141,6 @@ final class GzipInputStream extends InflaterInputStream {
             }
         }
         checksum.reset();
-        return true;
     }
 
     private void readTrailer() throws IOException {

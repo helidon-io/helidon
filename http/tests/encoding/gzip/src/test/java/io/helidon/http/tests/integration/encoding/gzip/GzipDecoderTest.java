@@ -145,8 +145,9 @@ class GzipDecoderTest {
     }
 
     @Test
-    void acceptsAnIncompleteSubsequentHeaderAfterACompleteMember() throws IOException {
-        assertThat(decode(concat(member("complete"), new byte[] {0x1f, (byte) 0x8b})), is("complete"));
+    void rejectsTruncatedSubsequentMemberHeader() throws IOException {
+        byte[] compressed = concat(member("complete"), new byte[] {0x1f, (byte) 0x8b});
+        assertThrows(EOFException.class, () -> decode(compressed));
     }
 
     @Test
