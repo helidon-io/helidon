@@ -357,7 +357,7 @@ class Http1ConnectionTest {
         connection.handle(FixedLimit.create());
 
         assertThat("Only the request admitted before the timeout reached its handler", handled.get(), is(1));
-        verifyZeroInteractions(upgrader);
+        verifyNoInteractions(upgrader);
     }
 
     @ParameterizedTest
@@ -393,7 +393,7 @@ class Http1ConnectionTest {
         connection.handle(FixedLimit.create());
 
         assertThat("A timeout during header parsing prevents handler dispatch", handled.get(), is(0));
-        verifyZeroInteractions(upgrader);
+        verifyNoInteractions(upgrader);
     }
 
     @Test
@@ -427,7 +427,7 @@ class Http1ConnectionTest {
 
         connection.handle(limit);
         verify(upgrader).routedUpgrade(any(), any(), any());
-        verifyZeroInteractions(selected, writer);
+        verifyNoInteractions(selected, writer);
 
         createConnection(DataReader.create(() -> CONNECTION_CLOSE_REQUEST), mock(DataWriter.class),
                          DirectHandlers.create(), router).handle(limit);
@@ -471,8 +471,8 @@ class Http1ConnectionTest {
         connection.handle(limit);
 
         assertThat("A timeout during permit acquisition prevents handler dispatch", handled.get(), is(0));
-        verifyZeroInteractions(routedUpgrade);
-        verifyZeroInteractions(writer);
+        verifyNoInteractions(routedUpgrade);
+        verifyNoInteractions(writer);
         if (accepted) {
             verify(permit).dropped();
         }

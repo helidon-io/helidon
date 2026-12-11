@@ -87,7 +87,7 @@ import static org.mockito.Mockito.doThrow;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.verify;
-import static org.mockito.Mockito.verifyZeroInteractions;
+import static org.mockito.Mockito.verifyNoInteractions;
 import static org.mockito.Mockito.when;
 
 class Http2ServerStreamObservationTest {
@@ -108,7 +108,7 @@ class Http2ServerStreamObservationTest {
                 () -> assertThat(fixture.stream().streamState(), is(Http2StreamState.CLOSED)),
                 () -> assertThat(fixture.outcomes(), is(List.of(StreamOutcome.ERROR)))
         );
-        verifyZeroInteractions(selector, writer);
+        verifyNoInteractions(selector, writer);
     }
 
     @Test
@@ -133,7 +133,7 @@ class Http2ServerStreamObservationTest {
         verify(handler, never()).init();
         verify(handler).close();
         verify(handler).streamFinished();
-        verifyZeroInteractions(writer);
+        verifyNoInteractions(writer);
     }
 
     @Test
@@ -163,7 +163,7 @@ class Http2ServerStreamObservationTest {
         verify(permit).dropped();
         verify(permit, never()).success();
         verify(permit, never()).ignore();
-        verifyZeroInteractions(writer);
+        verifyNoInteractions(writer);
     }
 
     @Test
