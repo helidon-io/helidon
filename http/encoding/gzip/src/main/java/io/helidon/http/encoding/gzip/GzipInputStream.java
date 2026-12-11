@@ -39,6 +39,8 @@ final class GzipInputStream extends InflaterInputStream {
     private int position;
     private boolean finished;
     private boolean closed;
+    private boolean checkingNextMember;
+    private IOException completionFailure;
 
     GzipInputStream(InputStream input) throws IOException {
         super(Objects.requireNonNull(input), new Inflater(true), 512);
@@ -58,6 +60,9 @@ final class GzipInputStream extends InflaterInputStream {
         Objects.checkFromIndexSize(offset, length, bytes.length);
         if (length == 0) {
             return 0;
+        }
+        if (completionFailure != null) {
+            throw completionFailure;
         }
         while (!finished) {
             int count = super.read(bytes, offset, length);
@@ -101,15 +106,26 @@ final class GzipInputStream extends InflaterInputStream {
         supplyBufferedInput();
     }
 
-    private void nextMember() {
+    private void nextMember() throws IOException {
+        checkingNextMember = true;
         try {
             if (readHeader()) {
                 inf.reset();
                 supplyBufferedInput();
                 return;
             }
-        } catch (IOException e) {
-            // Match the JDK gzip decoder's treatment of non-member data following a complete member.
+        } catch (EOFException | ZipException e) {
+            if (completionFailure != null) {
+                throw e;
+            }
+            // Tolerate trailing non-member data, but verify the end of the framed input before completing.
+            if (e instanceof ZipException) {
+                while (refill(buf.length)) {
+                    position = len;
+                }
+            }
+        } finally {
+            checkingNextMember = false;
         }
         finished = true;
     }
@@ -197,20 +213,39 @@ final class GzipInputStream extends InflaterInputStream {
     }
 
     private int readRawByte() throws IOException {
-        return position < len ? buf[position++] & 0xff : in.read();
+        if (position < len) {
+            return buf[position++] & 0xff;
+        }
+        try {
+            return in.read();
+        } catch (IOException e) {
+            throw sourceFailure(e);
+        }
     }
 
     private boolean refill(int length) throws IOException {
-        int count = in.read(buf, 0, length);
+        int count;
+        try {
+            count = in.read(buf, 0, length);
+        } catch (IOException e) {
+            throw sourceFailure(e);
+        }
         if (count == -1) {
             return false;
         }
         if (count == 0) {
-            throw new IOException("No compressed data returned by input stream");
+            throw sourceFailure(new IOException("No compressed data returned by input stream"));
         }
         position = 0;
         len = count;
         return true;
+    }
+
+    private IOException sourceFailure(IOException failure) {
+        if (checkingNextMember) {
+            completionFailure = failure;
+        }
+        return failure;
     }
 
     private void supplyBufferedInput() {

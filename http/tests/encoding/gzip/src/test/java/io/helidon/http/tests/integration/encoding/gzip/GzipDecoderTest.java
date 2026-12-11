@@ -19,11 +19,15 @@ package io.helidon.http.tests.integration.encoding.gzip;
 import java.io.ByteArrayInputStream;
 import java.io.ByteArrayOutputStream;
 import java.io.EOFException;
+import java.io.FilterInputStream;
 import java.io.IOException;
 import java.io.InputStream;
+import java.io.SequenceInputStream;
 import java.io.UncheckedIOException;
+import java.net.SocketTimeoutException;
 import java.nio.charset.StandardCharsets;
 import java.util.Arrays;
+import java.util.List;
 import java.util.zip.CRC32;
 import java.util.zip.GZIPOutputStream;
 import java.util.zip.ZipException;
@@ -33,6 +37,7 @@ import io.helidon.http.encoding.gzip.GzipEncoding;
 import org.junit.jupiter.api.Test;
 
 import static org.hamcrest.CoreMatchers.is;
+import static org.hamcrest.CoreMatchers.sameInstance;
 import static org.hamcrest.MatcherAssert.assertThat;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 
@@ -150,6 +155,72 @@ class GzipDecoderTest {
     }
 
     @Test
+    void retriesAfterTimeoutDuringMember() throws IOException {
+        var compressed = new ByteArrayOutputStream();
+        int split;
+        try (var gzip = new GZIPOutputStream(compressed, true)) {
+            gzip.write("first".getBytes(StandardCharsets.UTF_8));
+            gzip.flush();
+            split = compressed.size();
+            gzip.write("second".getBytes(StandardCharsets.UTF_8));
+        }
+        byte[] bytes = compressed.toByteArray();
+        var prefix = new ByteArrayInputStream(bytes, 0, split);
+        var suffix = new FilterInputStream(new ByteArrayInputStream(bytes, split, bytes.length - split)) {
+            private boolean timedOut;
+
+            @Override
+            public int read(byte[] buffer, int offset, int length) throws IOException {
+                if (!timedOut) {
+                    timedOut = true;
+                    throw new SocketTimeoutException("Read timed out");
+                }
+                return super.read(buffer, offset, length);
+            }
+        };
+        try (var decoded = GzipEncoding.create().decoder().apply(new SequenceInputStream(prefix, suffix))) {
+            assertThat(new String(decoded.readNBytes(5), StandardCharsets.UTF_8), is("first"));
+            assertThrows(SocketTimeoutException.class, decoded::read);
+            assertThat(new String(decoded.readAllBytes(), StandardCharsets.UTF_8), is("second"));
+        }
+    }
+
+    @Test
+    void consumesTrailingBytesThroughSourceEnd() throws IOException {
+        byte[] trailing = new byte[4096];
+        Arrays.fill(trailing, (byte) 'x');
+        var source = new ByteArrayInputStream(concat(member("complete"), trailing));
+        try (var decoded = GzipEncoding.create().decoder().apply(source)) {
+            assertThat(new String(decoded.readAllBytes(), StandardCharsets.UTF_8), is("complete"));
+            assertThat("Decoded EOF requires consuming the source", source.available(), is(0));
+        }
+    }
+
+    @Test
+    void propagatesSourceFailureWhenLookingForAnotherMember() throws IOException {
+        for (IOException failure : List.of(new IOException("Source failed"),
+                                          new EOFException("Source failed"),
+                                          new ZipException("Source failed"))) {
+            var source = failingSource(member("complete"), failure);
+            try (var decoded = GzipEncoding.create().decoder().apply(source)) {
+                assertThat(assertThrows(IOException.class, decoded::readAllBytes), sameInstance(failure));
+                assertThat(assertThrows(IOException.class, decoded::read), sameInstance(failure));
+            }
+        }
+    }
+
+    @Test
+    void propagatesSourceFailureAfterTrailingBytes() throws IOException {
+        byte[] trailing = new byte[4096];
+        Arrays.fill(trailing, (byte) 'x');
+        var failure = new IOException("Source failed");
+        var source = failingSource(concat(member("complete"), trailing), failure);
+        try (var decoded = GzipEncoding.create().decoder().apply(source)) {
+            assertThat(assertThrows(IOException.class, decoded::readAllBytes), sameInstance(failure));
+        }
+    }
+
+    @Test
     void closesTheSourceOnceAndRejectsFurtherReads() throws IOException {
         var source = new ShortReadInputStream(member("close"));
         var decoded = GzipEncoding.create().decoder().apply(source);
@@ -161,6 +232,15 @@ class GzipDecoderTest {
 
     private static InputStream decoder(byte[] compressed) {
         return GzipEncoding.create().decoder().apply(new ByteArrayInputStream(compressed));
+    }
+
+    private static InputStream failingSource(byte[] compressed, IOException failure) {
+        return new SequenceInputStream(new ByteArrayInputStream(compressed), new InputStream() {
+            @Override
+            public int read() throws IOException {
+                throw failure;
+            }
+        });
     }
 
     private static void assertConstructorReadsOnlyHeader(byte[] compressed, int headerLength, String entity) throws IOException {
