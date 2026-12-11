@@ -213,6 +213,41 @@ The runner writes `target/http-transport-dispatch-jmh-t1.json` and `target/http-
 `http.transport.dispatch.jmh.resultPrefix` override the corresponding defaults. Timed waves above the 1,024-action budget,
 repeated invocations within an iteration, and modes other than single-shot with batch size one are rejected.
 
+## HTTP/2 header decoding and scheme validation
+
+`Http2HeadersJmhBenchmark` measures pre-encoded HPACK request and response decoding together with semantic validation,
+and separately measures URI scheme validation. Requests cover `http`, `https`, and a custom scheme; responses cover
+status 200 and 299. The common request fields use static indexes; custom scheme and status 299 values use indexed names
+with literal values. The fixtures do not insert dynamic-table entries. Decoding reuses thread-local input buffers and
+decoder state, and includes the allocations performed by decoding and validation. Encoding, TCP, TLS, and routing are
+outside the measurement.
+
+After preparing repository artifacts, verify the fixtures and run only this benchmark with:
+
+```shell
+mvn test -Ptests,jmh -pl tests/benchmark/jmh -Dtest=Http2HeadersJmhFixtureTest
+mvn test -Ptests,jmh -pl tests/benchmark/jmh -Dtest=Http2HeadersJmhRunnerTest \
+    -Dhttp2.headers.jmh.result=target/http2-headers-jmh.json
+```
+
+The runner defaults to one thread, three forks, three 500 ms warmups, five one-second measurements, a fixed 512 MiB heap,
+G1 GC, and the GC profiler. Results report average nanoseconds and normalized allocated bytes per operation. The
+`http2.headers.jmh.include`, `result`, `forks`, `warmupIterations`, `warmupMillis`, `measurementIterations`, and
+`measurementMillis` properties override the corresponding settings.
+
+Compare identical benchmark source on the base and candidate with separate artifact sets and the same environment.
+On a base that rejects literal pseudo-header names, select `Http2HeadersJmhFixtureTest#comparableFixtures` for the
+fixture check. The default benchmark selection excludes `decodeLiteralRequest`; its raw and Huffman literal-name cases
+can be measured separately on the fixed candidate:
+
+```shell
+mvn test -Ptests,jmh -pl tests/benchmark/jmh -Dtest=Http2HeadersJmhRunnerTest \
+    '-Dhttp2.headers.jmh.include=^io\.helidon\.http\.http2\.Http2HeadersJmhBenchmark\.decodeLiteralRequest$' \
+    -Dhttp2.headers.jmh.result=target/http2-literal-headers-jmh.json
+```
+
+Do not compare baseline rejection timing with successful candidate decoding as a throughput improvement.
+
 ## Troubleshooting
 
 When tests fails repeatedly without any code change, try regenerating baseline file
