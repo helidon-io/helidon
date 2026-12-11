@@ -101,7 +101,7 @@ final class JdbcMethodGenerator {
             boolean hasArraySource = false;
             for (JdbcMethodPlan plan : batchPlans) {
                 for (JdbcBatchPlan.Source source : plan.batchPlan().sources()) {
-                    JdbcTypeHierarchy.collectReferencedTypes(source.element(), referencedTypes);
+                    JdbcTypeHierarchy.collectReferencedTypes(source.element().boxed(), referencedTypes);
                     hasArraySource |= source.array();
                 }
             }

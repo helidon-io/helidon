@@ -20,6 +20,7 @@ import java.util.IdentityHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import java.util.stream.Collectors;
 
 import io.helidon.codegen.classmodel.Method;
 import io.helidon.common.types.TypeName;
@@ -31,6 +32,7 @@ import io.helidon.common.types.TypedElementInfo;
  */
 final class JdbcBatchGenerator {
     static final List<TypeName> ADAPTER_TYPES = List.of(
+            TypeNames.OBJECT,
             JdbcCodegenTypes.ITERABLE,
             JdbcCodegenTypes.ITERATOR,
             JdbcCodegenTypes.ILLEGAL_ARGUMENT_EXCEPTION,
@@ -53,7 +55,9 @@ final class JdbcBatchGenerator {
         String bindings = unique(names, "bindings");
         String row = unique(names, "row");
         String index = unique(names, "index");
-        String rowType = TypeNames.OBJECT.resolvedName() + "[]";
+        Set<String> typeParameterNames = plan.method().typeParameters().stream()
+                .map(TypeName::className)
+                .collect(Collectors.toSet());
         TypeName nullChecks = support.owner(JdbcCodegenTypes.OBJECTS);
         List<String> iterators = new ArrayList<>();
         List<String> elements = new ArrayList<>();
@@ -75,15 +79,15 @@ final class JdbcBatchGenerator {
                     .addContent(String.valueOf(plan.parameterPlan().parameterCount())).addContentLine(");");
         }
         // Open the iterators inside the adapter so a failure consumes the statement like any other capture failure.
-        method.addContent(JdbcCodegenTypes.ITERABLE).addContent("<" + rowType + "> " + rows + " = () -> {\n");
+        method.addContent(JdbcCodegenTypes.ITERABLE).addContent("<");
+        addTypeReference(method, TypeNames.OBJECT, typeParameterNames).addContent("[]> " + rows + " = () -> {\n");
         for (int i = 0; i < batch.sources().size(); i++) {
             JdbcBatchPlan.Source source = batch.sources().get(i);
             String parameter = parameterNames.get(source.parameter().elementName());
-            // An inherited member type can hide the simple name Iterator even when the import is available.
-            method.addContent(JdbcCodegenTypes.ITERATOR.resolvedName()).addContent("<");
+            // Modeled references let import handling avoid an inherited type named java.
+            addTypeReference(method, JdbcCodegenTypes.ITERATOR, typeParameterNames).addContent("<");
             if (source.element().primitive()) {
-                // Qualify boxed element types so inherited member types cannot hide them.
-                method.addContent(source.element().boxed().resolvedName());
+                addTypeReference(method, source.element().boxed(), typeParameterNames);
             } else {
                 method.addContent(source.element());
             }
@@ -100,8 +104,9 @@ final class JdbcBatchGenerator {
                         .addContentLine(", \"The batch iterator must not be null.\");");
             }
         }
-        method.addContent("return new ").addContent(JdbcCodegenTypes.ITERATOR.resolvedName())
-                .addContentLine("<" + rowType + ">() {")
+        method.addContent("return new ");
+        addTypeReference(method, JdbcCodegenTypes.ITERATOR, typeParameterNames).addContent("<");
+        addTypeReference(method, TypeNames.OBJECT, typeParameterNames).addContentLine("[]>() {")
                 .addContentLine("public boolean hasNext() {");
         for (int i = 0; i < iterators.size(); i++) {
             method.addContentLine("boolean " + available.get(i) + " = " + iterators.get(i) + ".hasNext();");
@@ -114,7 +119,8 @@ final class JdbcBatchGenerator {
         }
         method.addContentLine("return " + available.getFirst() + ";")
                 .addContentLine("}")
-                .addContentLine("public " + rowType + " next() {")
+                .addContent("public ");
+        addTypeReference(method, TypeNames.OBJECT, typeParameterNames).addContentLine("[] next() {")
                 .addContentLine("if (!hasNext()) {")
                 .addContent("throw new ").addContent(JdbcCodegenTypes.NO_SUCH_ELEMENT_EXCEPTION).addContentLine("();")
                 .addContentLine("}");
@@ -130,7 +136,8 @@ final class JdbcBatchGenerator {
             }
             method.addContentLine(";");
         }
-        method.addContentLine("return new " + rowType + " {");
+        method.addContent("return new ");
+        addTypeReference(method, TypeNames.OBJECT, typeParameterNames).addContentLine("[] {");
         for (JdbcBatchPlan.Value value : batch.values()) {
             String expression = value.sourceIndex() < 0 ? parameterNames.get(value.parameter().elementName())
                     : elements.get(value.sourceIndex()) + (value.component() == null ? "" : "." + value.component() + "()");
@@ -180,6 +187,14 @@ final class JdbcBatchGenerator {
             }
         }
         method.decreaseContentPadding().addContentLine("});");
+    }
+
+    private static Method.Builder addTypeReference(Method.Builder method, TypeName type, Set<String> typeParameterNames) {
+        // Keep method type parameter qualification local so other methods retain their own import resolution.
+        if (typeParameterNames.contains(type.className())) {
+            return method.addContent(type.resolvedName());
+        }
+        return method.addContent(type);
     }
 
     private static String unique(Set<String> names, String candidate) {

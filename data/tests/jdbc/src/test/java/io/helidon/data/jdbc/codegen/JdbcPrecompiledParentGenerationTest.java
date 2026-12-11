@@ -406,6 +406,75 @@ class JdbcPrecompiledParentGenerationTest {
         assertThat(String.join("\n", result.diagnostics()), containsString("Declare @Data.Param"));
     }
 
+    @Test
+    void compilesBatchWithInheritedJavaType() {
+        for (boolean configured : List.of(false, true)) {
+            String sql = configured ? "${app.insert:INSERT INTO T VALUES (?)}" : "INSERT INTO T VALUES (?)";
+            String imports = """
+                    package example;
+                    import java.util.Iterator;
+                    import io.helidon.data.Data;
+                    import io.helidon.data.jdbc.Jdbc;
+                    import io.helidon.data.jdbc.JdbcClient;
+                    """;
+            String parentSource = """
+                    interface Parent<T> {
+                        interface java { }
+                        @Jdbc.Statement("%s")
+                        JdbcClient.BatchResult inherited(Iterable<T> values);
+                    }
+                    """.formatted(sql);
+            String repositorySource = """
+                    @Data.Repository @Data.Provider("jdbc")
+                    interface BatchRepository extends Parent<String> {
+                        @Jdbc.Statement("%1$s")
+                        @Jdbc.Execution(Jdbc.ExecutionType.BATCH)
+                        void iterator(Iterator<String> values);
+                        @Jdbc.Statement("%1$s")
+                        JdbcClient.BatchResult primitives(int[] values);
+                        @Jdbc.Statement("%1$s")
+                        JdbcClient.BatchResult array(String[] values);
+                        @Jdbc.Statement("%1$s")
+                        @Jdbc.BatchSize(2)
+                        JdbcClient.BatchResult varargs(byte... values);
+                    }
+                    """.formatted(sql);
+            String scenario = configured ? "Verify configured SQL." : "Verify literal SQL.";
+            TestCompiler.Result source = compile("BatchRepository.java", imports + parentSource + repositorySource);
+            assertThat(scenario + " The inherited java type must permit source compilation.\n" + source.diagnostics(),
+                       source.success(), is(true));
+            TestCompiler.Result parent = compile("Parent.java", imports + "public " + parentSource);
+            assertThat(scenario + " The parent contract must compile separately.\n" + parent.diagnostics(),
+                       parent.success(), is(true));
+            TestCompiler.Result binary = compile("BatchRepository.java", imports + repositorySource, parent.classOutput());
+            assertThat(scenario + " The inherited java type must permit binary compilation.\n" + binary.diagnostics(),
+                       binary.success(), is(true));
+        }
+    }
+
+    @Test
+    void compilesBatchTypeParametersWithoutQualifyingOtherMethods() {
+        for (boolean configured : List.of(false, true)) {
+            String sql = configured ? "${app.insert:INSERT INTO T VALUES (?)}" : "INSERT INTO T VALUES (?)";
+            TestCompiler.Result result = compile("BatchRepository.java", """
+                    package example;
+                    import io.helidon.data.Data;
+                    import io.helidon.data.jdbc.Jdbc;
+                    import io.helidon.data.jdbc.JdbcClient;
+                    @Data.Repository @Data.Provider("jdbc")
+                    interface BatchRepository {
+                        @Jdbc.Statement("%s")
+                        <Object, Iterator, Integer> JdbcClient.BatchResult insert(int[] values);
+                        @Jdbc.Statement("SELECT ID FROM T WHERE NAME = ?")
+                        <java> Integer find(String name);
+                    }
+                    """.formatted(sql));
+            String scenario = configured ? "Verify configured SQL." : "Verify literal SQL.";
+            assertThat(scenario + " Method type parameters must retain their own scope.\n" + result.diagnostics(),
+                       result.success(), is(true));
+        }
+    }
+
     private static TestCompiler.Result compileInherited(String parentBody, boolean preserveNames, String childDeclaration) {
         TestCompiler.Builder parentCompiler = TestCompiler.builder().currentRelease().printDiagnostics(false)
                 .addClasspath(List.of(Config.class, OptionalValue.class, RuntimeType.class, Data.class, JdbcClient.class))
@@ -422,7 +491,8 @@ class JdbcPrecompiledParentGenerationTest {
         assertThat(String.join("\n", parent.diagnostics()), parent.success(), is(true));
         return TestCompiler.builder().currentRelease().printDiagnostics(false)
                 .addProcessor(AptProcessor::new)
-                .addClasspath(List.of(Config.class, OptionalValue.class, RuntimeType.class, Data.class, JdbcClient.class, Service.class, Tx.class,
+                .addClasspath(List.of(Config.class, OptionalValue.class, RuntimeType.class,
+                        Data.class, JdbcClient.class, Service.class, Tx.class,
                         Generated.class, TypeName.class, DataGeneratorProvider.class, RepositoryCodegenProvider.class,
                         JdbcRepositoryGeneratorProvider.class))
                 .addClasspathEntry(parent.classOutput())
@@ -436,7 +506,7 @@ class JdbcPrecompiledParentGenerationTest {
                 .build().compile();
     }
 
-    private static TestCompiler.Result compile(String fileName, String source) {
+    private static TestCompiler.Result compile(String fileName, String source, Path... classpath) {
         return TestCompiler.builder()
                 .currentRelease()
                 .printDiagnostics(false)
@@ -451,6 +521,7 @@ class JdbcPrecompiledParentGenerationTest {
                                       DataGeneratorProvider.class,
                                       RepositoryCodegenProvider.class,
                                       JdbcRepositoryGeneratorProvider.class))
+                .addClasspathEntries(List.of(classpath))
                 .addSource(fileName, source)
                 .build()
                 .compile();
