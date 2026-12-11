@@ -1,5 +1,5 @@
 /*
- * Copyright (c) 2017, 2023 Oracle and/or its affiliates.
+ * Copyright (c) 2017, 2026 Oracle and/or its affiliates.
  *
  * Licensed under the Apache License, Version 2.0 (the "License");
  * you may not use this file except in compliance with the License.
@@ -168,10 +168,7 @@ class NettyWebServer implements WebServer {
             Optional<WebServerTls> webServerTls = soConfig.tls();
             webServerTls
                     .map(WebServerTls::manager)
-                    .ifPresent(manager -> manager.subscribe(newCtx -> {
-                        SslContext newSslCtx = createSslContext(webServerTls.get(), newCtx);
-                        childHandler.updateSslContext(newSslCtx);
-                    }));
+                    .ifPresent(manager -> manager.subscribe(childHandler::refreshSslContext));
         }
 
         // Log entry that also initializes NettyInitializer class
@@ -180,17 +177,8 @@ class NettyWebServer implements WebServer {
         LOGGER.fine(() -> maxOrderProp + " set to " + maxOrderValue);
     }
 
-    private SslContext createSslContext(WebServerTls webServerTls) {
-        // Transform java SSLContext into Netty SslContext
-        SSLContext context = webServerTls.sslContext();
-        if (context != null) {
-            return createSslContext(webServerTls, context);
-        }
-        return null;
-    }
-
-    private SslContext createSslContext(WebServerTls webServerTls,
-                                        SSLContext context) {
+    static SslContext createSslContext(WebServerTls webServerTls,
+                                       SSLContext context) {
         Collection<String> enabledProtocols = webServerTls.enabledTlsProtocols();
         String[] protocols;
         if (enabledProtocols.isEmpty()) {
@@ -204,6 +192,15 @@ class NettyWebServer implements WebServer {
                 context, false, cipherSuite.isEmpty() ? null : cipherSuite,
                 IdentityCipherSuiteFilter.INSTANCE, UpgradeManager.alpnConfig(),
                 webServerTls.clientAuth().nettyClientAuth(), protocols, false);
+    }
+
+    private SslContext createSslContext(WebServerTls webServerTls) {
+        // Transform java SSLContext into Netty SslContext
+        SSLContext context = webServerTls.sslContext();
+        if (context != null) {
+            return createSslContext(webServerTls, context);
+        }
+        return null;
     }
 
     @Override
@@ -478,7 +475,7 @@ class NettyWebServer implements WebServer {
                 throw new IllegalStateException("Tls could not be updated. WebServerTls is required to be enabled");
             }
             SslContext context = createSslContext(tls);
-            httpInitializer.updateSslContext(context);
+            httpInitializer.updateSslContext(context, tls);
         }
     }
 

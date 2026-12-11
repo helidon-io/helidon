@@ -994,6 +994,39 @@ include::{rootdir}/includes/server/access-log-config-common.adoc[leveloffset=+1]
 
 Configure TLS either programmatically, or by the Helidon configuration framework.
 
+[[hybrid-key-exchange]]
+=== Hybrid key exchange
+
+Set `tls.named-groups` to `[X25519MLKEM768]` and require TLS 1.3 for hybrid key exchange.
+Place your PKCS#8 private key and matching PEM certificate chain at the classpath paths below.
+The certificate must identify the server hostname.
+
+[source,yaml]
+----
+server:
+  tls:
+    protocols: [TLSv1.3]
+    named-groups: [X25519MLKEM768]
+    private-key:
+      pem:
+        key:
+          resource:
+            resource-path: "ssl/key.pkcs8.pem"
+        cert-chain:
+          resource:
+            resource-path: "ssl/named-groups-certificate.pem"
+----
+
+This requires `SSLParameters.setNamedGroups` and a provider that supports the group and honors the setting.
+https://www.oracle.com/java/technologies/javase/25-0-5-relnotes.html[Oracle JDK 25.0.5]
+was the first JDK 25 update to support this group in SunJSSE.
+Oracle plans https://blogs.oracle.com/java/post-quantum-cryptography-in-long-term-support-jdk-releases[Java 17 and 21 support in H1 2027].
+Verify both the group and per-connection API in a released update before using those Java lines.
+
+Send an HTTPS request with the xref:webclient.adoc#hybrid-key-exchange[WebClient configuration],
+then repeat with only `x25519` and verify that the handshake fails.
+Use fresh TLS contexts and connections for each request to avoid session resumption.
+
 === Configuring TLS in your code
 
 To configure TLS in WebServer programmatically create your keystore configuration and pass it to the WebServer builder.

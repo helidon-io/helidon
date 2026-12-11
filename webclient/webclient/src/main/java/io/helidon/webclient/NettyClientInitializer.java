@@ -85,12 +85,16 @@ class NettyClientInitializer extends ChannelInitializer<SocketChannel> {
         if (address.toString().startsWith("https")) {
             configuration.sslContext().ifPresent(ctx -> {
                 SslHandler sslHandler = ctx.newHandler(channel.alloc(), address.getHost(), address.getPort());
-
-                //This is how to enable hostname verification in netty
-                if (!configuration.tls().disableHostnameVerification()) {
+                WebClientTls tls = configuration.tls();
+                if (tls.namedGroupsConfigured() || !tls.disableHostnameVerification()) {
                     SSLEngine sslEngine = sslHandler.engine();
                     SSLParameters sslParameters = sslEngine.getSSLParameters();
-                    sslParameters.setEndpointIdentificationAlgorithm("HTTPS");
+                    tls.configure(sslParameters);
+
+                    //This is how to enable hostname verification in netty
+                    if (!tls.disableHostnameVerification()) {
+                        sslParameters.setEndpointIdentificationAlgorithm("HTTPS");
+                    }
                     sslEngine.setSSLParameters(sslParameters);
                 }
 

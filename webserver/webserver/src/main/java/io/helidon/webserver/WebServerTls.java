@@ -1,5 +1,5 @@
 /*
- * Copyright (c) 2020, 2023 Oracle and/or its affiliates.
+ * Copyright (c) 2020, 2026 Oracle and/or its affiliates.
  *
  * Licensed under the Apache License, Version 2.0 (the "License");
  * you may not use this file except in compliance with the License.
@@ -18,7 +18,9 @@ package io.helidon.webserver;
 
 import java.util.Arrays;
 import java.util.Collection;
+import java.util.Collections;
 import java.util.HashSet;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Objects;
 import java.util.Optional;
@@ -27,8 +29,11 @@ import java.util.concurrent.TimeUnit;
 import java.util.function.Supplier;
 
 import javax.net.ssl.SSLContext;
+import javax.net.ssl.SSLEngine;
+import javax.net.ssl.SSLParameters;
 
 import io.helidon.common.pki.KeyConfig;
+import io.helidon.common.pki.NamedGroups;
 import io.helidon.config.Config;
 import io.helidon.config.DeprecatedConfig;
 import io.helidon.config.metadata.Configured;
@@ -62,8 +67,9 @@ public final class WebServerTls {
     private final int sessionTimeoutSeconds;
     private final boolean enabled;
     private final ClientAuthentication clientAuth;
+    private final List<String> namedGroups;
 
-    private WebServerTls(Builder builder) {
+    private WebServerTls(Builder builder, boolean enabled) {
         this.tlsManager = builder.tlsManager;
         this.enabledTlsProtocols = Set.copyOf(builder.enabledTlsProtocols);
         this.cipherSuite = builder.cipherSuite;
@@ -73,8 +79,9 @@ public final class WebServerTls {
         this.trustAll = builder.trustAll;
         this.sessionCacheSize = (int) builder.sessionCacheSize;
         this.sessionTimeoutSeconds = (int) builder.sessionTimeoutSeconds;
-        this.enabled = builder.enabled;
+        this.enabled = enabled;
         this.clientAuth = builder.clientAuth;
+        this.namedGroups = builder.namedGroups;
     }
 
     /**
@@ -162,6 +169,20 @@ public final class WebServerTls {
         return cipherSuite;
     }
 
+    void configure(SSLEngine engine) {
+        if (namedGroups == null && cipherSuite.isEmpty()) {
+            return;
+        }
+        SSLParameters parameters = engine.getSSLParameters();
+        if (!cipherSuite.isEmpty()) {
+            parameters.setUseCipherSuitesOrder(true);
+        }
+        if (namedGroups != null) {
+            NamedGroups.configure(parameters, namedGroups);
+        }
+        engine.setSSLParameters(parameters);
+    }
+
     /**
      * Whether this TLS config has security enabled (and the socket is going to be
      * protected by one of the TLS protocols), or no (and the socket is going to be plain).
@@ -191,6 +212,7 @@ public final class WebServerTls {
         private Boolean explicitEnabled;
         private ClientAuthentication clientAuth;
         private Set<String> cipherSuite = Set.of();
+        private List<String> namedGroups;
 
         private Builder() {
             clientAuth = ClientAuthentication.NONE;
@@ -198,6 +220,9 @@ public final class WebServerTls {
 
         @Override
         public WebServerTls build() {
+            if (namedGroups != null && !Boolean.FALSE.equals(explicitEnabled)) {
+                NamedGroups.configure(new SSLParameters(), namedGroups);
+            }
             boolean enabled;
 
             if (null == explicitEnabled) {
@@ -213,10 +238,10 @@ public final class WebServerTls {
             if (!enabled) {
                 this.explicitSslContext = null;
                 // ssl is disabled
-                return new WebServerTls(this);
+                return new WebServerTls(this, enabled);
             }
 
-            WebServerTls tls = new WebServerTls(this);
+            WebServerTls tls = new WebServerTls(this, enabled);
             tlsManager.init(tls);
             return tls;
         }
@@ -229,6 +254,7 @@ public final class WebServerTls {
          */
         public Builder config(Config config) {
             config.get("enabled").asBoolean().ifPresent(this::enabled);
+            config.get("named-groups").asList(String.class).ifPresent(this::namedGroups);
 
             if (explicitEnabled != null && !explicitEnabled) {
                 return this;
@@ -344,6 +370,21 @@ public final class WebServerTls {
         }
 
         /**
+         * Configure ordered key exchange groups. The builder retains this selection across configuration updates.
+         * To use provider defaults, start with a new builder and omit this option.
+         * An empty list disables named-group negotiation on providers that honor it.
+         * Names must be nonblank and unique. Support depends on the runtime and TLS provider.
+         *
+         * @param groups ordered group names
+         * @return this builder
+         */
+        @ConfiguredOption(key = "named-groups", type = String.class, kind = ConfiguredOption.Kind.LIST)
+        public Builder namedGroups(List<String> groups) {
+            this.namedGroups = List.copyOf(groups);
+            return this;
+        }
+
+        /**
          * Configure private key to use for SSL context.
          *
          * @param privateKeyConfig the required private key configuration parameter
@@ -445,7 +486,7 @@ public final class WebServerTls {
             if (cipherSuite.isEmpty()) {
                 throw new IllegalStateException("Allowed cipher suite has to have at least one cipher specified");
             }
-            this.cipherSuite = Set.copyOf(cipherSuite);
+            this.cipherSuite = Collections.unmodifiableSet(new LinkedHashSet<>(List.copyOf(cipherSuite)));
             return this;
         }
 

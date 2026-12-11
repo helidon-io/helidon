@@ -24,9 +24,12 @@ import java.security.cert.X509Certificate;
 import java.util.Queue;
 import java.util.concurrent.ConcurrentLinkedQueue;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.locks.Lock;
+import java.util.concurrent.locks.ReentrantLock;
 import java.util.logging.Level;
 import java.util.logging.Logger;
 
+import javax.net.ssl.SSLContext;
 import javax.net.ssl.SSLEngine;
 import javax.net.ssl.SSLPeerUnverifiedException;
 
@@ -62,7 +65,8 @@ class HttpInitializer extends ChannelInitializer<SocketChannel> {
     private final SocketConfiguration soConfig;
     private final Router router;
     private final AtomicBoolean clearLock = new AtomicBoolean();
-    private volatile SslContext sslContext;
+    private final Lock tlsUpdateLock = new ReentrantLock();
+    private volatile TlsContext tlsContext;
 
     /**
      * Reference queue that collects ReferenceHoldingQueue's when they become
@@ -85,7 +89,7 @@ class HttpInitializer extends ChannelInitializer<SocketChannel> {
                     DirectHandlers directHandlers) {
         this.soConfig = soConfig;
         this.router = router;
-        this.sslContext = sslContext;
+        this.tlsContext = sslContext == null ? null : new TlsContext(sslContext, soConfig.tls().orElseThrow());
         this.webServer = webServer;
         this.directHandlers = directHandlers;
     }
@@ -132,15 +136,36 @@ class HttpInitializer extends ChannelInitializer<SocketChannel> {
         });
     }
 
-    void updateSslContext(SslContext context) {
-        if (sslContext == null) {
-            throw new IllegalStateException("Current TLS context is not set, update not allowed");
+    void updateSslContext(SslContext context, WebServerTls tls) {
+        tlsUpdateLock.lock();
+        try {
+            if (tlsContext == null) {
+                throw new IllegalStateException("Current TLS context is not set, update not allowed");
+            }
+            if (context == null) {
+                throw new IllegalStateException("Replacement TLS context is not set");
+            }
+            tlsContext = new TlsContext(context, tls);
+        } finally {
+            tlsUpdateLock.unlock();
         }
-        sslContext = context;
+    }
+
+    void refreshSslContext(SSLContext context) {
+        tlsUpdateLock.lock();
+        try {
+            TlsContext current = tlsContext;
+            if (current == null) {
+                throw new IllegalStateException("Current TLS context is not set, update not allowed");
+            }
+            tlsContext = new TlsContext(NettyWebServer.createSslContext(current.tls(), context), current.tls());
+        } finally {
+            tlsUpdateLock.unlock();
+        }
     }
 
     boolean hasTls() {
-        return sslContext != null;
+        return tlsContext != null;
     }
 
     /**
@@ -155,10 +180,11 @@ class HttpInitializer extends ChannelInitializer<SocketChannel> {
         final ChannelPipeline p = ch.pipeline();
 
         SSLEngine sslEngine = null;
-        SslContext context = sslContext;
+        TlsContext context = tlsContext;
         if (context != null) {
-            SslHandler sslHandler = context.newHandler(ch.alloc());
+            SslHandler sslHandler = context.sslContext().newHandler(ch.alloc());
             sslEngine = sslHandler.engine();
+            context.tls().configure(sslEngine);
             p.addLast(sslHandler);
             sslHandler.handshakeFuture().addListener(future -> obtainClientCN(future, ch, sslHandler));
         }
@@ -257,5 +283,8 @@ class HttpInitializer extends ChannelInitializer<SocketChannel> {
             String channelId = channel != null ? channel.id().toString() : "N/A";
             LOGGER.finer("[Initializer: " + System.identityHashCode(this) + ", Channel: 0x" + channelId + "] " + msg);
         }
+    }
+
+    private record TlsContext(SslContext sslContext, WebServerTls tls) {
     }
 }

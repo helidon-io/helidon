@@ -1,5 +1,5 @@
 /*
- * Copyright (c) 2020, 2022 Oracle and/or its affiliates.
+ * Copyright (c) 2020, 2026 Oracle and/or its affiliates.
  *
  * Licensed under the Apache License, Version 2.0 (the "License");
  * you may not use this file except in compliance with the License.
@@ -24,8 +24,10 @@ import java.util.Optional;
 import java.util.Set;
 
 import javax.net.ssl.SSLContext;
+import javax.net.ssl.SSLParameters;
 
 import io.helidon.common.pki.KeyConfig;
+import io.helidon.common.pki.NamedGroups;
 import io.helidon.config.Config;
 import io.helidon.config.metadata.Configured;
 import io.helidon.config.metadata.ConfiguredOption;
@@ -42,6 +44,9 @@ public class WebClientTls {
     private final List<X509Certificate> clientCertificateChain;
     private final Set<String> allowedCipherSuite;
     private final SSLContext sslContext;
+    private final List<String> namedGroups;
+    private final List<String> enabledProtocols;
+    private final int namedGroupsAndProtocolsHash;
 
     private WebClientTls(Builder builder) {
         this.trustAll = builder.trustAll;
@@ -51,6 +56,9 @@ public class WebClientTls {
         this.clientCertificateChain = builder.clientCertificateChain;
         this.sslContext = builder.sslContext;
         this.allowedCipherSuite = builder.allowedCipherSuite;
+        this.namedGroups = builder.namedGroups;
+        this.enabledProtocols = builder.enabledProtocols;
+        this.namedGroupsAndProtocolsHash = 31 * Objects.hashCode(namedGroups) + Objects.hashCode(enabledProtocols);
     }
 
     /**
@@ -129,6 +137,20 @@ public class WebClientTls {
         return allowedCipherSuite;
     }
 
+    List<String> enabledProtocols() {
+        return enabledProtocols;
+    }
+
+    boolean namedGroupsConfigured() {
+        return namedGroups != null;
+    }
+
+    void configure(SSLParameters parameters) {
+        if (namedGroups != null) {
+            NamedGroups.configure(parameters, namedGroups);
+        }
+    }
+
     @Override
     public boolean equals(Object o) {
         if (this == o) {
@@ -144,18 +166,21 @@ public class WebClientTls {
                 && Objects.equals(certificates, that.certificates)
                 && Objects.equals(clientCertificateChain, that.clientCertificateChain)
                 && Objects.equals(allowedCipherSuite, that.allowedCipherSuite)
+                && Objects.equals(namedGroups, that.namedGroups)
+                && Objects.equals(enabledProtocols, that.enabledProtocols)
                 && Objects.equals(sslContext, that.sslContext);
     }
 
     @Override
     public int hashCode() {
-        return Objects.hash(trustAll,
-                            disableHostnameVerification,
-                            clientPrivateKey,
-                            certificates,
-                            clientCertificateChain,
-                            allowedCipherSuite,
-                            sslContext);
+        int result = Objects.hash(trustAll,
+                                 disableHostnameVerification,
+                                 clientPrivateKey,
+                                 certificates,
+                                 clientCertificateChain,
+                                 allowedCipherSuite);
+        result = 31 * 31 * result + namedGroupsAndProtocolsHash;
+        return 31 * result + Objects.hashCode(sslContext);
     }
 
     /**
@@ -171,6 +196,8 @@ public class WebClientTls {
         private List<X509Certificate> clientCertificateChain = new ArrayList<>();
         private Set<String> allowedCipherSuite = Set.of();
         private SSLContext sslContext;
+        private List<String> namedGroups;
+        private List<String> enabledProtocols = List.of();
 
         private Builder() {
         }
@@ -264,14 +291,50 @@ public class WebClientTls {
         }
 
         /**
-         * Configure a metric from configuration.
-         * The following configuration key are used:
+         * Configure ordered key exchange groups. The builder retains this selection across configuration updates.
+         * To use provider defaults, start with a new builder and omit this option.
+         * An empty list disables named-group negotiation on providers that honor it.
+         * Names must be nonblank and unique. Support depends on the runtime and TLS provider.
+         *
+         * @param groups ordered group names
+         * @return this builder
+         */
+        @ConfiguredOption(key = "named-groups", type = String.class, kind = ConfiguredOption.Kind.LIST)
+        public Builder namedGroups(List<String> groups) {
+            this.namedGroups = List.copyOf(groups);
+            return this;
+        }
+
+        /**
+         * Configure the TLS protocols. An empty list preserves provider defaults.
+         *
+         * @param protocols protocols to enable
+         * @return this builder
+         */
+        @ConfiguredOption(key = "protocols", type = String.class, kind = ConfiguredOption.Kind.LIST)
+        public Builder enabledProtocols(List<String> protocols) {
+            this.enabledProtocols = List.copyOf(protocols);
+            return this;
+        }
+
+        /**
+         * Configure client TLS using the following options.
          * <table>
-         * <caption>Client Metric configuration options</caption>
+         * <caption>Client TLS configuration options</caption>
          * <tr>
          *     <th>key</th>
          *     <th>default</th>
          *     <th>description</th>
+         * </tr>
+         * <tr>
+         *     <td>{@link #namedGroups(List) named-groups}</td>
+         *     <td>Provider defaults</td>
+         *     <td>Ordered key exchange groups. An empty list disables named-group negotiation on providers that honor it.</td>
+         * </tr>
+         * <tr>
+         *     <td>{@link #enabledProtocols(List) protocols}</td>
+         *     <td>Provider defaults</td>
+         *     <td>TLS protocols to enable. An empty list uses the provider defaults.</td>
          * </tr>
          * <tr>
          *     <td>server.disable-hostname-verification</td>
@@ -304,6 +367,8 @@ public class WebClientTls {
          * @return updated builder instance
          */
         public Builder config(Config config) {
+            config.get("named-groups").asList(String.class).ifPresent(this::namedGroups);
+            config.get("protocols").asList(String.class).ifPresent(this::enabledProtocols);
             Config serverConfig = config.get("server");
             serverConfig.get("disable-hostname-verification").asBoolean().ifPresent(this::disableHostnameVerification);
             serverConfig.get("trust-all").asBoolean().ifPresent(this::trustAll);
@@ -316,6 +381,9 @@ public class WebClientTls {
 
         @Override
         public WebClientTls build() {
+            if (namedGroups != null) {
+                NamedGroups.configure(new SSLParameters(), namedGroups);
+            }
             return new WebClientTls(this);
         }
     }
