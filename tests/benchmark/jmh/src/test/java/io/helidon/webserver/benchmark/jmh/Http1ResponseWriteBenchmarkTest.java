@@ -17,6 +17,7 @@
 package io.helidon.webserver.benchmark.jmh;
 
 import java.io.IOException;
+import java.nio.file.FileSystemException;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.ArrayList;
@@ -32,6 +33,7 @@ import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.CsvSource;
+import org.junit.jupiter.params.provider.ValueSource;
 
 import static org.hamcrest.MatcherAssert.assertThat;
 import static org.hamcrest.Matchers.containsString;
@@ -39,6 +41,7 @@ import static org.hamcrest.Matchers.greaterThan;
 import static org.hamcrest.Matchers.is;
 import static org.junit.jupiter.api.Assertions.assertAll;
 import static org.junit.jupiter.api.Assertions.assertThrows;
+import static org.junit.jupiter.api.Assumptions.abort;
 
 class Http1ResponseWriteBenchmarkTest {
     @TempDir
@@ -52,9 +55,8 @@ class Http1ResponseWriteBenchmarkTest {
         benchmark.payloadSize = size;
         benchmark.setup();
 
-        long acceptedBytes = benchmark.responseWrite();
-        assertThat(acceptedBytes, greaterThan((long) size));
-        assertThat(benchmark.responseWrite(), is(acceptedBytes));
+        assertThat(benchmark.verifyResponseWrite(), greaterThan((long) size));
+        assertThat(benchmark.verifyResponseWrite(), greaterThan((long) size));
     }
 
     @Test
@@ -101,17 +103,39 @@ class Http1ResponseWriteBenchmarkTest {
     }
 
     @Test
-    void rejectsAliasesAcrossRunnersBeforeWritingResults() throws IOException {
+    void rejectsBaselinePathsUsedAsOutputs() throws IOException {
         Path general = Files.writeString(directory.resolve("general-baseline.json"), "general baseline");
         Path focused = Files.writeString(directory.resolve("http1-baseline.json"), "focused baseline");
-        Path generalOutput = Files.createSymbolicLink(directory.resolve("general-output.json"), focused);
-        Path focusedOutput = Files.createLink(directory.resolve("focused-output.json"), general);
 
         var failure = assertThrows(Errors.ErrorMessagesException.class,
-                                   () -> JmhBaselineFiles.validate(general, focused, List.of(generalOutput, focusedOutput)));
+                                   () -> JmhBaselineFiles.validate(general, focused, List.of(focused, general)));
         assertAll(
-                () -> assertThat(failure.getMessage(), containsString("general-output.json")),
-                () -> assertThat(failure.getMessage(), containsString("focused-output.json")),
+                () -> assertThat(failure.getMessage(), containsString("http1-baseline.json")),
+                () -> assertThat(failure.getMessage(), containsString("general-baseline.json")),
+                () -> assertThat(Files.readString(general), is("general baseline")),
+                () -> assertThat(Files.readString(focused), is("focused baseline")));
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {true, false})
+    void rejectsLinkedOutputBeforeWritingResults(boolean symbolic) throws IOException {
+        Path general = Files.writeString(directory.resolve("general-baseline.json"), "general baseline");
+        Path focused = Files.writeString(directory.resolve("http1-baseline.json"), "focused baseline");
+        Path output = directory.resolve("linked-output.json");
+        try {
+            if (symbolic) {
+                Files.createSymbolicLink(output, focused);
+            } else {
+                Files.createLink(output, general);
+            }
+        } catch (UnsupportedOperationException | FileSystemException failure) {
+            abort((symbolic ? "Symbolic" : "Hard") + " links are unavailable: " + failure);
+        }
+
+        var failure = assertThrows(Errors.ErrorMessagesException.class,
+                                   () -> JmhBaselineFiles.validate(general, focused, List.of(output)));
+        assertAll(
+                () -> assertThat(failure.getMessage(), containsString("linked-output.json")),
                 () -> assertThat(Files.readString(general), is("general baseline")),
                 () -> assertThat(Files.readString(focused), is("focused baseline")));
     }

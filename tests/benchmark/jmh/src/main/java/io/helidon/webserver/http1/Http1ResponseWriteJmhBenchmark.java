@@ -44,7 +44,8 @@ import org.openjdk.jmh.annotations.State;
 
 /**
  * Measures the successful HTTP/1 response write path with an in-memory consuming writer.
- * The returned count is the number of response bytes accepted by the writer.
+ * The count includes the accepted status line, headers, payload, and data-chunk framing.
+ * It excludes the terminating chunk and separately written trailers.
  */
 @BenchmarkMode(Mode.AverageTime)
 @OutputTimeUnit(TimeUnit.NANOSECONDS)
@@ -88,9 +89,25 @@ public class Http1ResponseWriteJmhBenchmark {
                                             WritableHeaders.create(),
                                             1,
                                             outcome);
-        writer.recording = new ByteArrayOutputStream();
-        verifyResponse(responseWrite());
-        writer.recording = null;
+        verifyResponseWrite();
+    }
+
+    /**
+     * Run one response write and check the reported byte count against the wire output of that write.
+     *
+     * @return the verified response byte count
+     * @throws IOException if writing the response fails
+     */
+    public long verifyResponseWrite() throws IOException {
+        var recording = new ByteArrayOutputStream();
+        writer.recording = recording;
+        try {
+            long countedBytes = responseWrite();
+            verifyResponse(countedBytes, recording.toString(StandardCharsets.US_ASCII));
+            return countedBytes;
+        } finally {
+            writer.recording = null;
+        }
     }
 
     @Benchmark
@@ -117,8 +134,7 @@ public class Http1ResponseWriteJmhBenchmark {
         return response.bytesWritten();
     }
 
-    private void verifyResponse(long acceptedBytes) {
-        String wire = writer.recording.toString(StandardCharsets.US_ASCII);
+    private void verifyResponse(long countedBytes, String wire) {
         int boundary = wire.indexOf("\r\n\r\n");
         if (!wire.startsWith("HTTP/1.1 200 OK\r\n") || boundary < 0 || !response.isSent()) {
             throw new IllegalStateException("Expected a completed HTTP/1 200 response");
@@ -138,8 +154,8 @@ public class Http1ResponseWriteJmhBenchmark {
         }
         // HTTP/1 accounts for the status, headers, and data chunks. The terminating chunk is sent separately.
         long expected = wire.length() - (chunked ? terminator.length() : 0);
-        if (acceptedBytes != expected) {
-            throw new IllegalStateException("HTTP/1 response byte accounting does not match the bytes accepted by the writer");
+        if (countedBytes != expected) {
+            throw new IllegalStateException("Expected HTTP/1 response byte count " + expected + ", got " + countedBytes);
         }
     }
 

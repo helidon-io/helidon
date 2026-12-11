@@ -213,10 +213,12 @@ class Http1ServerResponseTest {
     }
 
     @ParameterizedTest
-    @EnumSource(FirstWrite.class)
-    void failedFirstWriteDoesNotCountBytesOrAllowReplacement(FirstWrite path) {
+    @MethodSource("failedFirstWritePaths")
+    void failedFirstWriteDoesNotCountBytesOrAllowReplacement(FirstWrite path, boolean writerError) {
         DataWriter writer = mock(DataWriter.class);
-        var failure = new UncheckedIOException(new IOException("Synthetic write failure after partial progress"));
+        Throwable failure = writerError
+                ? new AssertionError("Synthetic writer error after partial progress")
+                : new UncheckedIOException(new IOException("Synthetic write failure after partial progress"));
         var handoffs = new AtomicInteger();
         doAnswer(invocation -> {
             handoffs.incrementAndGet();
@@ -231,12 +233,15 @@ class Http1ServerResponseTest {
         Http1ServerResponse response = createResponse(writer, Method.GET, ContentEncodingContext.create());
 
         ServerConnectionException thrown = assertThrows(ServerConnectionException.class, () -> path.send(response));
+        Status originalStatus = path == FirstWrite.UPGRADE ? Status.SWITCHING_PROTOCOLS_101 : Status.OK_200;
         assertAll(
                 () -> assertThat(thrown.getCause(), sameInstance(failure)),
                 () -> assertThat(response.bytesWritten(), is(0L)),
                 () -> assertThat(response.reset(), is(false)),
                 () -> assertThat(response.resetStream(), is(false)),
                 () -> assertThat(response.resetEntity(), is(false)),
+                () -> assertThrows(IllegalStateException.class, () -> response.status(Status.INTERNAL_SERVER_ERROR_500)),
+                () -> assertThat(response.status(), is(originalStatus)),
                 () -> assertThat(handoffs.get(), is(1)));
     }
 
@@ -2100,6 +2105,11 @@ class Http1ServerResponseTest {
             }
             throw new SocketWriterException(new UncheckedIOException(new SocketException("Connection reset by peer")));
         }).when(dataWriter).write(any(BufferData.class));
+    }
+
+    private static Stream<Arguments> failedFirstWritePaths() {
+        return Arrays.stream(FirstWrite.values())
+                .flatMap(path -> Stream.of(Arguments.of(path, false), Arguments.of(path, true)));
     }
 
     private static Stream<Arguments> directResponseBodies() {
