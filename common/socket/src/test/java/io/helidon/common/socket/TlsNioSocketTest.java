@@ -103,9 +103,10 @@ class TlsNioSocketTest {
             assertThat("response bytes written when the reader returned", channel.bytesWritten, is(1));
             return data;
         });
-        Thread writer = Thread.ofPlatform().start(write);
+        Thread writer = Thread.ofPlatform().unstarted(write);
         Thread reader = Thread.ofPlatform().unstarted(read);
         try {
+            writer.start();
             assertThat("response reached the gated channel write", channel.awaitWriteStarted(), is(true));
             reader.start();
             assertThat("reader processed the peer half-close", halfClose.await(5, TimeUnit.SECONDS), is(true));
@@ -196,17 +197,17 @@ class TlsNioSocketTest {
             }
         }, "tls-close-thread");
 
-        writeThread.start();
-        assertTrue(channel.awaitWriteStarted(), "Timed out waiting for the TLS write to reach SocketChannel.write");
-
-        closeThread.start();
-        assertFalse(closeWrapStarted.await(200, TimeUnit.MILLISECONDS),
-                    "TLS close should not reach wrapAndSend while a write is still in flight");
-
-        channel.allowWriteToFinish();
-
-        writeThread.join(5_000);
-        closeThread.join(5_000);
+        try {
+            writeThread.start();
+            assertTrue(channel.awaitWriteStarted(), "Timed out waiting for the TLS write to reach SocketChannel.write");
+            closeThread.start();
+            assertFalse(closeWrapStarted.await(200, TimeUnit.MILLISECONDS),
+                        "TLS close should not reach wrapAndSend while a write is still in flight");
+        } finally {
+            channel.allowWriteToFinish();
+            writeThread.join(5_000);
+            closeThread.join(5_000);
+        }
 
         assertTrue(closeWrapStarted.await(5, TimeUnit.SECONDS), "Close should proceed once the write finishes");
         assertNull(writeFailure.get(), "TLS write must not fail when close races with it");
@@ -420,9 +421,7 @@ class TlsNioSocketTest {
             int bytesToWrite = src.remaining();
             writeStarted.countDown();
             try {
-                if (!allowWriteToFinish.await(5, TimeUnit.SECONDS)) {
-                    throw new IllegalStateException("Timed out waiting to release blocked write");
-                }
+                allowWriteToFinish.await();
             } catch (InterruptedException e) {
                 Thread.currentThread().interrupt();
                 throw new IllegalStateException("Interrupted while waiting to finish write", e);
