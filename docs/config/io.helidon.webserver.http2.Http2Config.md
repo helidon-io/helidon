@@ -105,6 +105,18 @@ HTTP/2 server configuration
 </tr>
 <tr>
 <td>
+<code>max-<wbr>header-<wbr>field-<wbr>count</code>
+</td>
+<td>
+<code>Integer</code>
+</td>
+<td>
+<code>1024</code>
+</td>
+<td>Maximum number of decoded request header fields, including pseudo-header fields and repeated fields; must be greater than zero</td>
+</tr>
+<tr>
+<td>
 <code>max-<wbr>headers-<wbr>size</code>
 </td>
 <td>
