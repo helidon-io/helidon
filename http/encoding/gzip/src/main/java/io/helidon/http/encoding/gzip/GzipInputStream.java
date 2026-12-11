@@ -41,6 +41,7 @@ final class GzipInputStream extends InflaterInputStream {
     private int position;
     private boolean finished;
     private boolean closed;
+    private IOException completionFailure;
 
     GzipInputStream(InputStream input) throws IOException {
         super(Objects.requireNonNull(input), new Inflater(true), 512);
@@ -61,6 +62,9 @@ final class GzipInputStream extends InflaterInputStream {
         Objects.checkFromIndexSize(offset, length, bytes.length);
         if (length == 0) {
             return 0;
+        }
+        if (completionFailure != null) {
+            throw completionFailure;
         }
         while (!finished) {
             int count = super.read(bytes, offset, length);
@@ -105,14 +109,28 @@ final class GzipInputStream extends InflaterInputStream {
     }
 
     private void nextMember() throws IOException {
-        // Ignore trailing non-member data. Once the signature matches, the entire header is required.
-        if (readRawByte() != MAGIC_FIRST || readRawByte() != MAGIC_SECOND) {
+        try {
+            int next = readRawByte();
+            if (next == MAGIC_FIRST) {
+                next = readRawByte();
+                if (next == MAGIC_SECOND) {
+                    readHeaderFields();
+                    inf.reset();
+                    supplyBufferedInput();
+                    return;
+                }
+            }
+            // Tolerate trailing non-member data only after reaching the end of the framed input.
+            if (next != -1) {
+                while (refill(buf.length)) {
+                    position = len;
+                }
+            }
             finished = true;
-            return;
+        } catch (IOException e) {
+            completionFailure = e;
+            throw e;
         }
-        readHeaderFields();
-        inf.reset();
-        supplyBufferedInput();
     }
 
     private void readHeaderFields() throws IOException {
