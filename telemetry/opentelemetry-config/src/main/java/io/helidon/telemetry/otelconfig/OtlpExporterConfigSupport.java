@@ -36,6 +36,8 @@ import io.opentelemetry.exporter.otlp.http.logs.OtlpHttpLogRecordExporter;
 import io.opentelemetry.exporter.otlp.http.trace.OtlpHttpSpanExporter;
 import io.opentelemetry.exporter.otlp.logs.OtlpGrpcLogRecordExporter;
 import io.opentelemetry.exporter.otlp.trace.OtlpGrpcSpanExporter;
+import io.opentelemetry.sdk.common.InternalTelemetryVersion;
+import io.opentelemetry.sdk.common.export.MemoryMode;
 import io.opentelemetry.sdk.common.export.ProxyOptions;
 import io.opentelemetry.sdk.common.export.RetryPolicy;
 import io.opentelemetry.sdk.logs.export.LogRecordExporter;
@@ -127,6 +129,8 @@ class OtlpExporterConfigSupport {
                   builder::setClientTls,
                   builder::setTrustedCertificates,
                   builder::setSslContext,
+                  builder::setMemoryMode,
+                  builder::setInternalTelemetryVersion,
                   builder::setMeterProvider);
 
             return builder.build();
@@ -147,6 +151,8 @@ class OtlpExporterConfigSupport {
                   builder::setClientTls,
                   builder::setTrustedCertificates,
                   builder::setSslContext,
+                  builder::setMemoryMode,
+                  builder::setInternalTelemetryVersion,
                   builder::setMeterProvider);
 
             return builder.build();
@@ -165,6 +171,8 @@ class OtlpExporterConfigSupport {
                   builder::setClientTls,
                   builder::setTrustedCertificates,
                   builder::setSslContext,
+                  builder::setMemoryMode,
+                  builder::setInternalTelemetryVersion,
                   builder::setMeterProvider);
 
             return builder.build();
@@ -183,34 +191,11 @@ class OtlpExporterConfigSupport {
                   builder::setClientTls,
                   builder::setTrustedCertificates,
                   builder::setSslContext,
+                  builder::setMemoryMode,
+                  builder::setInternalTelemetryVersion,
                   builder::setMeterProvider);
 
             return builder.build();
-        }
-
-        @SuppressWarnings("checkstyle:ParameterNumber") // we need all of them
-        static void apply(OtlpExporterConfig target,
-                          Consumer<String> doEndpoint,
-                          Consumer<String> doCompression,
-                          Consumer<Duration> doTimeout,
-                          Consumer<Duration> doConnectTimeout,
-                          BiConsumer<String, String> addHeader,
-                          Consumer<RetryPolicy> doRetryPolicy,
-                          BiConsumer<byte[], byte[]> doClientTls,
-                          Consumer<byte[]> doTrustedCertificates,
-                          BiConsumer<SSLContext, X509TrustManager> doSslContext,
-                          Consumer<MeterProvider> doMeterProvider) {
-            apply(target,
-                  doEndpoint,
-                  doCompression,
-                  doTimeout,
-                  doConnectTimeout,
-                  addHeader,
-                  doRetryPolicy,
-                  doClientTls,
-                  doTrustedCertificates,
-                  doSslContext);
-
         }
 
         static void apply(OtlpHttpExporterConfig target,
@@ -228,7 +213,10 @@ class OtlpExporterConfigSupport {
                           Consumer<RetryPolicy> doRetryPolicy,
                           BiConsumer<byte[], byte[]> doClientTls,
                           Consumer<byte[]> doTrustedCertificates,
-                          BiConsumer<SSLContext, X509TrustManager> doSslContext) {
+                          BiConsumer<SSLContext, X509TrustManager> doSslContext,
+                          Consumer<MemoryMode> doMemoryMode,
+                          Consumer<InternalTelemetryVersion> doInternalTelemetryVersion,
+                          Consumer<MeterProvider> doMeterProvider) {
 
             target.compression()
                     .map(CompressionType::lowerCase)
@@ -252,6 +240,10 @@ class OtlpExporterConfigSupport {
             if (target.sslContext().isPresent() || target.trustManager().isPresent()) {
                 doSslContext.accept(target.sslContext().orElse(null), target.trustManager().orElse(null));
             }
+
+            target.memoryMode().ifPresent(doMemoryMode);
+            target.internalTelemetryVersion().ifPresent(doInternalTelemetryVersion);
+            target.meterProvider().ifPresent(doMeterProvider);
         }
     }
 
