@@ -152,8 +152,9 @@ class Http1ServerResponse extends ServerResponseBase<Http1ServerResponse> implem
 
     @Override
     public Http1ServerResponse status(Status status) {
-        if (outputStream != null && outputStream.totalBytesWritten() > 0) {
-            throw new IllegalStateException("Cannot set response status after response was already sent.");
+        if (!canReplaceStream()) {
+            throw new IllegalStateException("Cannot set response status after the response was already sent"
+                                                    + " or a terminal stream failure occurred.");
         }
         // set internal state
         super.status(status);
@@ -298,7 +299,7 @@ class Http1ServerResponse extends ServerResponseBase<Http1ServerResponse> implem
         int size = responseBuffer.available();
         try {
             dataWriter.writeNow(responseBuffer);
-        } catch (RuntimeException e) {
+        } catch (RuntimeException | Error e) {
             throw new ServerConnectionException("Failed to write switching protocols response", e);
         }
         bytesWritten = size;
@@ -464,7 +465,7 @@ class Http1ServerResponse extends ServerResponseBase<Http1ServerResponse> implem
         int size = bufferData.available();
         try {
             dataWriter.write(bufferData);
-        } catch (RuntimeException e) {
+        } catch (RuntimeException | Error e) {
             // The writer can make partial progress or queue the buffer before throwing.
             throw new ServerConnectionException(message, e);
         }
@@ -472,8 +473,12 @@ class Http1ServerResponse extends ServerResponseBase<Http1ServerResponse> implem
     }
 
     private boolean canReset() {
-        return !isSent && (outputStream == null
-                || (outputStream.totalBytesWritten() == 0 && !(outputStream.writeFailure instanceof CloseConnectionException)));
+        return !isSent && canReplaceStream();
+    }
+
+    private boolean canReplaceStream() {
+        return outputStream == null
+                || (outputStream.totalBytesWritten() == 0 && !(outputStream.writeFailure instanceof CloseConnectionException));
     }
 
     private BufferData responseBuffer(byte[] bytes, int position, int length, boolean headRequest) {

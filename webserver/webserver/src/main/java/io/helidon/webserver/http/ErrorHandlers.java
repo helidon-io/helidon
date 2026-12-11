@@ -115,7 +115,7 @@ public final class ErrorHandlers {
             }
         } catch (RuntimeException e) {
             if (e instanceof UncheckedIOException failure) {
-                throwIfResponsePublished(response, failure);
+                throwIfHttp1ResponsePublished(request, response, failure);
             }
             // this handles also all HttpException instances, including BadRequestException, as this was thrown
             // from routing, where we already have a full request and response, so we can handle it in user's error handler
@@ -149,8 +149,8 @@ public final class ErrorHandlers {
         }
     }
 
-    private static void throwIfResponsePublished(RoutingResponse response, Throwable failure) {
-        if (response.isSent() || response.bytesWritten() > 0) {
+    private static void throwIfHttp1ResponsePublished(ServerRequest request, RoutingResponse response, Throwable failure) {
+        if ((response.isSent() || response.bytesWritten() > 0) && request.prologue().protocolVersion().startsWith("1.")) {
             throw new ServerConnectionException("Failure after response publication", failure);
         }
     }
@@ -210,7 +210,7 @@ public final class ErrorHandlers {
         } catch (CloseConnectionException failure) {
             throw failure;
         } catch (RuntimeException | Error failure) {
-            throwIfResponsePublished(response, failure);
+            throwIfHttp1ResponsePublished(request, response, failure);
             throw failure;
         }
     }
@@ -293,7 +293,7 @@ public final class ErrorHandlers {
             ctx.log(LOGGER, System.Logger.Level.TRACE, "Failed to handle exception.", ex);
         } catch (Exception ex) {
             if (ex instanceof UncheckedIOException failure) {
-                throwIfResponsePublished(response, failure);
+                throwIfHttp1ResponsePublished(request, response, failure);
             }
             ctx.log(LOGGER, System.Logger.Level.TRACE, "Failed to handle exception.", ex);
         }
