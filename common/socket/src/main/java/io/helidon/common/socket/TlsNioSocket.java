@@ -454,7 +454,13 @@ public final class TlsNioSocket extends NioSocket {
                         && result.getHandshakeStatus() == SSLEngineResult.HandshakeStatus.NOT_HANDSHAKING
                         && !engine.isOutboundDone()
                         && "TLSv1.3".equals(engine.getSession().getProtocol())) {
-                    inboundClosed = true;
+                    // Finish any active write before EOF can trigger connection teardown.
+                    handshakeLock.lock();
+                    try {
+                        inboundClosed = true;
+                    } finally {
+                        handshakeLock.unlock();
+                    }
                 } else {
                     closed = true;
                     inboundClosed = true;
