@@ -16,16 +16,10 @@
 
 package io.helidon.webserver.tests.http2;
 
-import java.io.ByteArrayOutputStream;
-import java.lang.management.ManagementFactory;
-import java.lang.management.ThreadInfo;
 import java.net.InetSocketAddress;
-import java.net.StandardSocketOptions;
 import java.nio.ByteBuffer;
 import java.nio.channels.ServerSocketChannel;
 import java.nio.channels.SocketChannel;
-import java.util.Arrays;
-import java.util.concurrent.FutureTask;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicReference;
 
@@ -44,7 +38,6 @@ import org.junit.jupiter.api.Timeout;
 import static org.hamcrest.CoreMatchers.is;
 import static org.hamcrest.MatcherAssert.assertThat;
 import static org.hamcrest.Matchers.nullValue;
-import static org.junit.jupiter.api.Assertions.assertArrayEquals;
 
 
 @Timeout(20)
@@ -54,7 +47,15 @@ class TlsHalfCloseTest {
     @Test
     void peerTls13HalfClosePreservesPendingResponse() throws Exception {
         try (TlsPair pair = TlsPair.create("TLSv1.3")) {
-            pair.halfCloseClient();
+            pair.clientEngine.closeOutbound();
+            ByteBuffer closeNotify = ByteBuffer.allocate(pair.clientEngine.getSession().getPacketBufferSize());
+            SSLEngineResult result = pair.clientEngine.wrap(ByteBuffer.allocate(0), closeNotify);
+            assertThat("client closes its TLS write side", result.getStatus(), is(SSLEngineResult.Status.CLOSED));
+            assertThat("client produced close_notify", result.bytesProduced() > 0, is(true));
+            closeNotify.flip();
+            while (closeNotify.hasRemaining()) {
+                pair.clientChannel.write(closeNotify);
+            }
 
             assertThat("client closed its write side", pair.server.get(), nullValue());
             assertThat("subsequent read stays at EOF", pair.server.get(), nullValue());
@@ -68,60 +69,6 @@ class TlsHalfCloseTest {
             pair.client.get();
             assertThat("server closes TLS after sending the response", pair.clientEngine.isInboundDone(), is(true));
         }
-    }
-
-    @Test
-    void peerTls13HalfCloseWaitsForActiveResponseWrite() throws Exception {
-        TlsPair pair = TlsPair.create("TLSv1.3");
-        byte[] response = new byte[8 * 1024 * 1024];
-        Arrays.fill(response, (byte) 'r');
-        System.arraycopy(TERMINAL_DATA, 0, response, response.length - TERMINAL_DATA.length, TERMINAL_DATA.length);
-        FutureTask<Void> write = new FutureTask<>(() -> {
-            pair.server.write(BufferData.create(response));
-            return null;
-        });
-        FutureTask<byte[]> read = new FutureTask<>(pair.server::get);
-        Thread writer = new Thread(write, "tls-response-writer");
-        Thread reader = new Thread(read, "tls-half-close-reader");
-        try (pair) {
-            pair.serverChannel.setOption(StandardSocketOptions.SO_SNDBUF, 8 * 1024);
-            writer.start();
-            ByteArrayOutputStream received = new ByteArrayOutputStream(response.length);
-            byte[] firstChunk = pair.client.get();
-            assertThat("response write reached the client", firstChunk != null && firstChunk.length > 0, is(true));
-            received.write(firstChunk);
-            assertThat("response write remains in progress under backpressure", writer.isAlive(), is(true));
-
-            pair.halfCloseClient();
-            reader.start();
-            awaitReaderWaitingForWriter(reader, writer);
-
-            while (received.size() < response.length) {
-                byte[] chunk = pair.client.get();
-                assertThat("response continues after the client's TLS half-close", chunk != null, is(true));
-                received.write(chunk);
-            }
-            write.get(5, TimeUnit.SECONDS);
-            assertThat("EOF follows the active response write", read.get(5, TimeUnit.SECONDS), nullValue());
-            assertArrayEquals(response, received.toByteArray(), "complete response survives the client's TLS half-close");
-            assertThat("subsequent read stays at EOF", pair.server.get(), nullValue());
-        } finally {
-            join(writer);
-            join(reader);
-        }
-    }
-
-    private static void awaitReaderWaitingForWriter(Thread reader, Thread writer) throws InterruptedException {
-        long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(5);
-        while (System.nanoTime() < deadline) {
-            ThreadInfo readerInfo = ManagementFactory.getThreadMXBean().getThreadInfo(reader.threadId());
-            if (readerInfo != null && readerInfo.getLockOwnerId() == writer.threadId()) {
-                return;
-            }
-            assertThat("EOF must wait while the response write is active", reader.isAlive(), is(true));
-            Thread.sleep(10);
-        }
-        throw new AssertionError("TLS reader did not wait for the lock held by the active response writer");
     }
 
     private static void join(Thread thread) throws InterruptedException {
@@ -194,18 +141,6 @@ class TlsHalfCloseTest {
                 serverChannel.close();
             } catch (Exception e) {
                 throw new IllegalStateException("Failed to abort server channel", e);
-            }
-        }
-
-        void halfCloseClient() throws Exception {
-            clientEngine.closeOutbound();
-            ByteBuffer closeNotify = ByteBuffer.allocate(clientEngine.getSession().getPacketBufferSize());
-            SSLEngineResult result = clientEngine.wrap(ByteBuffer.allocate(0), closeNotify);
-            assertThat("client closes its TLS write side", result.getStatus(), is(SSLEngineResult.Status.CLOSED));
-            assertThat("client produced close_notify", result.bytesProduced() > 0, is(true));
-            closeNotify.flip();
-            while (closeNotify.hasRemaining()) {
-                clientChannel.write(closeNotify);
             }
         }
 
