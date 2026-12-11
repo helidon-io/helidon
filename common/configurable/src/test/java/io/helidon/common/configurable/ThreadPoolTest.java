@@ -1,5 +1,5 @@
 /*
- * Copyright (c) 2019, 2024 Oracle and/or its affiliates.
+ * Copyright (c) 2019, 2026 Oracle and/or its affiliates.
  *
  * Licensed under the Apache License, Version 2.0 (the "License");
  * you may not use this file except in compliance with the License.
@@ -20,6 +20,7 @@ import java.util.ArrayList;
 import java.util.List;
 import java.util.concurrent.Callable;
 import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.Executors;
 import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.ThreadLocalRandom;
 import java.util.concurrent.ThreadPoolExecutor;
@@ -35,6 +36,7 @@ import java.util.stream.IntStream;
 import org.awaitility.core.ConditionTimeoutException;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.Timeout;
 import org.junit.jupiter.api.function.Executable;
 
 import static java.util.concurrent.TimeUnit.SECONDS;
@@ -44,6 +46,7 @@ import static org.hamcrest.Matchers.containsString;
 import static org.hamcrest.Matchers.greaterThanOrEqualTo;
 import static org.hamcrest.Matchers.is;
 import static org.hamcrest.Matchers.lessThanOrEqualTo;
+import static org.hamcrest.Matchers.sameInstance;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.fail;
 
@@ -319,6 +322,34 @@ class ThreadPoolTest {
         assertThrows(IllegalArgumentException.class, () -> pool.setRejectedExecutionHandler((r, executor) -> {
 
         }));
+    }
+
+    @Test
+    @Timeout(60)
+    void testWorkQueueReleasesCapacityAfterRemoval() throws Exception {
+        var queue = new ThreadPool.WorkQueue(1);
+        var first = new Task();
+        var second = new Task();
+        List<Callable<Runnable>> removals = List.of(queue::poll, () -> queue.poll(1, SECONDS), queue::take);
+        var executor = Executors.newSingleThreadExecutor();
+        try {
+            for (int i = 0; i < 10_000; i++) {
+                for (var remove : removals) {
+                    assertThat(queue.offer(first), is(true));
+                    var removed = executor.submit(remove);
+                    // Retry without parking so the producer can observe the head as soon as the slot opens.
+                    while (!queue.offer(second, 0, SECONDS)) {
+                        Thread.onSpinWait();
+                    }
+                    assertThat("Queue head after the next offer succeeded", queue.peek(), sameInstance(second));
+                    assertThat(removed.get(MAX_WAIT_SECONDS, SECONDS), sameInstance(first));
+                    assertThat(queue.poll(), sameInstance(second));
+                }
+            }
+        } finally {
+            executor.shutdownNow();
+            assertThat("Queue consumer terminated", executor.awaitTermination(MAX_WAIT_SECONDS, SECONDS), is(true));
+        }
     }
 
     @Test

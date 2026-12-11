@@ -545,10 +545,9 @@ public class ThreadPool extends ThreadPoolExecutor {
         @Override
         public Runnable poll() {
             if (!semaphoreRead.tryAcquire()) {
-               return null;
+                return null;
             }
-            semaphoreWrite.release();
-            return super.poll();
+            return dequeue();
         }
 
         @Override
@@ -561,11 +560,10 @@ public class ThreadPool extends ThreadPoolExecutor {
 
         @Override
         public Runnable poll(long timeout, TimeUnit tu) throws InterruptedException {
-           if (!semaphoreRead.tryAcquire(timeout, tu)) {
-              return null;
-           }
-           semaphoreWrite.release();
-           return super.poll();
+            if (!semaphoreRead.tryAcquire(timeout, tu)) {
+                return null;
+            }
+            return dequeue();
         }
 
         @Override
@@ -576,9 +574,8 @@ public class ThreadPool extends ThreadPoolExecutor {
 
         @Override
         public Runnable take() throws InterruptedException {
-           semaphoreRead.acquire();
-           semaphoreWrite.release();
-           return super.poll();
+            semaphoreRead.acquire();
+            return dequeue();
         }
 
         /**
@@ -676,6 +673,13 @@ public class ThreadPool extends ThreadPoolExecutor {
         public int remainingCapacity() {
             // size() should really never become greater than capacity
             return Math.max(capacity - size(), 0);
+        }
+
+        private Runnable dequeue() {
+            Runnable task = super.poll();
+            // Return the slot to producers only after removing the task from the backing queue.
+            semaphoreWrite.release();
+            return task;
         }
     }
 
