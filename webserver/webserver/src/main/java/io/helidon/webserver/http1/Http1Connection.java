@@ -719,6 +719,10 @@ public class Http1Connection implements ServerConnection, InterruptableTask<Void
     }
 
     private LimitAlgorithm.Outcome.Accepted acquirePermit(Limit limit, HttpPrologue prologue, WritableHeaders<?> headers) {
+        if (permitCancellation != null && ctx.writeTimedOut()) {
+            closeStream(StreamOutcome.CANCELLED);
+            return null;
+        }
         LimitAlgorithm.Outcome outcome = permitCancellation == null
                 ? limit.tryAcquireOutcome(true)
                 : limit.tryAcquireOutcome(permitCancellation);
