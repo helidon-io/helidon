@@ -54,6 +54,7 @@ import io.helidon.http.encoding.ContentEncoder;
 import io.helidon.http.encoding.ContentEncodingContext;
 import io.helidon.http.encoding.gzip.GzipEncoding;
 import io.helidon.http.media.MediaContext;
+import io.helidon.webserver.CloseConnectionException;
 import io.helidon.webserver.ConnectionContext;
 import io.helidon.webserver.ListenerConfig;
 import io.helidon.webserver.ListenerContext;
@@ -65,6 +66,7 @@ import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.Arguments;
 import org.junit.jupiter.params.provider.CsvSource;
+import org.junit.jupiter.params.provider.EnumSource;
 import org.junit.jupiter.params.provider.MethodSource;
 import org.junit.jupiter.params.provider.ValueSource;
 import org.mockito.ArgumentCaptor;
@@ -208,6 +210,135 @@ class Http1ServerResponseTest {
 
         assertThat(response.isSent(), is(false));
         verifyNoInteractions(writer);
+    }
+
+    @ParameterizedTest
+    @MethodSource("failedFirstWritePaths")
+    void failedFirstWriteDoesNotCountBytesOrAllowReplacement(FirstWrite path, boolean writerError) {
+        DataWriter writer = mock(DataWriter.class);
+        Throwable failure = writerError
+                ? new AssertionError("Synthetic writer error after partial progress")
+                : new UncheckedIOException(new IOException("Synthetic write failure after partial progress"));
+        var handoffs = new AtomicInteger();
+        doAnswer(invocation -> {
+            handoffs.incrementAndGet();
+            invocation.<BufferData>getArgument(0).skip(1);
+            throw failure;
+        }).when(writer).write(any(BufferData.class));
+        doAnswer(invocation -> {
+            handoffs.incrementAndGet();
+            invocation.<BufferData>getArgument(0).skip(1);
+            throw failure;
+        }).when(writer).writeNow(any(BufferData.class));
+        Http1ServerResponse response = createResponse(writer, Method.GET, ContentEncodingContext.create());
+
+        ServerConnectionException thrown = assertThrows(ServerConnectionException.class, () -> path.send(response));
+        Status originalStatus = path == FirstWrite.UPGRADE ? Status.SWITCHING_PROTOCOLS_101 : Status.OK_200;
+        assertAll(
+                () -> assertThat(thrown.getCause(), sameInstance(failure)),
+                () -> assertThat(response.bytesWritten(), is(0L)),
+                () -> assertThat(response.reset(), is(false)),
+                () -> assertThat(response.resetStream(), is(false)),
+                () -> assertThat(response.resetEntity(), is(false)),
+                () -> assertThrows(IllegalStateException.class, () -> response.status(Status.INTERNAL_SERVER_ERROR_500)),
+                () -> assertThat(response.status(), is(originalStatus)),
+                () -> assertThat(handoffs.get(), is(1)));
+    }
+
+    @ParameterizedTest
+    @EnumSource(value = FirstWrite.class, names = {"BUFFERED", "HEADERS", "CLOSE"})
+    void runtimeFailureAfterWriterAdmissionRejectsFurtherWrites(FirstWrite path) {
+        DataWriter writer = mock(DataWriter.class);
+        var failure = new IllegalStateException("Synthetic interrupted writer flush after admission");
+        doAnswer(invocation -> {
+            invocation.<BufferData>getArgument(0).skip(1);
+            throw failure;
+        }).when(writer).write(any(BufferData.class));
+        Http1ServerResponse response = createResponse(writer, Method.GET, ContentEncodingContext.create());
+
+        ServerConnectionException thrown = assertThrows(ServerConnectionException.class, () -> path.send(response));
+        assertAll(
+                () -> assertThat(thrown.getCause(), sameInstance(failure)),
+                () -> assertThat(response.bytesWritten(), is(0L)),
+                () -> assertThat(response.reset(), is(false)),
+                () -> assertThat(response.resetStream(), is(false)),
+                () -> assertThat(response.resetEntity(), is(false)));
+        assertThat(assertThrows(ServerConnectionException.class, response::flushHeaders), sameInstance(thrown));
+        assertThat(assertThrows(ServerConnectionException.class, response::commit), sameInstance(thrown));
+        verify(writer).write(any(BufferData.class));
+    }
+
+    @ParameterizedTest
+    @EnumSource(value = FirstWrite.class, names = {"HEADERS", "CLOSE"})
+    void terminalFailureDuringStreamCompletionPreventsReplacement(FirstWrite path) {
+        DataWriter writer = mock(DataWriter.class);
+        var failure = new CloseConnectionException("Synthetic terminal failure during response publication");
+        var listener = mock(Http1ConnectionListener.class);
+        doThrow(failure).when(listener).status(any(), any());
+        Http1ServerResponse response = createResponse(writer,
+                                                      Method.GET,
+                                                      ContentEncodingContext.create(),
+                                                      WebServer.builder().buildPrototype(),
+                                                      ServerRequestHeaders.create(WritableHeaders.create()),
+                                                      listener);
+
+        assertThat(assertThrows(CloseConnectionException.class, () -> path.send(response)), sameInstance(failure));
+        assertAll(
+                () -> assertThat(response.bytesWritten(), is(0L)),
+                () -> assertThat(response.resetStream(), is(false)),
+                () -> assertThat(response.reset(), is(false)),
+                () -> assertThat(response.resetEntity(), is(false)),
+                () -> assertThat(assertThrows(CloseConnectionException.class, response::flushHeaders), sameInstance(failure)),
+                () -> assertThat(assertThrows(CloseConnectionException.class, response::commit), sameInstance(failure)),
+                () -> verifyNoInteractions(writer));
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void failedStreamingWritePreservesPreviouslyAcceptedBytes(boolean chunked) throws IOException {
+        DataWriter writer = mock(DataWriter.class);
+        var accepted = new ByteArrayOutputStream();
+        var fail = new AtomicBoolean();
+        doAnswer(invocation -> {
+            BufferData buffer = invocation.getArgument(0);
+            if (fail.get()) {
+                buffer.skip(1);
+                throw new UncheckedIOException(new IOException("Synthetic later write failure"));
+            }
+            buffer.writeTo(accepted);
+            return null;
+        }).when(writer).write(any(BufferData.class));
+        var config = WebServer.builder().writeBufferSize(0).buildPrototype();
+        Http1ServerResponse response = createResponse(writer, Method.GET, ContentEncodingContext.create(), config);
+        if (!chunked) {
+            response.contentLength(2);
+        }
+        OutputStream output = response.outputStream();
+        response.flushHeaders();
+        output.write('a');
+        assertThat(response.bytesWritten(), is((long) accepted.size()));
+        assertThat(accepted.size(), greaterThan(1));
+
+        fail.set(true);
+        assertThrows(ServerConnectionException.class, () -> output.write('b'));
+        assertThat(response.bytesWritten(), is((long) accepted.size()));
+    }
+
+    @Test
+    void switchingProtocolsCountsAcceptedBytesWithConsumingWriter() {
+        DataWriter writer = mock(DataWriter.class);
+        var accepted = new ByteArrayOutputStream();
+        doAnswer(invocation -> {
+            invocation.<BufferData>getArgument(0).writeTo(accepted);
+            return null;
+        }).when(writer).writeNow(any(BufferData.class));
+        Http1ServerResponse response = createResponse(writer, Method.GET, ContentEncodingContext.create());
+
+        response.sendSwitchingProtocols(WritableHeaders.create());
+
+        assertAll(
+                () -> assertThat(accepted.toString(StandardCharsets.ISO_8859_1), startsWith("HTTP/1.1 101 ")),
+                () -> assertThat(response.bytesWritten(), is((long) accepted.size())));
     }
 
     @ParameterizedTest
@@ -393,7 +524,8 @@ class Http1ServerResponseTest {
                 () -> assertThat(responseText.toString(), containsString("\r\n5\r\nhello\r\n0\r\n")),
                 () -> assertThat(responseText.toString(), containsString("x-test-trailer: late\r\n")),
                 () -> assertThat(responseText.toString(), containsString("x-callback-trailer: callback\r\n")),
-                () -> assertThat(responseText.toString(), endsWith("\r\n\r\n"))
+                () -> assertThat(responseText.toString(), endsWith("\r\n\r\n")),
+                () -> assertThat(response.bytesWritten(), is((long) responseText.indexOf("\r\n0\r\n") + 2))
         );
     }
 
@@ -586,6 +718,7 @@ class Http1ServerResponseTest {
         assertThrows(IllegalArgumentException.class, response::commit);
         output.close();
         verifyNoInteractions(writer);
+        assertThat(response.bytesWritten(), is(0L));
         assertThat(response.resetEntity(), is(true));
         response.status(Status.INTERNAL_SERVER_ERROR_500);
         response.send("recovered".getBytes(StandardCharsets.UTF_8));
@@ -1974,6 +2107,11 @@ class Http1ServerResponseTest {
         }).when(dataWriter).write(any(BufferData.class));
     }
 
+    private static Stream<Arguments> failedFirstWritePaths() {
+        return Arrays.stream(FirstWrite.values())
+                .flatMap(path -> Stream.of(Arguments.of(path, false), Arguments.of(path, true)));
+    }
+
     private static Stream<Arguments> directResponseBodies() {
         return Stream.of(false, true)
                 .flatMap(useNio -> Stream.of(0, 1)
@@ -2061,5 +2199,36 @@ class Http1ServerResponseTest {
                                        request,
                                        true,
                                        validateHeaders);
+    }
+
+    private enum FirstWrite {
+        DIRECT,
+        BUFFERED,
+        HEADERS,
+        CLOSE,
+        UPGRADE;
+
+        void send(Http1ServerResponse response) throws IOException {
+            switch (this) {
+            case DIRECT -> response.send(new byte[] {'x'});
+            case BUFFERED -> {
+                try (var output = response.outputStream()) {
+                    output.write('x');
+                }
+                response.commit();
+            }
+            case HEADERS -> {
+                response.outputStream();
+                response.flushHeaders();
+            }
+            case CLOSE -> {
+                response.contentLength(1);
+                try (var output = response.outputStream()) {
+                    output.write('x');
+                }
+            }
+            case UPGRADE -> response.sendSwitchingProtocols(WritableHeaders.create());
+            }
+        }
     }
 }

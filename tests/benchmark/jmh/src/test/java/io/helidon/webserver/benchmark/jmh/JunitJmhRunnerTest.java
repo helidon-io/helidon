@@ -18,8 +18,6 @@ package io.helidon.webserver.benchmark.jmh;
 
 import java.io.File;
 import java.io.IOException;
-import java.nio.file.Files;
-import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.Collection;
 import java.util.Map;
@@ -55,7 +53,8 @@ public class JunitJmhRunnerTest {
     private static final int HTTP2_REUSE_THREADS = 1;
 
     static Stream<Histogram.Benchmark> httpBenchmarks() throws RunnerException, IOException {
-        Options defaultOptions = optionsBuilder("./target/benchmark-result.json")
+        JmhBaselineFiles.validate();
+        Options defaultOptions = optionsBuilder(JmhBaselineFiles.GENERAL_RESULT.toString())
                 .include(ALL_BENCHMARKS)
                 .exclude(HTTP2_REUSE_BENCHMARK)
                 .exclude(HTTP2_FLOW_CONTROL_BENCHMARK)
@@ -64,12 +63,12 @@ public class JunitJmhRunnerTest {
                 .threads(DEFAULT_THREADS)
                 .build();
 
-        Options http2ReuseOptions = optionsBuilder("./target/benchmark-result-http2-reuse.json")
+        Options http2ReuseOptions = optionsBuilder(JmhBaselineFiles.HTTP2_REUSE_RESULT.toString())
                 .include(HTTP2_REUSE_BENCHMARK)
                 .threads(HTTP2_REUSE_THREADS)
                 .build();
 
-        Options http2FlowControlOptions = optionsBuilder("./target/benchmark-result-http2-flow-control.json")
+        Options http2FlowControlOptions = optionsBuilder(JmhBaselineFiles.HTTP2_FLOW_CONTROL_RESULT.toString())
                 .include(HTTP2_FLOW_CONTROL_BENCHMARK)
                 .build();
 
@@ -80,10 +79,9 @@ public class JunitJmhRunnerTest {
 
         boolean resetBaseline = Boolean.parseBoolean(System.getProperty("webserver.jmh.resetBaseline", "false"));
 
-        File baseLineFile = Path.of("jmh-baseline.json").toFile();
+        File baseLineFile = JmhBaselineFiles.GENERAL_BASELINE.toFile();
         Map<String, BaseLine> baseLineMap;
         if (resetBaseline || !baseLineFile.exists()) {
-            Files.deleteIfExists(baseLineFile.toPath());
             baseLineMap = runResults.stream()
                     .map(BaseLine::create)
                     .collect(Collectors.toMap(BaseLine::getBenchmark, Function.identity()));
@@ -113,11 +111,14 @@ public class JunitJmhRunnerTest {
     @ParameterizedTest(name = "{0}")
     @MethodSource("httpBenchmarks")
     void renderResult(Histogram.Benchmark benchmark) {
-        String render = benchmark.render();
-
         int errorMargin = Integer.parseInt(System.getProperty("webserver.jmh.errorMargin", ERROR_MARGIN_PERCENT_DEFAULT));
         double errMargin = (benchmark.currentScore() / 100) * errorMargin;
         String errMarginDesc = String.format("%s%%(%.2f)", errorMargin, errMargin);
+        assertWithinBudget(benchmark, errMargin, errMarginDesc);
+    }
+
+    static void assertWithinBudget(Histogram.Benchmark benchmark, double errMargin, String errMarginDesc) {
+        String render = benchmark.render();
         boolean higherIsBetter = benchmark.higherIsBetter();
         MatcherAssert.assertThat(
                 "\n" + render + "\n" +

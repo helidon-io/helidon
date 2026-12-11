@@ -16,6 +16,7 @@
 
 package io.helidon.webserver.http1;
 
+import java.io.IOException;
 import java.io.UncheckedIOException;
 import java.net.SocketException;
 import java.net.SocketTimeoutException;
@@ -63,6 +64,7 @@ import io.helidon.webserver.WebServer;
 import io.helidon.webserver.http.DirectHandlers;
 import io.helidon.webserver.http.HttpRouting;
 import io.helidon.webserver.http.HttpSecurity;
+import io.helidon.webserver.http.ServerResponse;
 import io.helidon.webserver.http1.spi.Http1RoutedUpgrader;
 import io.helidon.webserver.http1.spi.Http1Upgrader;
 
@@ -89,6 +91,7 @@ import static org.junit.jupiter.api.Assertions.assertAll;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.eq;
+import static org.mockito.Mockito.doAnswer;
 import static org.mockito.Mockito.doReturn;
 import static org.mockito.Mockito.doThrow;
 import static org.mockito.Mockito.mock;
@@ -692,6 +695,128 @@ class Http1ConnectionTest {
         verify(observed.streamObservation()).close(io.helidon.http.HttpTransportObserver.StreamOutcome.ERROR);
         verify(observed.context()).httpTransportOutcome(
                 io.helidon.http.HttpTransportObserver.ConnectionOutcome.ERROR);
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void failedErrorHandlerCommitPropagatesWithoutReplacement(boolean observed) {
+        var failure = new UncheckedIOException(new IOException("Synthetic partially written error response"));
+        DataWriter writer = mock(DataWriter.class);
+        doAnswer(invocation -> {
+            invocation.<BufferData>getArgument(0).skip(1);
+            throw failure;
+        }).when(writer).write(any(BufferData.class));
+        var response = new AtomicReference<ServerResponse>();
+        Router router = Router.builder().addRouting(HttpRouting.builder()
+                .error(IllegalStateException.class, (_, res, _) -> {
+                    response.set(res);
+                    try (var output = res.outputStream()) {
+                        output.write('x');
+                    } catch (IOException e) {
+                        throw new UncheckedIOException(e);
+                    }
+                })
+                .get("/", (_, _) -> {
+                    throw new IllegalStateException("Synthetic routing failure");
+                })).build();
+        DataReader reader = DataReader.create(() -> CONNECTION_CLOSE_REQUEST);
+        Http1Connection connection = observed
+                ? observedConnection(reader, writer, router).connection()
+                : createConnection(reader, writer, DirectHandlers.create(), router);
+
+        var thrown = assertThrows(ServerConnectionException.class, () -> connection.handle(FixedLimit.create()));
+        assertAll(
+                () -> assertThat(thrown.getCause(), sameInstance(failure)),
+                () -> assertThat(response.get().bytesWritten(), is(0L)),
+                () -> verify(writer).write(any(BufferData.class)));
+    }
+
+    @ParameterizedTest
+    @CsvSource({"false, false", "false, true", "true, false", "true, true"})
+    void applicationIoAfterPublicationNeverWritesAnotherResponse(boolean observed, boolean errorHandler) {
+        var failure = new UncheckedIOException(new IOException("Synthetic application I/O after response"));
+        DataWriter writer = mock(DataWriter.class);
+        var routing = HttpRouting.builder();
+        if (errorHandler) {
+            routing
+                    .error(BadRequestException.class, (_, response, _) -> {
+                        response.send();
+                        throw failure;
+                    })
+                    .get("/", (_, _) -> {
+                        throw new BadRequestException("Synthetic handled request failure");
+                    });
+        } else {
+            routing
+                    .addFilter((chain, _, _) -> {
+                        chain.proceed();
+                        throw failure;
+                    })
+                    .get("/", (_, response) -> response.send());
+        }
+        Router router = Router.builder().addRouting(routing).build();
+        DataReader reader = DataReader.create(() -> CONNECTION_CLOSE_REQUEST);
+        Http1Connection connection = observed
+                ? observedConnection(reader, writer, router).connection()
+                : createConnection(reader, writer, DirectHandlers.create(), router);
+
+        var response = ArgumentCaptor.forClass(BufferData.class);
+        assertAll(
+                () -> {
+                    var thrown = assertThrows(ServerConnectionException.class, () -> connection.handle(FixedLimit.create()));
+                    assertThat(thrown.getCause(), sameInstance(failure));
+                },
+                () -> {
+                    verify(writer).write(response.capture());
+                    assertThat(new String(response.getValue().readBytes(), StandardCharsets.ISO_8859_1),
+                               containsString("HTTP/1.1 200 OK\r\n"));
+                });
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void failureAfterFallbackPublicationDoesNotSendAnotherResponse(boolean ioFailure) {
+        RuntimeException failure = ioFailure
+                ? new UncheckedIOException(new IOException("Synthetic application I/O after error response"))
+                : new IllegalArgumentException("Synthetic callback failure after error response");
+        DataWriter writer = mock(DataWriter.class);
+        Router router = Router.builder().addRouting(HttpRouting.builder().get("/", (_, response) -> {
+            response.whenSent(() -> {
+                throw failure;
+            });
+            throw new IllegalStateException("Synthetic routing failure");
+        })).build();
+        var connection = createConnection(DataReader.create(() -> CONNECTION_CLOSE_REQUEST),
+                                          writer,
+                                          DirectHandlers.create(),
+                                          router);
+
+        assertAll(
+                () -> {
+                    var thrown = assertThrows(ServerConnectionException.class, () -> connection.handle(FixedLimit.create()));
+                    assertThat(thrown.getCause(), sameInstance(failure));
+                },
+                () -> verify(writer).write(any(BufferData.class)));
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void applicationIoBeforePublicationCanSendInternalError(boolean observed) throws InterruptedException {
+        DataWriter writer = mock(DataWriter.class);
+        Router router = Router.builder().addRouting(HttpRouting.builder().get("/", (_, _) -> {
+            throw new UncheckedIOException(new IOException("Synthetic application I/O before response"));
+        })).build();
+        DataReader reader = DataReader.create(() -> CONNECTION_CLOSE_REQUEST);
+        Http1Connection connection = observed
+                ? observedConnection(reader, writer, router).connection()
+                : createConnection(reader, writer, DirectHandlers.create(), router);
+
+        connection.handle(FixedLimit.create());
+
+        var response = ArgumentCaptor.forClass(BufferData.class);
+        verify(writer).write(response.capture());
+        assertThat(new String(response.getValue().readBytes(), StandardCharsets.ISO_8859_1),
+                   containsString("HTTP/1.1 500 Internal Server Error\r\n"));
     }
 
     private static Http1Connection createConnection(DataWriter dataWriter) {
