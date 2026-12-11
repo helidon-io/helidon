@@ -1688,6 +1688,22 @@ class Http2ClientConnectionTest {
     }
 
     @Test
+    void inputClosurePreventsConnectionReuse() {
+        try (MockedConnectionTestContext test = new MockedConnectionTestContext()) {
+            test.offerInbound(settingsFrame(2));
+            Http2ClientConnection connection = test.createConnection(false);
+            Http2ClientStream active = connection.createStream(STREAM_CONFIG);
+
+            when(test.socket.isInboundDone()).thenReturn(true);
+            assertThat(connection.tryStream(STREAM_CONFIG), is(nullValue()));
+            assertThrows(IllegalStateException.class, () -> connection.createStream(STREAM_CONFIG));
+            assertThat(test.transportClosed.get(), is(false));
+            active.close();
+            connection.close();
+        }
+    }
+
+    @Test
     void closeBeforeWriteHeadersReleasesReservedStream() {
         try (MockedConnectionTestContext test = new MockedConnectionTestContext()) {
             test.offerInbound(settingsFrame(1));

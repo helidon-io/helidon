@@ -46,6 +46,16 @@ public interface HelidonSocket extends SocketContext, Supplier<byte[]> {
     boolean isConnected();
 
     /**
+     * Whether the transport has observed the end of its input. This query does not read from or close the socket.
+     * Implementations that do not track input closure return {@code false}.
+     *
+     * @return true if the transport knows that no further input can arrive
+     */
+    default boolean isInboundDone() {
+        return false;
+    }
+
+    /**
      * Write teh buffer to the underlying socket. This method blocks until all bytes are written.
      *
      * @param buffer buffer to write

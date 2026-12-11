@@ -43,7 +43,7 @@ import io.helidon.common.Api;
 import io.helidon.common.buffers.BufferData;
 import io.helidon.common.buffers.DataReader;
 import io.helidon.common.buffers.DataWriter;
-import io.helidon.common.socket.SocketContext;
+import io.helidon.common.socket.HelidonSocket;
 import io.helidon.http.WritableHeaders;
 import io.helidon.http.http2.ConnectionFlowControl;
 import io.helidon.http.http2.FlowControl;
@@ -107,7 +107,7 @@ public class Http2ClientConnection {
     private final Http2ClientProtocolConfig protocolConfig;
     private final ClientConnection connection;
     private final ResolvedClientTarget resolvedTarget;
-    private final SocketContext ctx;
+    private final HelidonSocket ctx;
     private final Http2ConnectionWriter writer;
     private final DataReader reader;
     private final DataWriter dataWriter;
@@ -289,6 +289,9 @@ public class Http2ClientConnection {
                                    Http2FrameListener recvListener) {
         // The peer can tighten MAX_CONCURRENT_STREAMS in its first SETTINGS frame.
         awaitInitialSettings();
+        if (ctx.isInboundDone()) {
+            throw new IllegalStateException("Connection input is closed");
+        }
         if (!reserveStream()) {
             if (peerMaxConcurrentStreams == 0) {
                 close();
