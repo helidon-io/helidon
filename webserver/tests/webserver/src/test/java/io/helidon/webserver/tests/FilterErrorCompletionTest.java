@@ -41,6 +41,7 @@ class FilterErrorCompletionTest {
     void enclosingFilterObservesCompletedErrorResponse(boolean registeredHandler) throws InterruptedException {
         var observedStatus = new AtomicInteger();
         var observedSent = new AtomicBoolean();
+        var proceedReturned = new AtomicBoolean();
         var handlerInvocations = new AtomicInteger();
         var observationFinished = new CountDownLatch(1);
         Status expectedStatus = registeredHandler ? Status.I_AM_A_TEAPOT_418 : Status.FORBIDDEN_403;
@@ -59,6 +60,7 @@ class FilterErrorCompletionTest {
             routing.addFilter((chain, _, response) -> {
                 try {
                     chain.proceed();
+                    proceedReturned.set(true);
                 } finally {
                     observedStatus.set(response.status().code());
                     observedSent.set(response.isSent());
@@ -79,6 +81,7 @@ class FilterErrorCompletionTest {
                 }
             }
             assertThat("The enclosing filter finished", observationFinished.await(5, TimeUnit.SECONDS), is(true));
+            assertThat("The handled exception allows proceed() to return normally", proceedReturned.get(), is(true));
             assertThat("The enclosing filter sees the final error status", observedStatus.get(), is(expectedStatus.code()));
             assertThat("The error response is sent before the enclosing filter resumes", observedSent.get(), is(true));
             assertThat("The registered error handler runs once", handlerInvocations.get(), is(registeredHandler ? 1 : 0));
