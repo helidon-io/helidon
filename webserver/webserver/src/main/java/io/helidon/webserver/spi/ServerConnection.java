@@ -46,6 +46,13 @@ public interface ServerConnection {
     Duration idleTime();
 
     /**
+     * Wake pending request admission when a socket write times out. Called after the connection
+     * context records the timeout. May run concurrently with {@link #handle(Limit)}.
+     */
+    default void onWriteTimeout() {
+    }
+
+    /**
      * Close a connection. This may be called during shutdown of the server, or when idle timeout is reached.
      *
      * @param interrupt whether to interrupt in progress requests (always interrupts idle requests waiting for

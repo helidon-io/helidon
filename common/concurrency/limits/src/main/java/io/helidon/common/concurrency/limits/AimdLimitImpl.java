@@ -17,6 +17,7 @@
 package io.helidon.common.concurrency.limits;
 
 import java.io.Serial;
+import java.util.Objects;
 import java.util.Optional;
 import java.util.concurrent.Callable;
 import java.util.concurrent.Semaphore;
@@ -96,7 +97,11 @@ class AimdLimitImpl extends LimitBase {
     }
 
     Outcome tryAcquireOutcome(boolean wait) {
-        return doTryAcquireOutcome(wait);
+        return doTryAcquireOutcome(wait, null);
+    }
+
+    Outcome tryAcquireOutcome(LimitCancellation cancellation) {
+        return doTryAcquireOutcome(true, Objects.requireNonNull(cancellation));
     }
 
     Outcome run(Runnable runnable) throws Exception {
@@ -125,38 +130,19 @@ class AimdLimitImpl extends LimitBase {
     }
 
     @Override
-    protected Outcome doTryAcquireOutcome(boolean wait) {
-        Optional<LimitAlgorithm.Token> token = handler.tryAcquireToken(false);
+    protected Outcome doTryAcquireOutcome(boolean wait, LimitCancellation cancellation) {
+        Optional<LimitAlgorithm.Token> token = handler.tryAcquireToken();
 
         if (token.isPresent()) {
-            return Outcome.immediateAcceptance(originName,
-                                                        AimdLimit.TYPE,
-                                                        token.get());
+            return Outcome.immediateAcceptance(originName, AimdLimit.TYPE, token.get());
         }
-        Outcome outcome;
         if (wait && queueLength > 0) {
-            long startWait = clock.get();
-            token = handler.tryAcquireToken(true);
-            long endWait = clock.get();
-            if (token.isPresent()) {
-                outcome = Outcome.deferredAcceptance(originName,
-                                                           AimdLimit.TYPE,
-                                                           token.get(),
-                                                           startWait,
-                                                           endWait);
-                metrics.updateWaitTime(startWait, endWait);
-                return outcome;
-            }
-            outcome = Outcome.deferredRejection(originName,
-                                                      AimdLimit.TYPE,
-                                                      startWait,
-                                                      endWait);
-        } else {
-            outcome = Outcome.immediateRejection(originName,
-                                                       AimdLimit.TYPE);
+            Outcome outcome = handler.awaitOutcome(originName, AimdLimit.TYPE, clock, cancellation);
+            metrics.recordQueuedOutcome(outcome);
+            return outcome;
         }
         rejectedRequests.getAndIncrement();
-        return outcome;
+        return Outcome.immediateRejection(originName, AimdLimit.TYPE);
     }
 
     private void setLimit(int newLimit) {

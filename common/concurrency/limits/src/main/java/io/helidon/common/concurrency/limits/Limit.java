@@ -34,6 +34,36 @@ import io.helidon.service.registry.Service;
 @Service.Contract
 public interface Limit extends LimitAlgorithm, NamedService {
     /**
+     * Try to acquire a token, allowing a pending acquisition to be cancelled.
+     * Built-in limits register for cancellation only when immediate admission fails and queueing is enabled.
+     * If cancellation prevents a wait from starting, the rejection is immediate. If cancellation interrupts an
+     * active wait, the rejection is deferred.
+     * An accepted outcome can still be returned when cancellation races with admission.
+     * Callers must complete or release every accepted token, including after cancellation.
+     * <p>
+     * The default implementation registers the calling thread for the entire call to
+     * {@link #tryAcquireOutcome(boolean) tryAcquireOutcome(true)}. Custom implementations must respond to
+     * interruption to support cancellation of a pending acquisition. An acquisition skipped because cancellation
+     * was already requested returns an immediate rejection using {@link #name()} as its origin and {@link #type()}
+     * as its limit type.
+     *
+     * @param cancellation cancellation shared with the caller of {@link LimitCancellation#cancel()}
+     * @return outcome of the acquisition attempt
+     * @throws IllegalStateException if another acquisition is already registered with the cancellation
+     */
+    default Outcome tryAcquireOutcome(LimitCancellation cancellation) {
+        Objects.requireNonNull(cancellation);
+        if (!cancellation.register()) {
+            return Outcome.immediateRejection(name(), type());
+        }
+        try {
+            return tryAcquireOutcome(true);
+        } finally {
+            cancellation.unregister();
+        }
+    }
+
+    /**
      * Create a copy of this limit with the same configuration.
      *
      * @return a copy of this limit

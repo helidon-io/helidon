@@ -657,6 +657,57 @@ class Http2ConnectionTest {
     }
 
     @Test
+    void writeTimeoutPreventsBufferedHeadersFromStartingHandler() {
+        Queue<byte[]> input = new ConcurrentLinkedQueue<>();
+        input.add(requestHeadersFrame());
+        ConnectionContext ctx = http2Context(mock(DataWriter.class), DataReader.create(input::poll));
+        ExecutorService executor = mock(ExecutorService.class);
+        when(ctx.executor()).thenReturn(executor);
+        var timedOut = new AtomicBoolean();
+        when(ctx.writeTimedOut()).thenAnswer(_ -> timedOut.get());
+        PeerInfo peerInfo = mock(PeerInfo.class);
+        when(peerInfo.tlsCertificates()).thenAnswer(_ -> {
+            timedOut.set(true);
+            return Optional.empty();
+        });
+        when(ctx.remotePeer()).thenReturn(peerInfo);
+        when(ctx.proxyProtocolData()).thenReturn(Optional.empty());
+        Http2Connection connection = new Http2Connection(ctx, Http2Config.create(), List.of());
+
+        CloseConnectionException exception = assertThrows(CloseConnectionException.class,
+                                                          () -> connection.handle(mock(Limit.class)));
+
+        assertThat(exception.getMessage(), is("Socket write timed out"));
+        verify(executor, never()).submit(any(Runnable.class));
+    }
+
+    @Test
+    void writeTimeoutPreventsUpgradeFromStartingHandler() {
+        Queue<byte[]> input = new ConcurrentLinkedQueue<>();
+        input.add(frameBytes(Http2Settings.builder()
+                                   .build()
+                                   .toFrameData(null, 0, Http2Flag.SettingsFlags.create(0))));
+        ConnectionContext ctx = http2Context(mock(DataWriter.class), DataReader.create(input::poll));
+        ExecutorService executor = mock(ExecutorService.class);
+        when(ctx.executor()).thenReturn(executor);
+        when(ctx.writeTimedOut()).thenReturn(true);
+        Http2Connection connection = new Http2Connection(ctx, Http2Config.create(), List.of());
+        Http2Headers headers = Http2Headers.create(WritableHeaders.create())
+                .method(Method.GET)
+                .path("/upgrade")
+                .scheme("http")
+                .authority("localhost");
+        connection.upgradeConnectionData(HttpPrologue.create("HTTP/1.1", "HTTP", "1.1", Method.GET, "/upgrade", false),
+                                         headers);
+
+        CloseConnectionException exception = assertThrows(CloseConnectionException.class,
+                                                          () -> connection.handle(mock(Limit.class)));
+
+        assertThat(exception.getMessage(), is("Socket write timed out"));
+        verify(executor, never()).submit(any(Runnable.class));
+    }
+
+    @Test
     void requestUsesConnectionLimitWithoutRenamingHandlerThread() {
         Queue<byte[]> input = new ConcurrentLinkedQueue<>();
         input.add(requestHeadersFrame());

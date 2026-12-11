@@ -122,6 +122,16 @@ worst-case immediately usable capacity `L - N + 1`. The shared limit does not
 provide per-binding quotas or strict fairness, and configuration fails when
 `L < N`.
 
+If a socket write exceeds the listener’s `write-timeout`, WebServer closes the
+connection, including any HTTP/2 streams sharing it. Queued and smart-async
+writers can combine several buffers into one socket write. These buffers share
+one deadline that starts when the socket write begins, after any time spent in
+the write queue.
+
+On NIO TLS listeners, the timeout also covers each control buffer the TLS engine
+produces during a handshake or graceful shutdown. On stream TLS listeners
+(`use-nio: false`), `write-timeout` applies only during application buffer writes.
+
 Binding runtime, factory, provider, planning, context, TLS-selection, and
 protocol-handoff contracts are internal Helidon integration APIs, not a
 supported third-party transport SPI.

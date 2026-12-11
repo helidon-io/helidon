@@ -33,6 +33,7 @@ import java.util.List;
 import java.util.Objects;
 import java.util.Optional;
 import java.util.concurrent.ExecutorService;
+import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.locks.ReentrantLock;
 import java.util.function.Consumer;
 import java.util.function.Supplier;
@@ -111,6 +112,7 @@ class ConnectionHandler implements InterruptableTask<Void>, ConnectionContext, C
     private final Consumer<ConnectionHandler> connectionHandlerRemoveListener;
     private final ConnectionObservation httpTransportObservation;
     private final boolean httpTransportObserved;
+    private final ScheduledExecutorService writeTimeoutExecutor;
     private final ReentrantLock closeLock = new ReentrantLock();
 
     private String socketIds;
@@ -123,6 +125,7 @@ class ConnectionHandler implements InterruptableTask<Void>, ConnectionContext, C
     private SniContext sniContext;
     private ConnectionOutcome httpTransportOutcome;
     private volatile boolean handshakeCompleted;
+    private volatile boolean writeTimedOut;
     private volatile HandshakeObservation handshakeObservation = HandshakeObservation.noop();
 
     // Published before handling starts so lifecycle close/interrupt paths do not miss the delegate.
@@ -141,7 +144,8 @@ class ConnectionHandler implements InterruptableTask<Void>, ConnectionContext, C
                       Tls tls,
                       ListenerTlsContext listenerTls,
                       ConnectionObservation httpTransportObservation,
-                      Consumer<ConnectionHandler> connectionHandlerRemoveListener) {
+                      Consumer<ConnectionHandler> connectionHandlerRemoveListener,
+                      ScheduledExecutorService writeTimeoutExecutor) {
         this.listenerContext = listenerContext;
         this.trustedProxyMatcher = trustedProxyMatcher;
         this.limitToken = limitToken;
@@ -158,6 +162,7 @@ class ConnectionHandler implements InterruptableTask<Void>, ConnectionContext, C
         this.listenerConfig = listenerContext.config();
         this.connectionHandlerRemoveListener = connectionHandlerRemoveListener;
         this.channelId = "0x" + HexFormat.of().toHexDigits(System.identityHashCode(socket));
+        this.writeTimeoutExecutor = writeTimeoutExecutor;
     }
 
     @Override
@@ -281,6 +286,11 @@ class ConnectionHandler implements InterruptableTask<Void>, ConnectionContext, C
         } catch (IOException e) {
             LOGGER.log(TRACE, "Failed to abort connection socket", e);
         }
+    }
+
+    @Override
+    public boolean writeTimedOut() {
+        return writeTimedOut;
     }
 
     @Override
@@ -549,10 +559,46 @@ class ConnectionHandler implements InterruptableTask<Void>, ConnectionContext, C
     }
 
     private HelidonSocket createSocket(Tls tls, SocketChannel socket, String channelId) throws IOException {
+        HelidonSocket transport;
         if (listenerConfig.useNio() || socket.getLocalAddress() instanceof UnixDomainSocketAddress) {
-            return createNioSocket(tls, socket, channelId);
+            transport = createNioSocket(tls, socket, channelId);
+        } else {
+            transport = createByteSocket(tls, socket, channelId);
         }
-        return createByteSocket(tls, socket, channelId);
+        if (writeTimeoutExecutor == null) {
+            return transport;
+        }
+        return new WriteTimeoutSocket(transport,
+                                      listenerConfig.writeTimeout().orElseThrow(),
+                                      writeTimeoutExecutor,
+                                      this::recordWriteTimeout,
+                                      () -> {
+                                          abortSocket();
+                                          ServerConnection protocol = connection;
+                                          if (protocol != null) {
+                                              protocol.onWriteTimeout();
+                                          }
+                                          transport.log(LOGGER, DEBUG, "socket write timed out");
+                                      },
+                                      System::nanoTime);
+    }
+
+    private void recordWriteTimeout() {
+        if (httpTransportObserved) {
+            closeLock.lock();
+            try {
+                // A close initiator can be recorded before a TLS shutdown write times out.
+                if (httpTransportOutcome == null
+                        || httpTransportOutcome == ConnectionOutcome.LOCAL_CLOSE
+                        || httpTransportOutcome == ConnectionOutcome.REMOTE_CLOSE) {
+                    httpTransportOutcome = ConnectionOutcome.TIMEOUT;
+                }
+            } finally {
+                closeLock.unlock();
+            }
+        }
+        // Stopping admission can itself cause protocol cleanup to record a close outcome.
+        writeTimedOut = true;
     }
 
     private HelidonSocket createNioSocket(Tls tls, SocketChannel channel, String channelId) throws IOException {

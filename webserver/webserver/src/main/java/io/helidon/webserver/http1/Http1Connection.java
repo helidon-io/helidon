@@ -37,6 +37,7 @@ import io.helidon.common.buffers.DataReader;
 import io.helidon.common.buffers.DataWriter;
 import io.helidon.common.concurrency.limits.Limit;
 import io.helidon.common.concurrency.limits.LimitAlgorithm;
+import io.helidon.common.concurrency.limits.LimitCancellation;
 import io.helidon.common.socket.SocketWriterException;
 import io.helidon.common.task.InterruptableTask;
 import io.helidon.common.tls.TlsUtils;
@@ -122,6 +123,7 @@ public class Http1Connection implements ServerConnection, InterruptableTask<Void
     private final Header altSvcHeader;
     private final ConnectionObservation transportObservation;
     private final boolean transportObserved;
+    private final LimitCancellation permitCancellation;
 
     // overall connection
     private int requestId;
@@ -192,6 +194,7 @@ public class Http1Connection implements ServerConnection, InterruptableTask<Void
         this.contentEncodingContext = ctx.listenerContext().contentEncodingContext();
         this.routing = ctx.router().routing(HttpRouting.class, HttpRouting.empty());
         this.maxPayloadSize = ctx.listenerContext().config().maxPayloadSize();
+        this.permitCancellation = ctx.listenerContext().config().writeTimeout().isPresent() ? LimitCancellation.create() : null;
         this.altSvcHeader = altSvcHeader;
         this.lastRequestTimestamp = DateTime.timestamp();
     }
@@ -209,7 +212,7 @@ public class Http1Connection implements ServerConnection, InterruptableTask<Void
         this.myThread = Thread.currentThread();
         try {
             ProxyProtocolData proxyProtocolData = ctx.proxyProtocolData().orElse(null);
-            while (canRun) {
+            while (canRun && !ctx.writeTimedOut()) {
                 clearCurrentRequest();
                 currentlyReadingPrologue = true;
                 HttpPrologue prologue = http1prologue.readPrologue();
@@ -237,22 +240,15 @@ public class Http1Connection implements ServerConnection, InterruptableTask<Void
                 headers.remove(X_HELIDON_CN);
                 ctx.remotePeer().tlsCertificates().flatMap(TlsUtils::parseCn)
                         .ifPresent(name -> headers.set(X_HELIDON_CN, name));
-                // X-Forwarded-For is an IP list, so do not expose UNIX paths that may contain invalid header characters.
                 if (proxyProtocolData != null) {
-                    headers.remove(X_FORWARDED_FOR);
-                    headers.remove(X_FORWARDED_PORT);
-                    ProxyProtocolData.Family family = proxyProtocolData.family();
-                    String sourceAddress = proxyProtocolData.sourceAddress();
-                    if ((family == IPv4 || family == IPv6) && !sourceAddress.isEmpty()) {
-                        headers.set(X_FORWARDED_FOR, sourceAddress);
-                    }
-                    int destPort = proxyProtocolData.destPort();
-                    if (destPort != -1) {
-                        headers.set(X_FORWARDED_PORT, destPort);
-                    }
+                    applyProxyHeaders(headers, proxyProtocolData);
                 }
                 validateRequestTarget(prologue, headers);
                 recvListener.headers(ctx, headers);
+                if (ctx.writeTimedOut()) {
+                    closeStream(StreamOutcome.CANCELLED);
+                    return;
+                }
                 if (canUpgrade && headers.contains(HeaderNames.UPGRADE)) {
                     if (upgradeHasEntity(headers)) {
                         ctx.log(LOGGER, DEBUG, "Protocol upgrade for a request with a payload ignored");
@@ -266,11 +262,10 @@ public class Http1Connection implements ServerConnection, InterruptableTask<Void
                                     if (!(routing instanceof Http1UpgradeRouting upgradeRouting)) {
                                         throw new IllegalStateException("HTTP routing does not support routed protocol upgrade");
                                     }
-                                    LimitAlgorithm.Outcome outcome = limit.tryAcquireOutcome(true);
-                                    if (outcome.disposition() != LimitAlgorithm.Outcome.Disposition.ACCEPTED) {
-                                        throw tooManyConcurrentRequests(prologue, headers);
+                                    LimitAlgorithm.Outcome.Accepted accepted = acquirePermit(limit, prologue, headers);
+                                    if (accepted == null) {
+                                        return;
                                     }
-                                    LimitAlgorithm.Outcome.Accepted accepted = (LimitAlgorithm.Outcome.Accepted) outcome;
                                     LimitAlgorithm.Token permit = accepted.token();
                                     ServerConnection routedUpgradeConnection = null;
                                     boolean keepConnectionOpen = true;
@@ -339,20 +334,22 @@ public class Http1Connection implements ServerConnection, InterruptableTask<Void
                         }
                     }
                 }
-                LimitAlgorithm.Outcome outcome = limit.tryAcquireOutcome(true);
-                if (outcome.disposition() == LimitAlgorithm.Outcome.Disposition.ACCEPTED) {
-                    LimitAlgorithm.Outcome.Accepted accepted = (LimitAlgorithm.Outcome.Accepted) outcome;
-                    if (!routeWithPermit(prologue, headers, accepted)) {
-                        return;
-                    }
-                } else {
-                    throw tooManyConcurrentRequests(prologue, headers);
+                LimitAlgorithm.Outcome.Accepted accepted = acquirePermit(limit, prologue, headers);
+                if (accepted == null || !routeWithPermit(prologue, headers, accepted)) {
+                    return;
                 }
             }
         } catch (DataReader.InsufficientDataAvailableException e) {
             handleConnectionFailure(new CloseConnectionException("Connection closed by client", e));
         } catch (Throwable failure) {
             handleConnectionFailure(failure);
+        }
+    }
+
+    @Override
+    public void onWriteTimeout() {
+        if (permitCancellation != null) {
+            permitCancellation.cancel();
         }
     }
 
@@ -676,6 +673,21 @@ public class Http1Connection implements ServerConnection, InterruptableTask<Void
         UriValidator.validateNonIpLiteral(hostString);
     }
 
+    private static void applyProxyHeaders(WritableHeaders<?> headers, ProxyProtocolData proxyProtocolData) {
+        // X-Forwarded-For is an IP list, so do not expose UNIX paths that may contain invalid header characters.
+        headers.remove(X_FORWARDED_FOR);
+        headers.remove(X_FORWARDED_PORT);
+        ProxyProtocolData.Family family = proxyProtocolData.family();
+        String sourceAddress = proxyProtocolData.sourceAddress();
+        if ((family == IPv4 || family == IPv6) && !sourceAddress.isEmpty()) {
+            headers.set(X_FORWARDED_FOR, sourceAddress);
+        }
+        int destPort = proxyProtocolData.destPort();
+        if (destPort != -1) {
+            headers.set(X_FORWARDED_PORT, destPort);
+        }
+    }
+
     private void clearCurrentRequest() {
         currentPrologue = null;
         currentHeaders = null;
@@ -704,6 +716,27 @@ public class Http1Connection implements ServerConnection, InterruptableTask<Void
             }
             throw e;
         }
+    }
+
+    private LimitAlgorithm.Outcome.Accepted acquirePermit(Limit limit, HttpPrologue prologue, WritableHeaders<?> headers) {
+        if (permitCancellation != null && ctx.writeTimedOut()) {
+            closeStream(StreamOutcome.CANCELLED);
+            return null;
+        }
+        LimitAlgorithm.Outcome outcome = permitCancellation == null
+                ? limit.tryAcquireOutcome(true)
+                : limit.tryAcquireOutcome(permitCancellation);
+        if (ctx.writeTimedOut()) {
+            if (outcome instanceof LimitAlgorithm.Outcome.Accepted accepted) {
+                accepted.token().dropped();
+            }
+            closeStream(StreamOutcome.CANCELLED);
+            return null;
+        }
+        if (outcome instanceof LimitAlgorithm.Outcome.Accepted accepted) {
+            return accepted;
+        }
+        throw tooManyConcurrentRequests(prologue, headers);
     }
 
     private void flushBeforeClose() {

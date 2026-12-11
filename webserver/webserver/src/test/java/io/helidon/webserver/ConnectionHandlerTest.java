@@ -20,6 +20,7 @@ import java.io.UncheckedIOException;
 import java.net.InetSocketAddress;
 import java.net.SocketException;
 import java.net.SocketTimeoutException;
+import java.nio.ByteBuffer;
 import java.nio.channels.ServerSocketChannel;
 import java.nio.channels.SocketChannel;
 import java.nio.channels.spi.SelectorProvider;
@@ -30,7 +31,14 @@ import java.util.Optional;
 import java.util.Set;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.Executors;
+import java.util.concurrent.FutureTask;
+import java.util.concurrent.ScheduledExecutorService;
+import java.util.concurrent.ScheduledFuture;
+import java.util.concurrent.Semaphore;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.logging.Handler;
 import java.util.logging.Level;
@@ -39,6 +47,7 @@ import java.util.logging.Logger;
 
 import io.helidon.common.buffers.BufferData;
 import io.helidon.common.buffers.DataReader;
+import io.helidon.common.concurrency.limits.FixedLimit;
 import io.helidon.common.concurrency.limits.Limit;
 import io.helidon.common.concurrency.limits.LimitAlgorithm;
 import io.helidon.common.configurable.AllowList;
@@ -49,15 +58,25 @@ import io.helidon.http.HttpTransportObserver.ConnectionObservation;
 import io.helidon.http.HttpTransportObserver.ConnectionOutcome;
 import io.helidon.http.RequestException;
 import io.helidon.http.Status;
+import io.helidon.http.encoding.ContentEncodingContext;
+import io.helidon.http.media.MediaContext;
 import io.helidon.webserver.HttpTransportObserverSupport.ConnectionObservationContext;
+import io.helidon.webserver.http.DirectHandlers;
+import io.helidon.webserver.http.HttpRouting;
+import io.helidon.webserver.http1.Http1Config;
+import io.helidon.webserver.http1.Http1ConnectionSelector;
+import io.helidon.webserver.http1.spi.Http1RoutedUpgrade;
+import io.helidon.webserver.http1.spi.Http1RoutedUpgrader;
 import io.helidon.webserver.spi.ServerConnection;
 import io.helidon.webserver.spi.ServerConnectionSelector;
 
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.parallel.ResourceLock;
 import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.EnumSource;
 import org.junit.jupiter.params.provider.ValueSource;
 
+import static io.helidon.common.testing.junit5.MatcherWithRetry.assertThatWithRetry;
 import static org.hamcrest.CoreMatchers.is;
 import static org.hamcrest.MatcherAssert.assertThat;
 import static org.hamcrest.Matchers.containsString;
@@ -65,11 +84,15 @@ import static org.hamcrest.Matchers.hasSize;
 import static org.hamcrest.Matchers.sameInstance;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.anyInt;
+import static org.mockito.ArgumentMatchers.anyLong;
+import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.CALLS_REAL_METHODS;
 import static org.mockito.Mockito.doAnswer;
 import static org.mockito.Mockito.doThrow;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.verify;
+import static org.mockito.Mockito.verifyNoInteractions;
 import static org.mockito.Mockito.when;
 import static org.mockito.Mockito.withSettings;
 
@@ -114,7 +137,8 @@ class ConnectionHandlerTest {
                                                           mock(Tls.class),
                                                           virtualHosts,
                                                           transportObservation,
-                                                          removed::set);
+                                                          removed::set,
+                                                          null);
 
         try (TestLogHandler logHandler = TestLogHandler.install()) {
             AssertionError observerFailure = assertThrows(AssertionError.class, handler::run);
@@ -259,7 +283,8 @@ class ConnectionHandlerTest {
                                                           mock(Tls.class),
                                                           virtualHosts,
                                                           transportObservation,
-                                                          it -> { });
+                                                          it -> { },
+                                                          null);
 
         handler.httpTransportOutcome(ConnectionOutcome.REMOTE_CLOSE);
         handler.httpTransportOutcome(ConnectionOutcome.ERROR);
@@ -299,7 +324,8 @@ class ConnectionHandlerTest {
                                                                   tls,
                                                                   virtualHosts,
                                                                   observation,
-                                                                  removed::set);
+                                                                  removed::set,
+                                                                  null);
                 // A platform thread also exercises the legacy socket path without relying on interruption.
                 Thread thread = Thread.ofPlatform().start(handler::run);
                 try {
@@ -318,6 +344,172 @@ class ConnectionHandlerTest {
                     client.close();
                     thread.join(TimeUnit.SECONDS.toMillis(5));
                     assertThat("handler thread must be stopped", thread.isAlive(), is(false));
+                }
+            }
+        }
+    }
+
+    @ParameterizedTest
+    @EnumSource(value = ConnectionOutcome.class, names = {"LOCAL_CLOSE", "REMOTE_CLOSE"})
+    void writeTimeoutTakesPrecedenceOverCloseInitiator(ConnectionOutcome closeInitiator) throws Exception {
+        ListenerConfig config = ListenerConfig.builder().useNio(true).writeTimeout(Duration.ofMillis(100)).build();
+        ListenerContext listenerContext = mock(ListenerContext.class);
+        when(listenerContext.config()).thenReturn(config);
+        Tls tls = Tls.builder().enabled(false).build();
+        ConnectionObservation observation = mock(ConnectionObservation.class);
+        BufferData buffer = mock(BufferData.class);
+        when(buffer.consumed()).thenReturn(false, true);
+        ServerConnectionSelector selector = mock(ServerConnectionSelector.class);
+        when(selector.connection(any())).thenAnswer(invocation -> {
+            ConnectionContext context = invocation.getArgument(0);
+            ServerConnection connection = mock(ServerConnection.class);
+            doAnswer(_ -> {
+                HttpTransportObserverSupport.connectionOutcome(context, closeInitiator);
+                context.serverSocket().write(buffer);
+                return null;
+            }).when(connection).handle(any());
+            return connection;
+        });
+
+        try (var scheduler = Executors.newSingleThreadScheduledExecutor();
+             ServerSocketChannel listener = ServerSocketChannel.open()) {
+            listener.bind(new InetSocketAddress("127.0.0.1", 0));
+            try (SocketChannel client = SocketChannel.open(listener.getLocalAddress());
+                 SocketChannel accepted = listener.accept()) {
+                client.socket().setSoTimeout(5000);
+                AtomicBoolean peerSawEof = new AtomicBoolean();
+                // Hold the write open until the peer observes the timer closing the channel.
+                when(buffer.writeTo(any(ByteBuffer.class), anyInt())).thenAnswer(_ -> {
+                    peerSawEof.set(client.socket().getInputStream().read() == -1);
+                    return 0;
+                });
+                ConnectionHandler handler = new ConnectionHandler(listenerContext,
+                                                                  Optional.empty(),
+                                                                  mock(LimitAlgorithm.Token.class),
+                                                                  mock(Limit.class),
+                                                                  ConnectionProviders.create(List.of(selector)),
+                                                                  accepted,
+                                                                  "server",
+                                                                  Router.empty(),
+                                                                  tls,
+                                                                  VirtualHostRegistry.create("server", config, tls),
+                                                                  observation,
+                                                                  _ -> { },
+                                                                  scheduler);
+                handler.run();
+
+                assertThat("The peer sees the channel close before the write returns", peerSawEof.get(), is(true));
+                verify(observation).close(ConnectionOutcome.TIMEOUT);
+            }
+        }
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {true, false})
+    void writeTimeoutReleasesConnectionWhileRequestPermitRemainsUnavailable(boolean upgrade) throws Exception {
+        ListenerConfig config = ListenerConfig.builder()
+                .useNio(true)
+                .writeQueueLength(1)
+                .writeTimeout(Duration.ofNanos(1))
+                .build();
+        ListenerContext listenerContext = mock(ListenerContext.class);
+        when(listenerContext.config()).thenReturn(config);
+        when(listenerContext.contentEncodingContext()).thenReturn(ContentEncodingContext.create());
+        when(listenerContext.mediaContext()).thenReturn(MediaContext.create());
+        when(listenerContext.directHandlers()).thenReturn(DirectHandlers.create());
+        Tls tls = Tls.builder().enabled(false).build();
+        Semaphore requestPermits = new Semaphore(1);
+        FixedLimit requestLimit = FixedLimit.builder()
+                .semaphore(requestPermits)
+                .queueLength(1)
+                .queueTimeout(Duration.ofMinutes(1))
+                .build();
+        LimitAlgorithm.Token heldPermit = ((LimitAlgorithm.Outcome.Accepted) requestLimit.tryAcquireOutcome(false)).token();
+        Semaphore connectionPermits = new Semaphore(1);
+        LimitAlgorithm.Token connectionPermit = ((LimitAlgorithm.Outcome.Accepted) FixedLimit.create(connectionPermits)
+                .tryAcquireOutcome(false)).token();
+        AtomicInteger handled = new AtomicInteger();
+        Router router = Router.builder()
+                .addRouting(HttpRouting.builder().get("/", (_, _) -> handled.incrementAndGet()))
+                .build();
+        Http1RoutedUpgrade routedUpgrade = mock(Http1RoutedUpgrade.class);
+        Http1RoutedUpgrader upgrader = mock(Http1RoutedUpgrader.class);
+        when(upgrader.routedUpgrade(any(), any(), any())).thenReturn(Optional.of(routedUpgrade));
+        Http1ConnectionSelector http1 = Http1ConnectionSelector.builder()
+                .config(Http1Config.create())
+                .putUpgrader("test", upgrader)
+                .build();
+        AtomicReference<Runnable> timeout = new AtomicReference<>();
+        ScheduledExecutorService scheduler = mock(ScheduledExecutorService.class);
+        when(scheduler.schedule(any(Runnable.class), anyLong(), eq(TimeUnit.NANOSECONDS))).thenAnswer(invocation -> {
+            timeout.set(invocation.getArgument(0));
+            return mock(ScheduledFuture.class);
+        });
+        CountDownLatch writeStarted = new CountDownLatch(1);
+        CountDownLatch releaseWrite = new CountDownLatch(1);
+        BufferData buffer = mock(BufferData.class);
+        when(buffer.consumed()).thenReturn(false, true);
+        when(buffer.writeTo(any(ByteBuffer.class), anyInt())).thenAnswer(_ -> {
+            writeStarted.countDown();
+            assertThat("Blocked write was released", releaseWrite.await(10, TimeUnit.SECONDS), is(true));
+            return 0;
+        });
+        try (var executor = Executors.newVirtualThreadPerTaskExecutor();
+             ServerSocketChannel listener = ServerSocketChannel.open()) {
+            when(listenerContext.executor()).thenReturn(executor);
+            listener.bind(new InetSocketAddress("127.0.0.1", 0));
+            try (SocketChannel client = SocketChannel.open(listener.getLocalAddress());
+                 SocketChannel accepted = listener.accept()) {
+                ConnectionHandler handler = new ConnectionHandler(listenerContext,
+                                                                  Optional.empty(),
+                                                                  connectionPermit,
+                                                                  requestLimit,
+                                                                  ConnectionProviders.create(List.of(http1)),
+                                                                  accepted,
+                                                                  "server",
+                                                                  router,
+                                                                  tls,
+                                                                  VirtualHostRegistry.create("server", config, tls),
+                                                                  ConnectionObservation.noop(),
+                                                                  _ -> { },
+                                                                  scheduler);
+                Thread connectionThread = Thread.ofVirtual().start(handler::run);
+                FutureTask<Void> write = null;
+                try {
+                    String request = "GET / HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n"
+                            + (upgrade ? "Upgrade: test\r\n" : "") + "\r\n";
+                    client.socket().getOutputStream().write(request.getBytes(StandardCharsets.US_ASCII));
+                    assertThatWithRetry("Connection is waiting for a request permit",
+                                        requestPermits::hasQueuedThreads, is(true));
+                    if (upgrade) {
+                        verify(upgrader).routedUpgrade(any(), any(), any());
+                    }
+                    write = new FutureTask<>(() -> {
+                        assertThrows(SocketWriterException.class, () -> handler.serverSocket().write(buffer));
+                        return null;
+                    });
+                    Thread.ofVirtual().start(write);
+                    assertThat("Transport write started", writeStarted.await(5, TimeUnit.SECONDS), is(true));
+
+                    timeout.get().run();
+
+                    connectionThread.join(TimeUnit.SECONDS.toMillis(5));
+                    assertThat("Timed-out connection exits while the request permit stays held",
+                               connectionThread.isAlive(), is(false));
+                    assertThat("Request permit remains unavailable", requestPermits.availablePermits(), is(0));
+                    assertThat("Connection permit was released", connectionPermits.availablePermits(), is(1));
+                    assertThat("No application handler ran", handled.get(), is(0));
+                    verifyNoInteractions(routedUpgrade);
+                } finally {
+                    releaseWrite.countDown();
+                    heldPermit.dropped();
+                    handler.abortSocket();
+                    connectionThread.interrupt();
+                    connectionThread.join(TimeUnit.SECONDS.toMillis(5));
+                    assertThat("Connection test thread terminated", connectionThread.isAlive(), is(false));
+                    if (write != null) {
+                        write.get(5, TimeUnit.SECONDS);
+                    }
                 }
             }
         }
@@ -352,7 +544,8 @@ class ConnectionHandlerTest {
                                                           tls,
                                                           virtualHosts,
                                                           transportObservation,
-                                                          _ -> { });
+                                                          _ -> { },
+                                                          null);
 
         try (TestLogHandler logHandler = TestLogHandler.install(failure)) {
             Thread thread = Thread.ofVirtual().start(handler::run);
@@ -418,7 +611,8 @@ class ConnectionHandlerTest {
                                                           tls,
                                                           VirtualHostRegistry.create("server", virtualHostConfig, tls),
                                                           observation,
-                                                          removed::set);
+                                                          removed::set,
+                                                          null);
         Thread thread = Thread.ofVirtual().start(handler::run);
         try {
             thread.join(TimeUnit.SECONDS.toMillis(5));

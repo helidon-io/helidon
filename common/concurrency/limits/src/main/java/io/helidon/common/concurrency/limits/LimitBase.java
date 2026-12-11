@@ -27,7 +27,7 @@ abstract class LimitBase {
 
     <T> LimitAlgorithm.Result<T> doCall(Callable<T> callable) throws Exception {
 
-        LimitAlgorithm.Outcome outcome = doTryAcquireOutcome(true);
+        LimitAlgorithm.Outcome outcome = doTryAcquireOutcome(true, null);
 
         if (!(outcome instanceof LimitAlgorithm.Outcome.Accepted accepted)) {
             throw new LimitException(limitExceptionMessage, outcome);
@@ -47,5 +47,5 @@ abstract class LimitBase {
         }
     }
 
-    abstract LimitAlgorithm.Outcome doTryAcquireOutcome(boolean wait);
+    abstract LimitAlgorithm.Outcome doTryAcquireOutcome(boolean wait, LimitCancellation cancellation);
 }

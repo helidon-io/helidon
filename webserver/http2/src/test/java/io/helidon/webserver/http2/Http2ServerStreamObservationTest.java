@@ -18,16 +18,21 @@ package io.helidon.webserver.http2;
 
 import java.io.IOException;
 import java.io.UncheckedIOException;
+import java.net.SocketTimeoutException;
 import java.time.Duration;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Optional;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicReference;
 
 import io.helidon.common.buffers.BufferData;
 import io.helidon.common.buffers.DataWriter;
+import io.helidon.common.concurrency.limits.Limit;
+import io.helidon.common.concurrency.limits.LimitAlgorithm;
+import io.helidon.common.socket.SocketWriterException;
 import io.helidon.http.HeaderNames;
 import io.helidon.http.HttpPrologue;
 import io.helidon.http.HttpTransportObserver.ConnectionObservation;
@@ -38,6 +43,7 @@ import io.helidon.http.Method;
 import io.helidon.http.RequestException;
 import io.helidon.http.Status;
 import io.helidon.http.WritableHeaders;
+import io.helidon.http.encoding.ContentEncodingContext;
 import io.helidon.http.http2.ConnectionFlowControl;
 import io.helidon.http.http2.FlowControl;
 import io.helidon.http.http2.Http2ConnectionWriter;
@@ -80,10 +86,86 @@ import static org.mockito.ArgumentMatchers.anyInt;
 import static org.mockito.Mockito.doAnswer;
 import static org.mockito.Mockito.doThrow;
 import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.never;
+import static org.mockito.Mockito.verify;
+import static org.mockito.Mockito.verifyNoInteractions;
 import static org.mockito.Mockito.when;
 
 class Http2ServerStreamObservationTest {
     private static final int STREAM_ID = 1;
+
+    @Test
+    void queuedStreamDoesNotStartAfterWriteTimeout() {
+        Http2StreamWriter writer = mock(Http2StreamWriter.class);
+        Http2SubProtocolSelector selector = mock(Http2SubProtocolSelector.class);
+        var fixture = fixture(writer, List.of(selector));
+        fixture.stream().headers(requestHeaders(), true);
+        when(fixture.stream().connectionContext().writeTimedOut()).thenReturn(true);
+
+        SocketWriterException exception = assertThrows(SocketWriterException.class, fixture.stream()::run);
+
+        assertAll(
+                () -> assertThat(exception.getCause(), instanceOf(SocketTimeoutException.class)),
+                () -> assertThat(fixture.stream().streamState(), is(Http2StreamState.CLOSED)),
+                () -> assertThat(fixture.outcomes(), is(List.of(StreamOutcome.ERROR)))
+        );
+        verifyNoInteractions(selector, writer);
+    }
+
+    @Test
+    void writeTimeoutDuringSubProtocolSelectionSkipsInitialization() {
+        Http2StreamWriter writer = mock(Http2StreamWriter.class);
+        var handler = completedHandler();
+        Http2SubProtocolSelector selector = (ctx, _, _, _, _, _, _, _, _, _) -> {
+            when(ctx.writeTimedOut()).thenReturn(true);
+            return new SubProtocolResult(true, handler);
+        };
+        var fixture = fixture(writer, List.of(selector));
+        fixture.stream().headers(requestHeaders(), true);
+
+        SocketWriterException failure = assertThrows(SocketWriterException.class, fixture.stream()::run);
+
+        fixture.streams().doMaintenance();
+        assertAll(
+                () -> assertThat(failure.getCause(), instanceOf(SocketTimeoutException.class)),
+                () -> assertThat(fixture.streams().get(STREAM_ID), nullValue()),
+                () -> assertThat(fixture.outcomes(), is(List.of(StreamOutcome.ERROR)))
+        );
+        verify(handler, never()).init();
+        verify(handler).close();
+        verify(handler).streamFinished();
+        verifyNoInteractions(writer);
+    }
+
+    @Test
+    void writeTimeoutWhileWaitingForRequestLimitDropsPermit() {
+        Http2StreamWriter writer = mock(Http2StreamWriter.class);
+        var fixture = fixture(writer, List.of());
+        fixture.stream().headers(requestHeaders(), true);
+        ConnectionContext context = fixture.stream().connectionContext();
+        when(context.listenerContext().contentEncodingContext()).thenReturn(mock(ContentEncodingContext.class));
+        var timedOut = new AtomicBoolean();
+        when(context.writeTimedOut()).thenAnswer(_ -> timedOut.get());
+        Limit limit = mock(Limit.class);
+        LimitAlgorithm.Token permit = mock(LimitAlgorithm.Token.class);
+        when(limit.tryAcquireOutcome(true)).thenAnswer(_ -> {
+            timedOut.set(true);
+            return LimitAlgorithm.Outcome.immediateAcceptance("test", "test", permit);
+        });
+        fixture.stream().requestLimit(limit);
+
+        SocketWriterException exception = assertThrows(SocketWriterException.class, fixture.stream()::run);
+
+        assertAll(
+                () -> assertThat(exception.getCause(), instanceOf(SocketTimeoutException.class)),
+                () -> assertThat(fixture.stream().streamState(), is(Http2StreamState.CLOSED)),
+                () -> assertThat(fixture.outcomes(), is(List.of(StreamOutcome.ERROR)))
+        );
+        verify(permit).dropped();
+        verify(permit, never()).success();
+        verify(permit, never()).ignore();
+        verifyNoInteractions(writer);
+    }
 
     @Test
     void responseWaitsForEmptyRequestEnd() {
@@ -417,7 +499,7 @@ class Http2ServerStreamObservationTest {
         var transportObservation = new Http2TransportObservation(observation);
         stream.observe(transportObservation, initiallyRemoteEnded);
         stream.prologue(prologue(Method.GET));
-        return new Fixture(stream, outcomes, transportObservation);
+        return new Fixture(stream, outcomes, transportObservation, streams);
     }
 
     private static Http2SubProtocolSelector.SubProtocolHandler completedHandler() {
@@ -486,6 +568,7 @@ class Http2ServerStreamObservationTest {
 
     private record Fixture(Http2ServerStream stream,
                            List<StreamOutcome> outcomes,
-                           Http2TransportObservation observation) {
+                           Http2TransportObservation observation,
+                           Http2ConnectionStreams streams) {
     }
 }

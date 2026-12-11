@@ -18,6 +18,7 @@ package io.helidon.webserver.websocket;
 
 import java.io.UncheckedIOException;
 import java.lang.System.Logger.Level;
+import java.net.SocketTimeoutException;
 import java.nio.charset.StandardCharsets;
 import java.time.Duration;
 import java.time.ZonedDateTime;
@@ -178,12 +179,14 @@ public class WsConnection implements ServerConnection, WsSession {
         }
 
         while (canRun) {
+            checkWriteTimeout();
             readingNetwork = true;
             ClientWsFrame frame = readFrame();
             readingNetwork = false;
             lastRequestTimestamp = DateTime.timestamp();
             try {
                 boolean result = limit.call(() -> {
+                    checkWriteTimeout();
                     try {
                         return processFrame(frame);
                     } catch (WsCloseException e) {
@@ -205,6 +208,7 @@ public class WsConnection implements ServerConnection, WsSession {
                 if (pendingClose != null) {
                     throw e;
                 }
+                checkWriteTimeout();
                 listener.onClose(this, WsCloseCodes.TRY_AGAIN_LATER, "Too Many Concurrent Requests");
                 close(WsCloseCodes.TRY_AGAIN_LATER, "Too Many Concurrent Requests");
                 return;
@@ -284,8 +288,15 @@ public class WsConnection implements ServerConnection, WsSession {
     }
 
     private WsSession sendClose(int code, String reason) {
+        return sendClose(code, reason, false);
+    }
+
+    private WsSession sendClose(int code, String reason, boolean skipIfTimedOut) {
         sendLock.lock();
         try {
+            if (skipIfTimedOut && ctx.writeTimedOut()) {
+                return this;
+            }
             byte[] reasonBytes = reason.getBytes(StandardCharsets.UTF_8);
             BufferData bufferData = BufferData.create(2 + reasonBytes.length);
             bufferData.writeInt16(code);
@@ -343,6 +354,13 @@ public class WsConnection implements ServerConnection, WsSession {
     @Override
     public HttpPrologue prologue() {
         return prologue;
+    }
+
+    private void checkWriteTimeout() {
+        if (ctx.writeTimedOut()) {
+            throw new CloseConnectionException("WebSocket connection closed",
+                                               new SocketTimeoutException("Socket write timed out"));
+        }
     }
 
     private boolean processFrame(ClientWsFrame frame) {
@@ -415,7 +433,7 @@ public class WsConnection implements ServerConnection, WsSession {
                 }
             } finally {
                 if (sendClose) {
-                    sendClose(e.closeCode(), e.getMessage());
+                    sendClose(e.closeCode(), e.getMessage(), true);
                 }
             }
             throw new CloseConnectionException("WebSocket failed to read client frame", e);
