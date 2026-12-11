@@ -32,12 +32,12 @@ import io.helidon.common.Api;
 @Api.Stable
 public interface AnnotationProperty {
     /**
-     * Create a new annotation property.
+     * Creates an annotation property.
      *
-     * @param value value of the property, must be one of the supported types, see
-     *              {@link Annotation}. An existing property retains its value and explicit status.
-     * @return a new annotation property
-     * @throws NullPointerException if {@code value} is {@code null}
+     * @param value The value uses a type supported by {@link Annotation}.
+     *              An existing property retains its value and explicit status.
+     * @return The annotation property retains the supplied value.
+     * @throws NullPointerException The value is null.
      * @see io.helidon.common.types.Annotation.BuilderBase#property(String, Object)
      */
     static AnnotationProperty create(Object value) {
@@ -49,10 +49,10 @@ public interface AnnotationProperty {
      * Creates an annotation property with its declaration provenance.
      * The explicit status does not affect value equality, hash codes, or rendering.
      *
-     * @param value value of the property, using the types supported by {@link Annotation}
-     * @param explicit whether the annotation declaration supplies the value instead of using its default
-     * @return a new annotation property
-     * @throws NullPointerException if {@code value} is {@code null}
+     * @param value The value uses a type supported by {@link Annotation}.
+     * @param explicit Set to {@code true} when the annotation declaration supplies the value instead of using its default.
+     * @return The annotation property retains the supplied value and explicit status.
+     * @throws NullPointerException The value is null.
      */
     static AnnotationProperty create(Object value, boolean explicit) {
         Objects.requireNonNull(value);
@@ -116,7 +116,7 @@ public interface AnnotationProperty {
      * supplied value even when their values are equal. Properties created without
      * declaration provenance, including existing implementations, are explicit.
      *
-     * @return whether the property is explicit
+     * @return The result is {@code true} when the annotation declaration explicitly supplies this property.
      */
     default boolean explicit() {
         return true;
