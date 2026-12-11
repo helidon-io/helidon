@@ -52,6 +52,8 @@ public final class TlsNioSocket extends NioSocket {
     private ByteBuffer myNetData;
     private ByteBuffer peerNetData;
     private boolean closed;
+    private volatile boolean initialHandshakeComplete;
+    private volatile boolean inboundClosed;
 
     private volatile PeerInfo localPeer;
     private volatile PeerInfo remotePeer;
@@ -158,8 +160,10 @@ public final class TlsNioSocket extends NioSocket {
                 SSLEngineResult.Status status = result.getStatus();
 
                 if (status == SSLEngineResult.Status.CLOSED) {
-                    doClosure();
-                    return appBytes();
+                    if (!inboundClosed) {
+                        doClosure();
+                    }
+                    return peerAppData.position() == 0 ? null : appBytes();
                 }
 
                 SSLEngineResult.HandshakeStatus handshakeStatus = result.getHandshakeStatus();
@@ -212,6 +216,11 @@ public final class TlsNioSocket extends NioSocket {
         }
     }
 
+    @Override
+    public boolean isConnected() {
+        return !closed && !inboundClosed && super.isConnected();
+    }
+
     Optional<Principal> tlsPeerPrincipal() {
         try {
             return Optional.of(engine.getSession().getPeerPrincipal());
@@ -258,7 +267,7 @@ public final class TlsNioSocket extends NioSocket {
     private SSLEngineResult receiveAndUnwrap() throws SSLException {
         SSLEngineResult result;
         SSLEngineResult.Status status;
-        if (closed) {
+        if (closed || inboundClosed) {
             throw new DataReader.InsufficientDataAvailableException();
         }
         boolean needData;
@@ -296,8 +305,15 @@ public final class TlsNioSocket extends NioSocket {
                 peerAppData = reallocate(peerAppData, engine.getSession().getApplicationBufferSize(), true);
                 needData = false;
             } else if (status == SSLEngineResult.Status.CLOSED) {
-                closed = true;
-                peerAppData.flip();
+                // TLS 1.3 close_notify ends the peer's writes. Allow pending local writes to finish.
+                if (initialHandshakeComplete
+                        && result.getHandshakeStatus() == SSLEngineResult.HandshakeStatus.NOT_HANDSHAKING
+                        && !engine.isOutboundDone()
+                        && "TLSv1.3".equals(engine.getSession().getProtocol())) {
+                    inboundClosed = true;
+                } else {
+                    closed = true;
+                }
                 return result;
             }
         } while (status != SSLEngineResult.Status.OK);
@@ -344,6 +360,9 @@ public final class TlsNioSocket extends NioSocket {
                 }
 
                 status = result.getHandshakeStatus();
+            }
+            if (!closed) {
+                initialHandshakeComplete = true;
             }
         } finally {
             handshakeLock.unlock();
