@@ -1,0 +1,275 @@
+/*
+ * Copyright (c) 2026 Oracle and/or its affiliates.
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+package io.helidon.common.concurrency.limits;
+
+import java.io.Serial;
+import java.time.Duration;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.FutureTask;
+import java.util.concurrent.Semaphore;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicInteger;
+
+import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.EnumSource;
+
+import static org.hamcrest.CoreMatchers.instanceOf;
+import static org.hamcrest.CoreMatchers.is;
+import static org.hamcrest.MatcherAssert.assertThat;
+import static org.junit.jupiter.api.Assertions.assertTimeoutPreemptively;
+
+class LimitCancellationTest {
+    private static final Duration QUEUE_TIMEOUT = Duration.ofMinutes(1);
+    private static final Duration TEST_TIMEOUT = Duration.ofSeconds(5);
+
+    @ParameterizedTest
+    @EnumSource(Kind.class)
+    void cancelledWaitDoesNotAffectImmediateAdmission(Kind kind) {
+        Limit limit = kind.create(new Semaphore(1));
+        LimitCancellation cancellation = LimitCancellation.create();
+        cancellation.cancel();
+
+        var outcome = limit.tryAcquireOutcome(cancellation);
+
+        assertThat(outcome.disposition(), is(LimitAlgorithm.Outcome.Disposition.ACCEPTED));
+        assertThat(outcome.timing(), is(LimitAlgorithm.Outcome.Timing.IMMEDIATE));
+        ((LimitAlgorithm.Outcome.Accepted) outcome).token().ignore();
+        assertThat(Thread.currentThread().isInterrupted(), is(false));
+    }
+
+    @ParameterizedTest
+    @EnumSource(Kind.class)
+    void cancellationBeforeContendedAdmissionPreventsWaiting(Kind kind) {
+        Limit limit = kind.create(new Semaphore(1));
+        var held = (LimitAlgorithm.Outcome.Accepted) limit.tryAcquireOutcome(true);
+        LimitCancellation cancellation = LimitCancellation.create();
+        cancellation.cancel();
+        try {
+            var outcome = assertTimeoutPreemptively(TEST_TIMEOUT, () -> limit.tryAcquireOutcome(cancellation));
+
+            assertThat(outcome.disposition(), is(LimitAlgorithm.Outcome.Disposition.REJECTED));
+            assertThat(outcome.timing(), is(LimitAlgorithm.Outcome.Timing.DEFERRED));
+        } finally {
+            held.token().ignore();
+        }
+    }
+
+    @ParameterizedTest
+    @EnumSource(value = Kind.class, names = {"FIXED", "THROUGHPUT"})
+    void cancellationWakesBlockedAdmission(Kind kind) throws Exception {
+        var semaphore = new WaitingSemaphore();
+        Limit limit = kind.create(semaphore);
+        LimitCancellation cancellation = LimitCancellation.create();
+        var acquisition = new FutureTask<>(() -> limit.tryAcquireOutcome(cancellation));
+        Thread waiter = Thread.ofVirtual().start(acquisition);
+        try {
+            assertThat("Admission reached the blocking semaphore acquisition",
+                       semaphore.waiting.await(5, TimeUnit.SECONDS),
+                       is(true));
+
+            cancellation.cancel();
+
+            var outcome = acquisition.get(5, TimeUnit.SECONDS);
+            assertThat(outcome.disposition(), is(LimitAlgorithm.Outcome.Disposition.REJECTED));
+            assertThat(outcome.timing(), is(LimitAlgorithm.Outcome.Timing.DEFERRED));
+            assertThat(semaphore.availablePermits(), is(0));
+            assertThat("Cancellation records one rejected acquisition",
+                       ((SemaphoreLimitBase) limit).rejectedRequests().get(),
+                       is(1));
+        } finally {
+            waiter.interrupt();
+            waiter.join(TEST_TIMEOUT);
+        }
+    }
+
+    @Test
+    void cancellationWakesContendedAimdAdmission() throws Exception {
+        CountDownLatch startingWait = new CountDownLatch(1);
+        AtomicInteger clockCalls = new AtomicInteger();
+        Limit limit = AimdLimit.builder()
+                .initialLimit(1)
+                .minLimit(1)
+                .maxLimit(1)
+                .queueLength(1)
+                .queueTimeout(QUEUE_TIMEOUT)
+                .clock(() -> {
+                    if (clockCalls.incrementAndGet() == 2) {
+                        startingWait.countDown();
+                    }
+                    return 0L;
+                })
+                .build();
+        var held = (LimitAlgorithm.Outcome.Accepted) limit.tryAcquireOutcome(true);
+        LimitCancellation cancellation = LimitCancellation.create();
+        var acquisition = new FutureTask<>(() -> limit.tryAcquireOutcome(cancellation));
+        Thread waiter = Thread.ofVirtual().start(acquisition);
+        try {
+            assertThat("AIMD admission reached its queue path", startingWait.await(5, TimeUnit.SECONDS), is(true));
+
+            cancellation.cancel();
+
+            var outcome = acquisition.get(5, TimeUnit.SECONDS);
+            assertThat(outcome.disposition(), is(LimitAlgorithm.Outcome.Disposition.REJECTED));
+            assertThat(outcome.timing(), is(LimitAlgorithm.Outcome.Timing.DEFERRED));
+        } finally {
+            waiter.interrupt();
+            waiter.join(TEST_TIMEOUT);
+            held.token().ignore();
+        }
+    }
+
+    @ParameterizedTest
+    @EnumSource(value = Kind.class, names = {"FIXED", "THROUGHPUT"})
+    void completedAdmissionIsUnregisteredBeforeApplicationWork(Kind kind) throws Exception {
+        CountDownLatch finish = new CountDownLatch(1);
+        var semaphore = new WaitingSemaphore();
+        Limit limit = kind.create(semaphore);
+        LimitCancellation cancellation = LimitCancellation.create();
+        var acquired = new CompletableFuture<LimitAlgorithm.Outcome>();
+        var application = new FutureTask<>(() -> {
+            acquired.complete(limit.tryAcquireOutcome(cancellation));
+            return finish.await(5, TimeUnit.SECONDS);
+        });
+        Thread waiter = Thread.ofVirtual().start(application);
+        try {
+            assertThat("Admission reached the blocking semaphore acquisition",
+                       semaphore.waiting.await(5, TimeUnit.SECONDS),
+                       is(true));
+            semaphore.release();
+            var outcome = acquired.get(5, TimeUnit.SECONDS);
+            assertThat(outcome, instanceOf(LimitAlgorithm.Outcome.Accepted.class));
+
+            cancellation.cancel();
+            finish.countDown();
+
+            assertThat("Cancellation cannot interrupt subsequent application work",
+                       application.get(5, TimeUnit.SECONDS),
+                       is(true));
+            ((LimitAlgorithm.Outcome.Accepted) outcome).token().ignore();
+        } finally {
+            finish.countDown();
+            waiter.interrupt();
+            waiter.join(TEST_TIMEOUT);
+        }
+    }
+
+    @Test
+    void defaultCancellationOverloadInvokesExistingCustomAcquisitionOnce() {
+        LegacyLimit limit = new LegacyLimit();
+        LimitCancellation cancellation = LimitCancellation.create();
+
+        var outcome = limit.tryAcquireOutcome(cancellation);
+        cancellation.cancel();
+
+        assertThat(outcome.disposition(), is(LimitAlgorithm.Outcome.Disposition.ACCEPTED));
+        assertThat(limit.acquisitions, is(1));
+        assertThat(limit.waitRequested, is(true));
+        assertThat("A completed custom acquisition is unregistered", Thread.interrupted(), is(false));
+        ((LimitAlgorithm.Outcome.Accepted) outcome).token().ignore();
+    }
+
+    @Test
+    void defaultCancellationOverloadSkipsCustomAcquisitionWhenAlreadyCancelled() {
+        LegacyLimit limit = new LegacyLimit();
+        LimitCancellation cancellation = LimitCancellation.create();
+        cancellation.cancel();
+
+        var outcome = limit.tryAcquireOutcome(cancellation);
+
+        assertThat(outcome.disposition(), is(LimitAlgorithm.Outcome.Disposition.REJECTED));
+        assertThat(limit.acquisitions, is(0));
+        assertThat("Pre-cancelled admission does not interrupt the caller", Thread.interrupted(), is(false));
+    }
+
+    private static final class WaitingSemaphore extends Semaphore {
+        @Serial
+        private static final long serialVersionUID = 1L;
+        private final CountDownLatch waiting = new CountDownLatch(1);
+
+        private WaitingSemaphore() {
+            super(0);
+        }
+
+        @Override
+        public boolean tryAcquire(long timeout, TimeUnit unit) throws InterruptedException {
+            waiting.countDown();
+            return super.tryAcquire(timeout, unit);
+        }
+    }
+
+    private static final class LegacyLimit implements Limit {
+        private final Limit delegate = FixedLimit.create();
+        private int acquisitions;
+        private boolean waitRequested;
+
+        @Override
+        public Limit copy() {
+            return new LegacyLimit();
+        }
+
+        @Override
+        public String name() {
+            return "legacy";
+        }
+
+        @Override
+        public String type() {
+            return "legacy";
+        }
+
+        @Override
+        public Outcome tryAcquireOutcome(boolean wait) {
+            this.waitRequested = wait;
+            acquisitions++;
+            return delegate.tryAcquireOutcome(wait);
+        }
+    }
+
+    private enum Kind {
+        FIXED,
+        THROUGHPUT,
+        AIMD;
+
+        Limit create(Semaphore semaphore) {
+            return switch (this) {
+                case FIXED -> FixedLimit.builder()
+                        .semaphore(semaphore)
+                        .queueLength(1)
+                        .queueTimeout(QUEUE_TIMEOUT)
+                        .build();
+                case THROUGHPUT -> ThroughputLimit.builder()
+                        .semaphore(semaphore)
+                        .amount(1)
+                        .duration(Duration.ofDays(1))
+                        .clock(() -> 0L)
+                        .queueLength(1)
+                        .queueTimeout(QUEUE_TIMEOUT)
+                        .build();
+                case AIMD -> AimdLimit.builder()
+                        .initialLimit(1)
+                        .minLimit(1)
+                        .maxLimit(1)
+                        .queueLength(1)
+                        .queueTimeout(QUEUE_TIMEOUT)
+                        .clock(() -> 0L)
+                        .build();
+            };
+        }
+    }
+}
