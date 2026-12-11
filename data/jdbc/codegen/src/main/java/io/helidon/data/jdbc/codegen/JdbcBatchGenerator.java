@@ -33,11 +33,12 @@ final class JdbcBatchGenerator {
     static final List<TypeName> ADAPTER_TYPES = List.of(
             JdbcCodegenTypes.ITERABLE,
             JdbcCodegenTypes.ITERATOR,
-            JdbcCodegenTypes.INT_STREAM,
-            JdbcCodegenTypes.OBJECTS,
             JdbcCodegenTypes.ILLEGAL_ARGUMENT_EXCEPTION,
             JdbcCodegenTypes.NO_SUCH_ELEMENT_EXCEPTION,
-            JdbcCodegenTypes.JDBC_CLIENT,
+            JdbcCodegenTypes.JDBC_CLIENT);
+    static final Set<TypeName> STATIC_QUALIFIER_TYPES = Set.of(
+            JdbcCodegenTypes.INT_STREAM,
+            JdbcCodegenTypes.OBJECTS,
             JdbcCodegenTypes.GENERATED_JDBC_DATA,
             JdbcCodegenTypes.JDBC_TYPE);
 
@@ -45,7 +46,7 @@ final class JdbcBatchGenerator {
     }
 
     static void generate(JdbcMethodPlan plan, Method.Builder method, Map<String, String> parameterNames,
-                         Set<String> names, String statement) {
+                         Set<String> names, String statement, JdbcBatchSupport support) {
         JdbcBatchPlan batch = plan.batchPlan();
         names.add(statement);
         String rows = unique(names, "rows");
@@ -53,11 +54,12 @@ final class JdbcBatchGenerator {
         String row = unique(names, "row");
         String index = unique(names, "index");
         String rowType = TypeNames.OBJECT.resolvedName() + "[]";
+        TypeName nullChecks = support.owner(JdbcCodegenTypes.OBJECTS);
         List<String> iterators = new ArrayList<>();
         List<String> elements = new ArrayList<>();
         List<String> available = new ArrayList<>();
         for (JdbcBatchPlan.Source source : batch.sources()) {
-            method.addContent(JdbcCodegenTypes.OBJECTS).addContent(".requireNonNull(")
+            method.addContent(nullChecks).addContent(".requireNonNull(")
                     .addContent(parameterNames.get(source.parameter().elementName()))
                     .addContentLine(", \"The batch source must not be null.\");");
             iterators.add(unique(names, "iterator"));
@@ -68,7 +70,7 @@ final class JdbcBatchGenerator {
         if (plan.configured()) {
             method.addContent("this.").addContent(plan.sqlFieldName()).addContentLine(".get();");
         } else {
-            method.addContent(JdbcCodegenTypes.GENERATED_JDBC_DATA).addContent(".createGenerated(")
+            method.addContent(support.owner(JdbcCodegenTypes.GENERATED_JDBC_DATA)).addContent(".createGenerated(")
                     .addContent(JdbcCodegenConstants.JDBC_CLIENT_NAME).addContent(", " + plan.sqlFieldName() + ", ")
                     .addContent(String.valueOf(plan.parameterPlan().parameterCount())).addContentLine(");");
         }
@@ -87,14 +89,14 @@ final class JdbcBatchGenerator {
             }
             method.addContent("> " + iterators.get(i) + " = ");
             if (source.array()) {
-                method.addContent(JdbcCodegenTypes.INT_STREAM).addContent(".range(0, " + parameter + ".length)")
+                method.addContent(support.owner(JdbcCodegenTypes.INT_STREAM)).addContent(".range(0, " + parameter + ".length)")
                         .addContent(".mapToObj(" + index + " -> " + parameter + "[" + index + "]).iterator()");
             } else {
                 method.addContent(parameter + (source.iterable() ? ".iterator()" : ""));
             }
             method.addContentLine(";");
             if (source.iterable()) {
-                method.addContent(JdbcCodegenTypes.OBJECTS).addContent(".requireNonNull(" + iterators.get(i))
+                method.addContent(nullChecks).addContent(".requireNonNull(" + iterators.get(i))
                         .addContentLine(", \"The batch iterator must not be null.\");");
             }
         }
@@ -120,7 +122,7 @@ final class JdbcBatchGenerator {
             boolean record = !JdbcScalarTypes.isScalar(batch.sources().get(i).element());
             method.addContent("var " + elements.get(i) + " = ");
             if (record) {
-                method.addContent(JdbcCodegenTypes.OBJECTS).addContent(".requireNonNull(");
+                method.addContent(nullChecks).addContent(".requireNonNull(");
             }
             method.addContent(iterators.get(i) + ".next()");
             if (record) {
@@ -143,9 +145,9 @@ final class JdbcBatchGenerator {
         method.addContentLine(statement + ".executeBatch(" + rows + ", "
                 + (batch.batchSize() == 0 ? "" : batch.batchSize() + ", ")
                 + "(" + bindings + ", " + row + ") -> {");
-        method.addContent(JdbcCodegenTypes.OBJECTS).addContent(".requireNonNull(" + bindings)
+        method.addContent(nullChecks).addContent(".requireNonNull(" + bindings)
                 .addContentLine(", \"The batch bindings must not be null.\");")
-                .addContent(JdbcCodegenTypes.OBJECTS).addContent(".requireNonNull(" + row)
+                .addContent(nullChecks).addContent(".requireNonNull(" + row)
                 .addContentLine(", \"The batch item must not be null.\");");
         Map<TypedElementInfo, Integer> slots = new IdentityHashMap<>();
         for (int i = 0; i < batch.values().size(); i++) {
@@ -162,7 +164,8 @@ final class JdbcBatchGenerator {
                     method.addContent(String.valueOf(bind.position()));
                 }
                 method.addContent(", ")
-                        .addContent(JdbcCodegenTypes.JDBC_TYPE).addContentLine("." + bind.nullJdbcTypeConstant() + ");")
+                        .addContent(support.owner(JdbcCodegenTypes.JDBC_TYPE))
+                        .addContentLine("." + bind.nullJdbcTypeConstant() + ");")
                         .decreaseContentPadding().addContentLine("} else {");
             }
             method.addContent(bindings + ".bind(");

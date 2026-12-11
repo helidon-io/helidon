@@ -57,11 +57,13 @@ final class JdbcMethodGenerator {
      * @param codegenContext current code generation context
      * @param roundContext current generation round
      * @param repositoryInfo repository metadata
+     * @param className The name identifies the generated repository implementation.
      * @param classModel generated implementation
      */
     static void generate(CodegenContext codegenContext,
                          RoundContext roundContext,
                          RepositoryInfo repositoryInfo,
+                         TypeName className,
                          ClassModel.Builder classModel) {
         // Validate and name every method first so constructor dependencies and fields are complete before emission.
         List<TypedElementInfo> methods = JdbcTypeHierarchy.abstractMethods(repositoryInfo.interfaceInfo(), roundContext);
@@ -83,14 +85,56 @@ final class JdbcMethodGenerator {
         }
 
         Set<String> qualifiedPackagePrefixes = new HashSet<>();
-        if (plans.stream().anyMatch(plan -> plan.operation() == JdbcMethodPlan.Operation.BATCH)) {
-            Set<String> memberTypes = JdbcTypeHierarchy.inheritedMemberTypeNames(repositoryInfo.interfaceInfo());
-            for (TypeName type : JdbcBatchGenerator.ADAPTER_TYPES) {
-                if (memberTypes.contains(type.className())) {
-                    classModel.qualifyType(type);
-                    qualifiedPackagePrefixes.add(type.packageName().split("\\.", 2)[0]);
+        final JdbcBatchSupport support;
+        List<JdbcMethodPlan> batchPlans = plans.stream()
+                .filter(plan -> plan.operation() == JdbcMethodPlan.Operation.BATCH)
+                .toList();
+        if (!batchPlans.isEmpty()) {
+            JdbcTypeHierarchy.MemberNames members = JdbcTypeHierarchy.visibleMemberNames(repositoryInfo.interfaceInfo());
+            Set<TypeName> hiddenOwners = new HashSet<>();
+            Set<TypeName> staticQualifiers = new HashSet<>(JdbcBatchGenerator.STATIC_QUALIFIER_TYPES);
+            if (batchPlans.stream().anyMatch(JdbcMethodPlan::configured)) {
+                staticQualifiers.addAll(JdbcRepositoryClassGenerator.CONFIGURATION_QUALIFIER_TYPES);
+            }
+            Set<TypeName> referencedTypes = new HashSet<>(JdbcBatchGenerator.ADAPTER_TYPES);
+            referencedTypes.addAll(staticQualifiers);
+            boolean hasArraySource = false;
+            for (JdbcMethodPlan plan : batchPlans) {
+                for (JdbcBatchPlan.Source source : plan.batchPlan().sources()) {
+                    JdbcTypeHierarchy.collectReferencedTypes(source.element(), referencedTypes);
+                    hasArraySource |= source.array();
                 }
             }
+            if (!hasArraySource) {
+                staticQualifiers.remove(JdbcCodegenTypes.INT_STREAM);
+            }
+            if (plans.stream().flatMap(plan -> plan.parameterPlan().binds().stream())
+                    .noneMatch(JdbcSqlParameterPlan.Bind::nullable)) {
+                staticQualifiers.remove(JdbcCodegenTypes.JDBC_TYPE);
+            }
+            for (TypeName type : referencedTypes) {
+                String leadingName = type.enclosingNames().isEmpty() ? type.className() : type.enclosingNames().getFirst();
+                boolean staticQualifier = staticQualifiers.contains(type);
+                if (members.types().contains(leadingName) || (staticQualifier && members.fields().contains(leadingName))) {
+                    classModel.qualifyType(type);
+                    if (staticQualifier) {
+                        String prefix = type.packageName().split("\\.", 2)[0];
+                        if (members.fields().contains(prefix) || members.types().contains(prefix)) {
+                            hiddenOwners.add(type);
+                        } else {
+                            qualifiedPackagePrefixes.add(prefix);
+                        }
+                    }
+                }
+            }
+            if (hiddenOwners.isEmpty()) {
+                support = JdbcBatchSupport.DIRECT;
+            } else {
+                support = JdbcBatchSupport.generate(roundContext, repositoryInfo.interfaceInfo(), className,
+                                                    members, referencedTypes, hiddenOwners, plans);
+            }
+        } else {
+            support = JdbcBatchSupport.DIRECT;
         }
 
         int nullableBindCount = 0;
@@ -121,7 +165,7 @@ final class JdbcMethodGenerator {
         }
 
         List<MapperDependency> mapperDependencies = mapperDependencies(plans, classModel);
-        JdbcRepositoryClassGenerator.generateConstructor(classModel, repositoryInfo, mapperDependencies, plans);
+        JdbcRepositoryClassGenerator.generateConstructor(classModel, repositoryInfo, mapperDependencies, plans, support);
         Map<ResolvedType, JdbcMethodPlan> recordMappers = new LinkedHashMap<>();
         for (JdbcMethodPlan plan : plans) {
             if (plan.reference() == null) {
@@ -147,10 +191,11 @@ final class JdbcMethodGenerator {
                     plan.mapperFieldName(firstPlan.mapperFieldName());
                 }
             }
-            classModel.addMethod(method -> generateMethod(plan, method, bindParameterMethodName, qualifiedPackagePrefixes));
+            classModel.addMethod(method -> generateMethod(plan, method, bindParameterMethodName,
+                                                           qualifiedPackagePrefixes, support));
         }
         if (bindParameterMethodName != null) {
-            classModel.addMethod(method -> generateBindParameter(method, bindParameterMethodName));
+            classModel.addMethod(method -> generateBindParameter(method, bindParameterMethodName, support));
         }
     }
 
@@ -230,11 +275,13 @@ final class JdbcMethodGenerator {
      * @param method generated method
      * @param bindParameterMethodName shared nullable-bind helper, or {@code null} to emit the branch inline
      * @param qualifiedPackagePrefixes package prefixes used to qualify types hidden by repository members
+     * @param support The support resolves calls and constants hidden by inherited names.
      */
     private static void generateMethod(JdbcMethodPlan plan,
                                        Method.Builder method,
                                        String bindParameterMethodName,
-                                       Set<String> qualifiedPackagePrefixes) {
+                                       Set<String> qualifiedPackagePrefixes,
+                                       JdbcBatchSupport support) {
         method.name(plan.method().elementName())
                 .returnType(plan.method().typeName())
                 .addAnnotation(Annotation.create(Override.class));
@@ -279,7 +326,7 @@ final class JdbcMethodGenerator {
             statementName = JdbcCodegenConstants.JDBC_STATEMENT_NAME + statementNameSuffix++;
         }
         if (plan.operation() == JdbcMethodPlan.Operation.BATCH) {
-            JdbcBatchGenerator.generate(plan, method, parameterNames, generatedParameterNames, statementName);
+            JdbcBatchGenerator.generate(plan, method, parameterNames, generatedParameterNames, statementName, support);
             return;
         }
         method.addContent(JdbcCodegenTypes.JDBC_CLIENT_STATEMENT)
@@ -289,7 +336,7 @@ final class JdbcMethodGenerator {
         if (plan.reference() != null) {
             method.addContent("this.").addContent(plan.sqlFieldName()).addContentLine(".get();");
         } else {
-            method.addContent(JdbcCodegenTypes.GENERATED_JDBC_DATA)
+            method.addContent(support.owner(JdbcCodegenTypes.GENERATED_JDBC_DATA))
                     .addContent(".createGenerated(")
                     .addContent(JdbcCodegenConstants.JDBC_CLIENT_NAME)
                     .addContent(", ")
@@ -299,7 +346,7 @@ final class JdbcMethodGenerator {
                     .addContentLine(");");
         }
         for (JdbcSqlParameterPlan.Bind bind : plan.parameterPlan().binds()) {
-            addBind(method, statementName, parameterNames, bind, plan.configured() ? null : bindParameterMethodName);
+            addBind(method, statementName, parameterNames, bind, plan.configured() ? null : bindParameterMethodName, support);
         }
         addTerminal(plan, method, statementName);
     }
@@ -312,12 +359,14 @@ final class JdbcMethodGenerator {
      * @param parameterNames source-to-generated parameter names
      * @param bind physical bind
      * @param bindParameterMethodName shared nullable-bind helper, or {@code null} to emit the branch inline
+     * @param support The support resolves calls and constants hidden by inherited names.
      */
     private static void addBind(Method.Builder method,
                                 String statementName,
                                 Map<String, String> parameterNames,
                                 JdbcSqlParameterPlan.Bind bind,
-                                String bindParameterMethodName) {
+                                String bindParameterMethodName,
+                                JdbcBatchSupport support) {
         String parameterName = parameterNames.get(bind.parameter().elementName());
         String destination = bind.position() == 0
                 ? "\"" + JdbcSqlParameterPlan.effectiveName(bind.parameter()) + "\""
@@ -342,7 +391,7 @@ final class JdbcMethodGenerator {
                     .addContent(", ")
                     .addContent(parameterName)
                     .addContent(", ")
-                    .addContent(JdbcCodegenTypes.JDBC_TYPE)
+                    .addContent(support.owner(JdbcCodegenTypes.JDBC_TYPE))
                     .addContent(".")
                     .addContent(bind.nullJdbcTypeConstant())
                     .addContentLine(");");
@@ -351,13 +400,13 @@ final class JdbcMethodGenerator {
         method.addContent("if (")
                 .addContent(parameterName)
                 .addContentLine(" == null) {")
-                .addContent(JdbcCodegenTypes.GENERATED_JDBC_DATA)
+                .addContent(support.owner(JdbcCodegenTypes.GENERATED_JDBC_DATA))
                 .addContent(".bindNull(")
                 .addContent(statementName)
                 .addContent(", ")
                 .addContent(destination)
                 .addContent(", ")
-                .addContent(JdbcCodegenTypes.JDBC_TYPE)
+                .addContent(support.owner(JdbcCodegenTypes.JDBC_TYPE))
                 .addContent(".")
                 .addContent(bind.nullJdbcTypeConstant())
                 .addContentLine(");")
@@ -378,8 +427,9 @@ final class JdbcMethodGenerator {
      *
      * @param method generated helper method
      * @param methodName collision-safe helper name
+     * @param support The support resolves the typed null binding call.
      */
-    private static void generateBindParameter(Method.Builder method, String methodName) {
+    private static void generateBindParameter(Method.Builder method, String methodName, JdbcBatchSupport support) {
         method.name(methodName)
                 .accessModifier(AccessModifier.PRIVATE)
                 .addParameter(parameter -> parameter.name("statement")
@@ -391,7 +441,7 @@ final class JdbcMethodGenerator {
                 .addParameter(parameter -> parameter.name("nullType")
                         .type(JdbcCodegenTypes.JDBC_TYPE))
                 .addContentLine("if (value == null) {")
-                .addContent(JdbcCodegenTypes.GENERATED_JDBC_DATA)
+                .addContent(support.owner(JdbcCodegenTypes.GENERATED_JDBC_DATA))
                 .addContentLine(".bindNull(statement, index, nullType);")
                 .decreaseContentPadding()
                 .addContentLine("} else {")

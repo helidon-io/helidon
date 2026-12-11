@@ -1804,39 +1804,54 @@ class JdbcBatchGenerationTest {
 
     @Test
     void compilesBatchWithInheritedAdapterTypeNames() throws IOException {
+        assertAdapterCompiles("inherited types", """
+                record Objects(int id) { }
+                record IntStream(int id) { }
+                record IllegalArgumentException(int id) { }
+                record NoSuchElementException(int id) { }
+                record JdbcClient(int id) { }
+                record GeneratedJdbcData(int id) { }
+                record JDBCType(int id) { }
+                """);
+    }
+
+    @Test
+    void compilesBatchWithInheritedElementTypeNames() {
         for (boolean configured : List.of(false, true)) {
-            String sql = configured ? "${app.insert:INSERT INTO T VALUES (:java, :io)}" : "INSERT INTO T VALUES (:java, :io)";
+            String sql = configured ? "${app.insert:INSERT INTO T VALUES (?)}" : "INSERT INTO T VALUES (?)";
             TestCompiler.Result result = compile("BatchRepository.java", """
                     package example;
                     import io.helidon.data.Data;
                     import io.helidon.data.jdbc.Jdbc;
+                    import io.helidon.data.jdbc.JdbcClient;
                     interface Parent {
-                        record Objects(int id) { }
-                        record IntStream(int id) { }
-                        record IllegalArgumentException(int id) { }
-                        record NoSuchElementException(int id) { }
-                        record JdbcClient(int id) { }
-                        record GeneratedJdbcData(int id) { }
-                        record JDBCType(int id) { }
+                        record LocalDate(int id) { }
+                        interface Dates extends Iterable<java.time.LocalDate> { }
                     }
                     @Data.Repository @Data.Provider("jdbc")
                     interface BatchRepository extends Parent {
                         @Jdbc.Statement("%s")
-                        io.helidon.data.jdbc.JdbcClient.BatchResult insert(int[] java, Iterable<String> io);
-                        @Jdbc.Statement("UPDATE T SET NAME = :java WHERE LABEL = :io")
-                        @Jdbc.Execution(Jdbc.ExecutionType.UPDATE)
-                        int update(String java, String io);
+                        JdbcClient.BatchResult insert(Dates dates);
                     }
                     """.formatted(sql));
-            String sqlKind = configured ? "configured SQL" : "literal SQL";
-            assertThat("The batch adapter types must resolve with " + sqlKind + ".\n" + result.diagnostics(),
+            assertThat("The resolved date element must compile with configured=" + configured + ".\n" + result.diagnostics(),
                        result.success(), is(true));
-            if (configured) {
-                String source = Files.readString(result.sourceOutput().resolve("example/BatchRepository__Jdbc.java"));
-                assertThat("Configured batch array bind name", source, containsString(".bind(\"java\","));
-                assertThat("Configured batch nullable bind name", source, containsString(".bindNull(\"io\","));
-            }
         }
+    }
+
+    @Test
+    void compilesBatchWithInheritedStaticQualifierFields() throws IOException {
+        String fields = """
+                int Objects = 1;
+                int IntStream = 2;
+                int GeneratedJdbcData = 3;
+                int JDBCType = 4;
+                int Config = 5;
+                int List = 6;
+                """;
+        assertAdapterCompiles("inherited fields", fields);
+        assertAdapterCompiles("inherited fields hiding package prefixes", fields + "int java = 7;\nint io = 8;\n");
+        assertAdapterCompiles("an inherited package prefix alone", "int java = 1;\n");
     }
 
     @Test
@@ -1848,14 +1863,24 @@ class JdbcBatchGenerationTest {
                     package example;
                     import io.helidon.data.jdbc.Jdbc;
                     import io.helidon.data.jdbc.JdbcClient;
+                    final class Payloads {
+                        record Item<T>(T value) { }
+                    }
                     public interface Parent<T> {
                         record Iterator(int id) { }
                         record Iterable(int id) { }
+                        record LocalDate(int id) { }
+                        record Payloads(int id) { }
+                        int Objects = 1;
+                        int java = 2;
                         interface Names<S> extends java.lang.Iterable<String> { }
+                        interface Items extends java.lang.Iterable<example.Payloads.Item<java.time.LocalDate>> { }
                         @Jdbc.Statement("%1$s")
                         JdbcClient.BatchResult inherited(java.lang.Iterable<T> values);
                         @Jdbc.Statement("%1$s")
                         JdbcClient.BatchResult array(int[] values);
+                        @Jdbc.Statement("%1$s")
+                        JdbcClient.BatchResult items(Items values);
                         @Jdbc.Statement("%2$s")
                         JdbcClient.BatchResult insert(java.util.Iterator<T> first, Names<java.util.Iterator<String>> second);
                     }
@@ -1871,6 +1896,37 @@ class JdbcBatchGenerationTest {
                     """, parent.classOutput());
             assertThat("The generated override must compile with " + scenario + ".\n" + child.diagnostics(),
                        child.success(), is(true));
+        }
+    }
+
+    private static void assertAdapterCompiles(String inheritedNames, String declarations) throws IOException {
+        for (boolean configured : List.of(false, true)) {
+            String sql = configured ? "${app.insert:INSERT INTO T VALUES (:java, :io)}" : "INSERT INTO T VALUES (:java, :io)";
+            TestCompiler.Result result = compile("BatchRepository.java", """
+                    package example;
+                    import io.helidon.data.Data;
+                    import io.helidon.data.jdbc.Jdbc;
+                    final class BatchRepository__JdbcSupport { }
+                    interface Parent {
+                    %s
+                    }
+                    @Data.Repository @Data.Provider("jdbc")
+                    interface BatchRepository extends Parent {
+                        @Jdbc.Statement("%s")
+                        io.helidon.data.jdbc.JdbcClient.BatchResult insert(int[] java, Iterable<String> io);
+                        @Jdbc.Statement("%sUPDATE T SET NAME = :java WHERE LABEL = :io%s")
+                        @Jdbc.Execution(Jdbc.ExecutionType.UPDATE)
+                        int update(@Data.Param("java") String java, @Data.Param("io") String io);
+                    }
+                    """.formatted(declarations.indent(4).stripTrailing(), sql, configured ? "${app.update:" : "",
+                                  configured ? "}" : ""));
+            String scenario = "The adapter with " + inheritedNames + (configured ? " and configured SQL" : " and literal SQL");
+            assertThat(scenario + " must compile.\n" + result.diagnostics(), result.success(), is(true));
+            if (configured) {
+                String source = Files.readString(result.sourceOutput().resolve("example/BatchRepository__Jdbc.java"));
+                assertThat(scenario + " must preserve the array bind name.", source, containsString(".bind(\"java\","));
+                assertThat(scenario + " must preserve the nullable bind name.", source, containsString(".bindNull(\"io\","));
+            }
         }
     }
 

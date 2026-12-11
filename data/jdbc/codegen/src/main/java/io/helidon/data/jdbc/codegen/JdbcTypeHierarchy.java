@@ -99,9 +99,10 @@ final class JdbcTypeHierarchy {
         return List.copyOf(result);
     }
 
-    static Set<String> inheritedMemberTypeNames(TypeInfo repository) {
+    static MemberNames visibleMemberNames(TypeInfo repository) {
         Set<TypeName> visited = new HashSet<>();
-        Set<String> names = new HashSet<>();
+        Set<String> types = new HashSet<>();
+        Set<String> fields = new HashSet<>();
         ArrayDeque<TypeInfo> interfaces = new ArrayDeque<>();
         interfaces.add(repository);
         while (!interfaces.isEmpty()) {
@@ -111,15 +112,29 @@ final class JdbcTypeHierarchy {
             }
             Stream.concat(current.elementInfo().stream(), current.otherElementInfo().stream())
                     .filter(element -> element.accessModifier() != AccessModifier.PRIVATE)
-                    .filter(element -> switch (element.kind()) {
-                        case CLASS, INTERFACE, ENUM, ANNOTATION_TYPE, RECORD -> true;
-                        default -> false;
-                    })
-                    .map(TypedElementInfo::elementName)
-                    .forEach(names::add);
+                    .forEach(element -> {
+                        switch (element.kind()) {
+                        case CLASS, INTERFACE, ENUM, ANNOTATION_TYPE, RECORD -> types.add(element.elementName());
+                        case FIELD -> fields.add(element.elementName());
+                        default -> { }
+                        }
+                    });
             interfaces.addAll(current.interfaceTypeInfo());
         }
-        return names;
+        return new MemberNames(Set.copyOf(types), Set.copyOf(fields));
+    }
+
+    static void collectReferencedTypes(TypeName type, Set<TypeName> referencedTypes) {
+        if (type.array()) {
+            collectReferencedTypes(type.componentType().orElseThrow(), referencedTypes);
+            return;
+        }
+        if (!type.generic() && !type.wildcard() && !type.primitive()) {
+            referencedTypes.add(type.genericTypeName());
+        }
+        type.typeArguments().forEach(argument -> collectReferencedTypes(argument, referencedTypes));
+        type.upperBounds().forEach(bound -> collectReferencedTypes(bound, referencedTypes));
+        type.lowerBounds().forEach(bound -> collectReferencedTypes(bound, referencedTypes));
     }
 
     private static void validateBatchSizeTargets(TypeInfo type, Set<TypeName> visited) {
@@ -285,6 +300,9 @@ final class JdbcTypeHierarchy {
         annotations.add(JdbcCodegenTypes.JDBC_BATCH_SIZE);
         annotations.addAll(JdbcCodegenTypes.TX_ANNOTATIONS);
         return List.copyOf(annotations);
+    }
+
+    record MemberNames(Set<String> types, Set<String> fields) {
     }
 
     private record ParameterBindingContract(List<ParameterBinding> bindings) {
