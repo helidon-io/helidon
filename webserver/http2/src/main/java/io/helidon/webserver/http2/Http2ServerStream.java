@@ -685,9 +685,7 @@ class Http2ServerStream extends Http2SubProtocolWriter implements Runnable, Http
         boolean connectionFailed = false;
         boolean resetSent = false;
         try {
-            if (ctx.writeTimedOut()) {
-                throw new SocketWriterException(new SocketTimeoutException("Socket write timed out"));
-            }
+            checkWriteTimeout();
             handle();
             completed = true;
         } catch (SocketWriterException e) {
@@ -1726,6 +1724,12 @@ class Http2ServerStream extends Http2SubProtocolWriter implements Runnable, Http
         return outcome;
     }
 
+    private void checkWriteTimeout() {
+        if (ctx.writeTimedOut()) {
+            throw new SocketWriterException(new SocketTimeoutException("Socket write timed out"));
+        }
+    }
+
     private void handleSubProtocol(Http2SubProtocolSelector.SubProtocolHandler selectedSubProtocol) {
         boolean closed;
         Http2RstStream pendingReset;
@@ -1763,6 +1767,7 @@ class Http2ServerStream extends Http2SubProtocolWriter implements Runnable, Http
         } finally {
             runnerLock.unlock();
         }
+        checkWriteTimeout();
         if (transportObservation != null) {
             transportObservation.applicationStarted();
         }

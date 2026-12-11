@@ -113,6 +113,31 @@ class Http2ServerStreamObservationTest {
     }
 
     @Test
+    void writeTimeoutDuringSubProtocolSelectionSkipsInitialization() {
+        Http2StreamWriter writer = mock(Http2StreamWriter.class);
+        var handler = completedHandler();
+        Http2SubProtocolSelector selector = (ctx, _, _, _, _, _, _, _, _, _) -> {
+            when(ctx.writeTimedOut()).thenReturn(true);
+            return new SubProtocolResult(true, handler);
+        };
+        var fixture = fixture(writer, List.of(selector));
+        fixture.stream().headers(requestHeaders(), true);
+
+        SocketWriterException failure = assertThrows(SocketWriterException.class, fixture.stream()::run);
+
+        fixture.streams().doMaintenance();
+        assertAll(
+                () -> assertThat(failure.getCause(), instanceOf(SocketTimeoutException.class)),
+                () -> assertThat(fixture.streams().get(STREAM_ID), nullValue()),
+                () -> assertThat(fixture.outcomes(), is(List.of(StreamOutcome.ERROR)))
+        );
+        verify(handler, never()).init();
+        verify(handler).close();
+        verify(handler).streamFinished();
+        verifyZeroInteractions(writer);
+    }
+
+    @Test
     void writeTimeoutWhileWaitingForRequestLimitDropsPermit() {
         Http2StreamWriter writer = mock(Http2StreamWriter.class);
         var fixture = fixture(writer, List.of());
@@ -474,7 +499,7 @@ class Http2ServerStreamObservationTest {
         var transportObservation = new Http2TransportObservation(observation);
         stream.observe(transportObservation, initiallyRemoteEnded);
         stream.prologue(prologue(Method.GET));
-        return new Fixture(stream, outcomes, transportObservation);
+        return new Fixture(stream, outcomes, transportObservation, streams);
     }
 
     private static Http2SubProtocolSelector.SubProtocolHandler completedHandler() {
@@ -543,6 +568,7 @@ class Http2ServerStreamObservationTest {
 
     private record Fixture(Http2ServerStream stream,
                            List<StreamOutcome> outcomes,
-                           Http2TransportObservation observation) {
+                           Http2TransportObservation observation,
+                           Http2ConnectionStreams streams) {
     }
 }
