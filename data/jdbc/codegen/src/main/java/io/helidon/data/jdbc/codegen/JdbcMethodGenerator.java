@@ -164,7 +164,7 @@ final class JdbcMethodGenerator {
         JdbcGeneratedSupport support = JdbcGeneratedSupport.generate(roundContext, repositoryInfo, className, memberNames,
                                                                       plans, mappingPlans, mapperDependencies);
         TypeName nullCheckOwner = support.nullChecks();
-        JdbcRepositoryClassGenerator.generateConstructor(classModel, repositoryInfo, mapperDependencies, plans);
+        JdbcRepositoryClassGenerator.generateConstructor(classModel, repositoryInfo, mapperDependencies, plans, support);
         Map<ResolvedType, JdbcMethodPlan> recordMappers = new LinkedHashMap<>();
         for (JdbcMethodPlan mappingPlan : mappingPlans) {
             if (mappingPlan.mappingKind() == JdbcMethodPlan.MappingKind.RECORD) {
@@ -193,7 +193,7 @@ final class JdbcMethodGenerator {
                                                                support));
         }
         if (bindParameterMethodName != null) {
-            classModel.addMethod(method -> generateBindParameter(method, bindParameterMethodName));
+            classModel.addMethod(method -> generateBindParameter(method, bindParameterMethodName, support.jdbcBridge()));
         }
     }
 
@@ -300,6 +300,7 @@ final class JdbcMethodGenerator {
             JdbcGeneratedSupport.addTypeNames(nullCheckOwner, referencedNames);
             JdbcGeneratedSupport.addTypeNames(jdbcTypeOwner, referencedNames);
             JdbcGeneratedSupport.addTypeNames(support.callResultKinds(), referencedNames);
+            JdbcGeneratedSupport.addTypeNames(support.jdbcBridge(), referencedNames);
             JdbcGeneratedSupport.addTypeNames(declaration.typeName(), referencedNames);
             declaration.parameterArguments().forEach(parameter ->
                     JdbcGeneratedSupport.addTypeNames(parameter.typeName(), referencedNames));
@@ -339,6 +340,7 @@ final class JdbcMethodGenerator {
         generatedFieldNames.add(nullCheckOwner.className());
         generatedFieldNames.add(jdbcTypeOwner.className());
         generatedFieldNames.add(support.callResultKinds().className());
+        JdbcGeneratedSupport.addTypeNames(support.jdbcBridge(), generatedFieldNames);
         generatedFieldNames.add(JdbcCodegenConstants.JDBC_CLIENT_NAME);
         generatedFieldNames.add(plan.sqlFieldName());
         generatedFieldNames.add(JdbcCodegenConstants.OPTIONAL_VALUE_PARAMETER_NAME);
@@ -402,7 +404,7 @@ final class JdbcMethodGenerator {
         if (plan.reference() != null) {
             method.addContent("this.").addContent(plan.sqlFieldName()).addContentLine(".get();");
         } else {
-            method.addContent(JdbcCodegenTypes.GENERATED_JDBC_DATA)
+            method.addContent(support.jdbcBridge())
                     .addContent(".createGenerated(")
                     .addContent(JdbcCodegenConstants.JDBC_CLIENT_NAME)
                     .addContent(", ")
@@ -413,7 +415,7 @@ final class JdbcMethodGenerator {
         }
         for (JdbcSqlParameterPlan.Bind bind : plan.parameterPlan().binds()) {
             addBind(method, statementName, parameterNames, bind, plan.configured() ? null : bindParameterMethodName,
-                    jdbcTypeOwner);
+                    support);
         }
         if (plan.callable() == null) {
             addTerminal(plan, method, statementName, countOwner);
@@ -447,14 +449,14 @@ final class JdbcMethodGenerator {
      * @param parameterNames source-to-generated parameter names
      * @param bind physical bind
      * @param bindParameterMethodName shared nullable-bind helper, or {@code null} to emit the branch inline
-     * @param jdbcTypeOwner The type provides JDBC constants outside inherited scope when necessary.
+     * @param support The types provide the JDBC constants and bridge methods.
      */
     private static void addBind(Method.Builder method,
                                 String statementName,
                                 Map<String, String> parameterNames,
                                 JdbcSqlParameterPlan.Bind bind,
                                 String bindParameterMethodName,
-                                TypeName jdbcTypeOwner) {
+                                JdbcGeneratedSupport support) {
         String parameterName = parameterNames.get(bind.parameter().elementName());
         String destination = bind.position() == 0
                 ? "\"" + JdbcSqlParameterPlan.effectiveName(bind.parameter()) + "\""
@@ -479,7 +481,7 @@ final class JdbcMethodGenerator {
                     .addContent(", ")
                     .addContent(parameterName)
                     .addContent(", ")
-                    .addContent(jdbcTypeOwner)
+                    .addContent(support.jdbcTypes())
                     .addContent(".")
                     .addContent(bind.nullJdbcTypeConstant())
                     .addContentLine(");");
@@ -488,13 +490,13 @@ final class JdbcMethodGenerator {
         method.addContent("if (")
                 .addContent(parameterName)
                 .addContentLine(" == null) {")
-                .addContent(JdbcCodegenTypes.GENERATED_JDBC_DATA)
+                .addContent(support.jdbcBridge())
                 .addContent(".bindNull(")
                 .addContent(statementName)
                 .addContent(", ")
                 .addContent(destination)
                 .addContent(", ")
-                .addContent(jdbcTypeOwner)
+                .addContent(support.jdbcTypes())
                 .addContent(".")
                 .addContent(bind.nullJdbcTypeConstant())
                 .addContentLine(");")
@@ -515,8 +517,9 @@ final class JdbcMethodGenerator {
      *
      * @param method generated helper method
      * @param methodName collision-safe helper name
+     * @param jdbcBridge The type provides the typed SQL null binding method.
      */
-    private static void generateBindParameter(Method.Builder method, String methodName) {
+    private static void generateBindParameter(Method.Builder method, String methodName, TypeName jdbcBridge) {
         method.name(methodName)
                 .accessModifier(AccessModifier.PRIVATE)
                 .addParameter(parameter -> parameter.name("statement")
@@ -528,7 +531,7 @@ final class JdbcMethodGenerator {
                 .addParameter(parameter -> parameter.name("nullType")
                         .type(JdbcCodegenTypes.JDBC_TYPE))
                 .addContentLine("if (value == null) {")
-                .addContent(JdbcCodegenTypes.GENERATED_JDBC_DATA)
+                .addContent(jdbcBridge)
                 .addContentLine(".bindNull(statement, index, nullType);")
                 .decreaseContentPadding()
                 .addContentLine("} else {")
