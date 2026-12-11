@@ -16,6 +16,7 @@
 package io.helidon.data.jdbc.lexical;
 
 import java.util.Objects;
+import java.util.regex.Pattern;
 
 import io.helidon.common.Api;
 import io.helidon.data.jdbc.lexical.JdbcSqlScanHandler.RegionKind;
@@ -28,6 +29,7 @@ import io.helidon.data.jdbc.lexical.JdbcSqlScanHandler.RegionKind;
 public final class JdbcSqlScanner {
 
     private static final JdbcSqlLexicalProfile PROFILE = JdbcSqlLexicalProfile.PORTABLE;
+    private static final Pattern CALL_RETURN_SUFFIX = Pattern.compile("\\s*=\\s*call\\b", Pattern.CASE_INSENSITIVE);
 
     private final String source;
     private final int length;
@@ -53,6 +55,80 @@ public final class JdbcSqlScanner {
         Objects.requireNonNull(source, "The SQL source must not be null.");
         Objects.requireNonNull(handler, "The JDBC SQL scan handler must not be null.");
         new JdbcSqlScanner(source, handler).scan();
+    }
+
+    /**
+     * Tests whether the SQL starts with a positional callable return slot after optional whitespace and comments.
+     *
+     * @param source The source supplies the SQL to inspect.
+     * @return The result is true when the first SQL construct is a positional callable return slot.
+     * @throws NullPointerException The source is null.
+     * @throws IllegalArgumentException A leading comment is malformed.
+     */
+    public static boolean hasCallableReturn(String source) {
+        Objects.requireNonNull(source, "The SQL source must not be null.");
+        int start = callableMarkerStart(source);
+        return start >= 0 && start < source.length() && source.charAt(start) == '?'
+                && CALL_RETURN_SUFFIX.matcher(source).region(start + 1, source.length()).lookingAt();
+    }
+
+    /**
+     * Tests whether a reported marker occupies the callable return slot after optional whitespace and comments.
+     *
+     * @param source The original SQL.
+     * @param start The marker start offset.
+     * @param end The exclusive marker end offset.
+     * @return Whether the marker occupies the callable return slot.
+     * @throws NullPointerException The source is null.
+     * @throws IllegalArgumentException A leading comment is malformed.
+     * @throws IndexOutOfBoundsException A marker offset is outside the source.
+     */
+    public static boolean callableReturnMarker(String source, int start, int end) {
+        Objects.requireNonNull(source, "The SQL source must not be null.");
+        Objects.checkFromToIndex(start, end, source.length());
+        return start == callableMarkerStart(source)
+                && CALL_RETURN_SUFFIX.matcher(source).region(end, source.length()).lookingAt();
+    }
+
+    private static int callableMarkerStart(String source) {
+        int index = skipEscapeWhitespace(source, 0);
+        while (index + 1 < source.length()) {
+            if (source.charAt(index) == '/' && source.charAt(index + 1) == '*') {
+                int end = source.indexOf("*/", index + 2);
+                int nested = source.indexOf("/*", index + 2);
+                if (nested >= 0 && (end < 0 || nested < end)) {
+                    throw new JdbcSqlLexicalException("Nested block comments are not supported", PROFILE, nested);
+                }
+                if (end < 0) {
+                    throw new JdbcSqlLexicalException("The block comment is unterminated", PROFILE, source.length());
+                }
+                index = end + 2;
+            } else if (source.charAt(index) == '-' && source.charAt(index + 1) == '-') {
+                if (!JdbcSqlLexicalRules.lineComment(source, index)) {
+                    throw new JdbcSqlLexicalException("The double-dash SQL sequence is ambiguous", PROFILE, index);
+                }
+                index += 2;
+                while (index < source.length() && source.charAt(index) != '\n' && source.charAt(index) != '\r') {
+                    index++;
+                }
+            } else {
+                break;
+            }
+            index = skipEscapeWhitespace(source, index);
+        }
+        return index < source.length() && source.charAt(index) == '{' ? skipEscapeWhitespace(source, index + 1) : -1;
+    }
+
+    private static int skipEscapeWhitespace(String source, int index) {
+        // Match the ASCII whitespace accepted by the JDBC escape pattern without allocating a matcher.
+        while (index < source.length()) {
+            char ch = source.charAt(index);
+            if (ch != ' ' && (ch < '\t' || ch > '\r')) {
+                break;
+            }
+            index++;
+        }
+        return index;
     }
 
     private void scan() {
