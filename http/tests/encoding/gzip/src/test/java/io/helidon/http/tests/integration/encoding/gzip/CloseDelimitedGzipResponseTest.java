@@ -18,7 +18,9 @@ package io.helidon.http.tests.integration.encoding.gzip;
 
 import java.io.BufferedReader;
 import java.io.ByteArrayOutputStream;
+import java.io.EOFException;
 import java.io.InputStreamReader;
+import java.io.UncheckedIOException;
 import java.net.InetAddress;
 import java.net.ServerSocket;
 import java.nio.charset.StandardCharsets;
@@ -32,13 +34,27 @@ import io.helidon.webclient.http1.Http1Client;
 
 import org.junit.jupiter.api.Test;
 
+import static org.hamcrest.CoreMatchers.instanceOf;
 import static org.hamcrest.CoreMatchers.is;
 import static org.hamcrest.MatcherAssert.assertThat;
+import static org.junit.jupiter.api.Assertions.assertThrows;
 
 class CloseDelimitedGzipResponseTest {
     @Test
     void readsSingleGzipMemberUntilOrderlyConnectionClose() throws Exception {
         String entity = "A complete gzip response delimited by connection closure";
+        assertThat(readResponse(entity, new byte[0]), is(entity));
+    }
+
+    @Test
+    void rejectsConnectionCloseInSubsequentMemberFilename() {
+        // The FNAME flag requires a zero-terminated filename after the fixed ten-byte header.
+        byte[] partialHeader = {0x1f, (byte) 0x8b, 8, 8, 0, 0, 0, 0, 0, 0, 'a'};
+        var exception = assertThrows(UncheckedIOException.class, () -> readResponse("first member", partialHeader));
+        assertThat(exception.getCause(), instanceOf(EOFException.class));
+    }
+
+    private static String readResponse(String entity, byte[] suffix) throws Exception {
         var compressed = new ByteArrayOutputStream();
         try (var gzip = new GZIPOutputStream(compressed)) {
             gzip.write(entity.getBytes(StandardCharsets.UTF_8));
@@ -61,6 +77,7 @@ class CloseDelimitedGzipResponseTest {
                             + "Content-Encoding: gzip\r\n"
                             + "Connection: close\r\n\r\n").getBytes(StandardCharsets.US_ASCII));
                     output.write(compressed.toByteArray());
+                    output.write(suffix);
                     output.flush();
                 }
                 return null;
@@ -71,10 +88,9 @@ class CloseDelimitedGzipResponseTest {
                     .readTimeout(Duration.ofSeconds(5))
                     .build();
             var response = client.get().request(String.class);
-
-            assertThat(response.status(), is(Status.OK_200));
-            assertThat(response.entity(), is(entity));
             exchange.get(5, TimeUnit.SECONDS);
+            assertThat(response.status(), is(Status.OK_200));
+            return response.entity();
         }
     }
 }
