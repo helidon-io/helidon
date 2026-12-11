@@ -67,7 +67,7 @@ import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
-import static org.mockito.Mockito.verifyZeroInteractions;
+import static org.mockito.Mockito.verifyNoInteractions;
 import static org.mockito.Mockito.when;
 
 class JdbcBatchTest {
@@ -112,13 +112,14 @@ class JdbcBatchTest {
 
         assertThat(captured.size(), is(9));
         for (int row = 0; row < 3; row++) {
+            String scenario = "Verify the binary snapshot for row " + row + ".";
             byte[] snapshot = captured.get(row * 3);
-            assertThat(snapshot, is(new byte[] {(byte) (row == 0 ? 1 : 2)}));
-            assertThat(snapshot, not(sameInstance(value)));
-            assertThat(captured.get(row * 3 + 1), sameInstance(snapshot));
-            assertThat(captured.get(row * 3 + 2), sameInstance(snapshot));
+            assertThat(scenario, snapshot, is(new byte[] {(byte) (row == 0 ? 1 : 2)}));
+            assertThat(scenario, snapshot, not(sameInstance(value)));
+            assertThat(scenario, captured.get(row * 3 + 1), sameInstance(snapshot));
+            assertThat(scenario, captured.get(row * 3 + 2), sameInstance(snapshot));
             if (row > 0) {
-                assertThat(snapshot, not(sameInstance(captured.get((row - 1) * 3))));
+                assertThat(scenario, snapshot, not(sameInstance(captured.get((row - 1) * 3))));
             }
         }
         verify(source).getConnection();
@@ -158,6 +159,7 @@ class JdbcBatchTest {
     @Test
     void restoredBinaryValuesAndEmptyArraysRetainTypedNullsAcrossSubmissions() throws Exception {
         for (boolean reusable : List.of(false, true)) {
+            String scenario = "Verify the " + (reusable ? "reusable" : "fresh") + " statement.";
             setup();
             byte[] value = {0};
             byte[] empty = new byte[0];
@@ -177,18 +179,19 @@ class JdbcBatchTest {
                         bindings.bind(3, value).bindNull(4, JDBCType.VARBINARY)
                                 .bind(5, empty).bind(6, empty);
                     });
-            assertThat(captured.size(), is(10));
+            assertThat(scenario, captured.size(), is(10));
             for (int row = 0; row < 2; row++) {
+                String rowScenario = scenario + " Verify row " + row + ".";
                 int offset = row * 5;
-                assertThat(captured.get(offset), is(new byte[] {(byte) (row + 1)}));
-                assertThat(captured.get(offset + 1), is(new byte[] {9}));
-                assertThat(captured.get(offset + 2), is(new byte[] {(byte) (row + 1)}));
-                assertThat(captured.get(offset + 3), is(new byte[0]));
-                assertThat(captured.get(offset + 3), not(sameInstance(empty)));
-                assertThat(captured.get(offset + 4), sameInstance(captured.get(offset + 3)));
+                assertThat(rowScenario, captured.get(offset), is(new byte[] {(byte) (row + 1)}));
+                assertThat(rowScenario, captured.get(offset + 1), is(new byte[] {9}));
+                assertThat(rowScenario, captured.get(offset + 2), is(new byte[] {(byte) (row + 1)}));
+                assertThat(rowScenario, captured.get(offset + 3), is(new byte[0]));
+                assertThat(rowScenario, captured.get(offset + 3), not(sameInstance(empty)));
+                assertThat(rowScenario, captured.get(offset + 4), sameInstance(captured.get(offset + 3)));
             }
-            assertThat(captured.get(0), not(sameInstance(captured.get(5))));
-            assertThat(captured.get(3), not(sameInstance(captured.get(8))));
+            assertThat(scenario, captured.get(0), not(sameInstance(captured.get(5))));
+            assertThat(scenario, captured.get(3), not(sameInstance(captured.get(8))));
             verify(prepared, times(2)).setNull(4, Types.VARBINARY);
             verify(prepared, times(2)).executeBatch();
             verify(prepared).clearBatch();
@@ -217,7 +220,7 @@ class JdbcBatchTest {
                          scenario + " must expire the failed binary capture view.");
             assertThrows(IllegalStateException.class, () -> statement.executeBatch(List.of(), 1, (_, _) -> { }),
                          scenario + " must consume the terminal after binary capture fails.");
-            verifyZeroInteractions(source, connection, prepared);
+            verifyNoInteractions(source, connection, prepared);
         }
     }
 
@@ -252,7 +255,7 @@ class JdbcBatchTest {
         assertThat(result.totalUpdateCount(), is(OptionalLong.of(0)));
         assertThrows(IllegalStateException.class, () -> stage.executeBatch(List.of(1), (b, v) -> b.bind(1, v)));
         assertThrows(NullPointerException.class, () -> stage.executeBatch(null, null));
-        verifyZeroInteractions(source);
+        verifyNoInteractions(source);
     }
 
     @Test
@@ -282,7 +285,7 @@ class JdbcBatchTest {
             assertThrows(IllegalStateException.class, () -> stage.map(String.class),
                          scenario + " must prevent mapping after an empty batch.");
         }
-        verifyZeroInteractions(source, connection, prepared);
+        verifyNoInteractions(source, connection, prepared);
     }
 
     @Test
@@ -316,7 +319,7 @@ class JdbcBatchTest {
                     assertThrows(IllegalArgumentException.class, () -> b.bindNull("other", JDBCType.STRUCT));
                     b.bindNull("other", JDBCType.INTEGER);
                     assertThrows(IllegalArgumentException.class, () -> b.bind(3, v));
-                    verifyZeroInteractions(source);
+                    verifyNoInteractions(source);
                 });
         verify(prepared).setInt(1, 2);
         verify(prepared).setInt(2, 1);
@@ -334,7 +337,7 @@ class JdbcBatchTest {
                     b.bind("bytes", bytes).bind("time", timestamp).bindNull("empty", JDBCType.VARCHAR);
                     bytes[0] = 9;
                     timestamp.setNanos(0);
-                    verifyZeroInteractions(source);
+                    verifyNoInteractions(source);
                 });
         verify(prepared).setBytes(1, new byte[] {1, 2});
         verify(prepared).setBytes(3, new byte[] {1, 2});
@@ -367,7 +370,7 @@ class JdbcBatchTest {
                 .executeBatch(List.of(1), (b, _) -> b.bindNull("value", JDBCType.INTEGER)));
         assertThrows(IllegalArgumentException.class, () -> client.prepare("INSERT INTO T VALUES (?)").get()
                 .executeBatch(List.of(1), (b, v) -> b.bind("value", v)));
-        verifyZeroInteractions(source);
+        verifyNoInteractions(source);
     }
 
     /**
@@ -402,13 +405,15 @@ class JdbcBatchTest {
         List<Thread> workers = new ArrayList<>();
         try {
             for (String value : List.of("first", "second")) {
+                String scenario = "Verify capture of " + value + ".";
                 workers.add(Thread.ofVirtual().start(() -> {
                     try {
-                        assertThat(definition.get().executeBatch(List.of(value), (bindings, item) -> {
+                        assertThat(scenario, definition.get().executeBatch(List.of(value), (bindings, item) -> {
                             bindings.bind("value", item);
                             entered.countDown();
                             try {
-                                assertThat("The test must release both callbacks.", release.await(5, TimeUnit.SECONDS), is(true));
+                                assertThat(scenario + " The test must release both callbacks.",
+                                           release.await(5, TimeUnit.SECONDS), is(true));
                             } catch (InterruptedException interrupted) {
                                 Thread.currentThread().interrupt();
                                 throw new AssertionError(interrupted);
@@ -420,10 +425,11 @@ class JdbcBatchTest {
                 }));
             }
             assertThat("Both callbacks must enter capture.", entered.await(5, TimeUnit.SECONDS), is(true));
-            verifyZeroInteractions(source);
+            verifyNoInteractions(source);
             release.countDown();
             for (Thread worker : workers) {
-                assertThat("Each batch must finish.", worker.join(Duration.ofSeconds(5)), is(true));
+                assertThat("Worker " + worker.threadId() + " must finish its batch.",
+                           worker.join(Duration.ofSeconds(5)), is(true));
             }
             if (failure.get() != null) {
                 throw new AssertionError("Concurrent batch execution failed.", failure.get());
@@ -468,7 +474,7 @@ class JdbcBatchTest {
         assertThrows(IllegalStateException.class, () -> retained.get().bind(1, 1));
         assertThrows(NullPointerException.class, () -> retained.get().bind(0, null));
         assertThrows(IllegalStateException.class, stage::execute);
-        verifyZeroInteractions(source);
+        verifyNoInteractions(source);
     }
 
     @Test
@@ -484,7 +490,7 @@ class JdbcBatchTest {
                 .executeBatch(List.of(1), (b, v) -> b.bind(1, v)));
         assertThrows(NullPointerException.class, () -> client.create("INSERT INTO T VALUES (?)")
                 .executeBatch(Arrays.asList((Integer) null), (b, v) -> b.bind(1, v)));
-        verifyZeroInteractions(source);
+        verifyNoInteractions(source);
     }
 
     @Test
@@ -497,7 +503,7 @@ class JdbcBatchTest {
         }));
         assertThrows(IllegalStateException.class, () -> retained.get().bind(2, 2));
         assertThrows(IllegalStateException.class, stage::execute);
-        verifyZeroInteractions(source, connection, prepared);
+        verifyNoInteractions(source, connection, prepared);
     }
 
     @Test
@@ -515,7 +521,7 @@ class JdbcBatchTest {
                    is("The batch binder must not be null."));
         assertThrows(IllegalArgumentException.class, () -> stage.executeBatch(items, binder));
         assertThrows(IllegalArgumentException.class, () -> stage.executeBatch(List.of(), binder));
-        verifyZeroInteractions(source, connection, prepared);
+        verifyNoInteractions(source, connection, prepared);
         stage.bind(2, 2);
     }
 
@@ -529,7 +535,7 @@ class JdbcBatchTest {
         assertThat(assertThrows(IllegalStateException.class,
                 () -> stage.executeBatch(items, (b, v) -> b.bind(1, v))), sameInstance(failure));
         assertThrows(IllegalStateException.class, stage::execute);
-        verifyZeroInteractions(source);
+        verifyNoInteractions(source);
     }
 
     /**
@@ -551,7 +557,7 @@ class JdbcBatchTest {
             bytes[0] = 1;
             b.bind(1, bytes);
             bytes[0] = 9;
-            verifyZeroInteractions(source);
+            verifyNoInteractions(source);
         });
         assertThat(result.entries().getFirst().updateCount(), is(OptionalLong.of(0)));
         assertThat(result.entries().get(1).status(), is(JdbcClient.BatchResult.Status.SUCCESS_NO_INFO));
@@ -570,7 +576,7 @@ class JdbcBatchTest {
     void bindsTypedNullAndRejectsUnsupportedTypeBeforeAcquisition() throws Exception {
         assertThrows(IllegalArgumentException.class, () -> client.create("INSERT INTO T VALUES (?)")
                 .executeBatch(List.of(1), (b, _) -> b.bindNull(1, JDBCType.STRUCT)));
-        verifyZeroInteractions(source);
+        verifyNoInteractions(source);
         when(prepared.executeBatch()).thenReturn(new int[] {1});
         client.create("INSERT INTO T VALUES (?)").executeBatch(List.of(1), (b, _) -> b.bindNull(1, JDBCType.VARCHAR));
         verify(prepared).setNull(1, JDBCType.VARCHAR.getVendorTypeNumber());
@@ -582,18 +588,19 @@ class JdbcBatchTest {
     @Test
     void retainsPartialEvidenceAndSanitizesDriverAndCleanupFailures() throws Exception {
         for (boolean reusable : new boolean[] {false, true}) {
+            String scenario = "Verify the " + (reusable ? "reusable" : "fresh") + " statement.";
             setup();
             when(prepared.executeBatch()).thenThrow(new BatchUpdateException("SECRET", "23000", 42,
                     new int[] {1, Statement.EXECUTE_FAILED}));
             doThrow(new SQLException("CLEANUP_SECRET")).when(prepared).close();
             JdbcBatchException failure = assertThrows(JdbcBatchException.class,
                     () -> stage(reusable, "INSERT INTO T VALUES (?)")
-                            .executeBatch(List.of(1, 2, 3), (b, v) -> b.bind(1, v)));
-            assertThat(failure.result().entries().stream().map(JdbcClient.BatchResult.Entry::status).toList(),
+                            .executeBatch(List.of(1, 2, 3), (b, v) -> b.bind(1, v)), scenario);
+            assertThat(scenario, failure.result().entries().stream().map(JdbcClient.BatchResult.Entry::status).toList(),
                     is(List.of(JdbcClient.BatchResult.Status.EXACT_COUNT, JdbcClient.BatchResult.Status.EXECUTE_FAILED,
                                JdbcClient.BatchResult.Status.NOT_REPORTED)));
-            assertSanitized(failure);
-            assertThat(failure.getCause().toString(), containsString("23000"));
+            assertSanitized(scenario, failure);
+            assertThat(scenario, failure.getCause().toString(), containsString("23000"));
             verify(prepared).executeBatch();
             verify(connection).close();
         }
@@ -604,12 +611,15 @@ class JdbcBatchTest {
         for (boolean reusable : new boolean[] {false, true}) {
             setup();
             for (int[] counts : new int[][] {null, {}, {1}, {1, 2, 3}, {1, -9}, {1, Statement.EXECUTE_FAILED}}) {
+                String scenario = "Verify the " + (reusable ? "reusable" : "fresh")
+                        + " statement with driver counts " + Arrays.toString(counts) + ".";
                 when(prepared.executeBatch()).thenReturn(counts);
                 JdbcBatchException failure = assertThrows(JdbcBatchException.class,
-                        () -> stage(reusable, "INSERT INTO T VALUES (?)").executeBatch(List.of(1, 2), (b, v) -> b.bind(1, v)));
-                assertThat(failure.result().entries().size(), is(2));
+                        () -> stage(reusable, "INSERT INTO T VALUES (?)").executeBatch(List.of(1, 2), (b, v) -> b.bind(1, v)),
+                        scenario);
+                assertThat(scenario, failure.result().entries().size(), is(2));
                 if (counts != null && counts.length > 0) {
-                    assertThat(failure.result().entries().getFirst().updateCount(), is(OptionalLong.of(1)));
+                    assertThat(scenario, failure.result().entries().getFirst().updateCount(), is(OptionalLong.of(1)));
                 }
             }
             verify(prepared, times(6)).executeBatch();
@@ -622,6 +632,7 @@ class JdbcBatchTest {
     @Test
     void successfulEvidenceSurvivesCleanupFailure() throws Exception {
         for (boolean reusable : new boolean[] {false, true}) {
+            String scenario = reusable ? "The batch uses a prepared definition." : "The batch uses literal SQL.";
             setup();
             int[] counts = {1, 2};
             when(prepared.executeBatch()).thenReturn(counts);
@@ -630,13 +641,13 @@ class JdbcBatchTest {
                 throw new SQLException("The cleanup failed with CLEANUP_SECRET details.");
             }).when(prepared).close();
             JdbcBatchException failure = assertThrows(JdbcBatchException.class,
-                    () -> stage(reusable, "INSERT INTO T VALUES (?)").executeBatch(List.of(1, 2), (b, v) -> b.bind(1, v)));
-            String scenario = reusable ? "The batch uses a prepared definition." : "The batch uses literal SQL.";
+                    () -> stage(reusable, "INSERT INTO T VALUES (?)").executeBatch(List.of(1, 2), (b, v) -> b.bind(1, v)),
+                    scenario);
             assertThat(scenario, failure.result().totalUpdateCount(), is(OptionalLong.of(3)));
             assertThat(scenario, failure.result().entries().stream().map(JdbcClient.BatchResult.Entry::updateCount).toList(),
                        is(List.of(OptionalLong.of(1), OptionalLong.of(2))));
-            assertThrows(UnsupportedOperationException.class, () -> failure.result().entries().clear());
-            assertSanitized(failure);
+            assertThrows(UnsupportedOperationException.class, () -> failure.result().entries().clear(), scenario);
+            assertSanitized(scenario, failure);
             verify(connection).close();
             verify(connection, never()).commit();
             verify(connection, never()).rollback();
@@ -646,11 +657,13 @@ class JdbcBatchTest {
     @Test
     void setupFailureReportsEveryCapturedItemWithoutRetry() throws Exception {
         for (boolean reusable : new boolean[] {false, true}) {
+            String scenario = "Verify the " + (reusable ? "reusable" : "fresh") + " statement.";
             setup();
             when(source.getConnection()).thenThrow(new SQLException("SECRET"));
             JdbcBatchException failure = assertThrows(JdbcBatchException.class,
-                    () -> stage(reusable, "INSERT INTO T VALUES (?)").executeBatch(List.of(1, 2), (b, v) -> b.bind(1, v)));
-            assertThat(failure.result().entries().stream().map(JdbcClient.BatchResult.Entry::status).toList(),
+                    () -> stage(reusable, "INSERT INTO T VALUES (?)").executeBatch(List.of(1, 2), (b, v) -> b.bind(1, v)),
+                    scenario);
+            assertThat(scenario, failure.result().entries().stream().map(JdbcClient.BatchResult.Entry::status).toList(),
                     is(List.of(JdbcClient.BatchResult.Status.NOT_REPORTED, JdbcClient.BatchResult.Status.NOT_REPORTED)));
             verify(source).getConnection();
         }
@@ -738,6 +751,7 @@ class JdbcBatchTest {
     @Test
     void bindingsRejectAnotherThreadBeforeMutation() throws Exception {
         for (boolean reusable : new boolean[] {false, true}) {
+            String scenario = "Verify the " + (reusable ? "reusable" : "fresh") + " statement.";
             setup();
             when(prepared.executeBatch()).thenReturn(new int[] {1});
             AtomicReference<Throwable> observed = new AtomicReference<>();
@@ -746,17 +760,17 @@ class JdbcBatchTest {
             stage.executeBatch(List.of(1), (b, v) -> {
                 Thread worker = Thread.ofVirtual().start(() -> {
                     try {
-                        assertThrows(IllegalStateException.class, () -> b.bind(1, v));
-                        assertThrows(IllegalStateException.class, () -> b.bind("value", v));
-                        assertThrows(IllegalStateException.class, () -> b.bindNull("value", JDBCType.INTEGER));
-                        assertThrows(NullPointerException.class, () -> b.bind("value", null));
-                        assertThrows(NullPointerException.class, () -> b.bindNull("value", null));
+                        assertThrows(IllegalStateException.class, () -> b.bind(1, v), scenario);
+                        assertThrows(IllegalStateException.class, () -> b.bind("value", v), scenario);
+                        assertThrows(IllegalStateException.class, () -> b.bindNull("value", JDBCType.INTEGER), scenario);
+                        assertThrows(NullPointerException.class, () -> b.bind("value", null), scenario);
+                        assertThrows(NullPointerException.class, () -> b.bindNull("value", null), scenario);
                     } catch (Throwable failure) {
                         observed.set(failure);
                     }
                 });
                 try {
-                    assertThat(worker.join(Duration.ofSeconds(5)), is(true));
+                    assertThat(scenario, worker.join(Duration.ofSeconds(5)), is(true));
                 } catch (InterruptedException failure) {
                     Thread.currentThread().interrupt();
                     throw new AssertionError(failure);
@@ -766,7 +780,7 @@ class JdbcBatchTest {
                 if (observed.get() != null) {
                     throw new AssertionError("The binding checks on another thread failed.", observed.get());
                 }
-                assertThrows(NullPointerException.class, () -> b.bindNull(0, null));
+                assertThrows(NullPointerException.class, () -> b.bindNull(0, null), scenario);
                 b.bind(1, v);
             });
             verify(prepared).setInt(1, 1);
@@ -776,20 +790,21 @@ class JdbcBatchTest {
     @Test
     void setterAndAddFailuresExposeNoExecutionEvidence() throws Exception {
         for (boolean reusable : new boolean[] {false, true}) {
+            String scenario = "Verify the " + (reusable ? "reusable" : "fresh") + " statement.";
             setup();
             doThrow(new SQLException("SETTER_SECRET")).when(prepared).setInt(1, 1);
             JdbcBatchException setter = assertThrows(JdbcBatchException.class,
-                    () -> stage(reusable, "INSERT INTO T VALUES (?)").executeBatch(List.of(1), (b, v) -> b.bind(1, v)));
-            assertThat(setter.result().entries().getFirst().status(), is(JdbcClient.BatchResult.Status.NOT_REPORTED));
+                    () -> stage(reusable, "INSERT INTO T VALUES (?)").executeBatch(List.of(1), (b, v) -> b.bind(1, v)), scenario);
+            assertThat(scenario, setter.result().entries().getFirst().status(), is(JdbcClient.BatchResult.Status.NOT_REPORTED));
             verify(prepared, never()).executeBatch();
-            assertSanitized(setter);
+            assertSanitized(scenario, setter);
             setup();
             doThrow(new SQLException("ADD_SECRET")).when(prepared).addBatch();
             JdbcBatchException add = assertThrows(JdbcBatchException.class,
-                    () -> stage(reusable, "INSERT INTO T VALUES (?)").executeBatch(List.of(1), (b, v) -> b.bind(1, v)));
-            assertThat(add.result().entries().getFirst().status(), is(JdbcClient.BatchResult.Status.NOT_REPORTED));
+                    () -> stage(reusable, "INSERT INTO T VALUES (?)").executeBatch(List.of(1), (b, v) -> b.bind(1, v)), scenario);
+            assertThat(scenario, add.result().entries().getFirst().status(), is(JdbcClient.BatchResult.Status.NOT_REPORTED));
             verify(prepared, never()).executeBatch();
-            assertSanitized(add);
+            assertSanitized(scenario, add);
         }
     }
 
@@ -799,14 +814,15 @@ class JdbcBatchTest {
     @Test
     void fatalCleanupTakesPrecedenceAndStillReleasesTheLease() throws Exception {
         for (boolean reusable : new boolean[] {false, true}) {
+            String scenario = "Verify the " + (reusable ? "reusable" : "fresh") + " statement.";
             setup();
             AssertionError fatal = new AssertionError("Fatal cleanup failure.");
             when(prepared.executeBatch()).thenThrow(new BatchUpdateException("SECRET", new int[] {1}));
             doThrow(fatal).when(prepared).close();
-            assertThat(assertThrows(AssertionError.class, () -> stage(reusable, "INSERT INTO T VALUES (?)")
-                    .executeBatch(List.of(1, 2), (b, v) -> b.bind(1, v))), sameInstance(fatal));
-            assertThat(fatal.getSuppressed().length, is(1));
-            assertSanitized(fatal.getSuppressed()[0]);
+            assertThat(scenario, assertThrows(AssertionError.class, () -> stage(reusable, "INSERT INTO T VALUES (?)")
+                    .executeBatch(List.of(1, 2), (b, v) -> b.bind(1, v)), scenario), sameInstance(fatal));
+            assertThat(scenario, fatal.getSuppressed().length, is(1));
+            assertSanitized(scenario, fatal.getSuppressed()[0]);
             verify(connection).close();
         }
     }
@@ -814,24 +830,27 @@ class JdbcBatchTest {
     @Test
     void widensIntegerCountsBeforeComputingTheTotal() throws Exception {
         for (boolean reusable : new boolean[] {false, true}) {
+            String scenario = "Verify the " + (reusable ? "reusable" : "fresh") + " statement.";
             setup();
             when(prepared.executeBatch()).thenReturn(new int[] {Integer.MAX_VALUE, Integer.MAX_VALUE});
             JdbcClient.BatchResult result = stage(reusable, "INSERT INTO T VALUES (?)")
                     .executeBatch(List.of(1, 2), (b, v) -> b.bind(1, v));
-            assertThat(result.totalUpdateCount(), is(OptionalLong.of(2L * Integer.MAX_VALUE)));
+            assertThat(scenario, result.totalUpdateCount(), is(OptionalLong.of(2L * Integer.MAX_VALUE)));
         }
     }
 
     @Test
     void ordinaryExecutionFailureReportsNoCountsAndDoesNotRetry() throws Exception {
         for (boolean reusable : new boolean[] {false, true}) {
+            String scenario = "Verify the " + (reusable ? "reusable" : "fresh") + " statement.";
             setup();
             when(prepared.executeBatch()).thenThrow(new SQLException("EXECUTE_SECRET"));
             JdbcBatchException failure = assertThrows(JdbcBatchException.class,
-                    () -> stage(reusable, "INSERT INTO T VALUES (?)").executeBatch(List.of(1, 2), (b, v) -> b.bind(1, v)));
-            assertThat(failure.result().entries().stream().map(JdbcClient.BatchResult.Entry::status).toList(),
+                    () -> stage(reusable, "INSERT INTO T VALUES (?)").executeBatch(List.of(1, 2), (b, v) -> b.bind(1, v)),
+                    scenario);
+            assertThat(scenario, failure.result().entries().stream().map(JdbcClient.BatchResult.Entry::status).toList(),
                     is(List.of(JdbcClient.BatchResult.Status.NOT_REPORTED, JdbcClient.BatchResult.Status.NOT_REPORTED)));
-            assertSanitized(failure);
+            assertSanitized(scenario, failure);
             verify(prepared).executeBatch();
             verify(connection).close();
         }
@@ -842,6 +861,8 @@ class JdbcBatchTest {
         for (boolean reusable : List.of(false, true)) {
             for (int batchSize : new int[] {1, 3, Integer.MAX_VALUE}) {
                 for (int count : new int[] {0, 1, 2, 3, 4, 6, 7}) {
+                    String scenario = "Verify the " + (reusable ? "reusable" : "fresh") + " statement with "
+                            + count + " items and a submission size of " + batchSize + ".";
                     setup();
                     AtomicInteger queued = new AtomicInteger();
                     doAnswer(_ -> {
@@ -857,13 +878,13 @@ class JdbcBatchTest {
                     AtomicInteger captured = new AtomicInteger();
                     JdbcClient.BatchResult result = stage.executeBatch(IntStream.range(0, count).boxed().toList(), batchSize,
                             (bindings, value) -> {
-                                assertThat(captured.getAndIncrement(), is(value));
+                                assertThat(scenario, captured.getAndIncrement(), is(value));
                                 bindings.bind(1, value);
-                                verifyZeroInteractions(source);
+                                verifyNoInteractions(source);
                             });
-                    assertThat(result.entries().size(), is(count));
-                    assertThat(result.totalUpdateCount(), is(OptionalLong.of(count)));
-                    assertThat(result.entries().stream().map(JdbcClient.BatchResult.Entry::itemIndex).toList(),
+                    assertThat(scenario, result.entries().size(), is(count));
+                    assertThat(scenario, result.totalUpdateCount(), is(OptionalLong.of(count)));
+                    assertThat(scenario, result.entries().stream().map(JdbcClient.BatchResult.Entry::itemIndex).toList(),
                                is(IntStream.range(0, count).boxed().toList()));
                     int submissions = count == 0 ? 0 : 1 + (count - 1) / batchSize;
                     verify(source, times(count == 0 ? 0 : 1)).getConnection();
@@ -873,7 +894,7 @@ class JdbcBatchTest {
                     verify(prepared, times(Math.max(0, submissions - 1))).clearBatch();
                     verify(prepared, never()).clearParameters();
                     verify(prepared, never()).executeLargeBatch();
-                    assertThrows(IllegalStateException.class, () -> stage.executeBatch(List.of(), 1, (_, _) -> { }));
+                    assertThrows(IllegalStateException.class, () -> stage.executeBatch(List.of(), 1, (_, _) -> { }), scenario);
                 }
             }
         }
@@ -886,69 +907,77 @@ class JdbcBatchTest {
         };
         JdbcClient.BatchBinder<Integer> binder = (b, v) -> b.bind(1, v);
         for (boolean reusable : List.of(false, true)) {
+            String scenario = "Verify the " + (reusable ? "reusable" : "fresh") + " statement.";
             JdbcClient.Statement stage = stage(reusable, "INSERT INTO T VALUES (?)");
             for (int size : new int[] {0, -1, Integer.MIN_VALUE}) {
-                assertThrows(NullPointerException.class, () -> stage.executeBatch(null, size, null));
-                assertThrows(NullPointerException.class, () -> stage.executeBatch(null, size, binder));
-                assertThrows(NullPointerException.class, () -> stage.executeBatch(forbidden, size, null));
-                assertThat(assertThrows(IllegalArgumentException.class,
-                        () -> stage.executeBatch(forbidden, size, binder)).getMessage(),
+                String sizeScenario = scenario + " Verify rejection of submission size " + size + ".";
+                assertThrows(NullPointerException.class, () -> stage.executeBatch(null, size, null),
+                             sizeScenario + " Reject a null source and binder first.");
+                assertThrows(NullPointerException.class, () -> stage.executeBatch(null, size, binder),
+                             sizeScenario + " Reject a null source first.");
+                assertThrows(NullPointerException.class, () -> stage.executeBatch(forbidden, size, null),
+                             sizeScenario + " Reject a null binder first.");
+                assertThat(sizeScenario, assertThrows(IllegalArgumentException.class,
+                        () -> stage.executeBatch(forbidden, size, binder), sizeScenario).getMessage(),
                         is("The batch size must be greater than zero."));
             }
             stage.bind(1, 1);
-            assertThrows(IllegalArgumentException.class, () -> stage.executeBatch(forbidden, 1, binder));
+            assertThrows(IllegalArgumentException.class, () -> stage.executeBatch(forbidden, 1, binder), scenario);
             when(prepared.getLargeUpdateCount()).thenReturn(1L, -1L);
-            assertThat(stage.execute(), is(1L));
-            assertThrows(NullPointerException.class, () -> stage.executeBatch(null, 0, binder));
-            assertThrows(IllegalArgumentException.class, () -> stage.executeBatch(forbidden, 0, binder));
-            assertThrows(IllegalStateException.class, () -> stage.executeBatch(forbidden, 1, binder));
+            assertThat(scenario, stage.execute(), is(1L));
+            assertThrows(NullPointerException.class, () -> stage.executeBatch(null, 0, binder), scenario);
+            assertThrows(IllegalArgumentException.class, () -> stage.executeBatch(forbidden, 0, binder), scenario);
+            assertThrows(IllegalStateException.class, () -> stage.executeBatch(forbidden, 1, binder), scenario);
         }
     }
 
     @Test
     void sizedCaptureFailuresBeyondBoundariesPerformNoJdbcWork() {
         for (boolean reusable : List.of(false, true)) {
+            String scenario = "Verify the " + (reusable ? "reusable" : "fresh") + " statement.";
             IllegalStateException application = new IllegalStateException("The application rejected a later item.");
             AtomicReference<JdbcClient.BatchBindings> retained = new AtomicReference<>();
             JdbcClient.Statement stage = stage(reusable, "INSERT INTO T VALUES (?)");
-            assertThat(assertThrows(IllegalStateException.class, () -> stage.executeBatch(List.of(1, 2, 3, 4, 5), 2,
+            assertThat(scenario, assertThrows(IllegalStateException.class, () -> stage.executeBatch(List.of(1, 2, 3, 4, 5), 2,
                     (bindings, value) -> {
                         retained.set(bindings);
                         bindings.bind(1, value);
                         if (value == 5) {
                             throw application;
                         }
-                    })), sameInstance(application));
-            assertThrows(IllegalStateException.class, () -> retained.get().bind(1, 1));
-            assertThrows(IllegalStateException.class, () -> stage.executeBatch(List.of(), 2, (_, _) -> { }));
+                    }), scenario), sameInstance(application));
+            assertThrows(IllegalStateException.class, () -> retained.get().bind(1, 1), scenario);
+            assertThrows(IllegalStateException.class, () -> stage.executeBatch(List.of(), 2, (_, _) -> { }), scenario);
             assertThrows(IllegalStateException.class, () -> stage(reusable, "INSERT INTO T VALUES (?)")
                     .executeBatch(List.of(1, 2, 3, 4, 5), 2, (b, v) -> {
                         if (v < 5) {
                             b.bind(1, v);
                         }
-                    }));
+                    }), scenario);
         }
-        verifyZeroInteractions(source);
+        verifyNoInteractions(source);
     }
 
     @Test
     void sizedFailureKeepsGlobalPrefixAndDoesNotSubmitTheSuffix() throws Exception {
         for (boolean reusable : List.of(false, true)) {
+            String scenario = "Verify the " + (reusable ? "reusable" : "fresh") + " statement.";
             setup();
             when(prepared.executeBatch()).thenReturn(new int[] {1, 1, 1})
                     .thenThrow(new BatchUpdateException("SECRET", "23000", 42, new int[] {1, Statement.EXECUTE_FAILED}));
             JdbcBatchException failure = assertThrows(JdbcBatchException.class,
                     () -> stage(reusable, "INSERT INTO T VALUES (?)").executeBatch(IntStream.range(0, 8).boxed().toList(),
-                            3, (b, v) -> b.bind(1, v)));
-            assertThat(failure.result().entries().stream().map(JdbcClient.BatchResult.Entry::status).toList(), is(List.of(
+                            3, (b, v) -> b.bind(1, v)), scenario);
+            assertThat(scenario,
+                       failure.result().entries().stream().map(JdbcClient.BatchResult.Entry::status).toList(), is(List.of(
                     JdbcClient.BatchResult.Status.EXACT_COUNT, JdbcClient.BatchResult.Status.EXACT_COUNT,
                     JdbcClient.BatchResult.Status.EXACT_COUNT, JdbcClient.BatchResult.Status.EXACT_COUNT,
                     JdbcClient.BatchResult.Status.EXECUTE_FAILED, JdbcClient.BatchResult.Status.NOT_REPORTED,
                     JdbcClient.BatchResult.Status.NOT_REPORTED, JdbcClient.BatchResult.Status.NOT_REPORTED)));
-            assertThat(failure.result().totalUpdateCount(), is(OptionalLong.empty()));
-            assertSanitized(failure);
-            assertThat(failure.getCause().toString(), containsString("23000"));
-            assertThat(failure.getCause().toString(), containsString("42"));
+            assertThat(scenario, failure.result().totalUpdateCount(), is(OptionalLong.empty()));
+            assertSanitized(scenario, failure);
+            assertThat(scenario, failure.getCause().toString(), containsString("23000"));
+            assertThat(scenario, failure.getCause().toString(), containsString("42"));
             verify(prepared, times(6)).addBatch();
             verify(prepared, times(2)).executeBatch();
             verify(prepared).clearBatch();
@@ -961,6 +990,8 @@ class JdbcBatchTest {
     void sizedMalformedEvidenceCannotDescribeTheNextSubmission() throws Exception {
         for (boolean exceptional : List.of(false, true)) {
             for (int[] counts : new int[][] {null, {}, {2}, {2, 3, 4}, {-9, 1}, {Statement.EXECUTE_FAILED, 1}}) {
+                String scenario = "Verify driver counts " + Arrays.toString(counts)
+                        + " after " + (exceptional ? "exceptional" : "normal") + " execution.";
                 setup();
                 if (exceptional) {
                     when(prepared.executeBatch()).thenReturn(new int[] {1, 1})
@@ -970,12 +1001,12 @@ class JdbcBatchTest {
                 }
                 JdbcBatchException failure = assertThrows(JdbcBatchException.class,
                         () -> client.create("INSERT INTO T VALUES (?)")
-                                .executeBatch(List.of(1, 2, 3, 4, 5), 2, (b, v) -> b.bind(1, v)));
-                assertThat(failure.result().entries().get(0).updateCount(), is(OptionalLong.of(1)));
-                assertThat(failure.result().entries().get(1).updateCount(), is(OptionalLong.of(1)));
-                assertThat(failure.result().entries().get(4).status(), is(JdbcClient.BatchResult.Status.NOT_REPORTED));
-                assertThat(failure.result().entries().get(4).itemIndex(), is(4));
-                assertSanitized(failure);
+                                .executeBatch(List.of(1, 2, 3, 4, 5), 2, (b, v) -> b.bind(1, v)), scenario);
+                assertThat(scenario, failure.result().entries().get(0).updateCount(), is(OptionalLong.of(1)));
+                assertThat(scenario, failure.result().entries().get(1).updateCount(), is(OptionalLong.of(1)));
+                assertThat(scenario, failure.result().entries().get(4).status(), is(JdbcClient.BatchResult.Status.NOT_REPORTED));
+                assertThat(scenario, failure.result().entries().get(4).itemIndex(), is(4));
+                assertSanitized(scenario, failure);
                 verify(prepared, times(2)).executeBatch();
                 verify(prepared).clearBatch();
             }
@@ -985,6 +1016,7 @@ class JdbcBatchTest {
     @Test
     void sizedClearAndLaterSetupFailuresRetainOnlyExecutedEvidence() throws Exception {
         for (String operation : List.of("clear", "bind", "add", "execute")) {
+            String scenario = "Verify failure during " + operation + ".";
             setup();
             when(prepared.executeBatch()).thenReturn(new int[] {1, 1});
             if (operation.equals("clear")) {
@@ -1004,12 +1036,13 @@ class JdbcBatchTest {
             }
             JdbcBatchException failure = assertThrows(JdbcBatchException.class,
                     () -> client.create("INSERT INTO T VALUES (?)")
-                            .executeBatch(List.of(1, 2, 3, 4, 5), 2, (b, v) -> b.bind(1, v)));
-            assertThat(failure.result().entries().stream().map(JdbcClient.BatchResult.Entry::status).toList(), is(List.of(
+                            .executeBatch(List.of(1, 2, 3, 4, 5), 2, (b, v) -> b.bind(1, v)), scenario);
+            assertThat(scenario,
+                       failure.result().entries().stream().map(JdbcClient.BatchResult.Entry::status).toList(), is(List.of(
                     JdbcClient.BatchResult.Status.EXACT_COUNT, JdbcClient.BatchResult.Status.EXACT_COUNT,
                     JdbcClient.BatchResult.Status.NOT_REPORTED, JdbcClient.BatchResult.Status.NOT_REPORTED,
                     JdbcClient.BatchResult.Status.NOT_REPORTED)));
-            assertSanitized(failure);
+            assertSanitized(scenario, failure);
             verify(prepared).close();
             verify(connection).close();
         }
@@ -1021,6 +1054,8 @@ class JdbcBatchTest {
     @Test
     void sizedSuccessCountsAndCleanupFailureRetainAllGlobalEvidence() throws Exception {
         for (boolean cleanupFailure : List.of(false, true)) {
+            String scenario = cleanupFailure ? "Cleanup fails after both submissions."
+                    : "Cleanup succeeds after both submissions.";
             setup();
             int[] first = {Integer.MAX_VALUE, Integer.MAX_VALUE};
             int[] last = {0};
@@ -1036,12 +1071,10 @@ class JdbcBatchTest {
             Supplier<JdbcClient.BatchResult> execution = () -> client.create("INSERT INTO T VALUES (?)")
                     .executeBatch(List.of(1, 2, 3), 2, (b, v) -> b.bind(1, v));
             JdbcClient.BatchResult result = cleanupFailure
-                    ? assertThrows(JdbcBatchException.class, execution::get).result() : execution.get();
-            String scenario = cleanupFailure ? "Cleanup fails after both submissions."
-                    : "Cleanup succeeds after both submissions.";
+                    ? assertThrows(JdbcBatchException.class, execution::get, scenario).result() : execution.get();
             assertThat(scenario, result.totalUpdateCount(), is(OptionalLong.of(2L * Integer.MAX_VALUE)));
             assertThat(scenario, result.entries().getLast().updateCount(), is(OptionalLong.of(0)));
-            assertThrows(UnsupportedOperationException.class, () -> result.entries().clear());
+            assertThrows(UnsupportedOperationException.class, () -> result.entries().clear(), scenario);
             var order = inOrder(prepared, connection);
             order.verify(prepared).executeBatch();
             order.verify(prepared).clearBatch();
@@ -1153,7 +1186,8 @@ class JdbcBatchTest {
                 assertThat(scenario + " Both readers must be ready.", ready.await(5, TimeUnit.SECONDS), is(true));
                 start.countDown();
                 for (var future : futures) {
-                    assertThat(scenario, future.get(5, TimeUnit.SECONDS), is(List.of(0L, (long) Integer.MAX_VALUE)));
+                    assertThat(scenario + " Verify reader " + futures.indexOf(future) + ".",
+                               future.get(5, TimeUnit.SECONDS), is(List.of(0L, (long) Integer.MAX_VALUE)));
                 }
                 assertThrows(UnsupportedOperationException.class, () -> result.entries().clear(), scenario);
                 assertThat(scenario, result.totalUpdateCount(), is(OptionalLong.of(Integer.MAX_VALUE)));
@@ -1202,7 +1236,7 @@ class JdbcBatchTest {
         assertThat(result.entries().get(1).updateCount(), is(OptionalLong.of(Integer.MAX_VALUE)));
         assertThat(result.totalUpdateCount(), is(OptionalLong.empty()));
         assertThrows(UnsupportedOperationException.class, () -> result.entries().clear());
-        verifyZeroInteractions(source);
+        verifyNoInteractions(source);
     }
 
     /**
@@ -1249,7 +1283,7 @@ class JdbcBatchTest {
         assertThat(empty.hasNext(), is(false));
         assertThrows(NoSuchElementException.class, empty::next);
         assertThrows(UnsupportedOperationException.class, empty::remove);
-        verifyZeroInteractions(source);
+        verifyNoInteractions(source);
     }
 
     /**
@@ -1272,7 +1306,7 @@ class JdbcBatchTest {
             assertThat(scenario, failure.result().entries().stream().map(entry -> entry.updateCount().orElseThrow()).toList(),
                        is(List.of(0L, (long) Integer.MAX_VALUE, 2L, 3L)));
             assertThat(scenario, failure.result().totalUpdateCount(), is(OptionalLong.of(5L + Integer.MAX_VALUE)));
-            assertSanitized(failure);
+            assertSanitized(scenario, failure);
             verify(prepared, times(2)).executeBatch();
             verify(prepared).close();
             verify(connection).close();
@@ -1300,7 +1334,7 @@ class JdbcBatchTest {
                     bindings.bind("bytes", bytes).bind("time", timestamp).bindNull("empty", JDBCType.VARCHAR);
                     bytes[0]++;
                     timestamp.setNanos(timestamp.getNanos() + 1);
-                    verifyZeroInteractions(source);
+                    verifyNoInteractions(source);
                 });
         for (byte value : new byte[] {1, 2, 3}) {
             verify(prepared).setBytes(1, new byte[] {value});
@@ -1316,6 +1350,7 @@ class JdbcBatchTest {
     @Test
     void sizedFatalCleanupPreservesPrecedenceAndAttemptsEveryRelease() throws Exception {
         for (String location : List.of("clear", "statement", "lease")) {
+            String scenario = "Verify fatal cleanup during " + location + ".";
             setup();
             OutOfMemoryError fatal = new OutOfMemoryError("The controlled cleanup failure is fatal.");
             when(prepared.executeBatch()).thenReturn(new int[] {1, 1})
@@ -1327,9 +1362,9 @@ class JdbcBatchTest {
             } else {
                 doThrow(fatal).when(connection).close();
             }
-            assertThat(assertThrows(OutOfMemoryError.class,
+            assertThat(scenario, assertThrows(OutOfMemoryError.class,
                     () -> client.create("INSERT INTO T VALUES (?)")
-                            .executeBatch(List.of(1, 2, 3, 4, 5), 2, (b, v) -> b.bind(1, v))), sameInstance(fatal));
+                            .executeBatch(List.of(1, 2, 3, 4, 5), 2, (b, v) -> b.bind(1, v)), scenario), sameInstance(fatal));
             verify(prepared, times(location.equals("clear") ? 1 : 2)).executeBatch();
             verify(prepared).close();
             verify(connection, times(location.equals("lease") ? 2 : 1)).close();
@@ -1344,6 +1379,8 @@ class JdbcBatchTest {
         for (boolean reusable : List.of(false, true)) {
             for (boolean sized : List.of(false, true)) {
                 for (String location : List.of("statement", "lease")) {
+                    String scenario = "Verify the " + (reusable ? "reusable" : "fresh") + " statement with "
+                            + (sized ? "sized" : "unsized") + " execution and fatal cleanup during " + location + ".";
                     setup();
                     OutOfMemoryError fatal = new OutOfMemoryError("The controlled cleanup failure is fatal.");
                     when(prepared.executeBatch()).thenThrow(new IllegalStateException("The driver failed with SECRET details."));
@@ -1354,15 +1391,15 @@ class JdbcBatchTest {
                     }
                     JdbcClient.Statement statement = stage(reusable, "INSERT INTO T VALUES (?)");
 
-                    assertThat(assertThrows(OutOfMemoryError.class, () -> {
+                    assertThat(scenario, assertThrows(OutOfMemoryError.class, () -> {
                         if (sized) {
                             statement.executeBatch(List.of(1, 2), 1, (bindings, value) -> bindings.bind(1, value));
                         } else {
                             statement.executeBatch(List.of(1, 2), (bindings, value) -> bindings.bind(1, value));
                         }
-                    }), sameInstance(fatal));
-                    assertThat(fatal.getSuppressed().length, is(1));
-                    assertSanitized(fatal);
+                    }, scenario), sameInstance(fatal));
+                    assertThat(scenario, fatal.getSuppressed().length, is(1));
+                    assertSanitized(scenario, fatal);
                     verify(prepared).executeBatch();
                     verify(prepared).close();
                     verify(connection, times(location.equals("lease") ? 2 : 1)).close();
@@ -1408,6 +1445,7 @@ class JdbcBatchTest {
         List<Thread> workers = new ArrayList<>();
         try {
             for (int size : new int[] {1, 2}) {
+                String scenario = "Verify concurrent capture with a submission size of " + size + ".";
                 workers.add(Thread.ofVirtual().start(() -> {
                     try {
                         JdbcClient.BatchResult result = definition.get().executeBatch(List.of(1, 2, 3), size,
@@ -1415,7 +1453,7 @@ class JdbcBatchTest {
                                     if (value == 1) {
                                         entered.countDown();
                                         try {
-                                            assertThat("Both captures must be released.",
+                                            assertThat(scenario + " Both captures must be released.",
                                                        release.await(10, TimeUnit.SECONDS), is(true));
                                         } catch (InterruptedException interrupted) {
                                             Thread.currentThread().interrupt();
@@ -1424,7 +1462,7 @@ class JdbcBatchTest {
                                     }
                                     bindings.bind("value", value);
                                 });
-                        assertThat(result.totalUpdateCount(), is(OptionalLong.of(3)));
+                        assertThat(scenario, result.totalUpdateCount(), is(OptionalLong.of(3)));
                     } catch (Throwable problem) {
                         failure.compareAndSet(null, problem);
                         entered.countDown();
@@ -1436,11 +1474,11 @@ class JdbcBatchTest {
             if (failure.get() != null) {
                 throw new AssertionError(failure.get());
             }
-            verifyZeroInteractions(source);
+            verifyNoInteractions(source);
             release.countDown();
             for (Thread worker : workers) {
                 worker.join(Duration.ofSeconds(10));
-                assertThat("The worker must finish.", worker.isAlive(), is(false));
+                assertThat("Worker " + worker.threadId() + " must finish.", worker.isAlive(), is(false));
             }
             assertThat(failure.get(), is((Throwable) null));
             verify(statements.getFirst(), times(3)).addBatch();
@@ -1456,7 +1494,7 @@ class JdbcBatchTest {
             for (Thread worker : workers) {
                 worker.interrupt();
                 worker.join(Duration.ofSeconds(10));
-                assertThat("The worker must terminate during cleanup.", worker.isAlive(), is(false));
+                assertThat("Worker " + worker.threadId() + " must terminate during cleanup.", worker.isAlive(), is(false));
             }
         }
     }
@@ -1464,10 +1502,11 @@ class JdbcBatchTest {
     @Test
     void sizedAcquisitionPreparationAndLeaseFailuresKeepCaptureAndOutcomes() throws Exception {
         for (String operation : List.of("acquire", "prepare", "lease")) {
+            String scenario = "Verify failure during " + operation + ".";
             setup();
             AtomicInteger captured = new AtomicInteger();
             when(source.getConnection()).thenAnswer(_ -> {
-                assertThat(captured.get(), is(3));
+                assertThat(scenario, captured.get(), is(3));
                 if (operation.equals("acquire")) {
                     throw new SQLException("SECRET");
                 }
@@ -1485,16 +1524,16 @@ class JdbcBatchTest {
                             (bindings, value) -> {
                                 captured.incrementAndGet();
                                 bindings.bind(1, value);
-                            }));
-            assertThat(failure.result().entries().size(), is(3));
+                            }), scenario);
+            assertThat(scenario, failure.result().entries().size(), is(3));
             for (JdbcClient.BatchResult.Entry entry : failure.result().entries()) {
-                assertThat(entry.status(), is(operation.equals("lease")
+                assertThat(scenario + " Verify item " + entry.itemIndex() + ".", entry.status(), is(operation.equals("lease")
                         ? JdbcClient.BatchResult.Status.EXACT_COUNT : JdbcClient.BatchResult.Status.NOT_REPORTED));
             }
-            assertSanitized(failure);
+            assertSanitized(scenario, failure);
             verify(source).getConnection();
             if (operation.equals("lease")) {
-                assertThat(failure.result().totalUpdateCount(), is(OptionalLong.of(3)));
+                assertThat(scenario, failure.result().totalUpdateCount(), is(OptionalLong.of(3)));
                 verify(connection).abort(any());
                 verify(connection, times(2)).close();
             } else {
@@ -1503,13 +1542,13 @@ class JdbcBatchTest {
         }
     }
 
-    private static void assertSanitized(Throwable failure) {
-        assertThat(failure.toString(), not(containsString("SECRET")));
+    private static void assertSanitized(String scenario, Throwable failure) {
+        assertThat(scenario + " Driver diagnostics must be sanitized.", failure.toString(), not(containsString("SECRET")));
         if (failure.getCause() != null) {
-            assertSanitized(failure.getCause());
+            assertSanitized(scenario + " Verify the cause.", failure.getCause());
         }
         for (Throwable suppressed : failure.getSuppressed()) {
-            assertSanitized(suppressed);
+            assertSanitized(scenario + " Verify a suppressed failure.", suppressed);
         }
     }
 

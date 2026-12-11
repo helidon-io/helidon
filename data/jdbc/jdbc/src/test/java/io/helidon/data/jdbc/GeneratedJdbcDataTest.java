@@ -213,7 +213,7 @@ class GeneratedJdbcDataTest {
                 () -> GeneratedJdbcData.prepareBatch(alternate, " ", -1, List.of(""), true));
         assertThrows(UnsupportedOperationException.class,
                 () -> GeneratedJdbcData.prepareBatch(alternate, "select ?", 1, List.of(), false));
-        verifyZeroInteractions(alternate);
+        verifyNoInteractions(alternate);
     }
 
     /**
@@ -248,7 +248,7 @@ class GeneratedJdbcDataTest {
                 () -> GeneratedJdbcData.prepareBatch(client, "delete from T", 0, List.of(), true));
         assertThat(missingNames.getMessage(), is("Named batch preparation requires a complete list of input names "
                 + "with at least one entry."));
-        verifyZeroInteractions(source);
+        verifyNoInteractions(source);
     }
 
     @Test
@@ -271,7 +271,7 @@ class GeneratedJdbcDataTest {
         var markerFree = GeneratedJdbcData.prepareBatch(client, "delete from T", 0, List.of(), false);
         assertThat(markerFree.get().executeBatch(List.of(), (_, _) -> { }).entries(), is(List.of()));
         assertThrows(IllegalArgumentException.class, () -> client.prepare("select ?, ?", List.of("name", "name")));
-        verifyZeroInteractions(source);
+        verifyNoInteractions(source);
     }
 
     @Test
