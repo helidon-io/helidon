@@ -27,6 +27,7 @@ import java.util.Map;
 import java.util.Objects;
 import java.util.Optional;
 import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.locks.ReentrantLock;
 import java.util.function.Supplier;
 
 import io.helidon.common.Api;
@@ -122,6 +123,7 @@ public class Http1Connection implements ServerConnection, InterruptableTask<Void
     private final Header altSvcHeader;
     private final ConnectionObservation transportObservation;
     private final boolean transportObserved;
+    private final ReentrantLock permitWaitLock;
 
     // overall connection
     private int requestId;
@@ -135,6 +137,7 @@ public class Http1Connection implements ServerConnection, InterruptableTask<Void
     private boolean currentStreamOpen;
     private HttpPrologue currentPrologue;
     private WritableHeaders<?> currentHeaders;
+    private Thread permitWaiter;
 
     private volatile Thread myThread;
     private volatile boolean canRun = true;
@@ -192,6 +195,7 @@ public class Http1Connection implements ServerConnection, InterruptableTask<Void
         this.contentEncodingContext = ctx.listenerContext().contentEncodingContext();
         this.routing = ctx.router().routing(HttpRouting.class, HttpRouting.empty());
         this.maxPayloadSize = ctx.listenerContext().config().maxPayloadSize();
+        this.permitWaitLock = ctx.listenerContext().config().writeTimeout().isPresent() ? new ReentrantLock() : null;
         this.altSvcHeader = altSvcHeader;
         this.lastRequestTimestamp = DateTime.timestamp();
     }
@@ -259,14 +263,10 @@ public class Http1Connection implements ServerConnection, InterruptableTask<Void
                                     if (!(routing instanceof Http1UpgradeRouting upgradeRouting)) {
                                         throw new IllegalStateException("HTTP routing does not support routed protocol upgrade");
                                     }
-                                    LimitAlgorithm.Outcome outcome = limit.tryAcquireOutcome(true);
-                                    if (stopAfterWriteTimeout(outcome)) {
+                                    LimitAlgorithm.Outcome.Accepted accepted = acquirePermit(limit, prologue, headers);
+                                    if (accepted == null) {
                                         return;
                                     }
-                                    if (outcome.disposition() != LimitAlgorithm.Outcome.Disposition.ACCEPTED) {
-                                        throw tooManyConcurrentRequests(prologue, headers);
-                                    }
-                                    LimitAlgorithm.Outcome.Accepted accepted = (LimitAlgorithm.Outcome.Accepted) outcome;
                                     LimitAlgorithm.Token permit = accepted.token();
                                     ServerConnection routedUpgradeConnection = null;
                                     boolean keepConnectionOpen = true;
@@ -335,23 +335,29 @@ public class Http1Connection implements ServerConnection, InterruptableTask<Void
                         }
                     }
                 }
-                LimitAlgorithm.Outcome outcome = limit.tryAcquireOutcome(true);
-                if (stopAfterWriteTimeout(outcome)) {
+                LimitAlgorithm.Outcome.Accepted accepted = acquirePermit(limit, prologue, headers);
+                if (accepted == null || !routeWithPermit(prologue, headers, accepted)) {
                     return;
-                }
-                if (outcome.disposition() == LimitAlgorithm.Outcome.Disposition.ACCEPTED) {
-                    LimitAlgorithm.Outcome.Accepted accepted = (LimitAlgorithm.Outcome.Accepted) outcome;
-                    if (!routeWithPermit(prologue, headers, accepted)) {
-                        return;
-                    }
-                } else {
-                    throw tooManyConcurrentRequests(prologue, headers);
                 }
             }
         } catch (DataReader.InsufficientDataAvailableException e) {
             handleConnectionFailure(new CloseConnectionException("Connection closed by client", e));
         } catch (Throwable failure) {
             handleConnectionFailure(failure);
+        }
+    }
+
+    @Override
+    public void onWriteTimeout() {
+        if (permitWaitLock != null) {
+            permitWaitLock.lock();
+            try {
+                if (permitWaiter != null) {
+                    permitWaiter.interrupt();
+                }
+            } finally {
+                permitWaitLock.unlock();
+            }
         }
     }
 
@@ -720,15 +726,42 @@ public class Http1Connection implements ServerConnection, InterruptableTask<Void
         }
     }
 
-    private boolean stopAfterWriteTimeout(LimitAlgorithm.Outcome outcome) {
-        if (!ctx.writeTimedOut()) {
-            return false;
+    private LimitAlgorithm.Outcome.Accepted acquirePermit(Limit limit, HttpPrologue prologue, WritableHeaders<?> headers) {
+        LimitAlgorithm.Outcome outcome = permitWaitLock == null ? limit.tryAcquireOutcome(true) : awaitPermit(limit);
+        if (ctx.writeTimedOut()) {
+            if (outcome instanceof LimitAlgorithm.Outcome.Accepted accepted) {
+                accepted.token().dropped();
+            }
+            closeStream(StreamOutcome.CANCELLED);
+            return null;
         }
         if (outcome instanceof LimitAlgorithm.Outcome.Accepted accepted) {
-            accepted.token().dropped();
+            return accepted;
         }
-        closeStream(StreamOutcome.CANCELLED);
-        return true;
+        throw tooManyConcurrentRequests(prologue, headers);
+    }
+
+    private LimitAlgorithm.Outcome awaitPermit(Limit limit) {
+        permitWaitLock.lock();
+        try {
+            if (ctx.writeTimedOut()) {
+                return null;
+            }
+            permitWaiter = Thread.currentThread();
+        } finally {
+            permitWaitLock.unlock();
+        }
+        try {
+            return limit.tryAcquireOutcome(true);
+        } finally {
+            // Finish any concurrent timeout interrupt before returning to the request handler.
+            permitWaitLock.lock();
+            try {
+                permitWaiter = null;
+            } finally {
+                permitWaitLock.unlock();
+            }
+        }
     }
 
     private void flushBeforeClose() {

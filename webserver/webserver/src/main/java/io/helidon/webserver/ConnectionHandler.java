@@ -574,6 +574,10 @@ class ConnectionHandler implements InterruptableTask<Void>, ConnectionContext, C
                                       this::recordWriteTimeout,
                                       () -> {
                                           abortSocket();
+                                          ServerConnection protocol = connection;
+                                          if (protocol != null) {
+                                              protocol.onWriteTimeout();
+                                          }
                                           transport.log(LOGGER, DEBUG, "socket write timed out");
                                       },
                                       System::nanoTime);
