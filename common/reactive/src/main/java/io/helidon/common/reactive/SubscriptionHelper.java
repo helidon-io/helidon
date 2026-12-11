@@ -206,7 +206,9 @@ public enum SubscriptionHelper implements Flow.Subscription {
      * @param incoming the incoming subscription, should be non-null
      * @throws IllegalStateException if current is not-null indicating a bug in an operator calling onSubscribe
      *                               more than once
+     * @deprecated This method will become package-private in a future release.
      */
+    @Deprecated(since = "28.0.0", forRemoval = true)
     public static void validate(Flow.Subscription current, Flow.Subscription incoming) {
         Objects.requireNonNull(incoming);
         if (current != null) {
@@ -220,7 +222,9 @@ public enum SubscriptionHelper implements Flow.Subscription {
      * it if the target field is canceled.
      * @param field the target field
      * @param incoming the incoming subscription, nulls allowed
+     * @deprecated This method will become package-private in a future release.
      */
+    @Deprecated(since = "28.0.0", forRemoval = true)
     public static void replace(AtomicReference<Flow.Subscription> field, Flow.Subscription incoming) {
         for (;;) {
             Flow.Subscription current = field.get();
