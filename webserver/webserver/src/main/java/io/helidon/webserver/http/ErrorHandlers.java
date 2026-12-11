@@ -73,7 +73,6 @@ public final class ErrorHandlers {
      * @param response HTTP server response
      * @param task     task to execute
      */
-    @SuppressWarnings({"unchecked", "rawtypes"})
     public void runWithErrorHandling(ConnectionContext ctx,
                                      RoutingRequest request,
                                      RoutingResponse response,
@@ -83,12 +82,18 @@ public final class ErrorHandlers {
             if (response.hasEntity()) {
                 response.commit();
             }
-        } catch (CloseConnectionException e) {
-            // these errors must "bubble up"
-            throw e;
-        } catch (RequestException e) {
-            handleRequestException(ctx, request, response, e);
-        } catch (InternalServerException e) {
+        } catch (Throwable e) {
+            handleFailure(ctx, request, response, e);
+        }
+    }
+
+    @SuppressWarnings({"unchecked", "rawtypes"})
+    void handleFailure(ConnectionContext ctx, RoutingRequest request, RoutingResponse response, Throwable e) {
+        if (e instanceof CloseConnectionException terminal) {
+            throw terminal;
+        } else if (e instanceof RequestException requestException) {
+            handleRequestException(ctx, request, response, requestException);
+        } else if (e instanceof InternalServerException) {
             // this is the place error handling must be done
             // check if error handler exists for cause - if so, use it
             ErrorHandler errorHandler = null;
@@ -112,15 +117,9 @@ public final class ErrorHandlers {
             } else {
                 handleError(ctx, request, response, exception, errorHandler);
             }
-        } catch (RuntimeException e) {
-            // this handles also all HttpException instances, including BadRequestException, as this was thrown
-            // from routing, where we already have a full request and response, so we can handle it in user's error handler
-            // it only re-throws the BadRequestException if there is no user handler for it
-            handleError(ctx, request, response, e);
-        } catch (Throwable e) {
-            if (e.getCause() instanceof SocketException se) {
-                throw new ServerConnectionException("SocketException during routing", se);
-            }
+        } else if (!(e instanceof RuntimeException) && e.getCause() instanceof SocketException se) {
+            throw new ServerConnectionException("SocketException during routing", se);
+        } else {
             handleError(ctx, request, response, e);
         }
     }

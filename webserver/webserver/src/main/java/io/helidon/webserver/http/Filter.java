@@ -35,9 +35,9 @@ public interface Filter extends ServerLifecycle {
      *     <li>{@link io.helidon.webserver.CloseConnectionException}</li>
      *     <li>{@link java.io.UncheckedIOException}</li>
      * </ul>
-     * Filters may throw {@link io.helidon.http.HttpException} (or its subclasses), all filters before the current
-     * filter will not receive such an exception - it will be processed before the method
-     * {@link FilterChain#proceed()} returns.
+     * If a filter throws an {@link io.helidon.http.HttpException}, routing handles it before
+     * {@link FilterChain#proceed()} returns to the enclosing filter. A {@link io.helidon.http.BadRequestException}
+     * that routing leaves to the transport propagates through the enclosing filters.
      *
      * @param chain to proceed with further filters (or routing if this is the last filter)
      * @param req   routing request

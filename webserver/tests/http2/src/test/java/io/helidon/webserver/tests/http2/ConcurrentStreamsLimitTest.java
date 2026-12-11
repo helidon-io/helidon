@@ -23,6 +23,7 @@ import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
 
 import io.helidon.common.buffers.BufferData;
+import io.helidon.http.BadRequestException;
 import io.helidon.http.HeaderNames;
 import io.helidon.http.RequestException;
 import io.helidon.http.Status;
@@ -70,6 +71,7 @@ class ConcurrentStreamsLimitTest {
     private static final int MAX_CONCURRENT_STREAMS = 1;
     private static final String BLOCKING_PATH = "/blocking";
     private static final String REJECTED_PATH = "/rejected";
+    private static final String BAD_REQUEST_PATH = "/bad-request";
 
     private static volatile CountDownLatch requestsStarted;
     private static volatile CountDownLatch releaseHandlers;
@@ -81,6 +83,13 @@ class ConcurrentStreamsLimitTest {
 
     @SetUpRoute
     static void router(HttpRouting.Builder router) {
+        router.addFilter((chain, _, _) -> chain.proceed())
+                .addFilter((chain, request, _) -> {
+                    if (request.path().path().equals(BAD_REQUEST_PATH)) {
+                        throw new BadRequestException("Rejected request");
+                    }
+                    chain.proceed();
+                });
         router.route(Http2Route.route(POST, BLOCKING_PATH, (req, res) -> {
             requestsStarted.countDown();
             try {
@@ -327,6 +336,24 @@ class ConcurrentStreamsLimitTest {
 
             releaseHandlers.countDown();
             assertOkResponse(h2conn, 3);
+        }
+    }
+
+    @Test
+    void filterBadRequestRejectsAnUnfinishedUpload(Http2TestClient client) {
+        try (Http2TestConnection connection = client.createConnection()) {
+            Http2Headers headers = Http2Headers.create(WritableHeaders.create().add(HeaderNames.CONTENT_LENGTH, "1"))
+                    .method(POST)
+                    .path(BAD_REQUEST_PATH)
+                    .scheme(connection.clientUri().scheme())
+                    .authority(connection.clientUri().authority());
+            connection.writer().writeHeaders(headers,
+                                             1,
+                                             Http2Flag.HeaderFlags.create(Http2Flag.END_OF_HEADERS),
+                                             FlowControl.Outbound.NOOP);
+
+            assertErrorResponse(connection, 1, Status.BAD_REQUEST_400);
+            assertThat(connection.assertRstStream(1, TIMEOUT).errorCode(), is(Http2ErrorCode.CANCEL));
         }
     }
 
