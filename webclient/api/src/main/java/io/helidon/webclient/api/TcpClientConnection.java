@@ -457,6 +457,7 @@ public class TcpClientConnection implements ClientConnection, ConnectionObservat
                 transportObservation.handshakeStarted();
             }
             List<SNIServerName> serverNamesOverride = connectionKey.serverNamesOverride();
+            ((ClientSocket) socket).startTls();
             SSLSocket sslSocket = serverNamesOverride == null
                     ? tls.createSocket(tcpProtocolIds,
                                        socket,

@@ -16,6 +16,7 @@
 
 package io.helidon.webserver.http2;
 
+import java.io.UncheckedIOException;
 import java.net.InetSocketAddress;
 import java.nio.ByteBuffer;
 import java.nio.channels.ServerSocketChannel;
@@ -30,6 +31,7 @@ import java.util.concurrent.atomic.AtomicReference;
 
 import javax.net.ssl.SSLEngine;
 import javax.net.ssl.SSLEngineResult;
+import javax.net.ssl.SSLException;
 
 import io.helidon.common.buffers.BufferData;
 import io.helidon.common.configurable.Resource;
@@ -54,6 +56,8 @@ import static org.hamcrest.CoreMatchers.is;
 import static org.hamcrest.MatcherAssert.assertThat;
 import static org.hamcrest.Matchers.notNullValue;
 import static org.hamcrest.Matchers.nullValue;
+import static org.junit.jupiter.api.Assertions.assertInstanceOf;
+import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.Mockito.doAnswer;
 import static org.mockito.Mockito.mock;
@@ -209,7 +213,8 @@ class Http2TlsTeardownTest {
                 assertThat("write on the aborted TLS transport fails", writeFailure.get(), notNullValue());
                 verify(delegate).close(StreamOutcome.ERROR);
                 verify(delegate, never()).close(StreamOutcome.COMPLETED);
-                pair.client.get();
+                UncheckedIOException readFailure = assertThrows(UncheckedIOException.class, pair.client::get);
+                assertInstanceOf(SSLException.class, readFailure.getCause());
                 assertThat("forced raw close does not send close_notify", pair.clientEngine.isInboundDone(), is(false));
             } finally {
                 pair.abort();
