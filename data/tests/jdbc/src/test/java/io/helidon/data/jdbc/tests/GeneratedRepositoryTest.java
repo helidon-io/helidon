@@ -25,10 +25,14 @@ import java.sql.ResultSetMetaData;
 import java.sql.SQLException;
 import java.sql.Statement;
 import java.util.List;
+import java.util.Map;
 import java.util.Optional;
 
 import javax.sql.DataSource;
 
+import io.helidon.config.Config;
+import io.helidon.config.ConfigSources;
+import io.helidon.config.spi.ConfigNode;
 import io.helidon.data.DataException;
 import io.helidon.data.jdbc.JdbcClient;
 
@@ -36,6 +40,7 @@ import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Nested;
 import org.junit.jupiter.api.Test;
 import org.mockito.ArgumentMatchers;
+import org.mockito.InOrder;
 
 import static org.hamcrest.CoreMatchers.containsString;
 import static org.hamcrest.CoreMatchers.is;
@@ -47,6 +52,7 @@ import static org.mockito.ArgumentMatchers.anyInt;
 import static org.mockito.ArgumentMatchers.anyString;
 import static org.mockito.Mockito.doAnswer;
 import static org.mockito.Mockito.doReturn;
+import static org.mockito.Mockito.inOrder;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.verify;
@@ -276,6 +282,71 @@ class GeneratedRepositoryTest {
             verify(callable).execute();
             verify(callable).close();
             verify(connection).close();
+        }
+
+        @Test
+        void usesConfiguredBridgeWithInheritedNames() throws Exception {
+            for (boolean reordered : List.of(false, true)) {
+                String sql = reordered ? "{call typed_reordered(?, ?)}" : "{call typed(?, ?)}";
+                int valuePosition = reordered ? 2 : 1;
+                int labelPosition = reordered ? 1 : 2;
+                Config config = reordered
+                        ? Config.just(ConfigSources.create(Map.of("application.call", "{call typed_reordered(:label, :value)}")))
+                        : Config.empty();
+                DataSource source = mock(DataSource.class);
+                Connection connection = mock(Connection.class);
+                CallableStatement callable = mock(CallableStatement.class);
+                when(source.getConnection()).thenReturn(connection);
+                when(connection.getAutoCommit()).thenReturn(true);
+                when(connection.prepareCall(sql)).thenReturn(callable);
+                when(callable.getLargeUpdateCount()).thenReturn(-1L);
+                when(callable.getString(labelPosition)).thenReturn("selected");
+                JdbcClient nativeClient = JdbcClient.builder().dataSource(source).build();
+                CallableRepository.ConfiguredBridge configured =
+                        new CallableRepository_ConfiguredBridge__Jdbc(nativeClient, config);
+                verify(source, never()).getConnection();
+
+                assertThat(sql, configured.typed("before", null), is(new CallableRepository.TypedOutputs("selected",
+                                                                                                       Optional.empty())));
+
+                InOrder order = inOrder(connection, callable);
+                order.verify(connection).prepareCall(sql);
+                order.verify(callable).registerOutParameter(labelPosition, JDBCType.VARCHAR.getVendorTypeNumber());
+                order.verify(callable).registerOutParameter(valuePosition, JDBCType.CHAR.getVendorTypeNumber());
+                if (reordered) {
+                    order.verify(callable).setObject(labelPosition, "before", JDBCType.VARCHAR.getVendorTypeNumber());
+                    order.verify(callable).setNull(valuePosition, JDBCType.CHAR.getVendorTypeNumber());
+                } else {
+                    order.verify(callable).setNull(valuePosition, JDBCType.CHAR.getVendorTypeNumber());
+                    order.verify(callable).setObject(labelPosition, "before", JDBCType.VARCHAR.getVendorTypeNumber());
+                }
+                order.verify(callable).execute();
+                order.verify(callable).getString(labelPosition);
+                order.verify(callable).getString(valuePosition);
+                order.verify(callable).close();
+                order.verify(connection).close();
+                verify(callable).execute();
+            }
+        }
+
+        @Test
+        void rejectsNonScalarConfiguredCallBeforeJdbc() throws Exception {
+            DataSource source = mock(DataSource.class);
+            JdbcClient nativeClient = JdbcClient.builder().dataSource(source).build();
+            for (Config.Type type : List.of(Config.Type.OBJECT, Config.Type.LIST)) {
+                ConfigNode node = type == Config.Type.OBJECT
+                        ? ConfigNode.ObjectNode.simple("nested", "private-value")
+                        : ConfigNode.ListNode.builder().addValue("private-value").build();
+                Config config = Config.just(ConfigSources.create(ConfigNode.ObjectNode.builder()
+                                                                         .addNode("application.call", node)
+                                                                         .build()));
+                assertThat(type.name(), config.get("application.call").type(), is(type));
+                DataException failure = assertThrows(DataException.class,
+                                                     () -> new CallableRepository_ConfiguredBridge__Jdbc(nativeClient, config),
+                                                     type.name());
+                assertThat(type.name(), failure.getMessage(), is("The configured SQL must be a scalar value."));
+            }
+            verify(source, never()).getConnection();
         }
 
         /**

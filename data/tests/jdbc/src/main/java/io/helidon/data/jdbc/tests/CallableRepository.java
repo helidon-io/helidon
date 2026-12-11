@@ -24,6 +24,9 @@ import io.helidon.data.Data;
 import io.helidon.data.jdbc.Jdbc;
 import io.helidon.data.jdbc.JdbcClient;
 
+import static java.sql.JDBCType.CHAR;
+import static java.sql.JDBCType.VARCHAR;
+
 @Data.Repository
 @Data.Provider("jdbc")
 interface CallableRepository extends CallableParent<Integer> {
@@ -93,6 +96,9 @@ interface CallableRepository extends CallableParent<Integer> {
 
         interface JdbcClient {
         }
+
+        interface GeneratedJdbcData {
+        }
     }
 
     @Data.Repository
@@ -103,6 +109,21 @@ interface CallableRepository extends CallableParent<Integer> {
     @Data.Repository
     @Data.Provider("jdbc")
     interface InheritedRecord extends RecordMapperReuseRepository, CollisionNames {
+    }
+
+    @Data.Repository
+    @Data.Provider("jdbc")
+    interface ConfiguredBridge extends CollisionNames {
+        @Jdbc.Statement("${application.call:{call typed(:value, :label)}}")
+        @Jdbc.OutParameter(value = "label", type = VARCHAR)
+        @Jdbc.OutParameter(value = "value", type = CHAR)
+        TypedOutputs typed(@Data.Param("label") String seed, @Data.Param("value") String input);
+
+        interface Config {
+        }
+
+        interface List {
+        }
     }
 
     // The accessible fields mimic package and type qualifiers so an incorrectly resolved expression can compile.
@@ -128,6 +149,9 @@ interface CallableRepository extends CallableParent<Integer> {
     }
 
     record NullableOutputs(int value, Optional<Integer> rows) {
+    }
+
+    record TypedOutputs(String label, Optional<String> value) {
     }
 
     record Projection(int id) {
