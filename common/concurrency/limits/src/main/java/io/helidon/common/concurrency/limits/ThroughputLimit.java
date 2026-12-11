@@ -40,7 +40,7 @@ import io.helidon.config.Config;
 public class ThroughputLimit extends SemaphoreLimitBase implements RuntimeType.Api<ThroughputLimitConfig> {
 
     /**
-     * Default amount, meaning unlimited execution.
+     * Default amount. Execution is unlimited unless a supplied semaphore limits concurrency.
      */
     public static final int DEFAULT_AMOUNT = 0;
 
@@ -89,11 +89,13 @@ public class ThroughputLimit extends SemaphoreLimitBase implements RuntimeType.A
     }
 
     /**
-     * Create an instance from the provided semaphore.
+     * Create an instance from the provided semaphore. Each accepted operation holds one permit until work completes.
      *
      * @param semaphore semaphore to use
      * @return a new throughput limit backed by the provided semaphore
+     * @deprecated use {@link FixedLimit#create(Semaphore)} for concurrency limiting
      */
+    @Deprecated(since = "28.0.0")
     public static ThroughputLimit create(Semaphore semaphore) {
         return builder()
                 .semaphore(semaphore)
@@ -150,6 +152,7 @@ public class ThroughputLimit extends SemaphoreLimitBase implements RuntimeType.A
     }
 
     @Override
+    @SuppressWarnings("deprecation")
     public Limit copy() {
         if (config.semaphore().isPresent()) {
             Semaphore semaphore = config.semaphore().get();
@@ -175,9 +178,21 @@ public class ThroughputLimit extends SemaphoreLimitBase implements RuntimeType.A
         };
     }
 
+    @SuppressWarnings("deprecation")
     private static Context context(ThroughputLimitConfig config) {
         LimitHandlers.LimiterHandler limiterHandler;
         Supplier<Long> clock = LimitUtil.clock(config);
+
+        if (config.amount() == 0 && config.semaphore().isPresent()) {
+            return FixedLimit.context(FixedLimitConfig.builder()
+                                              .semaphore(config.semaphore().get())
+                                              .queueLength(config.queueLength())
+                                              .queueTimeout(config.queueTimeout())
+                                              .name(config.name())
+                                              .clock(clock)
+                                              .enableMetrics(config.enableMetrics())
+                                              .buildPrototype());
+        }
 
         AtomicInteger concurrentRequests = new AtomicInteger();
         AtomicInteger rejectedRequests = new AtomicInteger();
@@ -235,6 +250,7 @@ public class ThroughputLimit extends SemaphoreLimitBase implements RuntimeType.A
         private final Supplier<Long> clock;
         private final Semaphore semaphore;
 
+        @SuppressWarnings("deprecation")
         TokenBucketPermitStrategy(ThroughputLimitConfig config, Supplier<Long> clock) {
             this.nanosPerToken = config.amount() > 0 ? config.duration().toNanos() / config.amount() : 0;
             this.amount = config.amount();
@@ -296,6 +312,7 @@ public class ThroughputLimit extends SemaphoreLimitBase implements RuntimeType.A
         private final AtomicLong lastRequestTimeNanos = new AtomicLong();
         private final Semaphore semaphore;
 
+        @SuppressWarnings("deprecation")
         FixedRatePermitStrategy(ThroughputLimitConfig config, Supplier<Long> clock) {
             this.nanosPerRequest = config.amount() > 0 ? config.duration().toNanos() / config.amount() : 0;
             this.clock = clock;
@@ -342,6 +359,7 @@ public class ThroughputLimit extends SemaphoreLimitBase implements RuntimeType.A
         private int lastRefillFraction;
         private long lastObservedTimeNanos;
 
+        @SuppressWarnings("deprecation")
         SubNanosecondPermitStrategy(ThroughputLimitConfig config, Supplier<Long> clock, long durationNanos) {
             this.durationNanos = durationNanos;
             this.amount = config.amount();

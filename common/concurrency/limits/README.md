@@ -53,11 +53,12 @@ for all configuration options and defaults.
 
 # Throughput limit
 
-The throughput limit throttles requests to a configured amount of requests over a duration. 
-This limit is also based on a semaphore behavior with requests requiring an available token represented by a permit; 
-however, permits are never returned but only generated as time passes based on the configured rate limiting algorithm.
+With a positive amount, the throughput limit controls how many requests may start over a duration.
+Each accepted request consumes a permit. The configured rate-limiting algorithm replenishes permits over time.
 
-When the amount is set to 0, an unlimited implementation is used.
+An amount of zero disables rate limiting. If a custom semaphore is supplied, each execution
+holds one of its permits until completion. Supplying a semaphore to `ThroughputLimit` is deprecated.
+Use `FixedLimit.create(semaphore)` to share a concurrency limit.
 
 See the [concurrency limits guide](../../../docs/modules/webserver/concurrency-limits.md)
 for configuration examples and the behavior of rates above one operation per nanosecond.
@@ -65,7 +66,7 @@ for configuration examples and the behavior of rates above one operation per nan
 The throughput limit also provides support for defining a queue. If set to a value above `0`, queuing is enabled. In such a case we enqueue a certain number of requests (with a configurable timeout).
 
 Defaults are:
-- `amount: 0` - unlimited throughput (no limit)
+- `amount: 0` - no rate limit
 - `duration: PT1S` - 1 second duration over which to calculate throughput
 - `rate-limiting-algorithm: TOKEN_BUCKET` - tokens (permits) refill to a maximum value of the amount over the duration
 - `queue-length: 0` - no queuing
