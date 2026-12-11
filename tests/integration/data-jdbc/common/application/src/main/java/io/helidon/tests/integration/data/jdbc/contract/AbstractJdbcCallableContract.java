@@ -74,6 +74,7 @@ import static org.hamcrest.Matchers.comparesEqualTo;
 import static org.hamcrest.Matchers.greaterThan;
 import static org.junit.jupiter.api.Assertions.assertAll;
 import static org.junit.jupiter.api.Assertions.assertThrows;
+import static org.junit.jupiter.api.Assumptions.assumeTrue;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.verify;
@@ -403,9 +404,7 @@ public abstract class AbstractJdbcCallableContract extends AbstractJdbcCallableB
 
     @Test
     protected void executesInheritedQualifierCollisions() {
-        if (!generated()) {
-            return;
-        }
+        assumeTrue(generated(), "This regression requires a generated JDBC repository.");
         var repository = manager.registry().get(CallableRoutineRepository.Collision.class);
         if (!vendor().equals("mysql")) {
             assertThrows(DataException.class, repository::noDirect);

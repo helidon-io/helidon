@@ -30,6 +30,7 @@ import org.junit.jupiter.api.Test;
 import static org.hamcrest.CoreMatchers.is;
 import static org.hamcrest.MatcherAssert.assertThat;
 import static org.hamcrest.Matchers.comparesEqualTo;
+import static org.junit.jupiter.api.Assumptions.assumeTrue;
 
 public abstract class AbstractJdbcCallableBindingContract {
     protected abstract JdbcClient client();
@@ -44,9 +45,7 @@ public abstract class AbstractJdbcCallableBindingContract {
 
     @Test
     protected void bindsRegisteredCharacterType() {
-        if (!vendor().equals("pgsql")) {
-            return;
-        }
+        assumeTrue(vendor().equals("pgsql"), "This regression uses PostgreSQL procedure overloads.");
         for (String type : List.of("CHAR", "VARCHAR")) {
             client().create("CREATE OR REPLACE PROCEDURE sp_typed(INOUT p_value " + type + ", INOUT selected VARCHAR) "
                     + "LANGUAGE plpgsql AS $$ BEGIN selected := selected || '/default/" + type + "'; END $$").execute();
@@ -124,9 +123,7 @@ public abstract class AbstractJdbcCallableBindingContract {
 
     @Test
     protected void recognizesCommentedCallableReturns() {
-        if (!vendor().equals("pgsql")) {
-            return;
-        }
+        assumeTrue(vendor().equals("pgsql"), "This regression uses the PostgreSQL callable return fixture.");
         if (generated()) {
             CallableRoutineRepository repository = callableRepository();
             assertThat(repository.commentedReturn(41), is(42));

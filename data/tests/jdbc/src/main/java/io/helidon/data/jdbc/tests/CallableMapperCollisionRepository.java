@@ -23,16 +23,20 @@ import io.helidon.data.jdbc.Jdbc;
 
 @Data.Repository
 @Data.Provider("jdbc")
-// These identifiers reproduce collisions with generated mapper fields.
+// These identifiers reproduce collisions with generated mapper fields and output locals.
 @SuppressWarnings({"checkstyle:MethodName", "checkstyle:ParameterName"})
 interface CallableMapperCollisionRepository {
     @Jdbc.Statement("SELECT :input")
     Other aggregate_OUTPUT_0(String input);
 
-    @Jdbc.Statement("{call routine(:MAPPER_AGGREGATE_OUTPUT_0_2, :rows, :count)}")
+    @Jdbc.Statement("{call routine(:MAPPER_AGGREGATE_OUTPUT_0_2, :__helidonOutput, :__helidonOutput2, :__helidonOutput4, "
+            + ":rows, :count)}")
     @Jdbc.OutParameter(value = "rows", type = JDBCType.REF_CURSOR)
     @Jdbc.OutParameter(value = "count", type = JDBCType.INTEGER)
-    Outputs aggregate(String MAPPER_AGGREGATE_OUTPUT_0_2);
+    Outputs aggregate(String MAPPER_AGGREGATE_OUTPUT_0_2,
+                      String __helidonOutput,
+                      String __helidonOutput2,
+                      String __helidonOutput4);
 
     @Jdbc.Statement("{call routine(:MAPPER_AGGREGATE_OUTPUT_0_2, :rows, :count)}")
     @Jdbc.OutParameter(value = "rows", type = JDBCType.REF_CURSOR)
