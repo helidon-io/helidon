@@ -288,8 +288,15 @@ public class WsConnection implements ServerConnection, WsSession {
     }
 
     private WsSession sendClose(int code, String reason) {
+        return sendClose(code, reason, false);
+    }
+
+    private WsSession sendClose(int code, String reason, boolean skipIfTimedOut) {
         sendLock.lock();
         try {
+            if (skipIfTimedOut && ctx.writeTimedOut()) {
+                return this;
+            }
             byte[] reasonBytes = reason.getBytes(StandardCharsets.UTF_8);
             BufferData bufferData = BufferData.create(2 + reasonBytes.length);
             bufferData.writeInt16(code);
@@ -426,7 +433,7 @@ public class WsConnection implements ServerConnection, WsSession {
                 }
             } finally {
                 if (sendClose) {
-                    sendClose(e.closeCode(), e.getMessage());
+                    sendClose(e.closeCode(), e.getMessage(), true);
                 }
             }
             throw new CloseConnectionException("WebSocket failed to read client frame", e);

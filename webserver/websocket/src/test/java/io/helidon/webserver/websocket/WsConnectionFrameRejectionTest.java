@@ -94,6 +94,23 @@ class WsConnectionFrameRejectionTest {
     }
 
     @Test
+    void writeTimeoutDuringHeaderReadPreservesRejectionWithoutSendingClose() {
+        var reads = new AtomicInteger();
+        RecordingListener listener = new RecordingListener();
+        List<byte[]> outbound = new CopyOnWriteArrayList<>();
+        WsConnection connection = connection(reader(1, MAX_FRAME_LENGTH + 1, reads), capturingWriter(outbound), listener);
+        ConnectionContext ctx = (ConnectionContext) connection.socketContext();
+        when(ctx.writeTimedOut()).thenAnswer(_ -> reads.get() != 0);
+
+        CloseConnectionException failure = assertThrows(CloseConnectionException.class,
+                                                        () -> connection.handle(FixedLimit.create()));
+
+        assertThat(failure.getCause(), instanceOf(WsCloseException.class));
+        listener.assertRejected();
+        assertThat("No close frame after the transport timed out", outbound.size(), is(0));
+    }
+
+    @Test
     void callbackCloseCannotReplaceParserClose() {
         RecordingListener listener = new RecordingListener();
         listener.closeAction = session -> {
