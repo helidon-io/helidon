@@ -39,6 +39,7 @@ import java.time.ZoneOffset;
 import java.util.ArrayList;
 import java.util.Calendar;
 import java.util.Collections;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
@@ -179,7 +180,7 @@ class JdbcCallTest {
                 }
             }
             JdbcClient.Call call = stage.call();
-            assertThrows(IllegalStateException.class, call::execute);
+            assertThrows(IllegalStateException.class, call::execute, sql);
             verify(source, never()).getConnection();
             call.returns(JDBCType.INTEGER).execute();
             verify(connection).prepareCall(sql.replace(":input", "?"));
@@ -195,13 +196,13 @@ class JdbcCallTest {
                                   "{? = call private_routine(?)}", "{? = call private_routine(:input)}")) {
             boolean expectedReturn = !sql.startsWith("{?");
             IllegalArgumentException failure = assertThrows(IllegalArgumentException.class,
-                    () -> GeneratedJdbcData.prepareCall(client, sql, List.of("return", "input"), false, expectedReturn));
-            assertThat(failure.getMessage(), containsString("leading return slot"));
-            assertThat(failure.getMessage(), not(containsString("private_routine")));
+                    () -> GeneratedJdbcData.prepareCall(client, sql, List.of("return", "input"), false, expectedReturn), sql);
+            assertThat(sql, failure.getMessage(), containsString("leading return slot"));
+            assertThat(sql, failure.getMessage(), not(containsString("private_routine")));
         }
         for (String sql : List.of("{call routine(?)}", "{call routine(:return)}")) {
             assertThrows(IllegalArgumentException.class,
-                    () -> GeneratedJdbcData.prepareCall(client, sql, List.of("return"), false, true));
+                    () -> GeneratedJdbcData.prepareCall(client, sql, List.of("return"), false, true), sql);
         }
         assertThrows(IllegalArgumentException.class,
                 () -> GeneratedJdbcData.prepareCall(client, "{? = call routine(?)}",
@@ -225,13 +226,14 @@ class JdbcCallTest {
             JdbcClient.Statement second = definition.get().bind("input", 8);
             verify(source, never()).getConnection();
             for (JdbcClient.Statement stage : List.of(first, second)) {
+                String description = sql + " with the " + (stage == first ? "first" : "second") + " stage.";
                 JdbcClient.Call call = stage.call();
                 if (leading) {
                     call.returns(JDBCType.INTEGER);
                 } else {
                     call.out("return", JDBCType.INTEGER);
                 }
-                assertThat(call.outputs().get("return", Integer.class), is(42));
+                assertThat(description, call.outputs().get("return", Integer.class), is(42));
             }
             verify(statement).setInt(2, 7);
             verify(statement).setInt(2, 8);
@@ -259,12 +261,16 @@ class JdbcCallTest {
         assertThrows(NullPointerException.class,
                 () -> GeneratedJdbcData.prepareCall(null, "", List.of(), true, true));
         for (JdbcClient target : List.of(client, alternate)) {
+            String provider = target == client ? "The native provider" : "The alternate provider";
             assertThrows(NullPointerException.class,
-                    () -> GeneratedJdbcData.prepareCall(target, null, List.of(), true, true));
+                    () -> GeneratedJdbcData.prepareCall(target, null, List.of(), true, true),
+                    provider + " rejects null SQL before validation.");
             assertThrows(NullPointerException.class,
-                    () -> GeneratedJdbcData.prepareCall(target, "", null, true, true));
+                    () -> GeneratedJdbcData.prepareCall(target, "", null, true, true),
+                    provider + " rejects null logical names before validation.");
             assertThrows(NullPointerException.class,
-                    () -> GeneratedJdbcData.prepareCall(target, "", Collections.singletonList(null), true, true));
+                    () -> GeneratedJdbcData.prepareCall(target, "", Collections.singletonList(null), true, true),
+                    provider + " rejects a null logical name before validation.");
         }
         verify(alternate, never()).prepare(anyString(), any());
         verify(source, never()).getConnection();
@@ -686,8 +692,9 @@ class JdbcCallTest {
         for (Map.Entry<JDBCType, Object> entry : samples.entrySet()) {
             JdbcClient.OutParameters result = client.create("{call routine(?)}").call()
                     .out("value", 1, entry.getKey()).outputs();
-            assertThat(result.get("value", entry.getValue().getClass()), is(entry.getValue()));
-            assertThrows(IllegalArgumentException.class, () -> result.get("value", Object.class));
+            assertThat(entry.getKey().name(), result.get("value", entry.getValue().getClass()), is(entry.getValue()));
+            assertThrows(IllegalArgumentException.class, () -> result.get("value", Object.class),
+                         entry.getKey() + " rejects an incompatible canonical class.");
         }
         when(statement.wasNull()).thenReturn(true);
         when(statement.getBigDecimal(1)).thenReturn(null);
@@ -701,9 +708,12 @@ class JdbcCallTest {
                     .out("value", 1, entry.getKey()).outputs();
             Class<?> canonical = entry.getValue().getClass();
             assertThat(entry.getKey().name(), result.optional("value", canonical), is(Optional.empty()));
-            assertThrows(IllegalArgumentException.class, () -> result.get("value", canonical));
-            assertThrows(IllegalArgumentException.class, () -> result.optional("value", Object.class));
-            assertThrows(IllegalArgumentException.class, () -> result.optional("missing", canonical));
+            assertThrows(IllegalArgumentException.class, () -> result.get("value", canonical),
+                         entry.getKey() + " rejects a required SQL NULL value.");
+            assertThrows(IllegalArgumentException.class, () -> result.optional("value", Object.class),
+                         entry.getKey() + " rejects an incompatible canonical class for SQL NULL.");
+            assertThrows(IllegalArgumentException.class, () -> result.optional("missing", canonical),
+                         entry.getKey() + " rejects an unregistered output name.");
         }
     }
 
@@ -918,12 +928,18 @@ class JdbcCallTest {
     @Test
     void rejectsInputInLeadingReturnSlotWithoutAcquisition() throws Exception {
         for (String sql : List.of("{?=call routine(?)}", " \n { \t ? = CaLl routine(?) }")) {
-            for (JdbcClient.Statement stage : List.of(client.create(sql),
-                    GeneratedJdbcData.createGenerated(client, sql, 2), client.prepare(sql).get())) {
-                assertThrows(IllegalArgumentException.class, () -> stage.bind(1, 1));
-                assertThrows(IllegalArgumentException.class, () -> GeneratedJdbcData.bindNull(stage, 1, JDBCType.INTEGER));
-                assertThat(stage.bind(2, 7), sameInstance(stage));
-                assertThrows(IllegalArgumentException.class, () -> stage.bind(2, 8));
+            Map<String, JdbcClient.Statement> stages = new LinkedHashMap<>();
+            stages.put("literal", client.create(sql));
+            stages.put("generated", GeneratedJdbcData.createGenerated(client, sql, 2));
+            stages.put("prepared", client.prepare(sql).get());
+            for (Map.Entry<String, JdbcClient.Statement> entry : stages.entrySet()) {
+                String description = sql + " with " + entry.getKey() + " preparation.";
+                JdbcClient.Statement stage = entry.getValue();
+                assertThrows(IllegalArgumentException.class, () -> stage.bind(1, 1), description);
+                assertThrows(IllegalArgumentException.class, () -> GeneratedJdbcData.bindNull(stage, 1, JDBCType.INTEGER),
+                             description);
+                assertThat(description, stage.bind(2, 7), sameInstance(stage));
+                assertThrows(IllegalArgumentException.class, () -> stage.bind(2, 8), description);
                 stage.call().returns(JDBCType.INTEGER);
             }
         }
@@ -1055,8 +1071,8 @@ class JdbcCallTest {
             JdbcClient.OutParameters values = client.prepare(sql, List.of("output", "seed", "input")).get()
                     .bind("input", 7).bind("seed", 2).call()
                     .out("seed", JDBCType.INTEGER).out("output", JDBCType.INTEGER).outputs();
-            assertThat(values.get("seed", Integer.class), is(42));
-            assertThat(values.get("output", Integer.class), is(41));
+            assertThat(sql, values.get("seed", Integer.class), is(42));
+            assertThat(sql, values.get("output", Integer.class), is(41));
             verify(statement, times(1).description(sql)).setObject(2, 2, JDBCType.INTEGER.getVendorTypeNumber());
             verify(statement).setInt(3, 7);
             verify(statement).registerOutParameter(1, JDBCType.INTEGER.getVendorTypeNumber());
