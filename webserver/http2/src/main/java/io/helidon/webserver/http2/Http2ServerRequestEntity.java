@@ -29,6 +29,7 @@ import io.helidon.common.buffers.BufferData;
 import io.helidon.http.HttpException;
 import io.helidon.http.ServerRequestHeaders;
 import io.helidon.http.Status;
+import io.helidon.http.encoding.TrailingDataHandler;
 import io.helidon.http.media.EntityReader;
 import io.helidon.http.media.MediaContext;
 import io.helidon.http.media.ReadableEntity;
@@ -229,6 +230,7 @@ public final class Http2ServerRequestEntity extends ReadableEntityBase implement
         if (decodedInputStream == null) {
             inputStream();
         }
+        decoderTransportInputStream.consuming = true;
         // Reuse the decoder and its byte count when the handler has already read part of the entity.
         InputStream stream = decodedInputStreamClosed ? InputStream.nullInputStream() : decodedInputStream;
         InputStream raw = rawInputStream;
@@ -305,9 +307,18 @@ public final class Http2ServerRequestEntity extends ReadableEntityBase implement
         };
     }
 
-    private static final class DecoderTransportInputStream extends FilterInputStream {
+    private static final class DecoderTransportInputStream extends FilterInputStream implements TrailingDataHandler {
+        private boolean consuming;
+
         private DecoderTransportInputStream(InputStream input) {
             super(input);
+        }
+
+        @Override
+        public void onTrailingData() throws IOException {
+            if (consuming) {
+                throw new IOException("Trailing encoded request data during HTTP/2 cleanup");
+            }
         }
 
         private void detach() {
