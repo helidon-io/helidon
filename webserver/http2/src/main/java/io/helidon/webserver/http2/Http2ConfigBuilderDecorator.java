@@ -22,6 +22,9 @@ import io.helidon.http.RequestedUriDiscoveryContext;
 class Http2ConfigBuilderDecorator implements Prototype.BuilderDecorator<Http2Config.BuilderBase<?, ?>> {
     @Override
     public void decorate(Http2Config.BuilderBase<?, ?> target) {
+        if (target.maxHeaderFieldCount() <= 0) {
+            throw new IllegalArgumentException("Max header field count must be greater than 0");
+        }
         if (target.name().isEmpty()) {
             target.name("@default");
         }
