@@ -37,6 +37,7 @@ import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
 
 import javax.net.ssl.SSLEngine;
+import javax.net.ssl.SSLException;
 
 import io.helidon.common.buffers.BufferData;
 import io.helidon.common.buffers.DataReader;
@@ -81,6 +82,7 @@ import static org.hamcrest.MatcherAssert.assertThat;
 import static org.hamcrest.Matchers.instanceOf;
 import static org.hamcrest.Matchers.notNullValue;
 import static org.hamcrest.Matchers.nullValue;
+import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.mockito.AdditionalAnswers.delegatesTo;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.eq;
@@ -164,7 +166,8 @@ class Http2TlsTeardownTest {
                 assertThat(writeFailure.get(), instanceOf(UncheckedIOException.class));
                 assertThat(writeFailure.get().getCause(), instanceOf(ClosedChannelException.class));
                 verify(ctx).abortSocket();
-                pair.client.get();
+                UncheckedIOException exception = assertThrows(UncheckedIOException.class, pair.client::get);
+                assertThat(exception.getCause(), instanceOf(SSLException.class));
                 assertThat(pair.clientEngine.isInboundDone(), is(false));
             } finally {
                 pair.abort();
