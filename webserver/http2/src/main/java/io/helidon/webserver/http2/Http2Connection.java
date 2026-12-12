@@ -219,6 +219,9 @@ public class Http2Connection implements ServerConnection, InterruptableTask<Void
 
     @Override
     public void handle(Limit limit) throws InterruptedException {
+        if (ctx.writeTimedOut()) {
+            onWriteTimeout();
+        }
         try {
             if (transportObservation != null) {
                 transportObservation.protocolSelected();
@@ -369,6 +372,11 @@ public class Http2Connection implements ServerConnection, InterruptableTask<Void
     @Override
     public Duration idleTime() {
         return Duration.between(lastRequestTimestamp, DateTime.timestamp());
+    }
+
+    @Override
+    public void onWriteTimeout() {
+        flowControl.connectionClosed();
     }
 
     @Override
