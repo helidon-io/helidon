@@ -25,6 +25,8 @@ import java.util.zip.Inflater;
 import java.util.zip.InflaterInputStream;
 import java.util.zip.ZipException;
 
+import io.helidon.http.encoding.TrailingDataHandler;
+
 /**
  * Reads gzip members iteratively and returns each available decoded prefix.
  */
@@ -125,6 +127,9 @@ final class GzipInputStream extends InflaterInputStream {
             }
             // Tolerate trailing non-member data only after reaching the end of the framed input.
             if (next != -1) {
+                if (in instanceof TrailingDataHandler handler) {
+                    handler.onTrailingData();
+                }
                 while (refill(buf.length)) {
                     position = len;
                 }
