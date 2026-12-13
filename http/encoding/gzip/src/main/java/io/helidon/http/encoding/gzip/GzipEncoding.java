@@ -17,6 +17,7 @@
 package io.helidon.http.encoding.gzip;
 
 import java.io.IOException;
+import java.io.InputStream;
 import java.io.OutputStream;
 import java.io.UncheckedIOException;
 import java.util.Set;
@@ -30,6 +31,7 @@ import io.helidon.http.WritableHeaders;
 import io.helidon.http.encoding.ContentDecoder;
 import io.helidon.http.encoding.ContentEncoder;
 import io.helidon.http.encoding.ContentEncoding;
+import io.helidon.http.encoding.TrailingDataHandler;
 
 import static io.helidon.http.HeaderNames.CONTENT_LENGTH;
 
@@ -75,11 +77,19 @@ public class GzipEncoding implements ContentEncoding {
 
     @Override
     public ContentDecoder decoder() {
-        return network -> {
-            try {
-                return new GzipInputStream(network);
-            } catch (IOException e) {
-                throw new UncheckedIOException(e);
+        return new ContentDecoder() {
+            @Override
+            public InputStream apply(InputStream network) {
+                return decode(network, () -> { });
+            }
+
+            @Override
+            public InputStream decode(InputStream network, TrailingDataHandler trailingDataHandler) {
+                try {
+                    return new GzipInputStream(network, trailingDataHandler);
+                } catch (IOException e) {
+                    throw new UncheckedIOException(e);
+                }
             }
         };
     }
