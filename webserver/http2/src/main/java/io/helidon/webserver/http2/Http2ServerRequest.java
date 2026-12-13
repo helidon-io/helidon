@@ -104,15 +104,15 @@ class Http2ServerRequest implements RoutingRequest {
 
         if (hasEntity) {
             long exactLength = this.headers.contentLength().orElse(-1);
-            this.entity = LazyValue.create(() -> Http2ServerRequestEntity.create(streamFilter,
-                                                                                 decoder,
-                                                                                 it -> entitySupplier.get(),
-                                                                                 NO_OP_RUNNABLE,
-                                                                                 this.headers,
-                                                                                 ctx.listenerContext().mediaContext(),
-                                                                                 maxPayloadSize,
-                                                                                 maxBufferedEntitySize,
-                                                                                 streamFilterRegistered ? -1 : exactLength));
+            this.entity = LazyValue.create(() -> new Http2ServerRequestEntity(streamFilter,
+                                                                              decoder,
+                                                                              it -> entitySupplier.get(),
+                                                                              NO_OP_RUNNABLE,
+                                                                              this.headers,
+                                                                              ctx.listenerContext().mediaContext(),
+                                                                              maxPayloadSize,
+                                                                              maxBufferedEntitySize,
+                                                                              streamFilterRegistered ? -1 : exactLength));
         } else {
             this.entity = LazyValue.create(ReadableEntityBase.empty());
         }

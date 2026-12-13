@@ -44,7 +44,7 @@ import io.helidon.webserver.http.RequestContentDecoder;
 public final class Http2ServerRequestEntity extends ReadableEntityBase implements ReadableEntity {
     private final ServerRequestHeaders requestHeaders;
     private final MediaContext mediaContext;
-    private final UnaryOperator<InputStream> decoder;
+    private final ContentDecoder decoder;
     private final UnaryOperator<InputStream> streamFilter;
     private final long maxPayloadSize;
     private final long exactLength;
@@ -53,17 +53,18 @@ public final class Http2ServerRequestEntity extends ReadableEntityBase implement
     private DecoderTransportInputStream decoderTransportInputStream;
     private InputStream decodedInputStream;
     private boolean decodedInputStreamClosed;
+    private boolean consuming;
 
     @SuppressWarnings("checkstyle:ParameterNumber")
-    private Http2ServerRequestEntity(UnaryOperator<InputStream> streamFilter,
-                                     UnaryOperator<InputStream> decoder,
-                                     Function<Integer, BufferData> readEntityFunction,
-                                     Runnable entityProcessedRunnable,
-                                     ServerRequestHeaders requestHeaders,
-                                     MediaContext mediaContext,
-                                     long maxPayloadSize,
-                                     long maxBufferedEntitySize,
-                                     long exactLength) {
+    Http2ServerRequestEntity(UnaryOperator<InputStream> streamFilter,
+                             ContentDecoder decoder,
+                             Function<Integer, BufferData> readEntityFunction,
+                             Runnable entityProcessedRunnable,
+                             ServerRequestHeaders requestHeaders,
+                             MediaContext mediaContext,
+                             long maxPayloadSize,
+                             long maxBufferedEntitySize,
+                             long exactLength) {
         super(readEntityFunction, entityProcessedRunnable, maxBufferedEntitySize);
 
         this.streamFilter = streamFilter;
@@ -172,7 +173,7 @@ public final class Http2ServerRequestEntity extends ReadableEntityBase implement
                                                   long maxBufferedEntitySize,
                                                   long exactLength) {
         return new Http2ServerRequestEntity(streamFilter,
-                                            decoder,
+                                            decoder == ContentDecoder.NO_OP ? ContentDecoder.NO_OP : decoder::apply,
                                             readEntityFunction,
                                             entityProcessedRunnable,
                                             requestHeaders,
@@ -236,6 +237,7 @@ public final class Http2ServerRequestEntity extends ReadableEntityBase implement
     }
 
     InputStream inputStreamForConsumption() {
+        consuming = true;
         if (decodedInputStreamClosed) {
             return InputStream.nullInputStream();
         }
@@ -309,7 +311,7 @@ public final class Http2ServerRequestEntity extends ReadableEntityBase implement
     }
 
     private InputStream decode(InputStream input) {
-        InputStream decoded = decoder.apply(input);
+        InputStream decoded = decoder.decode(input, this::onTrailingData);
         if (decoded == input) {
             return input;
         }
@@ -321,6 +323,12 @@ public final class Http2ServerRequestEntity extends ReadableEntityBase implement
                 super.close();
             }
         };
+    }
+
+    private void onTrailingData() throws IOException {
+        if (consuming) {
+            throw new IOException("Trailing encoded request data during HTTP/2 cleanup");
+        }
     }
 
     private void releaseDecoderAfterFailure(Throwable failure) {

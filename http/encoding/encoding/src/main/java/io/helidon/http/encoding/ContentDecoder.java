@@ -40,4 +40,17 @@ public interface ContentDecoder extends UnaryOperator<InputStream> {
      */
     @Override
     InputStream apply(InputStream network);
+
+    /**
+     * Decode a network input stream. Decoders that recognize trailing non-member data
+     * notify the handler before draining that data.
+     *
+     * @param network bytes as travelling over the network
+     * @param trailingDataHandler callback invoked before draining trailing data
+     * @return plain input stream (decompressed, decrypted)
+     */
+    @Api.Internal
+    default InputStream decode(InputStream network, TrailingDataHandler trailingDataHandler) {
+        return apply(network);
+    }
 }
