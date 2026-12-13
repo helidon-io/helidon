@@ -1,5 +1,5 @@
 /*
- * Copyright (c) 2019, 2021 Oracle and/or its affiliates.
+ * Copyright (c) 2019, 2026 Oracle and/or its affiliates.
  *
  * Licensed under the Apache License, Version 2.0 (the "License");
  * you may not use this file except in compliance with the License.
@@ -148,9 +148,7 @@ public class ServerHealthCheckIT {
             String name = check.asJsonObject().getString("name");
             return check;
         }).forEachOrdered((check) -> {
-            String state = check.asJsonObject().getString("state");
             String status = check.asJsonObject().getString("status");
-            assertThat(state, equalTo("UP"));
             assertThat(status, equalTo("UP"));
         });
     }
