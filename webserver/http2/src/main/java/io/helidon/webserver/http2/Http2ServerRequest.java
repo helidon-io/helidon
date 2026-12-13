@@ -102,14 +102,14 @@ class Http2ServerRequest implements RoutingRequest {
         this.limitOutcome = limitOutcome;
 
         if (hasEntity) {
-            this.entity = LazyValue.create(() -> Http2ServerRequestEntity.create(streamFilter,
-                                                                                 decoder,
-                                                                                 it -> entitySupplier.get(),
-                                                                                 NO_OP_RUNNABLE,
-                                                                                 this.headers,
-                                                                                 ctx.listenerContext().mediaContext(),
-                                                                                 maxPayloadSize,
-                                                                                 maxBufferedEntitySize));
+            this.entity = LazyValue.create(() -> new Http2ServerRequestEntity(streamFilter,
+                                                                              decoder,
+                                                                              it -> entitySupplier.get(),
+                                                                              NO_OP_RUNNABLE,
+                                                                              this.headers,
+                                                                              ctx.listenerContext().mediaContext(),
+                                                                              maxPayloadSize,
+                                                                              maxBufferedEntitySize));
         } else {
             this.entity = LazyValue.create(ReadableEntityBase.empty());
         }

@@ -26,7 +26,6 @@ import java.util.function.UnaryOperator;
 import io.helidon.common.Api;
 import io.helidon.http.HttpException;
 import io.helidon.http.Status;
-import io.helidon.http.encoding.TrailingDataHandler;
 
 /**
  * Decodes request content while distinguishing malformed content from transport failures.
@@ -58,7 +57,7 @@ public final class RequestContentDecoder {
         }
     }
 
-    private static final class TransportInputStream extends FilterInputStream implements TrailingDataHandler {
+    private static final class TransportInputStream extends FilterInputStream {
         private Exception failure;
 
         private TransportInputStream(InputStream stream) {
@@ -108,13 +107,6 @@ public final class RequestContentDecoder {
         @Override
         public void close() {
             // The HTTP transport owns raw cleanup; closing it can request more body bytes.
-        }
-
-        @Override
-        public void onTrailingData() throws IOException {
-            if (in instanceof TrailingDataHandler handler) {
-                handler.onTrailingData();
-            }
         }
 
         private RuntimeException classify(Exception decodingFailure) {
