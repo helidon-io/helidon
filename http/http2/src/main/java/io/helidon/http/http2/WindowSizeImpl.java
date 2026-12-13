@@ -215,10 +215,12 @@ abstract class WindowSizeImpl implements WindowSize {
                     waiters++;
                     hasWaiters = true;
                     try {
+                        // Observe closure before the native failure so cancellation retains its original exception.
+                        boolean flowControlClosed = connectionClosed || streamClosed;
                         if (streamFlowControl != null) {
                             streamFlowControl.checkFailure();
                         }
-                        if (connectionClosed || streamClosed) {
+                        if (flowControlClosed) {
                             throw new Http2Exception(Http2ErrorCode.CANCEL,
                                                      "Flow control closed while waiting for a window update.");
                         }
