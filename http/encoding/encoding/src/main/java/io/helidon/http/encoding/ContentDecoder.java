@@ -1,5 +1,5 @@
 /*
- * Copyright (c) 2022, 2023 Oracle and/or its affiliates.
+ * Copyright (c) 2022, 2026 Oracle and/or its affiliates.
  *
  * Licensed under the Apache License, Version 2.0 (the "License");
  * you may not use this file except in compliance with the License.
@@ -19,6 +19,8 @@ package io.helidon.http.encoding;
 import java.io.InputStream;
 import java.util.function.UnaryOperator;
 
+import io.helidon.common.Api;
+
 /**
  * Content decoder.
  */
@@ -37,4 +39,17 @@ public interface ContentDecoder extends UnaryOperator<InputStream> {
      */
     @Override
     InputStream apply(InputStream network);
+
+    /**
+     * Decode a network input stream. Decoders that recognize trailing non-member data
+     * notify the handler before draining that data.
+     *
+     * @param network bytes as travelling over the network
+     * @param trailingDataHandler callback invoked before draining trailing data
+     * @return plain input stream (decompressed, decrypted)
+     */
+    @Api.Internal
+    default InputStream decode(InputStream network, TrailingDataHandler trailingDataHandler) {
+        return apply(network);
+    }
 }
