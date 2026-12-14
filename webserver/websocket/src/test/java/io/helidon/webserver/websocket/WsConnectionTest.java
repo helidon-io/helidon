@@ -21,6 +21,7 @@ import java.net.SocketException;
 import java.net.SocketTimeoutException;
 import java.nio.charset.StandardCharsets;
 import java.time.Duration;
+import java.util.ArrayList;
 import java.util.List;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutorService;
@@ -34,6 +35,7 @@ import io.helidon.common.Size;
 import io.helidon.common.buffers.BufferData;
 import io.helidon.common.buffers.DataReader;
 import io.helidon.common.buffers.DataWriter;
+import io.helidon.common.concurrency.limits.AimdLimit;
 import io.helidon.common.concurrency.limits.FixedLimit;
 import io.helidon.common.concurrency.limits.Limit;
 import io.helidon.common.concurrency.limits.LimitAlgorithm;
@@ -122,7 +124,7 @@ class WsConnectionTest {
     }
 
     @Test
-    void configuredWriteTimeoutDropsPermitAcquiredDuringTimeout() {
+    void configuredWriteTimeoutIgnoresPermitAcquiredDuringTimeout() {
         BufferData frames = BufferData.growing(32);
         writeMaskedTextFrame(frames, 0x01, true, "queued");
         AtomicReference<byte[]> inbound = new AtomicReference<>(frames.readBytes());
@@ -168,8 +170,18 @@ class WsConnectionTest {
                 () -> assertThat("Frame callback is skipped after cancellation", messages.get(), is(0)),
                 () -> assertThat("No close frame is written after timeout", writer.data.get(), is(nullValue())));
         verify(openToken).success();
-        verify(frameToken).dropped();
+        verify(frameToken).ignore();
         verifyNoMoreInteractions(openToken, frameToken);
+    }
+
+    @Test
+    void aimdIgnoresTimeoutBeforeFrameDispatch() {
+        verifyAimdFeedbackAfterTimeout(false);
+    }
+
+    @Test
+    void aimdBacksOffAfterDispatchedFrameFails() {
+        verifyAimdFeedbackAfterTimeout(true);
     }
 
     @Test
@@ -487,6 +499,63 @@ class WsConnectionTest {
                 () -> assertThat("first connection did not finish", firstThread.isAlive(), is(false)),
                 () -> assertThat("second connection did not finish", secondThread.isAlive(), is(false))
         );
+    }
+
+    private static void verifyAimdFeedbackAfterTimeout(boolean afterDispatch) {
+        AtomicBoolean timedOut = new AtomicBoolean();
+        AtomicBoolean frameAdmission = new AtomicBoolean();
+        AimdLimit limit = AimdLimit.builder()
+                .initialLimit(4)
+                .minLimit(1)
+                .maxLimit(4)
+                .backoffRatio(0.5)
+                .clock(() -> {
+                    if (frameAdmission.get() && !afterDispatch) {
+                        timedOut.set(true);
+                    }
+                    return 0L;
+                })
+                .build();
+        BufferData frames = BufferData.growing(32);
+        writeMaskedTextFrame(frames, 0x01, true, "queued");
+        DataReader reader = DataReader.create(() -> {
+            frameAdmission.set(true);
+            return frames.readBytes();
+        });
+        AtomicInteger messages = new AtomicInteger();
+        WsListener listener = new WsListener() {
+            @Override
+            public void onMessage(WsSession session, String text, boolean last) {
+                messages.incrementAndGet();
+                timedOut.set(true);
+                throw new CloseConnectionException("Application send timed out", new SocketTimeoutException("timeout"));
+            }
+        };
+        ConnectionContext ctx = mock(ConnectionContext.class);
+        ListenerContext listenerContext = mock(ListenerContext.class);
+        when(listenerContext.config()).thenReturn(WebServer.builder().writeTimeout(Duration.ofSeconds(1)).buildPrototype());
+        when(ctx.listenerContext()).thenReturn(listenerContext);
+        when(ctx.dataReader()).thenReturn(reader);
+        when(ctx.dataWriter()).thenReturn(new CapturingDataWriter());
+        when(ctx.writeTimedOut()).thenAnswer(_ -> timedOut.get());
+        WsConnection connection = WsConnection.create(ctx, mock(HttpPrologue.class), mock(Headers.class), "key", listener,
+                                                      WsConfig.create());
+
+        assertThrows(CloseConnectionException.class, () -> connection.handle(limit));
+
+        assertThat("Only dispatched work reaches the application", messages.get(), is(afterDispatch ? 1 : 0));
+        List<LimitAlgorithm.Token> available = new ArrayList<>();
+        try {
+            for (int i = 0; i < 4; i++) {
+                if (limit.tryAcquireOutcome(false) instanceof LimitAlgorithm.Outcome.Accepted accepted) {
+                    available.add(accepted.token());
+                }
+            }
+            assertThat("AIMD retains admission capacity until dispatched work fails", available.size(),
+                       is(afterDispatch ? 2 : 4));
+        } finally {
+            available.forEach(LimitAlgorithm.Token::ignore);
+        }
     }
 
     private static void verifyTimeoutDuringAdmission(boolean rejected) throws Exception {

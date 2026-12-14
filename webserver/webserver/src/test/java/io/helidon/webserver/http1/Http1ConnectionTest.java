@@ -474,7 +474,7 @@ class Http1ConnectionTest {
         verifyNoInteractions(routedUpgrade);
         verifyNoInteractions(writer);
         if (accepted) {
-            verify(permit).dropped();
+            verify(permit).ignore();
         }
         verifyNoMoreInteractions(permit);
     }

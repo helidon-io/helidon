@@ -1885,7 +1885,7 @@ class Http2ServerStream extends Http2SubProtocolWriter implements Runnable, Http
         LimitAlgorithm.Outcome outcome = requestLimit.tryAcquireOutcome(true);
         if (ctx.writeTimedOut()) {
             if (outcome instanceof LimitAlgorithm.Outcome.Accepted accepted) {
-                accepted.token().dropped();
+                accepted.token().ignore();
             }
             throw new SocketWriterException(new SocketTimeoutException("Socket write timed out"));
         }

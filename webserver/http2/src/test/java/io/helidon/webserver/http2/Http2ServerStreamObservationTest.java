@@ -137,7 +137,7 @@ class Http2ServerStreamObservationTest {
     }
 
     @Test
-    void writeTimeoutWhileWaitingForRequestLimitDropsPermit() {
+    void writeTimeoutWhileWaitingForRequestLimitIgnoresPermit() {
         Http2StreamWriter writer = mock(Http2StreamWriter.class);
         var fixture = fixture(writer, List.of());
         fixture.stream().headers(requestHeaders(), true);
@@ -160,9 +160,9 @@ class Http2ServerStreamObservationTest {
                 () -> assertThat(fixture.stream().streamState(), is(Http2StreamState.CLOSED)),
                 () -> assertThat(fixture.outcomes(), is(List.of(StreamOutcome.ERROR)))
         );
-        verify(permit).dropped();
+        verify(permit).ignore();
         verify(permit, never()).success();
-        verify(permit, never()).ignore();
+        verify(permit, never()).dropped();
         verifyNoInteractions(writer);
     }
 

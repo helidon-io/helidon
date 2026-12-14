@@ -744,7 +744,7 @@ public class Http1Connection implements ServerConnection, InterruptableTask<Void
                 : limit.tryAcquireOutcome(permitCancellation);
         if (ctx.writeTimedOut()) {
             if (outcome instanceof LimitAlgorithm.Outcome.Accepted accepted) {
-                accepted.token().dropped();
+                accepted.token().ignore();
             }
             closeStream(StreamOutcome.CANCELLED);
             return null;

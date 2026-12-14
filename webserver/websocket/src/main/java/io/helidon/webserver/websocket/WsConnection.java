@@ -177,7 +177,7 @@ public class WsConnection implements ServerConnection, WsSession {
             } else {
                 checkWriteTimeout();
                 callWithinLimit(limit, () -> {
-                    checkWriteTimeout();
+                    checkWriteTimeoutBeforeDispatch();
                     listener.onOpen(this);
                     return null;
                 });
@@ -202,7 +202,7 @@ public class WsConnection implements ServerConnection, WsSession {
             lastRequestTimestamp = DateTime.timestamp();
             try {
                 boolean result = callWithinLimit(limit, () -> {
-                    checkWriteTimeout();
+                    checkWriteTimeoutBeforeDispatch();
                     try {
                         return processFrame(frame);
                     } catch (WsCloseException e) {
@@ -381,9 +381,18 @@ public class WsConnection implements ServerConnection, WsSession {
 
     private void checkWriteTimeout() {
         if (ctx.writeTimedOut()) {
-            throw new CloseConnectionException("WebSocket connection closed",
-                                               new SocketTimeoutException("Socket write timed out"));
+            throw writeTimeoutException();
         }
+    }
+
+    private void checkWriteTimeoutBeforeDispatch() {
+        if (ctx.writeTimedOut()) {
+            throw new IgnoreTaskException(writeTimeoutException());
+        }
+    }
+
+    private static CloseConnectionException writeTimeoutException() {
+        return new CloseConnectionException("WebSocket connection closed", new SocketTimeoutException("Socket write timed out"));
     }
 
     private <T> T callWithinLimit(Limit limit, Callable<T> task) throws Exception {
