@@ -11,6 +11,77 @@ For Helidon 2.x releases please see [Helidon 2.x CHANGELOG.md](https://github.co
 
 For Helidon 1.x releases please see [Helidon 1.x CHANGELOG.md](https://github.com/helidon-io/helidon/blob/helidon-1.x/CHANGELOG.md)
 
+## [4.5.8]
+
+This patch release of Helidon contains important bug fixes and is strongly recommended for all users of Helidon 4.
+
+A minimum of Java 21 is required to use Helidon 4. Java 25 is recommended.
+
+### NOTABLE CHANGES
+
+- TLS key exchange groups can now be configured with `tls.named-groups`, including requiring hybrid post-quantum key exchange with a supporting provider. See [13309](https://github.com/helidon-io/helidon/pull/13309) for more information.
+- OIDC cookies now have the `Secure` attribute by default. The browser-facing connection must use HTTPS, including behind a TLS terminator. For local HTTP development only, set `cookie-secure: false`.
+- OIDC login now uses the server-derived original request URI rather than a client-supplied `X_ORIG_URI_HEADER`. The URI preserves raw percent encoding and an empty query. Callbacks require the login state cookie and a matching state value.
+- OIDC validates inbound token timestamps with five seconds of clock skew by default. Set `jwt-time-skew` between `PT0S` and `PT5M` to adjust the allowance; values outside that range fail configuration.
+- HTTP Digest authentication is deprecated and not recommended. This release has additional behavioral changes:
+  - HTTP Digest authentication uses a new nonce encryption format. For mixed-version deployments without sticky routing, temporarily enable both `legacy-nonce-encryption` and `legacy-nonce-fallback`. After removing older instances, disable legacy encryption, wait at least one nonce timeout (24 hours by default), and then disable fallback. See the [nonce migration guidance](docs/se/security/providers.md#http-digest-authentication-provider).
+  - HTTP Digest credentials must match the raw request path and query, and absolute Digest URIs must match the request origin. HTTP signatures for absolute-form targets must include a signed `host` matching the target authority.
+- In the Jersey security integration, an incoming credential header takes precedence over a query parameter mapped to that header, even if the header is empty or malformed. Query credentials no longer modify request headers.
+- Static filesystem handlers now reject files beneath hidden directories with `403 Forbidden`. Only the root-level `.well-known/` directory is allowed by default. Use `hidden-paths` to allow additional hidden paths; custom rules replace the default.
+- GraphQL mutations submitted using HTTP GET now return `405 Method Not Allowed`. Submit mutations using POST.
+- Blocking TLS listeners (`use-nio: false`) now enforce configured protocols, cipher suites, and client authentication. Helidon-generated TLS parameters use server cipher-suite preference on both transports. Review TLS settings, particularly cipher suites for HTTP/2 over TLS 1.2.
+- HTTP/2 requests now have a default limit of 1,024 decoded header fields, including pseudo-headers and repeated fields. Adjust `max-header-field-count` if needed. An outbound `flow-control-timeout` now closes the entire connection, including other active streams.
+- JSON conversion to `char` or `Character` now requires a string containing exactly one character; empty and multi-character strings are rejected.
+- Yasson now uses `org.eclipse.yasson:yasson:3.0.7`. This is a groupID change from the old `org.eclipse:yasson` coordinates.
+
+### CHANGES
+
+- Config: Backport configuration resource and reload bug fixes [c835cb4b26](https://github.com/helidon-io/helidon/commit/c835cb4b26f72a1d77289153e51d0ed2b33ab876)
+- Config: Handle bare filenames in filesystem change watching [9e43cb4810](https://github.com/helidon-io/helidon/commit/9e43cb4810ac420e2307ce86e5d15bcca917e72e)
+- Dependencies: Upgrade ClassGraph, MongoDB, Yasson and Netty [13288](https://github.com/helidon-io/helidon/pull/13288)
+- Dependencies: Upgrade Commons Codec to 1.23.0 [13303](https://github.com/helidon-io/helidon/pull/13303)
+- Dependencies: Upgrade jackson-bom from 2.21.8 to 2.21.9 [13227](https://github.com/helidon-io/helidon/pull/13227)
+- Dependencies: Upgrade MongoDB driver to 5.15.0 [13249](https://github.com/helidon-io/helidon/pull/13249)
+- Dependencies: Upgrade PostgreSQL JDBC driver to 42.7.15 [13267](https://github.com/helidon-io/helidon/pull/13267)
+- Dependencies: Upgrade Typesafe Config to 1.4.10 [13149](https://github.com/helidon-io/helidon/pull/13149)
+- Docs: Refresh generated configuration references [66e0ab68ba](https://github.com/helidon-io/helidon/commit/66e0ab68ba521d9bdbca961a4280c6d4cdd7279e)
+- Docs: Regenerate HTTP signature configuration reference [06d2461fe9](https://github.com/helidon-io/helidon/commit/06d2461fe9f748bd78b76b9f2db687b9f7b07135)
+- GraphQL: Reject GraphQL mutations submitted with GET [1de7d6c3c1](https://github.com/helidon-io/helidon/commit/1de7d6c3c11603a12d108be35625a41dbd1236a9)
+- GraphQL: Upgrade GraphQL Java and extended scalars [13255](https://github.com/helidon-io/helidon/pull/13255)
+- HTTP: Fix writable header iterator advancement and exhaustion [6cf775e08d](https://github.com/helidon-io/helidon/commit/6cf775e08dcddf1eb98b1352ab5b32bcca44abb0)
+- HTTP: Pass the trailing-data callback directly to the gzip decoder [bcd792aff2](https://github.com/helidon-io/helidon/commit/bcd792aff2ff804daf6f6aa8e4e045fda881c435)
+- HTTP/2: HTTP/2 credit accounting and stream lifecycle fixes [20195d0b3c](https://github.com/helidon-io/helidon/commit/20195d0b3c09d543baf42ab2c36e5dd26cea42a4)
+- JSON Schema: Fix JSON schema object type for map properties [13206](https://github.com/helidon-io/helidon/pull/13206)
+- JSON: Require single-character JSON values [b005f11a8f](https://github.com/helidon-io/helidon/commit/b005f11a8f0244b1dfbf662b982ffd6f7093bb72)
+- JSON: Use structured type names for JSON converter fields [13176](https://github.com/helidon-io/helidon/pull/13176)
+- JUnit: Release JUnit class context after test teardown [13264](https://github.com/helidon-io/helidon/pull/13264)
+- Security: Apply listener-specific security defaults to shared handlers [a5d58c2980](https://github.com/helidon-io/helidon/commit/a5d58c298067cc9e5c69ae65ae1ee3cb4568fbf0)
+- Security: Avoid logging malformed Basic credentials [3a638f1970](https://github.com/helidon-io/helidon/commit/3a638f1970d08758e07cb6c4a86581688da39730)
+- Security: Avoid request-time PBKDF2 in HTTP Digest authentication [1a7a79a31b](https://github.com/helidon-io/helidon/commit/1a7a79a31b08a1643fa7f046207b5986e76dda2e)
+- Security: Bind HTTP Digest authentication to the request target [24e0b3ad22](https://github.com/helidon-io/helidon/commit/24e0b3ad2285d893b9315126b52a49b875453877)
+- Security: Isolate Jersey query tokens from request headers [7f1056af2c](https://github.com/helidon-io/helidon/commit/7f1056af2c5d65a37383b7ec08c4c5e7b1c7a448)
+- Security: Make OIDC JWT clock skew configurable [2e8b548c4e](https://github.com/helidon-io/helidon/commit/2e8b548c4e7eda23dd6fd64d7b47fdb954bfb8fa)
+- Security: Preserve inherited Jersey audit configuration [8b4f74824b](https://github.com/helidon-io/helidon/commit/8b4f74824b7bc74ba6e8812dd657c3970f368b56)
+- Security: Prevent OIDC redirect target spoofing [e9d2ca2cf8](https://github.com/helidon-io/helidon/commit/e9d2ca2cf81fd4569f268dee56757a1a7b9de5fe)
+- Security: Secure OIDC cookies by default [da96af22eb](https://github.com/helidon-io/helidon/commit/da96af22eb8855dcc9afc2a0d1a18feb7cdd9d75)
+- Security: Separate path-specific MP security cache entries [2ab464cc3b](https://github.com/helidon-io/helidon/commit/2ab464cc3b5ad1b17d6f5903a16c021a7f2259f8)
+- Socket: Allow pending writes after a TLS 1.3 peer half-close [13300](https://github.com/helidon-io/helidon/pull/13300)
+- Tests: Configure OIDC integration cookies for local HTTP [f3de6439c3](https://github.com/helidon-io/helidon/commit/f3de6439c3ea4438f301312b644ef68765c682a3)
+- TLS: Support configurable TLS named groups [13309](https://github.com/helidon-io/helidon/pull/13309)
+- WebClient: Reject WebSocket continuations after completed messages [13180](https://github.com/helidon-io/helidon/pull/13180)
+- WebServer: Assert abrupt TLS closure after HTTP/2 shutdown abort [438c07fb59](https://github.com/helidon-io/helidon/commit/438c07fb59b41f89cd4828d3c3d3a7d8fd8057c2)
+- WebServer: Bound HTTP/2 header allocation lifetime [310a951c47](https://github.com/helidon-io/helidon/commit/310a951c477c8076aa4c094ca1c3255d274021d6)
+- WebServer: Count concurrent server-side HTTP/2 resets atomically [9cf2e87ab0](https://github.com/helidon-io/helidon/commit/9cf2e87ab02592ec1f28f677864b3f7af31c94fe)
+- WebServer: Deliver HTTP/1 request chunks incrementally [13294](https://github.com/helidon-io/helidon/pull/13294)
+- WebServer: Handle interrupted HTTP/2 reset during connection teardown [4693ce46ef](https://github.com/helidon-io/helidon/commit/4693ce46ef2fc87240bcd8579e1b3c34ec1c79ad)
+- WebServer: Reject idle HTTP/2 resets before stream admission [c8f0e328aa](https://github.com/helidon-io/helidon/commit/c8f0e328aad890a33dda53a45b58df0fc7120ea2)
+- WebServer: Reject static files beneath hidden directories [0f16d744d9](https://github.com/helidon-io/helidon/commit/0f16d744d903cb8dcb326f73648b69cb2433c0d2)
+- WebServer: Restore HTTP/2 decoded cleanup after deferred replay [31cf685670](https://github.com/helidon-io/helidon/commit/31cf6856707ea6ee9a36363c2d863d8d61c25cfd)
+- WebServer: Return 400 for malformed encoded request bodies [16af463a78](https://github.com/helidon-io/helidon/commit/16af463a78b3292fa16a88f304359a7cd6d4bdcb)
+- WebServer: Stop trailing encoded data consumption during HTTP/2 cleanup [6277716281](https://github.com/helidon-io/helidon/commit/62777162818223d6f73f3659538c09ce19b26d82)
+- WebServer: Validate HTTP/2 request schemes and authorities [5952caaa5e](https://github.com/helidon-io/helidon/commit/5952caaa5e1473be73296f3c7673f30bda187d97)
+- WebSocket: Make WebSocket conversation and origin tests deterministic [13326](https://github.com/helidon-io/helidon/pull/13326)
+
 ## [4.5.7]
 
 This patch release of Helidon contains important bug fixes and is strongly recommended for all users of Helidon 4.
@@ -2991,6 +3062,7 @@ Helidon 4.0.0 is a major release that includes significant new features and fixe
 - MicroProfile: MP path based static content should use index.html (4.x) [4737](https://github.com/helidon-io/helidon/pull/4737)
 - Build: 4.0 version and poms [4655](https://github.com/helidon-io/helidon/pull/4655)
 
+[4.5.8]: https://github.com/helidon-io/helidon/compare/4.5.7...4.5.8
 [4.5.7]: https://github.com/helidon-io/helidon/compare/4.5.6...4.5.7
 [4.5.6]: https://github.com/helidon-io/helidon/compare/4.5.5...4.5.6
 [4.5.5]: https://github.com/helidon-io/helidon/compare/4.5.4...4.5.5
