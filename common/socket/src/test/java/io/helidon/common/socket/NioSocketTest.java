@@ -35,10 +35,9 @@ import io.helidon.common.buffers.BufferData;
 
 import org.junit.jupiter.api.Test;
 
-import static org.junit.jupiter.api.Assertions.assertArrayEquals;
+import static org.hamcrest.MatcherAssert.assertThat;
+import static org.hamcrest.Matchers.is;
 import static org.junit.jupiter.api.Assertions.assertEquals;
-import static org.junit.jupiter.api.Assertions.assertFalse;
-import static org.junit.jupiter.api.Assertions.assertTrue;
 
 public class NioSocketTest {
 
@@ -49,10 +48,10 @@ public class NioSocketTest {
         byte[] response = "Response".getBytes(StandardCharsets.US_ASCII);
         channel.input = ByteBuffer.wrap(response);
 
-        assertTrue(socket.isConnected());
-        assertTrue(socket.isConnected());
-        assertEquals(0, channel.readCalls);
-        assertArrayEquals(response, socket.get());
+        assertThat(socket.isConnected(), is(true));
+        assertThat(socket.isConnected(), is(true));
+        assertThat(channel.readCalls, is(0));
+        assertThat(socket.get(), is(response));
     }
 
     @Test
@@ -60,17 +59,17 @@ public class NioSocketTest {
         CapturingSocketChannel channel = new CapturingSocketChannel(8);
         NioSocket socket = NioSocket.client(channel, "client");
         socket.idle();
-        assertTrue(socket.isConnected());
-        assertTrue(socket.isConnected());
-        assertTrue(channel.isBlocking());
+        assertThat(socket.isConnected(), is(true));
+        assertThat(socket.isConnected(), is(true));
+        assertThat(channel.isBlocking(), is(true));
 
         socket.write(BufferData.create("Request"));
         byte[] response = "Response".getBytes(StandardCharsets.US_ASCII);
         channel.input = ByteBuffer.wrap(response);
         int readsBeforeCheck = channel.readCalls;
-        assertTrue(socket.isConnected());
-        assertEquals(readsBeforeCheck, channel.readCalls);
-        assertArrayEquals(response, socket.get());
+        assertThat(socket.isConnected(), is(true));
+        assertThat(channel.readCalls, is(readsBeforeCheck));
+        assertThat(socket.get(), is(response));
     }
 
     @Test
@@ -78,16 +77,16 @@ public class NioSocketTest {
         CapturingSocketChannel channel = new CapturingSocketChannel(8);
         NioSocket socket = NioSocket.client(channel, "client");
         socket.idle();
-        assertTrue(socket.isConnected());
+        assertThat(socket.isConnected(), is(true));
         channel.input = ByteBuffer.wrap("First".getBytes(StandardCharsets.US_ASCII));
-        assertArrayEquals("First".getBytes(StandardCharsets.US_ASCII), socket.get());
+        assertThat(socket.get(), is("First".getBytes(StandardCharsets.US_ASCII)));
 
         byte[] remaining = "Remaining".getBytes(StandardCharsets.US_ASCII);
         channel.input = ByteBuffer.wrap(remaining);
         int readsBeforeCheck = channel.readCalls;
-        assertTrue(socket.isConnected());
-        assertEquals(readsBeforeCheck, channel.readCalls);
-        assertArrayEquals(remaining, socket.get());
+        assertThat(socket.isConnected(), is(true));
+        assertThat(channel.readCalls, is(readsBeforeCheck));
+        assertThat(socket.get(), is(remaining));
     }
 
     @Test
@@ -97,9 +96,9 @@ public class NioSocketTest {
         socket.idle();
         channel.input = ByteBuffer.wrap(new byte[] {'X'});
 
-        assertFalse(socket.isConnected());
-        assertFalse(socket.isConnected());
-        assertTrue(channel.isBlocking());
+        assertThat(socket.isConnected(), is(false));
+        assertThat(socket.isConnected(), is(false));
+        assertThat(channel.isBlocking(), is(true));
     }
 
     @Test
@@ -109,9 +108,9 @@ public class NioSocketTest {
         socket.idle();
         channel.emptyReadResult = -1;
 
-        assertFalse(socket.isConnected());
-        assertFalse(socket.isConnected());
-        assertTrue(channel.isBlocking());
+        assertThat(socket.isConnected(), is(false));
+        assertThat(socket.isConnected(), is(false));
+        assertThat(channel.isBlocking(), is(true));
     }
 
     @Test
