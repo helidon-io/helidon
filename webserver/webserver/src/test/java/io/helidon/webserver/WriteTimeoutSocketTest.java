@@ -170,7 +170,7 @@ class WriteTimeoutSocketTest {
 
         verify(fixture.future).cancel(false);
         verify(fixture.delegate).close();
-        verify(fixture.abort, never()).run();
+        verify(fixture.recordTimeout, never()).run();
         assertThat(fixture.tasks.size(), is(1));
     }
 
