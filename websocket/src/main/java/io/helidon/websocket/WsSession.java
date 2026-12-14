@@ -71,6 +71,8 @@ public interface WsSession {
 
     /**
      * Close session.
+     * On a client session, passing {@link WsCloseCodes#NO_STATUS_CODE} ignores the supplied reason
+     * and sends a Close frame with an empty payload.
      *
      * @param code   close code, may be one of {@link WsCloseCodes}
      * @param reason reason description
