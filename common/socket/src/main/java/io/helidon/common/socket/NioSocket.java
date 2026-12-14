@@ -252,19 +252,6 @@ public sealed class NioSocket implements HelidonSocket permits TlsNioSocket {
         }
     }
 
-    private void active() {
-        if (state != State.ACTIVE) {
-            idleLock.lock();
-            try {
-                if (state == State.IDLE) {
-                    state = State.ACTIVE;
-                }
-            } finally {
-                idleLock.unlock();
-            }
-        }
-    }
-
     SocketAddress localSocketAddress() {
         try {
             return delegate.getLocalAddress();
@@ -327,6 +314,19 @@ public sealed class NioSocket implements HelidonSocket permits TlsNioSocket {
         }
         throw new IllegalStateException("Remote host is not an a supported socket address. Address: "
                                                 + remoteSocketAddress.getClass().getName());
+    }
+
+    private void active() {
+        if (state != State.ACTIVE) {
+            idleLock.lock();
+            try {
+                if (state == State.IDLE) {
+                    state = State.ACTIVE;
+                }
+            } finally {
+                idleLock.unlock();
+            }
+        }
     }
 
     private enum State {

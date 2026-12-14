@@ -716,6 +716,62 @@ public class UnixDomainSocketTest {
         assertPlainUnixSocketDiscardsIdleConnection(true);
     }
 
+    @Test
+    @Timeout(value = 10, unit = TimeUnit.SECONDS)
+    public void stalledTlsUnixHandshakeHonorsReadTimeout() throws Exception {
+        Path path = newSocketPath("helidon-stalled-tls-socket");
+        AtomicReference<SocketChannel> connectedChannel = new AtomicReference<>();
+        WebClient client = WebClient.builder()
+                .readTimeout(Duration.ofMillis(100))
+                .connectionListener(new ConnectionListener() {
+                    @Override
+                    public void socketConnected(ConnectedSocketInfo socketInfo) {
+                    }
+
+                    @Override
+                    public void socketChannelConnected(ConnectedSocketChannelInfo socketInfo) {
+                        connectedChannel.set(socketInfo.socketChannel());
+                    }
+                })
+                .build();
+        try (ServerSocketChannel server = ServerSocketChannel.open(StandardProtocolFamily.UNIX)) {
+            server.bind(UnixDomainSocketAddress.of(path));
+            CompletableFuture<Void> accepted = CompletableFuture.runAsync(() -> {
+                ByteBuffer buffer = ByteBuffer.allocate(1024);
+                try (SocketChannel socket = server.accept()) {
+                    while (socket.read(buffer) >= 0) {
+                        buffer.clear();
+                    }
+                } catch (IOException e) {
+                    throw new UncheckedIOException(e);
+                }
+            });
+
+            UncheckedIOException thrown = assertThrows(
+                    UncheckedIOException.class,
+                    () -> UnixDomainSocketClientConnection.create(client,
+                                                                  Tls.builder().build(),
+                                                                  List.of(Http1Client.PROTOCOL_ID),
+                                                                  UnixDomainSocketAddress.of(path),
+                                                                  LOGICAL_HOST,
+                                                                  443,
+                                                                  it -> false,
+                                                                  it -> {
+                                                                  })
+                            .connect());
+
+            assertThat(thrown.getCause(), instanceOf(SocketTimeoutException.class));
+            SocketChannel channel = connectedChannel.get();
+            assertThat(channel, notNullValue());
+            assertThat(channel.isOpen(), is(false));
+
+            accepted.get(5, TimeUnit.SECONDS);
+        } finally {
+            client.closeResource();
+            Files.deleteIfExists(path);
+        }
+    }
+
     private static void assertPlainUnixSocketDiscardsIdleConnection(boolean unexpectedData) throws Exception {
         Path path = newSocketPath("helidon-plain-http1-stale");
         UnixDomainSocketAddress address = UnixDomainSocketAddress.of(path);
@@ -788,62 +844,6 @@ public class UnixDomainSocketTest {
             } finally {
                 firstResponseReleased.countDown();
             }
-        } finally {
-            client.closeResource();
-            Files.deleteIfExists(path);
-        }
-    }
-
-    @Test
-    @Timeout(value = 10, unit = TimeUnit.SECONDS)
-    public void stalledTlsUnixHandshakeHonorsReadTimeout() throws Exception {
-        Path path = newSocketPath("helidon-stalled-tls-socket");
-        AtomicReference<SocketChannel> connectedChannel = new AtomicReference<>();
-        WebClient client = WebClient.builder()
-                .readTimeout(Duration.ofMillis(100))
-                .connectionListener(new ConnectionListener() {
-                    @Override
-                    public void socketConnected(ConnectedSocketInfo socketInfo) {
-                    }
-
-                    @Override
-                    public void socketChannelConnected(ConnectedSocketChannelInfo socketInfo) {
-                        connectedChannel.set(socketInfo.socketChannel());
-                    }
-                })
-                .build();
-        try (ServerSocketChannel server = ServerSocketChannel.open(StandardProtocolFamily.UNIX)) {
-            server.bind(UnixDomainSocketAddress.of(path));
-            CompletableFuture<Void> accepted = CompletableFuture.runAsync(() -> {
-                ByteBuffer buffer = ByteBuffer.allocate(1024);
-                try (SocketChannel socket = server.accept()) {
-                    while (socket.read(buffer) >= 0) {
-                        buffer.clear();
-                    }
-                } catch (IOException e) {
-                    throw new UncheckedIOException(e);
-                }
-            });
-
-            UncheckedIOException thrown = assertThrows(
-                    UncheckedIOException.class,
-                    () -> UnixDomainSocketClientConnection.create(client,
-                                                                  Tls.builder().build(),
-                                                                  List.of(Http1Client.PROTOCOL_ID),
-                                                                  UnixDomainSocketAddress.of(path),
-                                                                  LOGICAL_HOST,
-                                                                  443,
-                                                                  it -> false,
-                                                                  it -> {
-                                                                  })
-                            .connect());
-
-            assertThat(thrown.getCause(), instanceOf(SocketTimeoutException.class));
-            SocketChannel channel = connectedChannel.get();
-            assertThat(channel, notNullValue());
-            assertThat(channel.isOpen(), is(false));
-
-            accepted.get(5, TimeUnit.SECONDS);
         } finally {
             client.closeResource();
             Files.deleteIfExists(path);
