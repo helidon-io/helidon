@@ -9,6 +9,63 @@ For Helidon 2.x releases please see [Helidon 2.x CHANGELOG.md](https://github.co
 
 For Helidon 1.x releases please see [Helidon 1.x CHANGELOG.md](https://github.com/helidon-io/helidon/blob/helidon-1.x/CHANGELOG.md)
 
+## [3.2.24]
+
+This patch release contains important bug fixes. Helidon 3 requires Java 17 or newer.
+
+### NOTABLE CHANGES
+
+- OIDC cookies now have the `Secure` attribute by default. The browser-facing connection must use HTTPS, including behind a TLS terminator. For local HTTP development only, set `cookie-secure: false`.
+- OIDC applications without an explicit `frontend-uri` must allow their dynamically discovered origins using `frontend-uri-allow-list`. The default empty list rejects dynamic origins with HTTP 401.
+- OIDC callbacks now reject missing or invalid authenticated state with HTTP 401 before exchanging the authorization code. Return URIs must be local root-relative paths and preserve percent encoding.
+- OIDC validates inbound token timestamps with five seconds of clock skew by default. Set `jwt-time-skew` between `PT0S` and `PT5M` to adjust the allowance; values outside that range fail configuration.
+- HTTP Digest authentication is deprecated and not recommended. This release has additional behavioral changes:
+  - HTTP Digest credentials must match the raw request target, including its query and encoding. Absolute Digest URIs must also match the request origin.
+  - HTTP Digest authentication uses a new nonce encryption format. For mixed-version deployments without sticky routing, temporarily enable both `legacy-nonce-encryption` and `legacy-nonce-fallback`. After removing older instances, disable legacy encryption, wait at least one nonce timeout (24 hours by default), and then disable fallback. All instances must use the same `server-secret`.
+- Jersey security now honors annotations on concrete resource implementations as well as selected resource definitions. Review endpoints whose routing annotations come from interfaces or superclasses; Jakarta security annotations retain their own inheritance rules. See the [annotation rules](docs/mp/security/security.adoc).
+- In the Jersey security integration, an incoming credential header takes precedence over a query parameter mapped to that header, even if the header is empty or malformed. Query credentials no longer modify request headers.
+- GraphQL query, mutation, and schema endpoints now require authentication by default. Explicitly set `graphql.permit-all: true` only for endpoints intended to allow unauthenticated access. Mutations must use POST; GET mutations return HTTP 405.
+- Non-JAX-RS LRA callbacks now require `mp.lra.participant.url` and `lra.participant.non-jax-rs.callback-auth.secret`. The secret must be Base64 URL encoded and decode to at least 32 bytes. JAX-RS participants using `@Leave` also require the participant URL. Drain existing LRAs or follow the temporary compatibility-mode procedure in the [LRA migration guidance](docs/mp/lra.adoc).
+- Fragmented WebSocket message buffers now default to 1,048,576 bytes for binary messages and 1,048,576 Java characters for text messages. Exceeding a limit closes the connection with code 1009. Increase the session's maximum message buffer sizes if needed; partial handlers without whole-message buffering are unaffected.
+- Filesystem static content now checks hidden components in both requested and resolved paths. Only the root-level `.well-known/` directory is allowed by default. Use `hiddenPaths(AllowList)` or the MicroProfile static-content `hidden-paths` configuration to permit additional hidden paths.
+- Helidon's OpenTelemetry tracer now limits inbound W3C, Jaeger, and OtTrace baggage independently to 8,192 Java characters and 64 entries per format. Exceeding either limit discards that format's baggage while retaining trace context.
+- Yasson now uses `org.eclipse.yasson:yasson:2.0.5`. This is a groupID change from the old `org.eclipse:yasson` coordinates.
+
+### CHANGES
+
+- Build: Uptake build-tools 3.0.11 [13165](https://github.com/helidon-io/helidon/pull/13165)
+- Config: Backport configuration resource and reload bug fixes [79be15b558](https://github.com/helidon-io/helidon/commit/79be15b558d4a16e8f97bf1b09097c20bd4ecb02)
+- DB Client: Align database health test with the status response field [e2b95fff03](https://github.com/helidon-io/helidon/commit/e2b95fff0385ca6b4d363a037c9dcf095a17e32b)
+- Dependencies: Upgrade ClassGraph and Netty [13289](https://github.com/helidon-io/helidon/pull/13289)
+- Dependencies: Upgrade jackson-bom from 2.21.8 to 2.21.9 [13225](https://github.com/helidon-io/helidon/pull/13225)
+- Dependencies: Upgrade netty-bom from 4.1.140.Final to 4.1.141.Final [13184](https://github.com/helidon-io/helidon/pull/13184)
+- Dependencies: Upgrade PostgreSQL JDBC driver to 42.7.15 [13266](https://github.com/helidon-io/helidon/pull/13266)
+- Dependencies: Upgrade Typesafe Config to 1.4.10 [13150](https://github.com/helidon-io/helidon/pull/13150)
+- Dependencies: Upgrade Yasson [13292](https://github.com/helidon-io/helidon/pull/13292)
+- GraphQL: Reject GraphQL mutations over HTTP GET [2cf665427a](https://github.com/helidon-io/helidon/commit/2cf665427ab11306f623b9aca0aa8264655eea0d)
+- GraphQL: Require GraphQL authentication by default [e3726dc057](https://github.com/helidon-io/helidon/commit/e3726dc0571fb67c1b19cb2b80d015e1af81c39c)
+- GraphQL: Upgrade GraphQL Java and extended scalars [13256](https://github.com/helidon-io/helidon/pull/13256)
+- LRA: Authenticate non-JAX-RS LRA participant callbacks [7fc91d110d](https://github.com/helidon-io/helidon/commit/7fc91d110ddea3f78d330755debc258afc0868e6)
+- Security: Apply listener-specific security defaults to shared handlers [60894ae12f](https://github.com/helidon-io/helidon/commit/60894ae12f87d7326a7bb7ac977cff03e0bc3ee4)
+- Security: Avoid exposing authentication credentials in diagnostics [e3f3c6b0ea](https://github.com/helidon-io/helidon/commit/e3f3c6b0ea10672d11164059e9a047e080037f15)
+- Security: Avoid exposing Google token verification details [afea38ddfb](https://github.com/helidon-io/helidon/commit/afea38ddfb2e77ab49fb54d1bafe1f917a903523)
+- Security: Avoid logging malformed Basic credentials [f73404e35b](https://github.com/helidon-io/helidon/commit/f73404e35b5f6f2c3091b7d94de4c99a8a27b5d2)
+- Security: Avoid request-time PBKDF2 in HTTP Digest authentication [1af05f8da6](https://github.com/helidon-io/helidon/commit/1af05f8da6cfa4715dbbc69bb896979ed5dcdf1d)
+- Security: Bind HTTP Digest authentication to the request target [a969a1fbce](https://github.com/helidon-io/helidon/commit/a969a1fbce1831da7dab00ed407880eb76ede15e)
+- Security: Honor security annotations on resource implementations [bba9d6ba66](https://github.com/helidon-io/helidon/commit/bba9d6ba66f91cd6e3951d81c00287aeb5f2a769)
+- Security: Isolate Jersey query tokens from request headers [b57e5c187a](https://github.com/helidon-io/helidon/commit/b57e5c187a30c9fe82a140762f129bd7f3a9d8d2)
+- Security: Make Digest nonce work assertions portable across JDK providers [e5396cf04d](https://github.com/helidon-io/helidon/commit/e5396cf04d26ce6d044020bfbf4d7978cf7aa801)
+- Security: Make OIDC JWT clock skew configurable [04e7db33f6](https://github.com/helidon-io/helidon/commit/04e7db33f66a37c6c37a82dec5e6a973f7c3d28d)
+- Security: Preserve inherited Jersey audit configuration [3eb84a7e05](https://github.com/helidon-io/helidon/commit/3eb84a7e0568e5650a3c2affbf2390b4a0942168)
+- Security: Prevent OIDC redirect target spoofing [6056a2fa22](https://github.com/helidon-io/helidon/commit/6056a2fa222c3edec33749a8f33947df56fbd151)
+- Security: Restrict dynamically discovered OIDC frontend origins [92b3ec782b](https://github.com/helidon-io/helidon/commit/92b3ec782b21ad9a0e4fbfa181b723d7e1a224e9)
+- Security: Secure OIDC cookies by default [0f36e321a2](https://github.com/helidon-io/helidon/commit/0f36e321a2165a4b13cb1c6f9a3d1bda203f7261)
+- Tests: Configure OIDC integration cookies for local HTTP [a776480355](https://github.com/helidon-io/helidon/commit/a776480355065e64d80d6d56a827230a1618e62f)
+- TLS: Backport configurable TLS named groups [13314](https://github.com/helidon-io/helidon/pull/13314)
+- Tracing: Limit inbound OpenTelemetry baggage propagation [b0bbffab6b](https://github.com/helidon-io/helidon/commit/b0bbffab6bedcc382bf3d2e02128a3d3b22eedde)
+- WebServer: Carry static-content path protections forward [87ca92d85c](https://github.com/helidon-io/helidon/commit/87ca92d85c3252c7a3ae444c398eed832cd01e8e)
+- WebSocket: Bound default fragmented WebSocket message buffers [e0050d92c1](https://github.com/helidon-io/helidon/commit/e0050d92c171bb4a7b99f4d22401bded9385d52b)
+
 ## [3.2.23]
 
 This patch release contains important bug fixes. Helidon 3 requires Java 17 or newer.
@@ -1210,6 +1267,7 @@ Notable changes:
 - Examples: Update bare-mp archetype to use microprofile-core [3795](https://github.com/helidon-io/helidon/pull/3795)
 
 
+[3.2.24]: https://github.com/helidon-io/helidon/compare/3.2.23...3.2.24
 [3.2.23]: https://github.com/helidon-io/helidon/compare/3.2.22...3.2.23
 [3.2.22]: https://github.com/helidon-io/helidon/compare/3.2.21...3.2.22
 [3.2.21]: https://github.com/helidon-io/helidon/compare/3.2.20...3.2.21
