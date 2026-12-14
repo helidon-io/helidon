@@ -10,6 +10,79 @@ For previous releases of Helidon please see:
 * [Helidon 2.x CHANGELOG.md](https://github.com/helidon-io/helidon/blob/helidon-2.x/CHANGELOG.md)
 * [Helidon 1.x CHANGELOG.md](https://github.com/helidon-io/helidon/blob/helidon-1.x/CHANGELOG.md)
 
+## [27.0.3]
+
+This patch release contains important bug fixes. Helidon 27 requires Java 27 or newer.
+
+### NOTABLE CHANGES
+
+- TLS key exchange groups can now be configured with `tls.named-groups`, including requiring hybrid post-quantum key exchange with a supporting provider. See [13308](https://github.com/helidon-io/helidon/pull/13308) for more information.
+- Blocking TLS listeners (`use-nio: false`) now enforce configured protocols, cipher suites, and client authentication. Helidon-generated TLS parameters use server cipher-suite preference on both transports. Review TLS settings, particularly cipher suites for HTTP/2 over TLS 1.2.
+- WebClient now follows only same-origin redirects by default. With automatic redirects enabled, a redirect to a different scheme, host, or port fails with `IllegalStateException`, even for GET requests without an entity. Set `follow-cross-origin-redirects: true` only for trusted targets; this also permits HTTPS-to-HTTP downgrades. Replaying a non-empty entity additionally requires `follow-cross-origin-entity-redirects: true`. To inspect the 3xx response instead, set `follow-redirects: false`.
+- OIDC cookies now have the `Secure` attribute by default. The browser-facing connection must use HTTPS, including behind a TLS terminator. For local HTTP development only, set `cookie-secure: false`.
+- OIDC login now uses the server-derived original request URI rather than a client-supplied `X_ORIG_URI_HEADER`. The URI preserves raw percent encoding and an empty query. Callbacks require the login state cookie and a matching state value.
+- OIDC validates inbound token timestamps with five seconds of clock skew by default. Set `jwt-time-skew` between `PT0S` and `PT5M` to adjust the allowance; values outside that range fail configuration.
+- HTTP signatures for absolute-form request targets require a signed `host` matching the target authority, even when `sign-headers` omits it. When trusted requested-URI discovery supplies a proxy prefix, clients must sign the target including that prefix. See the [HTTP signature guidance](docs/modules/security/providers.md#http-signatures-provider).
+- Static filesystem handlers now reject files beneath hidden directories with `403 Forbidden`. Only the root-level `.well-known/` directory is allowed by default. Use `hidden-paths` to allow additional hidden paths; custom rules replace the default.
+- HTTP/2 requests now have a default limit of 1,024 decoded header fields, including pseudo-headers and repeated fields. Adjust `max-header-field-count` if needed. An outbound `flow-control-timeout` now closes the entire connection, including other active streams.
+- JSON conversion to `char` or `Character` now requires a string containing exactly one character; empty and multi-character strings are rejected.
+- WebServer OpenTelemetry metrics now use fully qualified exception names in `error.type`, omit that attribute for exception-free 2xx responses, and derive `url.scheme` from the resolved request URI. Update queries or dashboards that depend on the previous attribute values.
+- Yasson now uses `org.eclipse.yasson:yasson:3.0.7`. This is a group ID change from the old `org.eclipse:yasson` coordinates.
+
+### CHANGES
+
+- Build: Update development version [eff0138576](https://github.com/helidon-io/helidon/commit/eff0138576362927abb4d4b3a66cd1bb4bca9609)
+- Config: Backport configuration resource and reload bug fixes [c8b4c84420](https://github.com/helidon-io/helidon/commit/c8b4c8442065300f3d65e1247656a54aaf4377e9)
+- Config: Handle bare filenames in filesystem change watching [7d034407c2](https://github.com/helidon-io/helidon/commit/7d034407c29510af22aa225e3ab23a064dffd5ef)
+- Data: Increase Oracle JDBC test process headroom [13161](https://github.com/helidon-io/helidon/pull/13161)
+- Dependencies: Upgrade ClassGraph, MongoDB and Yasson [13285](https://github.com/helidon-io/helidon/pull/13285)
+- Dependencies: Upgrade jackson-bom from 2.21.8 to 2.21.9 [13226](https://github.com/helidon-io/helidon/pull/13226)
+- Dependencies: Upgrade MongoDB driver to 5.15.0 [13248](https://github.com/helidon-io/helidon/pull/13248)
+- Dependencies: Upgrade PostgreSQL JDBC driver to 42.7.15 [13268](https://github.com/helidon-io/helidon/pull/13268)
+- Dependencies: Upgrade Typesafe Config to 1.4.10 [13148](https://github.com/helidon-io/helidon/pull/13148)
+- Dependencies: Upgrade Yasson to 3.0.6 [13250](https://github.com/helidon-io/helidon/pull/13250)
+- Docs: Refresh generated configuration reference [2cc68ccb20](https://github.com/helidon-io/helidon/commit/2cc68ccb20047a362a1e59e41b6c551cb2564145)
+- Docs: Refresh generated HTTP signature configuration reference [315aad74b2](https://github.com/helidon-io/helidon/commit/315aad74b29da64b0aab5cec02007c389fe33f08)
+- GraphQL: Upgrade GraphQL Java and extended scalars [13254](https://github.com/helidon-io/helidon/pull/13254)
+- gRPC: Percent-encode gRPC status descriptions [13281](https://github.com/helidon-io/helidon/pull/13281)
+- HTTP/2: Backport HTTP/2 WINDOW_UPDATE accounting and terminal stream cleanup [3dfb96c099](https://github.com/helidon-io/helidon/commit/3dfb96c09904f1e4a5e70184436958a397a8f9be)
+- HTTP/2: Exclude HTTP/2 VarHandle initialization false positive [d21f892361](https://github.com/helidon-io/helidon/commit/d21f892361b1e392cb99242acf2a856775c32ceb)
+- HTTP/2: HTTP/2 resource bounds and stream lifecycle fixes [82b1240c07](https://github.com/helidon-io/helidon/commit/82b1240c079355acd6477c0e32a638f9bd637f31)
+- HTTP/2: Preserve native HTTP/2 cancellation when a window closes [e87671ff9d](https://github.com/helidon-io/helidon/commit/e87671ff9dcff65ba6055c23ea446f3280a49263)
+- HTTP/2: Reduce HTTP/2 bookkeeping and header allocation [b1631fc2bc](https://github.com/helidon-io/helidon/commit/b1631fc2bc3cea86a580d957813d4b8e736c02e9)
+- HTTP: Fix writable header iterator advancement and exhaustion [a8f6c3d669](https://github.com/helidon-io/helidon/commit/a8f6c3d66994e80d90321553bbfd472954430b2e)
+- HTTP: Ignore conditional dates with multiple field values [13280](https://github.com/helidon-io/helidon/pull/13280)
+- HTTP: Pass the trailing-data callback directly to the gzip decoder [1de10c421b](https://github.com/helidon-io/helidon/commit/1de10c421b29421ea4d7af50e2a70176c9c7481d)
+- JSON Schema: Fix JSON schema object type for map properties [13205](https://github.com/helidon-io/helidon/pull/13205)
+- JSON: Require single-character JSON values [0758c24e56](https://github.com/helidon-io/helidon/commit/0758c24e5610bd3d8f689b3955c09b05bacdc436)
+- JSON: Use structured type names for JSON converter fields [13175](https://github.com/helidon-io/helidon/pull/13175)
+- Messaging: Publish the Messaging guide in the core documentation [13262](https://github.com/helidon-io/helidon/pull/13262)
+- Security: Apply listener-specific security defaults to shared handlers [6b0954cf18](https://github.com/helidon-io/helidon/commit/6b0954cf1820bd4fa6305f505589fe04fad64f34)
+- Security: Avoid logging malformed Basic credentials [b3e298bff5](https://github.com/helidon-io/helidon/commit/b3e298bff5e595853f555bc3055bd810b28acd12)
+- Security: Make OIDC JWT clock skew configurable [346658c844](https://github.com/helidon-io/helidon/commit/346658c8449236e46f7a9f052418f8011cffa31d)
+- Security: Preserve HTTP signature targets and URI authorities [e080b8f58e](https://github.com/helidon-io/helidon/commit/e080b8f58efbce4e1bd1b1d01bd742ab15a0009d)
+- Security: Prevent OIDC redirect target spoofing [2eeeba8052](https://github.com/helidon-io/helidon/commit/2eeeba8052b0095b833ba8547de0ca2ecda823cd)
+- Security: Secure OIDC cookies by default [1222c0ff16](https://github.com/helidon-io/helidon/commit/1222c0ff16194846357f527b5c8e88418d9a1eb1)
+- Socket: Allow pending writes after a TLS 1.3 peer half-close [13299](https://github.com/helidon-io/helidon/pull/13299)
+- Telemetry: Correct OpenTelemetry HTTP server metric attributes [13218](https://github.com/helidon-io/helidon/pull/13218)
+- Telemetry: Use fully qualified exception names in WebServer metrics [13196](https://github.com/helidon-io/helidon/pull/13196)
+- TLS: Support configurable TLS named groups [13308](https://github.com/helidon-io/helidon/pull/13308)
+- WebClient: Adapt HTTP/2 connection writer to socket abstraction [3a1aa43a0c](https://github.com/helidon-io/helidon/commit/3a1aa43a0c3f075c17a8d415767d651da586d009)
+- WebClient: Reject WebSocket continuations after completed messages [13181](https://github.com/helidon-io/helidon/pull/13181)
+- WebClient: Restrict WebClient redirects to same-origin by default [68bbb188a3](https://github.com/helidon-io/helidon/commit/68bbb188a31465e2901454fb5c7bf0dcf3e7d4d1)
+- WebServer: Backport late HTTP/2 resets [dcb442ea1d](https://github.com/helidon-io/helidon/commit/dcb442ea1d5ac6686e00ca023be2b51822acffcf)
+- WebServer: Bound trailing request data cleanup after HTTP/2 responses [27dee6759e](https://github.com/helidon-io/helidon/commit/27dee6759e4a1c68edd06017dcdb9ae6a57ca928)
+- WebServer: Close HTTP/1 connections with unread Expect-Continue bodies [f96f3ae506](https://github.com/helidon-io/helidon/commit/f96f3ae5066a58f933b6fd3f56c19ff1e65c0095)
+- WebServer: Count concurrent server-side HTTP/2 resets atomically [1a44f546dd](https://github.com/helidon-io/helidon/commit/1a44f546dd88f04960934d5a0e5b6e491aef1d81)
+- WebServer: Deliver HTTP/1 request chunks incrementally [13293](https://github.com/helidon-io/helidon/pull/13293)
+- WebServer: Expect abrupt TLS EOF after forced HTTP/2 shutdown [5e9512febd](https://github.com/helidon-io/helidon/commit/5e9512febdbbcc808e030c9bfc32c9ee61be545a)
+- WebServer: Fix actual status reporting in StaticContentHandlerTest [13232](https://github.com/helidon-io/helidon/pull/13232)
+- WebServer: Handle interrupted HTTP/2 reset during connection teardown [31c45d921f](https://github.com/helidon-io/helidon/commit/31c45d921fd1ef0e250ea5382de6988780b286f5)
+- WebServer: Reject static files beneath hidden directories [7de9c00c88](https://github.com/helidon-io/helidon/commit/7de9c00c880f1651cf7bdd6e3330f86b4382bf1e)
+- WebServer: Return 400 for malformed encoded request bodies [80f5d0657d](https://github.com/helidon-io/helidon/commit/80f5d0657d0d5664a138727c20b1daf7d565a777)
+- WebServer: Validate HTTP/2 request schemes and authorities [9cb3a3bda0](https://github.com/helidon-io/helidon/commit/9cb3a3bda0622b72e17fc699b28919d606d5fb0d)
+- WebSocket: Make WebSocket conversation and origin tests deterministic [13325](https://github.com/helidon-io/helidon/pull/13325)
+
 ## [27.0.2]
 
 This patch release contains important bug fixes. Helidon 27 requires Java 27 or newer.
@@ -598,6 +671,7 @@ For more information see the [27 upgrade guide](docs/guides/upgrade/27.md).
 - Tests: Stabilize HTTP/2 window update writer test [12579](https://github.com/helidon-io/helidon/pull/12579)
 - Tests: Stabilize listener port refusal lifecycle test [12198](https://github.com/helidon-io/helidon/pull/12198)
 
+[27.0.3]: https://github.com/helidon-io/helidon/compare/27.0.2...27.0.3
 [27.0.2]: https://github.com/helidon-io/helidon/compare/27.0.1...27.0.2
 [27.0.1]: https://github.com/helidon-io/helidon/compare/27.0.0...27.0.1
 [27.0.0]: https://github.com/helidon-io/helidon/compare/4.4.0...27.0.0
