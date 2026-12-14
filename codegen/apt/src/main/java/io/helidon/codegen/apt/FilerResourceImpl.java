@@ -1,5 +1,5 @@
 /*
- * Copyright (c) 2024 Oracle and/or its affiliates.
+ * Copyright (c) 2024, 2026 Oracle and/or its affiliates.
  *
  * Licensed under the Apache License, Version 2.0 (the "License");
  * you may not use this file except in compliance with the License.
@@ -71,7 +71,11 @@ class FilerResourceImpl implements FilerResource {
     public void write() {
         if (modified) {
             if (originalResource != null) {
-                originalResource.delete();
+                try {
+                    originalResource.delete();
+                } catch (Exception ignored) {
+                    // Some compilers, for example ECJ, do not let an annotation processor delete a resource.
+                }
             }
             try {
                 FileObject newResource = filer.createResource(StandardLocation.CLASS_OUTPUT,
