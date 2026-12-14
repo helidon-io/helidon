@@ -23,6 +23,7 @@ import java.net.SocketAddress;
 import java.net.UnixDomainSocketAddress;
 import java.nio.ByteBuffer;
 import java.nio.channels.SocketChannel;
+import java.util.concurrent.locks.ReentrantLock;
 
 import io.helidon.common.Api;
 import io.helidon.common.buffers.BufferData;
@@ -41,6 +42,8 @@ public sealed class NioSocket implements HelidonSocket permits TlsNioSocket {
     private final SocketChannel delegate;
     private final String childSocketId;
     private final String socketId;
+    private final ReentrantLock idleLock = new ReentrantLock();
+    private volatile State state = State.ACTIVE;
 
     /**
      * Plain socket.
@@ -117,15 +120,50 @@ public sealed class NioSocket implements HelidonSocket permits TlsNioSocket {
 
     @Override
     public void idle() {
+        idleLock.lock();
+        try {
+            if (state == State.ACTIVE) {
+                state = State.IDLE;
+            }
+        } finally {
+            idleLock.unlock();
+        }
     }
 
     @Override
     public boolean isConnected() {
-        return delegate.isOpen();
+        if (state == State.INVALID || !delegate.isOpen()) {
+            return false;
+        }
+        if (state == State.ACTIVE) {
+            return true;
+        }
+        idleLock.lock();
+        try {
+            if (state != State.IDLE) {
+                return state != State.INVALID && delegate.isOpen();
+            }
+            try {
+                // Idle client connections expect no input between exchanges. EOF or pending bytes
+                // make the connection unsuitable for reuse, even while the local channel remains open.
+                readBuffer.limit(1);
+                if (readNonBlocking(readBuffer) != 0) {
+                    state = State.INVALID;
+                }
+            } catch (IOException _) {
+                state = State.INVALID;
+            } finally {
+                readBuffer.clear();
+            }
+        } finally {
+            idleLock.unlock();
+        }
+        return state != State.INVALID;
     }
 
     @Override
     public void write(BufferData buffer) {
+        active();
         try {
             while (!buffer.consumed()) {
                 writeBuffer.clear();
@@ -144,6 +182,7 @@ public sealed class NioSocket implements HelidonSocket permits TlsNioSocket {
 
     @Override
     public byte[] get() {
+        active();
         try {
             int r = delegate.read(readBuffer);
             readBuffer.flip();
@@ -213,6 +252,19 @@ public sealed class NioSocket implements HelidonSocket permits TlsNioSocket {
         }
     }
 
+    private void active() {
+        if (state != State.ACTIVE) {
+            idleLock.lock();
+            try {
+                if (state == State.IDLE) {
+                    state = State.ACTIVE;
+                }
+            } finally {
+                idleLock.unlock();
+            }
+        }
+    }
+
     SocketAddress localSocketAddress() {
         try {
             return delegate.getLocalAddress();
@@ -275,5 +327,11 @@ public sealed class NioSocket implements HelidonSocket permits TlsNioSocket {
         }
         throw new IllegalStateException("Remote host is not an a supported socket address. Address: "
                                                 + remoteSocketAddress.getClass().getName());
+    }
+
+    private enum State {
+        ACTIVE,
+        IDLE,
+        INVALID
     }
 }

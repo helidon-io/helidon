@@ -35,9 +35,84 @@ import io.helidon.common.buffers.BufferData;
 
 import org.junit.jupiter.api.Test;
 
+import static org.junit.jupiter.api.Assertions.assertArrayEquals;
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertTrue;
 
 public class NioSocketTest {
+
+    @Test
+    void activeConnectionCheckPreservesPendingInput() {
+        CapturingSocketChannel channel = new CapturingSocketChannel(8);
+        NioSocket socket = NioSocket.client(channel, "client");
+        byte[] response = "Response".getBytes(StandardCharsets.US_ASCII);
+        channel.input = ByteBuffer.wrap(response);
+
+        assertTrue(socket.isConnected());
+        assertTrue(socket.isConnected());
+        assertEquals(0, channel.readCalls);
+        assertArrayEquals(response, socket.get());
+    }
+
+    @Test
+    void writeResumesActiveConnectionAfterIdleCheck() {
+        CapturingSocketChannel channel = new CapturingSocketChannel(8);
+        NioSocket socket = NioSocket.client(channel, "client");
+        socket.idle();
+        assertTrue(socket.isConnected());
+        assertTrue(socket.isConnected());
+        assertTrue(channel.isBlocking());
+
+        socket.write(BufferData.create("Request"));
+        byte[] response = "Response".getBytes(StandardCharsets.US_ASCII);
+        channel.input = ByteBuffer.wrap(response);
+        int readsBeforeCheck = channel.readCalls;
+        assertTrue(socket.isConnected());
+        assertEquals(readsBeforeCheck, channel.readCalls);
+        assertArrayEquals(response, socket.get());
+    }
+
+    @Test
+    void readResumesActiveConnectionAfterIdleCheck() {
+        CapturingSocketChannel channel = new CapturingSocketChannel(8);
+        NioSocket socket = NioSocket.client(channel, "client");
+        socket.idle();
+        assertTrue(socket.isConnected());
+        channel.input = ByteBuffer.wrap("First".getBytes(StandardCharsets.US_ASCII));
+        assertArrayEquals("First".getBytes(StandardCharsets.US_ASCII), socket.get());
+
+        byte[] remaining = "Remaining".getBytes(StandardCharsets.US_ASCII);
+        channel.input = ByteBuffer.wrap(remaining);
+        int readsBeforeCheck = channel.readCalls;
+        assertTrue(socket.isConnected());
+        assertEquals(readsBeforeCheck, channel.readCalls);
+        assertArrayEquals(remaining, socket.get());
+    }
+
+    @Test
+    void idleCheckKeepsUnexpectedInputInvalid() {
+        CapturingSocketChannel channel = new CapturingSocketChannel(8);
+        NioSocket socket = NioSocket.client(channel, "client");
+        socket.idle();
+        channel.input = ByteBuffer.wrap(new byte[] {'X'});
+
+        assertFalse(socket.isConnected());
+        assertFalse(socket.isConnected());
+        assertTrue(channel.isBlocking());
+    }
+
+    @Test
+    void idleCheckKeepsPeerClosureInvalid() {
+        CapturingSocketChannel channel = new CapturingSocketChannel(8);
+        NioSocket socket = NioSocket.client(channel, "client");
+        socket.idle();
+        channel.emptyReadResult = -1;
+
+        assertFalse(socket.isConnected());
+        assertFalse(socket.isConnected());
+        assertTrue(channel.isBlocking());
+    }
 
     @Test
     void writeHandlesPartialSocketChannelWrites() {
@@ -142,6 +217,9 @@ public class NioSocketTest {
     private static final class CapturingSocketChannel extends SocketChannel {
         private final ByteArrayOutputStream written = new ByteArrayOutputStream();
         private final int maxBytesPerWrite;
+        private ByteBuffer input = ByteBuffer.allocate(0);
+        private int readCalls;
+        private int emptyReadResult;
 
         private CapturingSocketChannel(int maxBytesPerWrite) {
             super(SelectorProvider.provider());
@@ -176,7 +254,15 @@ public class NioSocketTest {
 
         @Override
         public int read(ByteBuffer dst) {
-            throw new UnsupportedOperationException();
+            readCalls++;
+            if (!input.hasRemaining()) {
+                return emptyReadResult;
+            }
+            int count = Math.min(input.remaining(), dst.remaining());
+            for (int i = 0; i < count; i++) {
+                dst.put(input.get());
+            }
+            return count;
         }
 
         @Override
