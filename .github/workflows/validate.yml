@@ -48,7 +48,7 @@ jobs:
     timeout-minutes: 5
     runs-on: ubuntu-22.04
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           ref: ${{ inputs.ref }}
           fetch-depth: 0
@@ -59,7 +59,7 @@ jobs:
     timeout-minutes: 5
     runs-on: ubuntu-22.04
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           ref: ${{ inputs.ref }}
       - uses: ./.github/actions/common
@@ -69,7 +69,7 @@ jobs:
     timeout-minutes: 5
     runs-on: ubuntu-22.04
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           ref: ${{ inputs.ref }}
       - uses: ./.github/actions/common
@@ -80,7 +80,7 @@ jobs:
     timeout-minutes: 15
     runs-on: ubuntu-22.04
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           ref: ${{ inputs.ref }}
       - uses: ./.github/actions/common
@@ -112,7 +112,7 @@ jobs:
     runs-on: ${{ matrix.os }}
     name: tests/${{ matrix.moduleSet }}-${{matrix.platform}}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           ref: ${{ inputs.ref }}
       - uses: ./.github/actions/common
@@ -135,7 +135,7 @@ jobs:
     runs-on: ubuntu-22.04
     name: spotbugs/${{ matrix.moduleSet }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           ref: ${{ inputs.ref }}
       - uses: ./.github/actions/common
@@ -157,7 +157,7 @@ jobs:
         moduleSet: [ core, others ]
     runs-on: ubuntu-22.04
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           ref: ${{ inputs.ref }}
       - uses: ./.github/actions/common
@@ -182,7 +182,7 @@ jobs:
     timeout-minutes: 15
     runs-on: ubuntu-22.04
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           ref: ${{ inputs.ref }}
       - uses: ./.github/actions/common
@@ -221,7 +221,7 @@ jobs:
     runs-on: ${{ matrix.os }}
     name: examples/${{ matrix.platform }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           ref: ${{ inputs.ref }}
       - uses: ./.github/actions/common
@@ -247,7 +247,7 @@ jobs:
     runs-on: ubuntu-22.04
     name: archetypes/${{ matrix.group }}-${{ matrix.packaging }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           ref: ${{ inputs.ref }}
       - uses: ./.github/actions/common
@@ -271,7 +271,7 @@ jobs:
     runs-on: ubuntu-22.04
     name: archetypes/legacy
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           ref: ${{ inputs.ref }}
       - uses: ./.github/actions/common
@@ -300,7 +300,7 @@ jobs:
     runs-on: ${{ matrix.os }}
     name: tests/packaging-${{ matrix.packaging }}-${{ matrix.platform }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           ref: ${{ inputs.ref }}
       - uses: ./.github/actions/common
@@ -318,7 +318,7 @@ jobs:
     needs: [ archetypes, legacy-archetypes ]
     name: archetype/results
     steps:
-      - uses: actions/upload-artifact/merge@v4
+      - uses: actions/upload-artifact/merge@v7
         with:
           name: archetype-projects
           pattern: "archetypes-*-projects"
@@ -327,7 +327,7 @@ jobs:
     needs: [ _tests, packaging ]
     name: tests/results
     steps:
-      - uses: actions/upload-artifact/merge@v4
+      - uses: actions/upload-artifact/merge@v7
         with:
           name: test-results
           pattern: "tests-*"
