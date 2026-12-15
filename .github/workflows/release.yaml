@@ -42,7 +42,7 @@ jobs:
       version: ${{ steps.create-tag.outputs.version }}
       tag: ${{ steps.create-tag.outputs.tag }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           fetch-depth: '0'
           token: ${{ secrets.SERVICE_ACCOUNT_TOKEN }}
@@ -62,11 +62,11 @@ jobs:
     timeout-minutes: 30
     environment: release
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           fetch-depth: '0'
           ref: ${{ needs.create-tag.outputs.tag }}
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v8
         with:
           pattern: "{javadoc-jars-${{ matrix.moduleSet }},docs}"
           merge-multiple: true
@@ -97,11 +97,11 @@ jobs:
     outputs:
       deployment_id: ${{ steps.deploy.outputs.deployment_id }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           fetch-depth: '0'
           ref: ${{ needs.create-tag.outputs.tag }}
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v8
         with:
           pattern: io-helidon-artifacts-part-*
           path: staging
@@ -115,7 +115,7 @@ jobs:
           etc/scripts/upload.sh upload_release \
             --dir="staging" \
             --description="Helidon v%{version}" >> ${GITHUB_OUTPUT}
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: io-helidon-artifacts-${{ needs.create-tag.outputs.version }}
           path: staging
@@ -125,7 +125,7 @@ jobs:
     runs-on: ubuntu-22.04
     environment: release
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           fetch-depth: '0'
           ref: ${{ needs.create-tag.outputs.tag }}
@@ -161,7 +161,7 @@ jobs:
     runs-on: ubuntu-22.04
     name: smoketest/${{ matrix.archetype }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           fetch-depth: '0'
           ref: ${{ needs.create-tag.outputs.tag }}
