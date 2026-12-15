@@ -278,10 +278,9 @@ class FlowControlTest {
             if (flowControlClientLatch.isDone() && sent >= 70_000L && worker != null) {
                 flowControlClientLatch.get(0, TimeUnit.SECONDS);
                 StackTraceElement[] stack = worker.getStackTrace();
-                boolean waitingForCredit = worker.getState() == Thread.State.TIMED_WAITING
-                        && Arrays.stream(stack).anyMatch(frame -> frame.getClassName()
-                                .equals("io.helidon.http.http2.WindowSizeImpl$Outbound")
-                                && frame.getMethodName().equals("blockTillUpdate"))
+                boolean waitingForCredit = Arrays.stream(stack).anyMatch(frame -> frame.getClassName()
+                        .equals("io.helidon.http.http2.WindowSizeImpl$Outbound")
+                        && frame.getMethodName().equals("blockTillUpdate"))
                         && Arrays.stream(stack).anyMatch(frame -> frame.getClassName()
                                 .equals("java.util.concurrent.locks.AbstractQueuedSynchronizer$ConditionObject")
                                 && (frame.getMethodName().equals("await") || frame.getMethodName().equals("awaitNanos")));

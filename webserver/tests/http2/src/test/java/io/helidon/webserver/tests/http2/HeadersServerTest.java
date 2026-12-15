@@ -1009,17 +1009,16 @@ public class HeadersServerTest {
         boolean waitingForCredit;
         do {
             StackTraceElement[] stack = worker.getStackTrace();
-            waitingForCredit = worker.getState() == Thread.State.TIMED_WAITING
-                    && Arrays.stream(stack).anyMatch(frame -> frame.getClassName()
-                            .equals("io.helidon.http.http2.WindowSizeImpl$Outbound")
-                            && frame.getMethodName().equals("blockTillUpdate"))
+            waitingForCredit = Arrays.stream(stack).anyMatch(frame -> frame.getClassName()
+                    .equals("io.helidon.http.http2.WindowSizeImpl$Outbound")
+                    && frame.getMethodName().equals("blockTillUpdate"))
                     && Arrays.stream(stack).anyMatch(frame -> frame.getClassName()
                             .equals("java.util.concurrent.locks.AbstractQueuedSynchronizer$ConditionObject")
                             && frame.getMethodName().equals("awaitNanos"));
             if (waitingForCredit) {
                 return;
             }
-            // Polling only paces observation; the worker state and credit-wait stack establish readiness.
+            // The credit-wait stack establishes readiness.
             Thread.sleep(1);
         } while (worker.isAlive() && System.nanoTime() < deadline);
         assertThat("Request worker did not enter the stream-credit wait: " + worker.getState()

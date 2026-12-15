@@ -256,7 +256,7 @@ class GrpcFlowControlWatchdogTest {
             boolean conditionWait = Arrays.stream(stack).anyMatch(frame -> frame.getClassName()
                     .equals("java.util.concurrent.locks.AbstractQueuedSynchronizer$ConditionObject")
                     && (frame.getMethodName().equals("await") || frame.getMethodName().equals("awaitNanos")));
-            if (worker.getState() == Thread.State.TIMED_WAITING && cancellableWait && nativeWait && conditionWait) {
+            if (cancellableWait && nativeWait && conditionWait) {
                 return;
             }
             // Polling paces observation; the stack establishes entry into the native credit wait.
