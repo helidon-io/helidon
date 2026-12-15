@@ -29,15 +29,17 @@ import io.helidon.data.jdbc.Jdbc;
 @Data.Provider("jdbc")
 interface StreamingQueryRepository {
     // The parameter name deliberately matches the generated SQL field.
+    // The type variable deliberately matches the null check utility.
     @SuppressWarnings("checkstyle:ParameterName")
     @Jdbc.Statement("SELECT :statement WHERE :statement = :statement")
-    void values(@Data.Param("statement") String SQL_VALUES, Consumer<Stream<String>> jdbcClient);
+    <Objects> void values(@Data.Param("statement") String SQL_VALUES, Consumer<Stream<String>> jdbcClient);
 
     // The parameter name deliberately matches the generated SQL field.
     @SuppressWarnings("checkstyle:ParameterName")
     @Jdbc.Statement("SELECT :statement WHERE :statement = :statement")
     <R> R calculate(@Data.Param("statement") String SQL_CALCULATE, Function<Stream<String>, R> jdbcClient);
 
+    // The type variable deliberately matches the null check utility.
     @Jdbc.Statement("SELECT :statement WHERE :statement = :statement")
-    <R> R calculateNamed(String statement, Function<Stream<String>, R> result);
+    <Objects> Objects calculateNamed(String statement, Function<Stream<String>, Objects> result);
 }

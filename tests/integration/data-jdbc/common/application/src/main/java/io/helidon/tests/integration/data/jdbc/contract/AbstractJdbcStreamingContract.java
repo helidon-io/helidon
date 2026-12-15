@@ -40,6 +40,7 @@ import io.helidon.data.jdbc.JdbcClient;
 import io.helidon.service.registry.Qualifier;
 import io.helidon.service.registry.ServiceRegistryManager;
 import io.helidon.tests.integration.data.jdbc.declarative.StreamingRepository;
+import io.helidon.tests.integration.data.jdbc.declarative.StreamingValueMapper;
 import io.helidon.tests.integration.data.jdbc.support.TestConfigFactory;
 import io.helidon.tests.integration.data.jdbc.support.TestDataSourceFactory;
 import io.helidon.transaction.Tx;
@@ -287,7 +288,7 @@ public abstract class AbstractJdbcStreamingContract {
      * Substantial ordered results support reductions and exports without retaining every row.
      */
     @Test
-    protected final void reducesAndExportsSubstantialResultsAndRecoversFromLateFailures() {
+    protected final void reducesAndExportsSubstantialResultsAndRecoversFromLateFailures() throws Exception {
         int total = ROWS;
         for (int round = 0; round < 9; round++) {
             client.create("INSERT INTO ST_VALUE (ID, DATA_VALUE) SELECT ID + ?, DATA_VALUE FROM ST_VALUE")
@@ -299,8 +300,9 @@ public abstract class AbstractJdbcStreamingContract {
         var statistics = calculateRecords(stream -> {
             AtomicInteger next = new AtomicInteger();
             return stream.peek(value -> {
-                assertThat(value.id(), is(next.getAndIncrement()));
-                assertThat(value.value().length(), is(256));
+                int expectedId = next.getAndIncrement();
+                assertThat("Record at index " + expectedId, value.id(), is(expectedId));
+                assertThat("Payload at index " + expectedId, value.value().length(), is(256));
             }).mapToInt(StreamingRepository.Value::id).summaryStatistics();
         }, 0);
         assertThat(statistics.getCount(), is((long) expectedRows));
@@ -310,20 +312,45 @@ public abstract class AbstractJdbcStreamingContract {
             assertThat(lengths.getCount(), is((long) expectedRows));
             assertThat(lengths.getSum(), is((long) expectedRows * 256));
         });
-        IllegalArgumentException late = new IllegalArgumentException("The final rows cannot be processed.");
-        assertThrows(TxException.class, () -> transactions.transaction(Tx.Type.REQUIRED, () -> {
-            client.create("INSERT INTO ST_VALUE (ID, DATA_VALUE) VALUES (1000000, 'rollback')").execute();
-            assertThat(assertThrows(IllegalArgumentException.class, () -> calculateRecords(stream -> {
-                assertThat(assertThrows(IllegalArgumentException.class, () -> stream.peek(value -> {
-                    if (value.id() == expectedRows - 2) {
-                        throw late;
+        int failureRow = expectedRows - 2;
+        var mappedCount = new AtomicInteger();
+        var observed = new AtomicReference<IllegalArgumentException>();
+        Function<Stream<StreamingRepository.Value>, Long> calculation = stream -> {
+            observed.set(assertThrows(IllegalArgumentException.class,
+                                      () -> stream.forEach(_ -> mappedCount.incrementAndGet())));
+            return -1L;
+        };
+        try (Connection observer = pool.getConnection()) {
+            assertThrows(TxException.class, () -> transactions.transaction(Tx.Type.REQUIRED, () -> {
+                client.create("INSERT INTO ST_VALUE (ID, DATA_VALUE) VALUES (1000000, 'rollback')").execute();
+                client.create("UPDATE ST_VALUE SET DATA_VALUE = ? WHERE ID = ?")
+                        .bind(1, StreamingValueMapper.INVALID_VALUE)
+                        .bind(2, failureRow)
+                        .execute();
+                IllegalArgumentException terminalFailure = assertThrows(IllegalArgumentException.class, () -> {
+                    if (declarative()) {
+                        manager.registry().get(StreamingRepository.class).calculateWithMapper(calculation);
+                    } else {
+                        client.create("SELECT ID AS id, DATA_VALUE AS value FROM ST_VALUE ORDER BY ID")
+                                .map(new StreamingValueMapper())
+                                .handle(calculation);
                     }
-                }).count()), sameInstance(late));
-                return -1L;
-            }, 0)), sameInstance(late));
-            return null;
-        }));
-        assertThat(client.create("SELECT COUNT(*) FROM ST_VALUE WHERE ID = 1000000").map(Long.class).one(), is(0L));
+                });
+                assertThat(terminalFailure, sameInstance(observed.get()));
+                assertThat(terminalFailure.getMessage(), is("The test row cannot be mapped."));
+                return null;
+            }));
+            try (var statement = observer.prepareStatement(
+                    "SELECT COUNT(*) FROM ST_VALUE WHERE ID = 1000000 OR DATA_VALUE = ?")) {
+                statement.setString(1, StreamingValueMapper.INVALID_VALUE);
+                try (var result = statement.executeQuery()) {
+                    assertThat(result.next(), is(true));
+                    assertThat("Writes visible after rollback", result.getLong(1), is(0L));
+                }
+            }
+        }
+        assertThat(mappedCount.get(), is(failureRow));
+        assertThat(pool.getHikariPoolMXBean().getActiveConnections(), is(0));
         assertThat(calculateRecords(Stream::count, 0), is((long) expectedRows));
         assertThat(pool.getHikariPoolMXBean().getActiveConnections(), is(0));
         System.out.println("Streaming reduction and export: " + expectedRows

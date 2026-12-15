@@ -25,9 +25,19 @@ import io.helidon.service.registry.Service;
  */
 @Service.Singleton
 public class StreamingValueMapper implements JdbcClient.RowMapper<StreamingRepository.Value> {
+    /**
+     * Marks the row that this mapper rejects during the late failure test.
+     */
+    public static final String INVALID_VALUE = "unmappable";
+
     @Override
     public StreamingRepository.Value map(JdbcClient.Row row) {
         Objects.requireNonNull(row, "The row must not be null.");
-        return new StreamingRepository.Value(row.get("id", Integer.class), row.get("value", String.class));
+        int id = row.get("id", Integer.class);
+        String value = row.get("value", String.class);
+        if (INVALID_VALUE.equals(value)) {
+            throw new IllegalArgumentException("The test row cannot be mapped.");
+        }
+        return new StreamingRepository.Value(id, value);
     }
 }

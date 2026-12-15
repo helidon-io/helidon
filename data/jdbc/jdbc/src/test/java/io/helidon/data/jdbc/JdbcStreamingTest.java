@@ -36,6 +36,7 @@ import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.Supplier;
+import java.util.stream.BaseStream;
 import java.util.stream.Stream;
 import java.util.stream.StreamSupport;
 
@@ -396,7 +397,7 @@ class JdbcStreamingTest {
     void preservesLinkedCleanupErrors() throws Exception {
         for (boolean calculation : new boolean[] {false, true}) {
             for (boolean transactional : new boolean[] {false, true}) {
-                for (String link : List.of("cause", "suppressed", "identity")) {
+                for (String link : List.of("cause", "suppressed", "identity", "unrelated")) {
                     prepareQuery();
                     String description = "calculation=" + calculation + ", transaction=" + transactional + ", link=" + link;
                     AssertionError first = new AssertionError("The result set could not close.");
@@ -408,6 +409,7 @@ class JdbcStreamingTest {
                         yield failure;
                     }
                     case "identity" -> first;
+                    case "unrelated" -> new AssertionError("Secret statement closure failure.");
                     default -> throw new AssertionError(link);
                     };
                     doThrow(first).when(result).close();
@@ -447,6 +449,76 @@ class JdbcStreamingTest {
                     verify(connection).close();
                 }
             }
+        }
+    }
+
+    @Test
+    void sanitizesCleanupAfterFatalMappingFailure() throws Exception {
+        AssertionError mapping = new AssertionError("Mapping failed.");
+        AssertionError cleanup = new AssertionError("Secret result close.", new IllegalStateException("Secret driver cause."));
+        doThrow(cleanup).when(result).close();
+        when(connection.getAutoCommit()).thenReturn(true, false);
+
+        assertThrows(TxException.class, () -> transactions.transaction(Tx.Type.REQUIRED, () -> {
+            assertThat(assertThrows(AssertionError.class, () -> client.create("SELECT VALUE").<String>map(_ -> {
+                throw mapping;
+            }).handle(stream -> {
+                assertThat(assertThrows(AssertionError.class, stream::count), sameInstance(mapping));
+                return -1L;
+            })), sameInstance(mapping));
+            return null;
+        }));
+
+        assertThat(mapping.getSuppressed().length, is(1));
+        Throwable diagnostic = mapping.getSuppressed()[0];
+        assertThat(diagnostic, not(sameInstance(cleanup)));
+        assertThat(diagnostic.getMessage(), not(containsString("Secret")));
+        assertThat(diagnostic.getCause(), nullValue());
+        assertThat(diagnostic.getSuppressed().length, is(0));
+        verify(result).close();
+        verify(statement).close();
+        verify(connection).rollback();
+        verify(connection, never()).commit();
+        verify(connection).close();
+    }
+
+    @Test
+    void rejectsNestedCursorAdvancement() throws Exception {
+        List<String> sourceValues = List.of("first", "second", "third");
+        for (boolean useIterator : new boolean[] {false, true}) {
+            prepareQuery();
+            String description = useIterator ? "Nested iterator access." : "Nested spliterator access.";
+            AtomicReference<Runnable> advance = new AtomicReference<>();
+            AtomicInteger cursor = new AtomicInteger(-1);
+            when(result.next()).thenAnswer(_ -> cursor.incrementAndGet() < sourceValues.size());
+            when(result.getString(1)).thenAnswer(_ -> sourceValues.get(cursor.get()));
+
+            List<String> values = client.create("SELECT VALUE").map(row -> {
+                String before = row.get(1, String.class);
+                if (cursor.get() == 0) {
+                    assertThrows(IllegalStateException.class, advance.get()::run, description);
+                    assertThat(description, cursor.get(), is(0));
+                }
+                return before + "/" + row.get(1, String.class);
+            }).handle(stream -> {
+                List<String> rows = new ArrayList<>();
+                if (useIterator) {
+                    var iterator = stream.iterator();
+                    advance.set(iterator::hasNext);
+                    iterator.forEachRemaining(rows::add);
+                } else {
+                    var spliterator = stream.spliterator();
+                    advance.set(() -> spliterator.tryAdvance(_ -> { }));
+                    spliterator.forEachRemaining(rows::add);
+                }
+                return rows;
+            });
+
+            assertThat(description, values, is(List.of("first/first", "second/second", "third/third")));
+            verify(result, times(4).description(description)).next();
+            verify(statement, times(1).description(description)).getMoreResults();
+            verify(statement, times(1).description(description)).close();
+            verify(connection, times(1).description(description)).close();
         }
     }
 
@@ -918,6 +990,78 @@ class JdbcStreamingTest {
         assertThat(ordinary.getSuppressed().length, is(0));
     }
 
+    @Test
+    void distinguishesExplicitCloseFromManagedFailure() throws Exception {
+        for (int adapter = 0; adapter < 4; adapter++) {
+            for (boolean linked : new boolean[] {false, true}) {
+                prepareQuery();
+                int selected = adapter;
+                String description = "Stream adapter " + adapter + " with a linked failure: " + linked;
+                List<Integer> order = new ArrayList<>();
+                IllegalStateException first = new IllegalStateException("The first close handler failed.");
+                AssertionError fatal = new AssertionError("The second close handler failed.", linked ? first : null);
+                AtomicReference<Throwable> explicitFailure = new AtomicReference<>();
+                assertThat(description, assertThrows(AssertionError.class,
+                        () -> client.create("SELECT VALUE").map(String.class).handle(stream -> {
+                            BaseStream<?, ?> pipeline = switch (selected) {
+                                case 0 -> stream;
+                                case 1 -> stream.mapToInt(String::length);
+                                case 2 -> stream.mapToLong(String::length);
+                                case 3 -> stream.mapToDouble(String::length);
+                                default -> throw new AssertionError(selected);
+                            };
+                            pipeline.onClose(() -> {
+                                order.add(1);
+                                throw first;
+                            });
+                            pipeline.onClose(() -> {
+                                order.add(2);
+                                pipeline.close();
+                                throw fatal;
+                            });
+                            pipeline.onClose(() -> order.add(3));
+                            Throwable observed = null;
+                            try {
+                                pipeline.close();
+                            } catch (RuntimeException | Error failure) {
+                                observed = failure;
+                            }
+                            pipeline.close();
+                            explicitFailure.set(observed);
+                            return 0;
+                        }), description), sameInstance(fatal));
+                assertThat(description, explicitFailure.get(), sameInstance(first));
+                assertThat(description, List.of(first.getSuppressed()), is(linked ? List.of() : List.of(fatal)));
+                assertThat(description, order, is(List.of(1, 2, 3)));
+                assertAcyclic(first, Collections.newSetFromMap(new IdentityHashMap<>()), description);
+                assertAcyclic(fatal, Collections.newSetFromMap(new IdentityHashMap<>()), description);
+                verify(statement).close();
+                verify(connection).close();
+            }
+        }
+    }
+
+    @Test
+    void retainsProcessingFailureWhenExplicitCloseReportsAnotherFailure() {
+        IllegalArgumentException processing = new IllegalArgumentException("Mapping failed.");
+        IllegalStateException closing = new IllegalStateException("The first close handler failed.");
+        AssertionError fatal = new AssertionError("The second close handler failed.");
+
+        assertThat(assertThrows(AssertionError.class, () -> client.create("SELECT VALUE").<String>map(_ -> {
+            throw processing;
+        }).process(stream -> {
+            stream.onClose(() -> {
+                throw closing;
+            }).onClose(() -> {
+                throw fatal;
+            });
+            assertThrows(IllegalArgumentException.class, stream::count);
+            assertThrows(IllegalStateException.class, stream::close);
+        })), sameInstance(fatal));
+        assertThat(List.of(closing.getSuppressed()), is(List.of(fatal)));
+        assertThat(List.of(fatal.getSuppressed()), is(List.of(processing)));
+    }
+
     /**
      * Existing implementations retain a compatible default and validate null before rejection.
      */
@@ -965,12 +1109,17 @@ class JdbcStreamingTest {
      */
     @Test
     void keepsCaughtStreamStateValidationRecoverable() {
+        AtomicInteger closed = new AtomicInteger();
         client.create("SELECT VALUE").map(String.class).process(stream -> {
             var filtered = stream.filter(_ -> true);
             assertThrows(IllegalStateException.class, stream::count);
+            assertThrows(IllegalStateException.class, () -> stream.onClose(closed::incrementAndGet), "Linked stage");
+            filtered.onClose(closed::incrementAndGet);
             assertThat(filtered.sequential().count(), is(3L));
             assertThrows(IllegalStateException.class, filtered::count);
+            assertThrows(IllegalStateException.class, () -> filtered.onClose(closed::incrementAndGet), "Consumed stage");
         });
+        assertThat(closed.get(), is(1));
     }
 
     /**

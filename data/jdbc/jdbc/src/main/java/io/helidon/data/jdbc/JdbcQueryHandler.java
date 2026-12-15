@@ -194,14 +194,13 @@ final class JdbcQueryHandler {
         JdbcColumnLayout columns = JdbcColumnLayout.create(
                 JdbcExceptionTranslator.invoke("reading JDBC result metadata", resultSet::getMetaData), scope.operation());
         JdbcStreamScope lifetime = new JdbcStreamScope();
-        lifetime.onClose(() -> scope.finishQuery(!lifetime.failed()));
         Spliterator<T> source = new Spliterator<>() {
             private boolean exhausted;
 
             @Override
             public boolean tryAdvance(Consumer<? super T> consumer) {
                 Objects.requireNonNull(consumer, "The row consumer must not be null.");
-                lifetime.check();
+                lifetime.checkTraversal();
                 if (exhausted) {
                     return false;
                 }
@@ -209,11 +208,12 @@ final class JdbcQueryHandler {
                 try {
                     if (!JdbcExceptionTranslator.invoke("advancing a JDBC result set", resultSet::next)) {
                         exhausted = true;
-                        scope.finishQuery(true);
+                        scope.finishQuery(true, lifetime.firstError());
                         return false;
                     }
                     JdbcRow row = new JdbcRow(resultSet, columns, scope.operation(), lifetime);
                     T value;
+                    lifetime.mapping(true);
                     try {
                         value = mapper.map(row);
                         if (value == null) {
@@ -222,6 +222,7 @@ final class JdbcQueryHandler {
                         lifetime.check();
                     } finally {
                         row.expire();
+                        lifetime.mapping(false);
                     }
                     consumer.accept(value);
                     return true;
@@ -232,7 +233,7 @@ final class JdbcQueryHandler {
                 }
                 lifetime.record(processingFailure);
                 try {
-                    scope.finishQuery(false);
+                    scope.finishQuery(false, lifetime.firstError());
                 } catch (RuntimeException | Error failure) {
                     lifetime.record(failure);
                 }
@@ -255,8 +256,8 @@ final class JdbcQueryHandler {
                 return Spliterator.ORDERED | Spliterator.NONNULL;
             }
         };
-        Stream<T> stream = StreamSupport.stream(source, false)
-                .onClose(lifetime::close).onClose(lifetime::runCloseHandlers);
+        Stream<T> stream = StreamSupport.stream(source, false);
+        lifetime.onClose(stream, () -> scope.finishQuery(!lifetime.failed(), lifetime.firstError()));
         R value = null;
         try {
             value = calculation.apply(new JdbcStream<>(stream, lifetime));
@@ -266,12 +267,7 @@ final class JdbcQueryHandler {
         } catch (RuntimeException | Error failure) {
             lifetime.record(failure);
         } finally {
-            try {
-                stream.close();
-            } catch (RuntimeException | Error failure) {
-                lifetime.record(failure);
-            }
-            lifetime.close();
+            lifetime.close(stream, false);
         }
         lifetime.rethrow();
         return value;

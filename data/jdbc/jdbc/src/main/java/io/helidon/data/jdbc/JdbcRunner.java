@@ -321,7 +321,7 @@ final class JdbcRunner {
             return failure;
         }
         if (streaming && failure instanceof Error && !(previousFailure instanceof Error)) {
-            return JdbcStreamScope.merge(previousFailure, failure);
+            return JdbcExceptionTranslator.mergeManaged(previousFailure, failure);
         }
         if (failure != null) {
             previousFailure.addSuppressed(cleanupException(operation, failure));
@@ -350,14 +350,9 @@ final class JdbcRunner {
                     return closeFailure;
                 }
                 if (previousFailure instanceof Error) {
-                    // Keep a diagnostic when the later error already refers to the first error.
-                    Throwable retained = closeFailure != previousFailure
-                            && JdbcStreamScope.contains(closeFailure, previousFailure)
-                            ? JdbcExceptionTranslator.sanitize(operation, closeFailure)
-                            : closeFailure;
-                    return JdbcStreamScope.merge(previousFailure, retained);
+                    return JdbcExceptionTranslator.suppress(previousFailure, operation, closeFailure);
                 }
-                return JdbcStreamScope.merge(closeFailure,
+                return JdbcExceptionTranslator.mergeManaged(closeFailure,
                         JdbcExceptionTranslator.sanitize("retaining an earlier cleanup failure", previousFailure));
             }
             if (previousFailure == null && closeFailure instanceof Error) {
@@ -633,7 +628,7 @@ final class JdbcRunner {
             return JdbcRunner.unexpectedResult(operation, resultPresent);
         }
 
-        void finishQuery(boolean validateResults) {
+        void finishQuery(boolean validateResults, Error earlierError) {
             if (resourcesClosed) {
                 return;
             }
@@ -646,6 +641,9 @@ final class JdbcRunner {
                 }
             }
             failure = closeResources(failure);
+            if (failure instanceof Error && earlierError != null && failure != earlierError) {
+                failure = JdbcExceptionTranslator.sanitize("releasing the query resources", failure);
+            }
             if (failure != null) {
                 rethrow(operation, failure);
             }

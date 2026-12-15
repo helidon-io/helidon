@@ -28,6 +28,7 @@ import org.testcontainers.containers.MySQLContainer;
 import org.testcontainers.junit.jupiter.Container;
 import org.testcontainers.junit.jupiter.Testcontainers;
 
+import static org.hamcrest.CoreMatchers.instanceOf;
 import static org.hamcrest.CoreMatchers.is;
 import static org.hamcrest.MatcherAssert.assertThat;
 
@@ -59,12 +60,12 @@ class MySqlDeclarativeStreamingTest extends AbstractJdbcStreamingContract {
                 try (var result = statement.executeQuery()) {
                     var rows = result.unwrap(ResultSetInternalMethods.class).getRows();
                     switch (size) {
-                    case 0 -> assertThat(rows instanceof ResultsetRowsStatic, is(true));
-                    case 16 -> assertThat(rows instanceof ResultsetRowsCursor, is(true));
-                    case Integer.MIN_VALUE -> assertThat(rows instanceof ResultsetRowsStreaming, is(true));
+                    case 0 -> assertThat("Buffered fetch", rows, instanceOf(ResultsetRowsStatic.class));
+                    case 16 -> assertThat("Cursor fetch", rows, instanceOf(ResultsetRowsCursor.class));
+                    case Integer.MIN_VALUE -> assertThat("Row streaming", rows, instanceOf(ResultsetRowsStreaming.class));
                     default -> throw new AssertionError();
                     }
-                    assertThat(result.next(), is(true));
+                    assertThat("First row at fetch size " + size, result.next(), is(true));
                 }
             }
         }

@@ -318,3 +318,5 @@ From here, continue with the programming model that best fits the application:
   definition, result mapping, generated keys, and transactions.
 - [Imperative Programming Model](imperative.md) covers direct statement
   execution and custom row mapping.
+- [Streaming Query Results](streaming.md) shows how to calculate a value or
+  consume rows inside a managed callback.

@@ -87,6 +87,11 @@ public interface StreamingRepository extends StreamingInputs<String>, StreamingA
     @Jdbc.Statement("SELECT ID AS id, DATA_VALUE AS value FROM ST_VALUE ORDER BY ID")
     <R> R calculateMapped(Function<Stream<Value>, R> calculation);
 
+    // The test starts the transaction explicitly so the repository has no interceptor to mark rollback.
+    @Jdbc.RowMapper(StreamingValueMapper.class)
+    @Jdbc.Statement("SELECT ID AS id, DATA_VALUE AS value FROM ST_VALUE ORDER BY ID")
+    <R> R calculateWithMapper(Function<Stream<Value>, R> calculation);
+
     // These names exercise collisions with the utility class and successive generated replacements.
     @SuppressWarnings("checkstyle:ParameterName")
     @Jdbc.Statement("SELECT DATA_VALUE FROM ST_VALUE WHERE DATA_VALUE = :data__Objects "

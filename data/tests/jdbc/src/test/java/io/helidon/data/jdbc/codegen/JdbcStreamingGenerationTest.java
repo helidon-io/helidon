@@ -47,7 +47,7 @@ import static org.hamcrest.MatcherAssert.assertThat;
 
 class JdbcStreamingGenerationTest {
     /**
-     * Callback and input names can collide with the null check utility and repeated generated prefixes.
+     * Callback and input names can match the null check utility and repeated generated prefixes.
      */
     @Test
     void compilesObjectsParameterCollisions() throws IOException {
@@ -79,10 +79,85 @@ class JdbcStreamingGenerationTest {
                     """.formatted(entry.getKey(), declaration));
             assertThat(declaration + "\n" + String.join("\n", result.diagnostics()), result.success(), is(true));
             String generated = Files.readString(result.sourceOutput().resolve("example/Repository__Jdbc.java"));
-            String expected = declaration.contains("String Objects") ? "String data__Objects"
-                    : "Objects.requireNonNull(data__";
-            assertThat(declaration, generated, containsString(expected));
+            String callback = declaration.contains("String Objects") ? "action" : "Objects";
+            assertThat(declaration, generated, containsString("GeneratedJdbcData.requireStreamCallback(" + callback + ");"));
         }
+    }
+
+    @Test
+    void compilesStreamingMethodsWithCollidingTypeVariables() {
+        TestCompiler.Result result = compile("Repository.java", """
+                package example;
+                import java.io.IOException;
+                import java.util.List;
+                import java.util.Map;
+                import java.util.Optional;
+                import java.util.function.Consumer;
+                import java.util.function.Function;
+                import java.util.stream.Stream;
+                import io.helidon.data.Data;
+                import io.helidon.data.jdbc.Jdbc;
+                record data__Objects(String value) { }
+                interface Parent {
+                    class Object { }
+                    default void data__requireStreamCallback(java.lang.Object callback) {
+                        throw new AssertionError(callback);
+                    }
+                }
+                @Data.Repository @Data.Provider("jdbc")
+                interface Repository extends Parent {
+                    @Jdbc.Statement("SELECT VALUE")
+                    <Objects> Objects calculate(Function<Stream<String>, Objects> rows);
+                    @Jdbc.Statement("SELECT VALUE")
+                    <Objects> Map<Objects, data__Objects> calculateMap(
+                            Function<Stream<String>, Map<Objects, data__Objects>> rows);
+                    @Jdbc.Statement("SELECT :bound")
+                    <Objects extends Comparable<Objects>, data__Objects extends Objects>
+                    Optional<? extends data__Objects> bounded(
+                            @Data.Param("bound") String value,
+                            Function<Stream<String>, Optional<? extends data__Objects>> rows);
+                    @Jdbc.Statement("SELECT ?")
+                    <Objects extends IOException> void export(int value, Consumer<Stream<String>> rows)
+                            throws Objects;
+                }
+                final class Caller {
+                    static void invoke(Repository repository) throws IOException {
+                        long _ = repository.calculate(Stream::count);
+                        List<String> _ = repository.calculate(Stream::toList);
+                        Map<Integer, data__Objects> _ = repository.calculateMap(
+                                stream -> Map.of(1, new data__Objects(stream.findFirst().orElseThrow())));
+                        Optional<? extends String> _ = repository.<String, String>bounded(null, Stream::findFirst);
+                        repository.<IOException>export(1, Stream::count);
+                    }
+                }
+                """);
+
+        assertThat(String.join("\n", result.diagnostics()), result.success(), is(true));
+    }
+
+    @Test
+    void compilesStreamingMethodsWithInheritedUtilityNames() {
+        TestCompiler.Result result = compile("Repository.java", """
+                package example;
+                import java.util.function.Consumer;
+                import java.util.function.Function;
+                import java.util.stream.Stream;
+                import io.helidon.data.Data;
+                import io.helidon.data.jdbc.Jdbc;
+                interface Parent {
+                    class Objects { }
+                    int java = 0;
+                }
+                @Data.Repository @Data.Provider("jdbc")
+                interface Repository extends Parent {
+                    @Jdbc.Statement("SELECT VALUE")
+                    long calculate(Function<Stream<String>, Long> callback);
+                    @Jdbc.Statement("SELECT VALUE")
+                    void export(Consumer<Stream<String>> callback);
+                }
+                """);
+
+        assertThat(String.join("\n", result.diagnostics()), result.success(), is(true));
     }
 
     /**

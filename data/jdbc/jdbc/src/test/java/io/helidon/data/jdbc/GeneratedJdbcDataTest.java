@@ -49,6 +49,9 @@ class GeneratedJdbcDataTest {
                      () -> GeneratedJdbcData.bindNull(null, 1, JDBCType.VARCHAR));
         assertThrows(NullPointerException.class,
                      () -> GeneratedJdbcData.bindNull(statement, 1, null));
+        NullPointerException missingCallback = assertThrows(NullPointerException.class,
+                                                            () -> GeneratedJdbcData.requireStreamCallback(null));
+        assertThat(missingCallback.getMessage(), is("The stream callback must not be null."));
     }
 
     /**

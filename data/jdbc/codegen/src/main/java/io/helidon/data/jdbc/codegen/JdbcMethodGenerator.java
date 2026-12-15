@@ -20,7 +20,6 @@ import java.util.HashSet;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
-import java.util.Objects;
 import java.util.Set;
 import java.util.function.Supplier;
 
@@ -232,9 +231,6 @@ final class JdbcMethodGenerator {
         generatedFieldNames.add(plan.sqlFieldName());
         generatedFieldNames.add(JdbcCodegenConstants.OPTIONAL_VALUE_PARAMETER_NAME);
         generatedFieldNames.add(JdbcCodegenConstants.ROW_PARAMETER_NAME);
-        if (plan.returnShape().streaming()) {
-            generatedFieldNames.add(Objects.class.getSimpleName());
-        }
         if (plan.mappingKind() != JdbcMethodPlan.MappingKind.SCALAR) {
             generatedFieldNames.add(plan.mapperFieldName());
         }
@@ -261,10 +257,11 @@ final class JdbcMethodGenerator {
             statementName = JdbcCodegenConstants.JDBC_STATEMENT_NAME + statementNameSuffix++;
         }
         if (plan.returnShape().streaming()) {
-            method.addContent(Objects.class)
-                    .addContent(".requireNonNull(")
+            // Validate before staging SQL and resolve the null check outside the repository class.
+            method.addContent(JdbcCodegenTypes.GENERATED_JDBC_DATA)
+                    .addContent(".requireStreamCallback(")
                     .addContent(parameterNames.get(plan.streamControl()))
-                    .addContentLine(", \"The stream callback must not be null.\");");
+                    .addContentLine(");");
         }
         method.addContent(JdbcCodegenTypes.JDBC_CLIENT_STATEMENT)
                 .addContent(" ")

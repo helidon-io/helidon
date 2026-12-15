@@ -359,7 +359,7 @@ final class JdbcDoubleStream implements DoubleStream {
         return new PrimitiveIterator.OfDouble() {
             @Override
             public boolean hasNext() {
-                scope.check();
+                scope.checkTraversal();
                 try {
                     return iterator.hasNext();
                 } catch (RuntimeException | Error failure) {
@@ -382,7 +382,7 @@ final class JdbcDoubleStream implements DoubleStream {
             @Override
             public void forEachRemaining(DoubleConsumer action) {
                 Objects.requireNonNull(action, "The row consumer must not be null.");
-                scope.check();
+                scope.checkTraversal();
                 try {
                     iterator.forEachRemaining(action);
                 } catch (RuntimeException | Error failure) {
@@ -400,7 +400,7 @@ final class JdbcDoubleStream implements DoubleStream {
             @Override
             public boolean tryAdvance(DoubleConsumer action) {
                 Objects.requireNonNull(action, "The row consumer must not be null.");
-                scope.check();
+                scope.checkTraversal();
                 try {
                     return spliterator.tryAdvance(action);
                 } catch (RuntimeException | Error failure) {
@@ -446,9 +446,7 @@ final class JdbcDoubleStream implements DoubleStream {
     public DoubleStream onClose(Runnable arg0) {
         Objects.requireNonNull(arg0, "The stream argument must not be null.");
         scope.check();
-        // Registering an empty handler lets the JDK validate stream state before the shared handler list changes.
-        delegate.onClose(() -> { });
-        scope.onClose(arg0);
+        scope.onClose(delegate, arg0);
         return this;
     }
 
@@ -460,12 +458,7 @@ final class JdbcDoubleStream implements DoubleStream {
 
     @Override
     public void close() {
-        scope.checkThread();
-        try {
-            delegate.close();
-        } catch (RuntimeException | Error failure) {
-            throw scope.fail(failure);
-        }
+        scope.close(delegate, true);
     }
     private <S> S link(S stage) {
         linkedOrConsumed = true;

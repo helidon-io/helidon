@@ -275,15 +275,16 @@ from the Java method contract and JDBC annotations, not from SQL keywords.
 | Method contract | Inferred execution |
 |-----------------|--------------------|
 | `@Jdbc.GeneratedKeys` | Update that maps generated keys |
+| A supported streaming callback | Query |
 | `void` | Update |
 | `Optional<T>` or `List<T>` | Query |
 | Supported record or scalar other than primitive `int` or `long` | Query |
 | `@Jdbc.RowMapper` without generated keys | Query |
 | Primitive `int` or `long` when no other annotation determines execution | Ambiguous. The method must declare `QUERY` or `UPDATE`. |
 
-Because primitive `int` and `long` can represent either a scalar query result
-or an update count, methods returning these types need an explicit execution
-type:
+Without a streaming callback or an annotation that determines execution, methods
+returning `int` or `long` need an explicit execution type. Either type can
+represent a scalar query result or an update count.
 
 ```java
 @Jdbc.Statement("SELECT COUNT(*) FROM CONTACT")
@@ -299,8 +300,9 @@ Helidon reports ambiguous or incompatible contracts during compilation.
 
 ### Return Types
 
-Queries and operations that return generated keys support the following result
-types. `T` is a supported scalar, record, or result produced by a row mapper.
+Materialized queries and operations that return generated keys support the
+following result types. `T` is a supported scalar, record, or result produced
+by a row mapper.
 
 | Return type | Behavior |
 |-------------|----------|
@@ -308,8 +310,8 @@ types. `T` is a supported scalar, record, or result produced by a row mapper.
 | `Optional<T>` | Accepts zero or one row. |
 | `List<T>` | Returns all rows as an immutable list in JDBC encounter order. |
 
-`List<T>` is the only supported return type for multiple rows. The declared
-return type must be exactly `List<T>`. A repository method cannot return a
+For a materialized query, `List<T>` is the only supported return type for multiple
+rows. The declared return type must be exactly `List<T>`. A repository method cannot return a
 `java.util.Collection`, `java.util.Map`, or `java.util.stream.BaseStream`
 implementation or subtype instead. These types also cannot serve as the mapped
 type `T` within `Optional<T>` or `List<T>`. Supplying a row mapper does not make
@@ -498,10 +500,14 @@ failure does not establish that a retry is safe.
 ## Result Handling and Resource Management
 
 Helidon materializes the complete result before a repository method returns and
-closes the result set and statement. Outside a local transaction, Helidon also
-closes the connection used by the operation. A local transaction retains its
-connection until the transaction completes. Repository methods do not return
-streams, cursors, or iterators that expose JDBC resources.
+closes the result set and statement when the method has no streaming callback.
+For streaming queries, declare a `Function<Stream<T>, R>` to return a detached
+calculation result or a `Consumer<Stream<T>>` on a `void` method to consume rows.
+Helidon reads rows as the callback needs them and attempts cleanup when the
+callback exits. See [Streaming Query Results](streaming.md#declarative-queries).
+
+Outside a participating local transaction, the operation owns its connection
+lease. A participating transaction retains its connection until completion.
 
 Data JDBC does not impose a row limit on `List<T>`, so SQL should constrain
 results that could become large.
