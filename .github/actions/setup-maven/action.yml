@@ -4,7 +4,7 @@ runs:
   using: composite
   steps:
     - name: Cache Maven installation
-      uses: actions/cache@v4.2.0
+      uses: actions/cache@v6.1.0
       with:
         path: .tools/apache-maven-*/**
         enableCrossOsArchive: true
