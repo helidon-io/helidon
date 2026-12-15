@@ -334,7 +334,10 @@ public abstract class ClassBase extends AnnotatedComponent {
         interfaces.forEach(imp -> imp.addImports(imports));
         permittedSubclasses.forEach(permittedSubclass -> permittedSubclass.addImports(imports));
         constructors.forEach(constructor -> constructor.addImports(imports));
-        genericParameters.forEach(param -> param.addImports(imports));
+        genericParameters.forEach(param -> {
+            imports.addTypeParameter(param.token());
+            param.addImports(imports);
+        });
         innerClasses.forEach(innerClass -> {
             imports.from(innerClass.imports());
             innerClass.addImports(imports);

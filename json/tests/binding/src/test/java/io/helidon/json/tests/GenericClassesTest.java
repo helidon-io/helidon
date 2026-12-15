@@ -18,6 +18,7 @@ package io.helidon.json.tests;
 
 import java.lang.reflect.Modifier;
 import java.util.List;
+import java.util.Map;
 
 import io.helidon.common.GenericType;
 import io.helidon.json.binding.Json;
@@ -161,6 +162,97 @@ public class GenericClassesTest {
         assertThat(deserialized.superParentList(), is(List.of("item1", "item2")));
         assertThat(deserialized.parentField(), is("parent value"));
         assertThat(deserialized.childField(), is(100));
+    }
+
+    @ParameterizedTest
+    @EnumSource(BindingMethod.class)
+    void bindsParameterizedRecordComponents(BindingMethod method) {
+        var strings = new GenericType<Envelope<String>>() { };
+        var integers = new GenericType<Envelope<Integer>>() { };
+        var text = new Envelope<>("one");
+        var number = new Envelope<>(1);
+        assertThat(method.serialize(jsonBinding, text, strings), is("{\"value\":\"one\"}"));
+        assertThat(method.deserialize(jsonBinding, "{\"value\":1}", integers), is(number));
+        assertThat(method.deserialize(jsonBinding, "{\"value\":\"one\"}", strings), is(text));
+    }
+
+    @ParameterizedTest
+    @EnumSource(BindingMethod.class)
+    void bindsNestedGenericComponentsWithConfiguredElementConverter(BindingMethod method) {
+        var binding = JsonBinding.builder().addConverter(new CustomConverterTest.StringConverter()).build();
+        var type = new GenericType<Nested<String>>() { };
+        var value = new Nested<>(Map.of(7, List.of("item")));
+        String json = method.serialize(binding, value, type);
+        assertThat(json, is("{\"values\":{\"7\":[\"item_custom_converter\"]}}"));
+        assertThat(method.deserialize(binding, json, type),
+                   is(new Nested<>(Map.of(7, List.of("item_deserialized")))));
+    }
+
+    @ParameterizedTest
+    @EnumSource(BindingMethod.class)
+    void bindsBoundedCreatorArgument(BindingMethod method) {
+        var type = new GenericType<Quantity<Integer>>() { };
+        assertThat(method.deserialize(jsonBinding, "{\"amount\":27}", type).getAmount(), is(27));
+        assertThat(method.serialize(jsonBinding, new Quantity<>(27), type), is("{\"amount\":27}"));
+    }
+
+    @ParameterizedTest
+    @EnumSource(BindingMethod.class)
+    void resolvesArgumentsOfTheSameCollectionIndependently(BindingMethod method) {
+        var type = new GenericType<Lists<Integer, String>>() { };
+        var value = new Lists<>(List.of(1), List.of("two"));
+        String json = method.serialize(jsonBinding, value, type);
+        assertThat(method.deserialize(jsonBinding, json, type), is(value));
+    }
+
+    @ParameterizedTest
+    @EnumSource(BindingMethod.class)
+    void readsRawGenericRecord(BindingMethod method) {
+        assertThat(method.deserialize(jsonBinding, "{\"value\":\"raw\"}", Envelope.class), is(new Envelope<>("raw")));
+    }
+
+    @ParameterizedTest
+    @EnumSource(BindingMethod.class)
+    void bindsArrayOfTypeArgument(BindingMethod method) {
+        var type = new GenericType<ArrayValue<String>>() { };
+        String json = method.serialize(jsonBinding, new ArrayValue<>(new String[] {"one"}), type);
+        assertThat(json, is("{\"values\":[\"one\"]}"));
+        assertThat(method.deserialize(jsonBinding, json, type).values(), is(new String[] {"one"}));
+    }
+
+    @Json.Entity
+    record ArrayValue<T>(T[] values) {
+    }
+
+    @Json.Entity
+    record Envelope<T>(T value) {
+    }
+
+    @Json.Entity
+    record Nested<T>(Map<Integer, List<T>> values) {
+    }
+
+    // These parameter names also exercise imports used by the generated converter.
+    @Json.Entity
+    record Lists<Type, JsonParser>(List<Type> first, List<JsonParser> second) {
+        @Json.Creator
+        static <A, B> Lists<A, B> of(List<A> first, List<B> second) {
+            return new Lists<>(first, second);
+        }
+    }
+
+    @Json.Entity
+    static class Quantity<N extends Number> {
+        private final N amount;
+
+        @Json.Creator
+        Quantity(N amount) {
+            this.amount = amount;
+        }
+
+        N getAmount() {
+            return amount;
+        }
     }
 
     static class SuperParentClass<T, U> {

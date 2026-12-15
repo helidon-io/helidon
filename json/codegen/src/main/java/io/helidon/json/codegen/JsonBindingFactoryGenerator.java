@@ -61,6 +61,9 @@ class JsonBindingFactoryGenerator {
                 .addConstructor(builder -> builder.accessModifier(AccessModifier.PACKAGE_PRIVATE)
                         .addParameter(param -> param.type(Type.class).name("type"))
                         .addContent("this.type = type;"));
+        annotatedType.declaredType().typeArguments().stream()
+                .map(TypeArgument::create)
+                .forEach(converterClassBuilder::addGenericArgument);
         JsonConverterGenerator.generateConverter(converterClassBuilder, convertedTypeInfo, true);
         classBuilder.addInnerClass(converterClassBuilder)
                 .addMethod(method -> addCreateDeserializerMethodClass(method, convertedTypeInfo))
@@ -99,7 +102,7 @@ class JsonBindingFactoryGenerator {
                 .addParameter(builder -> builder.type(parameter).name("type"))
                 .addContent("return new ")
                 .addContent(convertedTypeInfo.converterType())
-                .addContentLine(genericType ? "(type.type());" : "(type);");
+                .addContentLine(genericType ? "<>(type.type());" : "<>(type);");
     }
 
     private static void addCreateSerializerMethodClass(Method.Builder method, ConvertedTypeInfo convertedTypeInfo) {
@@ -131,7 +134,7 @@ class JsonBindingFactoryGenerator {
                 .addParameter(builder -> builder.type(parameter).name("type"))
                 .addContent("return new ")
                 .addContent(convertedTypeInfo.converterType())
-                .addContentLine(genericType ? "(type.type());" : "(type);");
+                .addContentLine(genericType ? "<>(type.type());" : "<>(type);");
     }
 
     private static void addTypeMethod(Method.Builder method, ConvertedTypeInfo convertedTypeInfo) {

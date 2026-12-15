@@ -126,6 +126,7 @@ class ImportOrganizer {
          * The first registered will be used as import. The later ones have to be used as full names.
          */
         private final Set<String> forcedFullImports = new HashSet<>();
+        private final Set<String> typeParameters = new HashSet<>();
 
         /**
          * Map of known inner classes.
@@ -171,6 +172,10 @@ class ImportOrganizer {
             return this;
         }
 
+        void addTypeParameter(String name) {
+            typeParameters.add(name);
+        }
+
         Builder addStaticImport(String type) {
             return addStaticImport(TypeName.create(type));
         }
@@ -186,6 +191,7 @@ class ImportOrganizer {
 
         Builder from(ImportOrganizer.Builder builder) {
             this.imports.addAll(builder.imports);
+            this.typeParameters.addAll(builder.typeParameters);
             this.staticImports.addAll(builder.staticImports);
             return this;
         }
@@ -239,7 +245,9 @@ class ImportOrganizer {
                     identifiedInnerClasses.put(type.fqTypeName(), type.typeName().classNameWithEnclosingNames());
                 }
 
-                if (typePackage.equals("java.lang")) {
+                if (!typePackage.isEmpty() && typeParameters.contains(typeSimpleName)) {
+                    forcedFullImports.add(fqTypeName);
+                } else if (typePackage.equals("java.lang")) {
                     //imported class is from java.lang package -> automatically imported
                     processImportJavaLang(type, fqTypeName, typeSimpleName);
                 } else if (this.packageName.equals(typePackage)) {

@@ -17,8 +17,8 @@
 package io.helidon.json.codegen;
 
 import java.lang.reflect.ParameterizedType;
+import java.lang.reflect.Type;
 import java.nio.charset.StandardCharsets;
-import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.List;
@@ -34,6 +34,7 @@ import io.helidon.codegen.classmodel.ClassBase;
 import io.helidon.codegen.classmodel.Executable;
 import io.helidon.codegen.classmodel.Javadoc;
 import io.helidon.codegen.classmodel.Method;
+import io.helidon.codegen.classmodel.TypeArgument;
 import io.helidon.common.types.AccessModifier;
 import io.helidon.common.types.ElementKind;
 import io.helidon.common.types.TypeName;
@@ -169,8 +170,7 @@ class JsonConverterGenerator {
                                         new TypeToConfigure(TypeConfigMode.SERIALIZATION,
                                                             fieldName,
                                                             resolved,
-                                                            typeName,
-                                                            converterType));
+                                                            typeName));
             }
             if (first) {
                 first = false;
@@ -431,8 +431,7 @@ class JsonConverterGenerator {
                                     new TypeToConfigure(TypeConfigMode.DESERIALIZATION,
                                                         fieldName,
                                                         type,
-                                                        type,
-                                                        converterType));
+                                                        type));
         }
         if (resetToMark) {
             method.addContentLine("parser.resetToMark();");
@@ -477,126 +476,82 @@ class JsonConverterGenerator {
                 .filter(it -> needsResolving(it.resolved))
                 .toList();
 
-        method.addContent("if (type instanceof ")
-                .addContent(ParameterizedType.class)
-                .addContentLine(" parameterizedType) {");
-
-        Map<String, Consumer<Method.Builder>> createdTypeSetters = new HashMap<>();
-        MethodNameCounter counter = new MethodNameCounter();
-        Map<TypeName, Integer> paramIndexes = convertedTypeInfo.genericParamsWithIndexes();
-        for (TypeToConfigure typeToConfigure : needsRuntimeResolving) {
-            String fieldName = typeToConfigure.fieldName();
-            TypeName typeName = typeToConfigure.resolved;
-            String obtainMethod = typeToConfigure.mode.method;
-            if (typeName.generic()) {
-                int index = paramIndexes.get(typeName);
-                method.addContent(fieldName + " = " + CONFIGURE_PARAM + "." + obtainMethod + "(")
-                        .addContentLine("parameterizedType.getActualTypeArguments()[" + index + "]);");
-            } else {
-                Consumer<Method.Builder> builderConsumer;
-                if (createdTypeSetters.containsKey(typeName.resolvedName())) {
-                    builderConsumer = createdTypeSetters.get(typeName.resolvedName());
-                } else {
-                    builderConsumer = constructComplexGenericType(method,
-                                                                  typeName,
-                                                                  createdTypeSetters,
-                                                                  counter,
-                                                                  convertedTypeInfo);
-                    createdTypeSetters.put(typeName.resolvedName(), builderConsumer);
-                }
-                method.addContent(fieldName + " = " + CONFIGURE_PARAM + "." + obtainMethod + "(");
-                builderConsumer.accept(method);
-                method.addContentLine(");");
-            }
+        if (needsRuntimeResolving.isEmpty()) {
+            return;
         }
-        method.addContent("}").addContentLine(" else {");
-        for (TypeToConfigure typeToConfigure : needsRuntimeResolving) {
-            String fieldName = typeToConfigure.fieldName();
-            TypeName typeName = typeToConfigure.resolved;
-            String obtainMethod = typeToConfigure.mode.method;
-            if (typeName.typeArguments().isEmpty()) {
-                method.addContent(fieldName + " = (")
-                        .addContent(typeToConfigure.fieldType)
-                        .addContent(") " + CONFIGURE_PARAM + "." + obtainMethod + "(")
-                        .addContent(Object.class)
-                        .addContentLine(".class);");
-            } else {
-                method.addContent(fieldName + " = " + CONFIGURE_PARAM + "." + obtainMethod + "(")
-                        .addContent("new ").addContent(TypeNames.GENERIC_TYPE).addContent("<");
-                buildSimpleGenericTypeWithObject(method, typeName);
-                method.addContentLine(">() {});");
-            }
+
+        // Resolve the actual arguments (or the declared erasures for a raw class) once, during configuration.
+        List<TypeName> parameters = convertedTypeInfo.originalType().typeArguments();
+        method.addContent(Type.class).addContentLine("[] typeArguments;")
+                .addContent("if (type instanceof ").addContent(ParameterizedType.class).addContentLine(" parameterizedType) {")
+                .addContentLine("typeArguments = parameterizedType.getActualTypeArguments();")
+                .addContent("}").addContentLine(" else {")
+                .addContent("typeArguments = new ").addContent(Type.class).addContentLine("[" + parameters.size() + "];");
+        Map<String, Consumer<Method.Builder>> resolved = new HashMap<>();
+        for (int i = 0; i < parameters.size(); i++) {
+            TypeName parameter = parameters.get(i);
+            String variable = "typeArguments[" + i + "]";
+            method.addContent(variable + " = ").addContent(rawBound(parameter)).addContentLine(".class;");
+            resolved.put(parameter.className(), builder -> builder.addContent(variable));
         }
         method.addContentLine("}");
-    }
 
-    private static void buildSimpleGenericTypeWithObject(Method.Builder method, TypeName typeName) {
-        if (typeName.typeArguments().isEmpty()) {
-            //We have no more generics available
-            method.addContent(typeName);
-        } else {
-            boolean first = true;
-            method.addContent(typeName.genericTypeName()).addContent("<");
-            for (TypeName typeArgument : typeName.typeArguments()) {
-                if (first) {
-                    first = false;
-                } else {
-                    method.addContent(",");
-                }
-                buildSimpleGenericTypeWithObject(method, typeArgument);
-            }
-            method.addContent(">");
+        for (TypeToConfigure entry : needsRuntimeResolving) {
+            var argument = runtimeType(method, entry.resolved(), resolved);
+            method.addContent(entry.fieldName() + " = " + CONFIGURE_PARAM + "." + entry.mode().method + "(");
+            argument.accept(method);
+            method.addContentLine(");");
         }
     }
 
-    private static Consumer<Method.Builder> constructComplexGenericType(Method.Builder method,
-                                                                        TypeName typeName,
-                                                                        Map<String, Consumer<Method.Builder>> createdTypeSetters,
-                                                                        MethodNameCounter counter,
-                                                                        ConvertedTypeInfo convertedTypeInfo) {
-        Map<TypeName, Integer> paramIndexes = convertedTypeInfo.genericParamsWithIndexes();
-        if (typeName.typeArguments().isEmpty()) {
-            if (needsResolving(typeName)) {
-                int index = paramIndexes.get(typeName);
-                return builder -> builder.addContent(TypeNames.GENERIC_TYPE)
-                        .addContent(".create(parameterizedType.getActualTypeArguments()[" + index + "])");
-            } else {
-                return builder -> builder.addContent(TypeNames.GENERIC_TYPE)
-                        .addContent(".create(").addContent(typeName).addContent(")");
-            }
-        } else {
-            List<Consumer<Method.Builder>> parameterValueSetters = new ArrayList<>();
-            for (TypeName typeArgument : typeName.typeArguments()) {
-                if (createdTypeSetters.containsKey(typeArgument.resolvedName())) {
-                    parameterValueSetters.add(createdTypeSetters.get(typeArgument.resolvedName()));
-                } else {
-                    Consumer<Method.Builder> parameterValue = constructComplexGenericType(method,
-                                                                                          typeArgument,
-                                                                                          createdTypeSetters,
-                                                                                          counter,
-                                                                                          convertedTypeInfo);
-                    parameterValueSetters.add(parameterValue);
-                    createdTypeSetters.putIfAbsent(typeArgument.resolvedName(), parameterValue);
-                }
-            }
-            String variableName = "genericType" + counter.count++;
-            method.addContent("var " + variableName + " = ")
-                    .addContent(TypeNames.GENERIC_TYPE)
-                    .addContent(".<").addContent(typeName).addContentLine(">builder()")
-                    .increaseContentPadding()
-                    .increaseContentPadding()
-                    .addContent(".baseType(").addContent(typeName.genericTypeName()).addContentLine(".class)");
-            for (Consumer<Method.Builder> parameterValue : parameterValueSetters) {
-                method.addContent(".addGenericParameter(");
-                parameterValue.accept(method);
-                method.addContentLine(")");
-            }
-            method.addContentLine(".build();")
-                    .decreaseContentPadding()
-                    .decreaseContentPadding();
-
-            return builder -> builder.addContent(variableName);
+    private static TypeName rawBound(TypeName type) {
+        if (type.generic()) {
+            return type.upperBounds().isEmpty() ? TypeNames.OBJECT : rawBound(type.upperBounds().getFirst());
         }
+        return type.genericTypeName();
+    }
+
+    private static Consumer<Method.Builder> runtimeType(Method.Builder method,
+                                                        TypeName type,
+                                                        Map<String, Consumer<Method.Builder>> resolved) {
+        if (type.wildcard()) {
+            TypeName bound = type.upperBounds().isEmpty() ? TypeNames.OBJECT : type.upperBounds().getFirst();
+            return runtimeType(method, bound, resolved);
+        }
+        String key = type.generic() && !type.array() ? type.className() : type.resolvedName();
+        var existing = resolved.get(key);
+        if (existing != null) {
+            return existing;
+        }
+        if (type.array() && needsResolving(type)) {
+            var component = runtimeType(method, type.componentType().orElseThrow(), resolved);
+            String variable = "arrayType" + resolved.size();
+            // The array binding factory accepts a reifiable array class.
+            method.addContent(Type.class).addContent(" " + variable + " = ((").addContent(Class.class).addContent("<?>) ");
+            component.accept(method);
+            method.addContentLine(").arrayType();");
+            Consumer<Method.Builder> reference = builder -> builder.addContent(variable);
+            resolved.put(key, reference);
+            return reference;
+        }
+        if (type.typeArguments().isEmpty()) {
+            return builder -> builder.addContent(type).addContent(".class");
+        }
+        var arguments = type.typeArguments().stream().map(arg -> runtimeType(method, arg, resolved)).toList();
+        String variable = "genericType" + resolved.size();
+        method.addContent("var " + variable + " = ").addContent(TypeNames.GENERIC_TYPE).addContentLine(".builder()")
+                .increaseContentPadding()
+                .increaseContentPadding()
+                .addContent(".baseType(").addContent(type.genericTypeName()).addContentLine(".class)");
+        for (var argument : arguments) {
+            method.addContent(".addGenericParameter(");
+            argument.accept(method);
+            method.addContentLine(")");
+        }
+        method.addContentLine(".build().type();").decreaseContentPadding().decreaseContentPadding();
+        Consumer<Method.Builder> reference = builder -> builder.addContent(variable);
+        resolved.put(key, reference);
+        return reference;
     }
 
     private static void initializeNoRuntimeResolving(Executable.Builder<?, ?> method, Map<String, TypeToConfigure> toConfigure) {
@@ -687,7 +642,7 @@ class JsonConverterGenerator {
                             fn = fieldNames.serializer(type, "serializer" + ensureUpperStart(type));
                         }
                         if (!createdSerializers.contains(fn)) {
-                            TypeName serializerArgument = resolved.generic() ? TypeNames.OBJECT : resolved;
+                            TypeName serializerArgument = serializerValueType(resolved);
                             createdSerializers.add(fn);
                             TypeName converterType = TypeName.builder()
                                     .from(JsonTypes.JSON_SERIALIZER_TYPE)
@@ -700,8 +655,7 @@ class JsonConverterGenerator {
                                                     new TypeToConfigure(TypeConfigMode.SERIALIZATION,
                                                                         fn,
                                                                         resolved,
-                                                                        type,
-                                                                        converterType));
+                                                                        type));
                         }
                         return fn;
                     });
@@ -719,6 +673,21 @@ class JsonConverterGenerator {
                                             + jsonProperty.nullable() + ");");
         }
         method.addContentLine("generator.writeObjectEnd();");
+    }
+
+    private static TypeName serializerValueType(TypeName type) {
+        if (!needsResolving(type)) {
+            return type;
+        }
+        if (type.generic()) {
+            return TypeNames.OBJECT;
+        }
+        // The serialized instance has wildcard type arguments, even when its configured codec is more specific.
+        return TypeName.builder(type)
+                .typeArguments(type.typeArguments().stream()
+                                       .map(arg -> needsResolving(arg) ? TypeArgument.create("?") : arg)
+                                       .toList())
+                .build();
     }
 
     private static void addExtraProperties(Method.Builder method, ConvertedTypeInfo converterInfo) {
@@ -813,10 +782,10 @@ class JsonConverterGenerator {
                             .addContentLine("}");
                 });
         if (hasCreator) {
-            TypeName originalType = converterInfo.objectsGenerics();
+            TypeName originalType = converterInfo.instanceType();
             if (creatorKind == ElementKind.METHOD) {
                 method.addContent(originalType).addContent(" instance = ")
-                        .addContent(originalType).addContent("." + creatorInfo.method() + "(");
+                        .addContent(originalType.genericTypeName()).addContent("." + creatorInfo.method() + "(");
             } else {
                 method.addContent(originalType).addContent(" instance = new ")
                         .addContent(originalType).addContent("(");
@@ -835,7 +804,7 @@ class JsonConverterGenerator {
             }
         } else if (hasBuilder) {
             BuilderInfo builderInfo = converterInfo.builderInfo().get();
-            method.addContent(converterInfo.objectsGenerics())
+            method.addContent(converterInfo.instanceType())
                     .addContent(" instance = builder.")
                     .addContent(builderInfo.buildMethodName())
                     .addContentLine("();");
@@ -1023,11 +992,11 @@ class JsonConverterGenerator {
             method.addContentLine("throw parser.createException(\"The following properties were required to be present, "
                                           + "but none were found: " + required + "\");");
         } else if (hasCreator) {
-            TypeName originalType = converterInfo.objectsGenerics();
+            TypeName originalType = converterInfo.instanceType();
 
             method.addContent("return ");
             if (creatorKind == ElementKind.METHOD) {
-                method.addContent(originalType).addContent("." + creatorInfo.method() + "(");
+                method.addContent(originalType.genericTypeName()).addContent("." + creatorInfo.method() + "(");
             } else {
                 method.addContent("new ").addContent(originalType).addContent("(");
             }
@@ -1061,9 +1030,9 @@ class JsonConverterGenerator {
                     .filter(not(JsonProperty::usedInCreator))
                     .forEach(jsonProperty -> addPropertyVariable(method, jsonProperty));
         } else if (creatorKind == ElementKind.METHOD) {
-            TypeName originalType = converterInfo.objectsGenerics();
+            TypeName originalType = converterInfo.instanceType();
             method.addContent(originalType).addContent(" instance = ")
-                    .addContent(originalType).addContent("." + creatorInfo.method() + "();");
+                    .addContent(originalType.genericTypeName()).addContent("." + creatorInfo.method() + "();");
         } else if (hasBuilder) {
             BuilderInfo builderInfo = converterInfo.builderInfo().get();
             TypeName builder = builderInfo.builderType();
@@ -1082,7 +1051,7 @@ class JsonConverterGenerator {
                 addPropertyVariable(method, jsonProperty);
             }
         } else {
-            TypeName originalType = converterInfo.objectsGenerics();
+            TypeName originalType = converterInfo.instanceType();
             method.addContent(originalType).addContent(" instance = new ")
                     .addContent(originalType).addContentLine("();");
         }
@@ -1110,7 +1079,7 @@ class JsonConverterGenerator {
 
     private static void addPropertyVariable(Method.Builder method, JsonProperty jsonProperty) {
         TypeName type = jsonProperty.deserializationType().orElseThrow();
-        method.addContent(type)
+        method.addContent(ConvertedTypeInfo.typeUse(type))
                 .addContent(" " + jsonProperty.identifier() + PROPERTY_NAME_SUFFIX + " = ")
                 .addContentLine(DEFAULT_TYPE_VALUES.getOrDefault(type.genericTypeName(), DEFAULT_TYPE_VALUE).get() + ";");
     }
@@ -1200,7 +1169,7 @@ class JsonConverterGenerator {
             if (!processedTypes.contains(converterFieldName)) {
                 //Deserializer for this type has not been created yet.
                 processedTypes.add(converterFieldName); //To ensure deserializer reusability
-                TypeName deserializerArgument = resolvedType.generic() ? TypeNames.OBJECT : resolvedType;
+                TypeName deserializerArgument = ConvertedTypeInfo.typeUse(resolvedType);
                 TypeName fieldType = TypeName.builder(JsonTypes.JSON_DESERIALIZER_TYPE)
                         .addTypeArgument(deserializerArgument)
                         .build();
@@ -1210,22 +1179,22 @@ class JsonConverterGenerator {
                 toConfigure.putIfAbsent(converterFieldName, new TypeToConfigure(TypeConfigMode.DESERIALIZATION,
                                                                                 converterFieldName,
                                                                                 resolvedType,
-                                                                                type,
-                                                                                fieldType));
+                                                                                type));
             }
             valueWritingMethod(jsonProperty, method, hasCreator, hasBuilder, converterFieldName);
         } else {
             //Type contains generics
             String fieldName = fieldNames.unique("deserializer" + capitalize(jsonProperty.deserializationName().orElseThrow()));
-            TypeName fieldType = TypeName.builder(JsonTypes.JSON_DESERIALIZER_TYPE).addTypeArgument(resolvedType).build();
+            TypeName fieldType = TypeName.builder(JsonTypes.JSON_DESERIALIZER_TYPE)
+                    .addTypeArgument(ConvertedTypeInfo.typeUse(resolvedType))
+                    .build();
             classBuilder.addField(builder -> builder.name(fieldName)
                     .isVolatile(true)
                     .type(fieldType));
             toConfigure.putIfAbsent(fieldName, new TypeToConfigure(TypeConfigMode.DESERIALIZATION,
                                                                    fieldName,
                                                                    resolvedType,
-                                                                   type,
-                                                                   fieldType));
+                                                                   type));
             valueWritingMethod(jsonProperty, method, hasCreator, hasBuilder, fieldName);
         }
     }
@@ -1259,17 +1228,19 @@ class JsonConverterGenerator {
                                             + reference + ".deserialize(parser);");
         } else {
             String instanceName = hasBuilder ? "builder" : "instance";
-            String writingMethod = property.setterName()
-                    .map(methodName -> instanceName + "." + methodName
-                            + "(parser.checkNull() ? " + reference + ".deserializeNull() : "
-                            + reference + ".deserialize(parser));")
-                    .orElseGet(() -> property.fieldName()
-                            .filter(it -> property.directFieldWrite())
-                            .map(fieldName -> instanceName + "." + fieldName
-                                    + " = parser.checkNull() ? " + reference + ".deserializeNull() : "
-                                    + reference + ".deserialize(parser);")
-                            .orElseThrow()); // No valid setter or field; unreachable due to earlier filtering.
-            method.addContentLine(writingMethod);
+            String value = "parser.checkNull() ? " + reference + ".deserializeNull() : " + reference + ".deserialize(parser)";
+            if (property.setterName().isPresent()) {
+                if (needsResolving(property.deserializationType().orElseThrow())) {
+                    // Give a generic setter argument a standalone type before invoking the setter.
+                    String local = property.identifier() + PROPERTY_NAME_SUFFIX;
+                    method.addContentLine("var " + local + " = " + value + ";");
+                    value = local;
+                }
+                method.addContentLine(instanceName + "." + property.setterName().orElseThrow() + "(" + value + ");");
+            } else {
+                String field = property.fieldName().filter(_ -> property.directFieldWrite()).orElseThrow();
+                method.addContentLine(instanceName + "." + field + " = " + value + ";");
+            }
         }
         if (property.required()) {
             String name = convertToMissingName(property);
@@ -1315,14 +1286,7 @@ class JsonConverterGenerator {
     private record TypeToConfigure(TypeConfigMode mode,
                                    String fieldName,
                                    TypeName resolved,
-                                   TypeName original,
-                                   TypeName fieldType) {
-    }
-
-    private static final class MethodNameCounter {
-
-        private int count = 0;
-
+                                   TypeName original) {
     }
 
     private record AliasInfo(String alias, TypeName boundType) {
