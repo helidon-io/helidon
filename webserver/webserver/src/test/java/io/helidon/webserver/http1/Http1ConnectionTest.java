@@ -95,7 +95,7 @@ import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.verifyNoMoreInteractions;
-import static org.mockito.Mockito.verifyZeroInteractions;
+import static org.mockito.Mockito.verifyNoInteractions;
 import static org.mockito.Mockito.when;
 import static org.mockito.Mockito.withSettings;
 
@@ -458,7 +458,7 @@ class Http1ConnectionTest {
             verify((ConnectionObservationContext) ctx).httpTransportOutcome(ConnectionOutcome.TIMEOUT);
             verify((ConnectionObservationContext) ctx, never()).httpTransportOutcome(ConnectionOutcome.ERROR);
         } else {
-            verifyZeroInteractions(stream);
+            verifyNoInteractions(stream);
         }
     }
 
@@ -486,7 +486,7 @@ class Http1ConnectionTest {
         IllegalStateException thrown = assertThrows(IllegalStateException.class, () -> connection.handle(limit));
 
         assertThat(thrown, sameInstance(failure));
-        verifyZeroInteractions(writer);
+        verifyNoInteractions(writer);
         verify(stream).close(StreamOutcome.ERROR);
         verify((ConnectionObservationContext) ctx).httpTransportOutcome(ConnectionOutcome.ERROR);
         verify((ConnectionObservationContext) ctx, never()).httpTransportOutcome(ConnectionOutcome.TIMEOUT);
@@ -622,7 +622,7 @@ class Http1ConnectionTest {
                 io.helidon.http.HttpTransportObserver.StreamOutcome.CANCELLED);
         verify(observed.context()).httpTransportOutcome(
                 io.helidon.http.HttpTransportObserver.ConnectionOutcome.TIMEOUT);
-        verifyZeroInteractions(writer);
+        verifyNoInteractions(writer);
     }
 
     @Test
@@ -649,7 +649,7 @@ class Http1ConnectionTest {
         verify(observed.streamObservation()).close(io.helidon.http.HttpTransportObserver.StreamOutcome.ERROR);
         verify(observed.context()).httpTransportOutcome(
                 io.helidon.http.HttpTransportObserver.ConnectionOutcome.TIMEOUT);
-        verifyZeroInteractions(writer);
+        verifyNoInteractions(writer);
     }
 
     @Test

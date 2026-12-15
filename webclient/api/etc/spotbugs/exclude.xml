@@ -23,17 +23,9 @@
         xsi:schemaLocation="https://github.com/spotbugs/filter/3.0.0 https://raw.githubusercontent.com/spotbugs/spotbugs/3.1.0/spotbugs/etc/findbugsfilter.xsd">
 
     <Match>
-        <!--
-        The proxy only opens a socket, TLS is handled by client implementation.
-        -->
-        <Class name="io.helidon.webclient.api.Proxy$ProxyType$1"/>
-        <Bug pattern="UNENCRYPTED_SOCKET"/>
-    </Match>
-    <Match>
-        <!--
-        The proxy only opens a socket, TLS is handled by client implementation.
-        -->
-        <Class name="io.helidon.webclient.api.Proxy$ProxyType$2"/>
+        <!-- TcpClientConnection layers TLS over this socket for HTTPS connections. -->
+        <Class name="io.helidon.webclient.api.ClientSocket"/>
+        <Method name="&lt;init&gt;"/>
         <Bug pattern="UNENCRYPTED_SOCKET"/>
     </Match>
     <Match>

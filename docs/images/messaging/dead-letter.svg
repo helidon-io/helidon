@@ -1,0 +1,101 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!--
+    Copyright (c) 2026 Oracle and/or its affiliates.
+
+    Licensed under the Apache License, Version 2.0 (the "License");
+    you may not use this file except in compliance with the License.
+    You may obtain a copy of the License at
+
+        http://www.apache.org/licenses/LICENSE-2.0
+
+    Unless required by applicable law or agreed to in writing, software
+    distributed under the License is distributed on an "AS IS" BASIS,
+    WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+    See the License for the specific language governing permissions and
+    limitations under the License.
+-->
+<svg xmlns="http://www.w3.org/2000/svg" width="780" height="280" viewBox="0 0 780 280"
+     role="img" aria-labelledby="title description">
+  <title id="title">Diverting one failed order to the dead-letter channel</title>
+  <desc id="description">A traffic officer directs order envelopes at the handler. A succeeds. B, marked with a bomb
+    stamp, throws on all three processing attempts and is routed to orders-dlq. After dead-letter delivery succeeds,
+    C proceeds normally.</desc>
+  <defs>
+    <linearGradient id="pipe" x2="0" y2="1">
+      <stop stop-color="#b6d6d7"/><stop offset=".47" stop-color="#edf6f5"/><stop offset="1" stop-color="#9fc6c9"/>
+    </linearGradient>
+    <g id="envelope" stroke="currentColor" stroke-linejoin="round">
+      <rect x="-22" y="-13" width="44" height="27" rx="3" stroke-width="1.8"/>
+      <path d="M-20 -11 L0 2 L20 -11 M-20 12 L-8 2 M20 12 L8 2" fill="none" stroke-width="1.2"/>
+    </g>
+    <g id="good" color="#23645e" fill="#e1f4ec"><use href="#envelope"/></g>
+    <g id="failed" color="#985123" fill="#fff0d9">
+      <use href="#envelope"/>
+      <!-- Draw the bomb stamp as vectors so it also renders without an emoji font. -->
+      <g transform="translate(20 -8)">
+        <circle r="10" fill="#fff7df" stroke="#985123"/>
+        <path d="M1 -4 Q2 -9 5 -6" fill="none" stroke="#38404b" stroke-width="1.5"/>
+        <path d="M5 -7 L6 -9 M7 -5 L9 -5" fill="none" stroke="#bb5819" stroke-width="1.4"/>
+        <circle cx="-1" cy="1" r="5.6" fill="#2f3641"/>
+        <path d="M-4 0 Q-4 -2 -2 -2" fill="none" stroke="white" stroke-width="1.3" stroke-linecap="round"/>
+      </g>
+    </g>
+    <style>
+      text { font-family: sans-serif; fill: #18374a; }
+      .label { font-size: 17px; font-weight: bold; }
+      .detail { font-size: 15px; }
+      .token { text-anchor: middle; font-weight: bold; font-size: 12px; fill: #18374a;
+               stroke: #fffaf0; stroke-width: 3px; paint-order: stroke fill; }
+    </style>
+  </defs>
+
+  <rect width="780" height="280" rx="12" fill="#f3f7f8"/>
+  <text class="label" x="30" y="37">Incoming orders</text>
+  <text class="detail" x="30" y="62">A, then B, then C</text>
+  <text class="label" x="336" y="32" text-anchor="middle">Order handler</text>
+  <text class="label" x="548" y="62">Processed successfully</text>
+
+  <!-- Messages travel through the main pipe. Only the exhausted order takes the branch. -->
+  <path d="M319 110 H353 V154 Q353 185 383 185 H532 V218 H383 Q319 218 319 154 Z"
+        fill="#f5d9b8" stroke="#926945" stroke-width="2.5"/>
+  <path d="M30 90 H720 L747 110 L720 130 H30 Z" fill="url(#pipe)" stroke="#315361" stroke-width="2.5"/>
+  <g stroke="#315361" fill="#b5cbcb" stroke-width="2">
+    <rect x="28" y="85" width="8" height="50" rx="2"/>
+    <rect x="292" y="86" width="8" height="48" rx="2"/>
+    <rect x="371" y="86" width="8" height="48" rx="2"/>
+  </g>
+  <!-- The right glove points along the main pipe; the other directs failed orders down the branch. -->
+  <g transform="translate(336 99)" stroke="#213e50" stroke-width="1.8" stroke-linejoin="round">
+    <path d="M-10 3 L-20 20 L-13 34 L-7 32 L-11 20 L-4 12 M10 3 L23 7 L36 4 L38 11 L22 16 L7 12"
+          fill="#395b71"/>
+    <g fill="#fffaf0">
+      <path d="M-14 32 L-8 29 L-4 36 Q-3 40 -7 40 L-6 46 Q-6 49 -9 47 L-14 39 Q-17 35 -14 32 Z"/>
+      <path d="M35 4 L40 1 Q42 -1 43 2 L43 4 L52 3 Q56 3 54 6 L46 8 Q47 12 41 12 L37 11 Z"/>
+    </g>
+    <path d="M-13 29 L-14 10 Q-14 3 -6 0 L7 0 Q15 3 15 11 L14 29 Z" fill="#e2bd59"/>
+    <path d="M-5 1 L0 12 L6 1" fill="#395b71"/>
+    <path d="M-9 5 L-5 17 M11 5 L7 17 M-12 21 H13" stroke="#fff4cc" stroke-width="3"/>
+    <path d="M-13 28 H14 V33 H-13 Z" fill="#293f50"/>
+    <rect x="-3" y="28" width="6" height="5" rx="1" fill="#dab768"/>
+    <path d="M-5 -7 V0 Q0 5 5 0 V-7" fill="#c18d70"/>
+    <path d="M-11 -24 Q0 -32 11 -24 V-17 Q10 -6 1 -5 Q-8 -5 -11 -17 Z" fill="#dca989"/>
+    <path d="M-14 -26 L-15 -32 L-4 -39 Q0 -41 5 -39 L16 -33 L13 -26 Z" fill="#395b71"/>
+    <path d="M-13 -26 Q0 -29 14 -26 Q9 -20 1 -21 L-11 -23 Z" fill="#243d50"/>
+    <path d="M-3 -35 L1 -36 L4 -34 L3 -31 L0 -29 L-3 -32 Z" fill="#eed381" stroke="none"/>
+    <path d="M-5 -18 h1 M5 -18 h1 M-2 -11 Q1 -10 4 -12" fill="none" stroke-linecap="round" stroke-width="1.4"/>
+  </g>
+  <g>
+    <use href="#good" x="94" y="110"/><text class="token" x="94" y="115">C</text>
+    <use href="#failed" x="150" y="110"/><text class="token" x="150" y="115">B</text>
+    <use href="#good" x="206" y="110"/><text class="token" x="206" y="115">A</text>
+    <use href="#good" x="591" y="110"/><text class="token" x="591" y="115">C</text>
+    <use href="#good" x="661" y="110"/><text class="token" x="661" y="115">A</text>
+  </g>
+  <text class="detail" x="30" y="192">B throws on all 3 attempts</text>
+  <path d="M236 188 H279 L311 172" fill="none" stroke="#926945" stroke-width="1.5"/>
+  <use href="#failed" x="449" y="202"/><text class="token" x="449" y="207">B</text>
+  <path d="M492 202 H517 M510 196 L517 202 L510 208" stroke="#895625" stroke-width="2.5" fill="none"/>
+  <rect x="529" y="178" width="205" height="48" rx="9" fill="#fff5e7" stroke="#926945" stroke-width="2"/>
+  <text class="label" x="631" y="208" text-anchor="middle">orders-dlq</text>
+  <text class="detail" x="30" y="258">After dead-letter delivery of B succeeds, the handler processes C.</text>
+</svg>

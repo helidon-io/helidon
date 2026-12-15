@@ -403,9 +403,9 @@ public class Proxy {
         }
         Socket socket;
         if (route.direct()) {
-            socket = connect(new Socket(), target.localAddress(), target.peerAddress(), socketOptions);
+            socket = connect(new ClientSocket(), target.localAddress(), target.peerAddress(), socketOptions);
         } else if (route.systemProxyType() != null) {
-            socket = connect(new Socket(new java.net.Proxy(route.systemProxyType(), target.peerAddress())),
+            socket = connect(new ClientSocket(new java.net.Proxy(route.systemProxyType(), target.peerAddress())),
                              target.localAddress(),
                              target.destinationAddress(),
                              socketOptions);
@@ -772,7 +772,7 @@ public class Proxy {
                            SocketOptions socketOptions,
                            boolean tls) {
                 try {
-                    Socket socket = new Socket();
+                    Socket socket = new ClientSocket();
                     socketOptions.configureSocket(socket);
                     socket.connect(targetAddress, (int) socketOptions.connectTimeout().toMillis());
                     return socket;
@@ -802,7 +802,7 @@ public class Proxy {
                     return NONE.connect(webClient, proxy, targetAddress, socketOptions, tls);
                 }
                 try {
-                    Socket socket = new Socket(proxies.get(0));
+                    Socket socket = new ClientSocket(proxies.get(0));
                     socketOptions.configureSocket(socket);
                     socket.connect(targetAddress, (int) socketOptions.connectTimeout().toMillis());
                     return socket;

@@ -73,8 +73,8 @@ class ChunkedRequestStreamingTest {
             socket.setSoTimeout(5000);
             socket.getOutputStream().write(bytes(requestHeaders() + "1\r\naXX0\r\n\r\n"));
             socket.getOutputStream().flush();
-            String response = new String(socket.getInputStream().readAllBytes(), StandardCharsets.US_ASCII);
-            assertThat(response, containsString("HTTP/1.1 400 Bad Request"));
+            var response = new BufferedReader(new InputStreamReader(socket.getInputStream(), StandardCharsets.US_ASCII));
+            assertThat(response.readLine(), is("HTTP/1.1 400 Bad Request"));
         } finally {
             server.stop();
         }

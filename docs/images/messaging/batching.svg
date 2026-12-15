@@ -1,0 +1,74 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!--
+    Copyright (c) 2026 Oracle and/or its affiliates.
+
+    Licensed under the Apache License, Version 2.0 (the "License");
+    you may not use this file except in compliance with the License.
+    You may obtain a copy of the License at
+
+        http://www.apache.org/licenses/LICENSE-2.0
+
+    Unless required by applicable law or agreed to in writing, software
+    distributed under the License is distributed on an "AS IS" BASIS,
+    WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+    See the License for the specific language governing permissions and
+    limitations under the License.
+-->
+<svg xmlns="http://www.w3.org/2000/svg" width="780" height="292" viewBox="0 0 780 292"
+     role="img" aria-labelledby="title description">
+  <title id="title">One batch, two receiver signatures</title>
+  <desc id="description">Orders A, B and C arrive together in one ordered delivery. A receiver taking Order or
+    Message&lt;Order&gt; is called three times, in order. A receiver taking MessageBatch&lt;Order&gt; is called once
+    with all three messages.</desc>
+  <defs>
+    <g id="envelope" fill="#fffdf5" stroke="#31716a" stroke-linejoin="round">
+      <rect x="-19" y="-13" width="38" height="26" rx="3" stroke-width="1.8"/>
+      <path d="M-17 -11 L0 1 L17 -11 M-17 11 L-7 2 M17 11 L7 2" fill="none" stroke-width="1.2"/>
+    </g>
+    <g id="a"><use href="#envelope"/><text class="letter" y="6">A</text></g>
+    <g id="b"><use href="#envelope"/><text class="letter" y="6">B</text></g>
+    <g id="c"><use href="#envelope"/><text class="letter" y="6">C</text></g>
+    <marker id="arrow" markerWidth="8" markerHeight="8" refX="7" refY="4" orient="auto" markerUnits="userSpaceOnUse">
+      <path d="M0 0 L8 4 L0 8 Z" fill="#426277"/>
+    </marker>
+    <style>
+      text { font-family: sans-serif; fill: #18374a; }
+      .heading { font-size: 17px; font-weight: bold; }
+      .type { font-family: monospace; font-size: 15px; fill: #115c9f; }
+      .letter { text-anchor: middle; font-weight: bold; font-size: 12px;
+                stroke: #fffdf5; stroke-width: 3px; paint-order: stroke fill; }
+      .call { font-size: 14px; text-anchor: middle; }
+      .frame { fill: white; stroke: #92acb7; stroke-width: 1.4; }
+    </style>
+  </defs>
+
+  <rect width="780" height="292" rx="12" fill="#f3f7f8"/>
+  <text class="heading" x="30" y="70">One delivery on orders</text>
+  <text class="type" x="30" y="95">MessageBatch&lt;Order&gt;</text>
+
+  <!-- A mail tray keeps the three envelopes together and in order. -->
+  <path d="M30 133 L44 115 H214 L228 133 V184 H30 Z" fill="#a8ccca" stroke="#315361" stroke-width="2"/>
+  <use href="#a" x="68" y="133"/><use href="#b" x="129" y="133"/><use href="#c" x="190" y="133"/>
+  <path d="M30 148 H95 L104 157 H154 L163 148 H228 V184 H30 Z" fill="#376f73" stroke="#315361" stroke-width="2"/>
+
+  <g stroke="#426277" stroke-width="2" fill="none">
+    <path d="M230 156 H267 Q279 156 279 144 V87 Q279 75 291 75 H310" marker-end="url(#arrow)"/>
+    <path d="M267 156 Q279 156 279 168 V212 Q279 224 291 224 H310" marker-end="url(#arrow)"/>
+  </g>
+
+  <text class="heading" x="322" y="31">Per-message receiver</text>
+  <text class="type" x="322" y="54">Order or Message&lt;Order&gt;</text>
+  <g class="frame">
+    <rect x="322" y="66" width="125" height="66" rx="8"/>
+    <rect x="468" y="66" width="125" height="66" rx="8"/>
+    <rect x="614" y="66" width="125" height="66" rx="8"/>
+  </g>
+  <use href="#a" x="384" y="90"/><use href="#b" x="530" y="90"/><use href="#c" x="676" y="90"/>
+  <g class="call"><text x="384" y="121">Call 1</text><text x="530" y="121">Call 2</text><text x="676" y="121">Call 3</text></g>
+
+  <text class="heading" x="322" y="175">Batch receiver</text>
+  <text class="type" x="322" y="198">MessageBatch&lt;Order&gt;</text>
+  <rect class="frame" x="322" y="210" width="417" height="66" rx="8"/>
+  <use href="#a" x="477" y="233"/><use href="#b" x="530" y="233"/><use href="#c" x="583" y="233"/>
+  <text class="call" x="530" y="266">One call with A, B and C</text>
+</svg>

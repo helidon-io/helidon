@@ -1,0 +1,77 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!--
+    Copyright (c) 2026 Oracle and/or its affiliates.
+
+    Licensed under the Apache License, Version 2.0 (the "License");
+    you may not use this file except in compliance with the License.
+    You may obtain a copy of the License at
+
+        http://www.apache.org/licenses/LICENSE-2.0
+
+    Unless required by applicable law or agreed to in writing, software
+    distributed under the License is distributed on an "AS IS" BASIS,
+    WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+    See the License for the specific language governing permissions and
+    limitations under the License.
+-->
+<svg xmlns="http://www.w3.org/2000/svg" width="760" height="184" viewBox="0 0 760 184"
+     role="img" aria-labelledby="title description">
+  <title id="title">Transforming an order into a receipt</title>
+  <desc id="description">The processor receives an Order from the orders channel, creates a Receipt from
+    the order ID, and returns it for delivery to the receipt channel.</desc>
+  <defs>
+    <linearGradient id="metal" x2="0%" y2="100%">
+      <stop stop-color="#4a8d91"/>
+      <stop offset=".26" stop-color="#24666b"/>
+      <stop offset="1" stop-color="#103f46"/>
+    </linearGradient>
+    <g id="pipe" stroke="#17464b" stroke-width="2">
+      <path d="M10 1 H116 C129 1 129 63 116 63 H10 Z" fill="url(#metal)"/>
+      <ellipse cx="10" cy="32" rx="8" ry="31" fill="#95c7c7"/>
+      <ellipse cx="10" cy="32" rx="4" ry="24" fill="#153d46"/>
+    </g>
+    <marker id="arrow" markerWidth="8" markerHeight="8" refX="7" refY="4" orient="auto" markerUnits="userSpaceOnUse">
+      <path d="M0 0 L8 4 L0 8 Z" fill="#426277"/>
+    </marker>
+    <style>
+      text { font-family: sans-serif; fill: #18374a; }
+      .channel { fill: white; text-anchor: middle; font-weight: bold; font-size: 19px; }
+      .caption { text-anchor: middle; font-size: 15px; }
+      .label { font-weight: bold; font-size: 17px; }
+      .code { font-family: monospace; font-size: 14px; }
+      .annotation { fill: #825000; }
+      .string { fill: #17653e; }
+      .type { fill: #115c9f; }
+      .method { fill: #6639a6; }
+      .keyword { fill: #a32049; }
+    </style>
+  </defs>
+
+  <rect width="760" height="184" rx="12" fill="#f3f7f8"/>
+  <use href="#pipe" x="14" y="60"/>
+  <text class="channel" x="82" y="98">orders</text>
+  <text class="caption" x="82" y="145">Input channel</text>
+
+  <g stroke="#426277" stroke-width="2" marker-end="url(#arrow)">
+    <path d="M142 92 H211"/>
+    <path d="M548 92 H616"/>
+  </g>
+  <g class="code" text-anchor="middle">
+    <text class="type" x="177" y="82">Order</text>
+    <text class="type" x="582" y="82">Receipt</text>
+  </g>
+
+  <rect x="215" y="14" width="330" height="156" rx="7" fill="white" stroke="#8ba7b6" stroke-width="1.5"/>
+  <text class="label" x="231" y="39">Processing method</text>
+  <g class="code">
+    <text x="231" y="65"><tspan class="annotation">@Messaging.ReceiveFrom</tspan>(<tspan class="string">"orders"</tspan>)</text>
+    <text x="231" y="86"><tspan class="annotation">@Messaging.SendTo</tspan>(<tspan class="string">"receipt"</tspan>)</text>
+    <text x="231" y="109"><tspan class="type">Receipt</tspan> <tspan class="method">issueReceipt</tspan>(<tspan class="type">Order</tspan> order) {</text>
+    <text x="249" y="130"><tspan class="keyword">return new</tspan> <tspan class="type">Receipt</tspan>(order.<tspan class="method">id</tspan>());</text>
+    <text x="231" y="151">}</text>
+  </g>
+
+  <use href="#pipe" x="620" y="60"/>
+  <text class="channel" x="688" y="98">receipt</text>
+  <text class="caption" x="688" y="145">Output channel</text>
+</svg>

@@ -18,13 +18,11 @@ package io.helidon.webserver.tests.websocket;
 
 import java.net.URI;
 import java.net.http.HttpClient;
+import java.net.http.WebSocket;
 import java.net.http.WebSocketHandshakeException;
 import java.time.Duration;
-import java.util.LinkedList;
-import java.util.List;
 import java.util.Locale;
 import java.util.concurrent.CompletableFuture;
-import java.util.concurrent.CompletionStage;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
@@ -38,7 +36,6 @@ import io.helidon.webserver.WebServerConfig;
 import io.helidon.webserver.http1.Http1Config;
 import io.helidon.webserver.http1.Http1ConnectionSelector;
 import io.helidon.webserver.websocket.WsConfig;
-import io.helidon.websocket.WsCloseCodes;
 import io.helidon.websocket.WsListener;
 import io.helidon.websocket.WsSession;
 import io.helidon.webserver.websocket.WsRouting;
@@ -46,7 +43,6 @@ import io.helidon.webserver.websocket.WsUpgrader;
 
 import org.junit.jupiter.api.Test;
 
-import static org.hamcrest.CoreMatchers.hasItem;
 import static org.hamcrest.CoreMatchers.instanceOf;
 import static org.hamcrest.CoreMatchers.is;
 import static org.hamcrest.MatcherAssert.assertThat;
@@ -88,28 +84,14 @@ class WebSocketOriginTest {
     @Test
     void testSingle() throws ExecutionException, InterruptedException, TimeoutException {
         int port = webServer.port();
-        List<String> received = new LinkedList<>();
-        CompletableFuture<Boolean> wsCompleted = new CompletableFuture<>();
+        OriginTestListener listener = new OriginTestListener();
 
-        java.net.http.WebSocket webSocket = client.newWebSocketBuilder()
+        WebSocket webSocket = client.newWebSocketBuilder()
                 .header("Origin", ALLOWED_ORIGIN)
                 .buildAsync(URI.create("ws://localhost:" + port + "/single"),
-                            new java.net.http.WebSocket.Listener() {
-                                @Override
-                                public CompletionStage<?> onText(java.net.http.WebSocket webSocket,
-                                                                 CharSequence data,
-                                                                 boolean last) {
-                                    received.add(data.toString());
-                                    wsCompleted.complete(last);
-                                    return wsCompleted;
-                                }
-                            })
+                            listener)
                 .get(5, TimeUnit.SECONDS);
-        webSocket.sendText("lower", true);
-        webSocket.sendClose(WsCloseCodes.NORMAL_CLOSE, "finished");
-        Boolean wasLast = wsCompleted.get(5, TimeUnit.SECONDS);
-        assertThat(wasLast, is(true));
-        assertThat(received, hasItem("LOWER"));
+        listener.verifyEcho(webSocket);
     }
 
     /**
@@ -118,10 +100,10 @@ class WebSocketOriginTest {
     @Test
     void testRejectedOrigin() {
         int port = webServer.port();
-        CompletableFuture<java.net.http.WebSocket> future = client.newWebSocketBuilder()
+        CompletableFuture<WebSocket> future = client.newWebSocketBuilder()
                 .header("Origin", BLOCKED_ORIGIN)
                 .buildAsync(URI.create("ws://localhost:" + port + "/single"),
-                            new java.net.http.WebSocket.Listener() {
+                            new WebSocket.Listener() {
                             });
 
         ExecutionException exception = assertThrows(ExecutionException.class,
@@ -137,10 +119,10 @@ class WebSocketOriginTest {
     @Test
     void testSameHostNotAllowlistedRejected() {
         int port = webServer.port();
-        CompletableFuture<java.net.http.WebSocket> future = client.newWebSocketBuilder()
+        CompletableFuture<WebSocket> future = client.newWebSocketBuilder()
                 .header("Origin", "http://localhost:" + port)
                 .buildAsync(URI.create("ws://localhost:" + port + "/single"),
-                            new java.net.http.WebSocket.Listener() {
+                            new WebSocket.Listener() {
                             });
 
         ExecutionException exception = assertThrows(ExecutionException.class,
@@ -156,34 +138,23 @@ class WebSocketOriginTest {
     @Test
     void testMissingOriginAllowed() throws ExecutionException, InterruptedException, TimeoutException {
         int port = webServer.port();
-        List<String> received = new LinkedList<>();
-        CompletableFuture<Boolean> wsCompleted = new CompletableFuture<>();
+        OriginTestListener listener = new OriginTestListener();
 
-        java.net.http.WebSocket webSocket = client.newWebSocketBuilder()
+        WebSocket webSocket = client.newWebSocketBuilder()
                 .buildAsync(URI.create("ws://localhost:" + port + "/single"),
-                            new java.net.http.WebSocket.Listener() {
-                                @Override
-                                public CompletionStage<?> onText(java.net.http.WebSocket webSocket,
-                                                                 CharSequence data,
-                                                                 boolean last) {
-                                    received.add(data.toString());
-                                    wsCompleted.complete(last);
-                                    return wsCompleted;
-                                }
-                            })
+                            listener)
                 .get(5, TimeUnit.SECONDS);
-        webSocket.sendText("lower", true);
-        webSocket.sendClose(WsCloseCodes.NORMAL_CLOSE, "finished");
-        Boolean wasLast = wsCompleted.get(5, TimeUnit.SECONDS);
-        assertThat(wasLast, is(true));
-        assertThat(received, hasItem("LOWER"));
+        listener.verifyEcho(webSocket);
     }
 
     private static WsListener single() {
         return new WsListener() {
             @Override
             public void onMessage(WsSession session, String text, boolean last) {
-                session.send(text.toUpperCase(Locale.ROOT), true);
+                String response = text.toUpperCase(Locale.ROOT);
+                int middle = response.length() / 2;
+                session.send(response.substring(0, middle), false);
+                session.send(response.substring(middle), true);
             }
         };
     }

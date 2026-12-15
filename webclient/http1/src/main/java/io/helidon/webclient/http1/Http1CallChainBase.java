@@ -917,21 +917,14 @@ abstract class Http1CallChainBase implements WebClientService.TransportChain {
                 if (transportObservation != null) {
                     transportObservation.remoteComplete();
                 }
-                throw e;
+                // The peer closing the connection marks the end of a close-delimited stream.
+                finished = true;
+                entityProcessedRunnable.run();
+                return;
             }
             int toRead = Math.min(reader.available(), estimate);
-
-            // read between 0 and available bytes (or estimate, which is the number of requested bytes)
             currentBuffer = reader.readBuffer(toRead);
-            if (currentBuffer == null || currentBuffer == BufferData.empty()) {
-                if (transportObservation != null) {
-                    transportObservation.bodyComplete(false);
-                }
-                entityProcessedRunnable.run();
-                finished = true;
-            } else {
-                recvListener.data(helidonSocket, currentBuffer);
-            }
+            recvListener.data(helidonSocket, currentBuffer);
         }
     }
 

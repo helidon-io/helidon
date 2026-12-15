@@ -38,7 +38,7 @@ import static org.hamcrest.CoreMatchers.is;
 import static org.hamcrest.MatcherAssert.assertThat;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.mockito.Mockito.mock;
-import static org.mockito.Mockito.verifyZeroInteractions;
+import static org.mockito.Mockito.verifyNoInteractions;
 
 class SchemaInfoTest {
     private static final TypeName MODEL = TypeName.create("example.Model");
@@ -151,7 +151,7 @@ class SchemaInfoTest {
                 .elementInfo(List.of(elements))
                 .build();
         JsonObject schema = SchemaInfo.create(type, context).schema();
-        verifyZeroInteractions(context);
+        verifyNoInteractions(context);
         return schema;
     }
 }

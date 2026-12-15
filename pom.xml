@@ -73,9 +73,9 @@
         <version.lib.hibernate>${version.lib.hibernate.family}.11.Final</version.lib.hibernate>
         <!-- Database drivers used only by repository tests. -->
         <version.lib.mysql-connector-j>26.7.0</version.lib.mysql-connector-j>
-        <version.lib.postgresql>42.7.14</version.lib.postgresql>
+        <version.lib.postgresql>42.7.15</version.lib.postgresql>
         <!-- Dependencies convergence via jinjava -->
-        <version.lib.mockito>2.23.4</version.lib.mockito>
+        <version.lib.mockito>5.25.0</version.lib.mockito>
         <version.lib.mockserver>5.15.0</version.lib.mockserver>
         <version.lib.restito>0.9.1</version.lib.restito>
         <version.lib.rxjava2-jdk9-interop>0.1.0</version.lib.rxjava2-jdk9-interop>
@@ -85,7 +85,7 @@
         <version.lib.awaitility>3.1.6</version.lib.awaitility>
         <version.lib.jmh>1.37</version.lib.jmh>
         <version.lib.vertx-core>4.3.8</version.lib.vertx-core>
-        <version.lib.classgraph>6.0.2</version.lib.classgraph>
+        <version.lib.classgraph>6.0.3</version.lib.classgraph>
         <version.lib.maven.plugin.annotations>3.15.1</version.lib.maven.plugin.annotations>
         <version.lib.maven.plugin.api>3.9.15</version.lib.maven.plugin.api>
         <version.lib.maven.plugin.project>2.2.1</version.lib.maven.plugin.project>

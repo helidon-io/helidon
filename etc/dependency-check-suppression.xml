@@ -332,6 +332,19 @@
 </suppress>
 
 <!--
+  This CVE applies to processing Kotlin Multiplatform dependency metadata at build time.
+  Helidon does not use Kotlin Multiplatform build tooling. Kotlin standard library artifacts
+  are transitive runtime dependencies and do not perform the affected metadata processing.
+-->
+<suppress>
+    <notes><![CDATA[
+    Kotlin standard library runtime dependencies; Kotlin Multiplatform build tooling is not used.
+    ]]></notes>
+    <packageUrl regex="true">^pkg:maven/org\.jetbrains\.kotlin/kotlin-stdlib.*@.*$</packageUrl>
+    <cve>CVE-2026-135284</cve>
+</suppress>
+
+<!--
   Handlebars.java is used to build our config reference. It is not a Helidon runtime dependency.
   Also these CVEs are against Handlebars.js that is included in the Handlebars.java jar.
   We exclude nashorn-core from Handlebars.java to ensure the javascript runtime is never used.

@@ -64,8 +64,10 @@ class EntityDecoderCloseTest {
         try {
             assertThat(fixture.entity.as(byte[].class), is(PAYLOAD));
             fixture.assertDecoderClosed();
-            assertThat("decoder EOF does not complete the transport", fixture.processed.get(), is(0));
-            assertThat(fixture.entity.consumed(), is(false));
+            // Gzip probes transport EOF for successive members after decoding the final member.
+            int expectedCompletions = encodingName.equals("gzip") ? 1 : 0;
+            assertThat("transport completion after decoding", fixture.processed.get(), is(expectedCompletions));
+            assertThat(fixture.entity.consumed(), is(expectedCompletions == 1));
             fixture.entity.consume();
             assertThat(fixture.processed.get(), is(1));
             fixture.entity.consume();

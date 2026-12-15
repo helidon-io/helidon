@@ -62,9 +62,8 @@ public interface ConnectorDeliveryReservation extends AutoCloseable {
      * <p>
      * Runtime implementations can apply the channel failure policy to failed items without invoking application
      * handlers for those items. The runtime cannot repeat transport mapping because it does not own the native
-     * transport record or mapper. Bounded policies retain their configured failure-attempt accounting; an unlimited
-     * policy treats the mapping failure as exhausted after its initial attempt so that the returned delivery always
-     * terminates.
+     * transport record or mapper. The Helidon runtime applies the exhaustion disposition to the failed items after
+     * one attempt, regardless of the retry call limit.
      * <p>
      * A structured {@link BatchDeliveryException} aligned to {@code batch} can identify unmappable items as
      * {@link BatchItemStatus#FAILED} or {@link BatchItemStatus#INDETERMINATE} and mapped but undispatched siblings as

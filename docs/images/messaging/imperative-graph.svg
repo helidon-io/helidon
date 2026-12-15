@@ -1,0 +1,89 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!--
+    Copyright (c) 2026 Oracle and/or its affiliates.
+
+    Licensed under the Apache License, Version 2.0 (the "License");
+    you may not use this file except in compliance with the License.
+    You may obtain a copy of the License at
+
+        http://www.apache.org/licenses/LICENSE-2.0
+
+    Unless required by applicable law or agreed to in writing, software
+    distributed under the License is distributed on an "AS IS" BASIS,
+    WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+    See the License for the specific language governing permissions and
+    limitations under the License.
+-->
+<svg xmlns="http://www.w3.org/2000/svg" width="824" height="360" viewBox="0 0 824 360"
+     role="img" aria-labelledby="title description">
+  <title id="title">Example messaging graph for converting text to uppercase</title>
+  <desc id="description">In this example an application emitter sends hello, a processor converts it to HELLO,
+    and a Java sink prints it. Sources can be application emitters, Java streams or incoming connectors.
+    Sinks can be Java methods handling payloads, messages or batches, or outgoing connectors.</desc>
+  <defs>
+    <linearGradient id="metal" x2="0%" y2="100%">
+      <stop stop-color="#4a8d91"/><stop offset=".35" stop-color="#24666b"/><stop offset="1" stop-color="#103f46"/>
+    </linearGradient>
+    <g id="pipe" stroke="#17464b" stroke-width="2">
+      <path d="M8 1 H91 C104 1 104 53 91 53 H8 Z" fill="url(#metal)"/>
+      <ellipse cx="8" cy="27" rx="7" ry="26" fill="#95c7c7"/>
+      <ellipse cx="8" cy="27" rx="3" ry="19" fill="#153d46"/>
+    </g>
+    <marker id="arrow" markerWidth="8" markerHeight="8" refX="7" refY="4" orient="auto" markerUnits="userSpaceOnUse">
+      <path d="M0 0 L8 4 L0 8 Z" fill="#426277"/>
+    </marker>
+    <style>
+      text { font-family: sans-serif; fill: #18374a; }
+      .label { font-size: 15px; font-weight: bold; }
+      .code { font: 13px monospace; fill: #6639a6; }
+      .value { font: 14px monospace; fill: #17653e; text-anchor: middle; }
+      .channel { fill: white; font-size: 17px; font-weight: bold; text-anchor: middle; }
+      .node { fill: white; stroke: #8ba7b6; stroke-width: 1.5; }
+      .option { font-size: 15px; }
+      .flow { fill: none; stroke: #426277; stroke-width: 2; marker-end: url(#arrow); }
+    </style>
+  </defs>
+
+  <rect x="1" y="1" width="822" height="358" rx="12" fill="#f3f7f8" stroke="#bacdd3"/>
+  <text x="20" y="32" font-size="19" font-weight="bold">Example graph for converting text to uppercase</text>
+
+  <rect class="node" x="12" y="70" width="177" height="65" rx="7"/>
+  <text class="label" x="22" y="94">Emitter</text>
+  <text class="code" x="22" y="117">graph.emitter(input)</text>
+  <use href="#pipe" x="207" y="76"/>
+  <text class="channel" x="261" y="109">input</text>
+  <rect class="node" x="344" y="70" width="146" height="65" rx="7"/>
+  <text class="label" x="356" y="94">Java processor</text>
+  <text class="code" x="356" y="117">messageProcessor</text>
+  <use href="#pipe" x="526" y="76"/>
+  <text class="channel" x="580" y="109">output</text>
+  <rect class="node" x="662" y="70" width="146" height="65" rx="7"/>
+  <text class="label" x="674" y="94">Java sink</text>
+  <text class="code" x="674" y="117">messageSink</text>
+  <g class="flow">
+    <path d="M189 103 H203"/><path d="M311 103 H339"/>
+    <path d="M491 103 H521"/><path d="M630 103 H657"/>
+  </g>
+  <text class="value" x="260" y="62">"hello"</text>
+  <text class="value" x="579" y="62">"HELLO"</text>
+
+  <path d="M20 157 H804 M408 174 V338" fill="none" stroke="#bacdd3"/>
+  <g transform="translate(22 186)">
+    <text class="label">Source options</text>
+    <text class="option" y="30">• Application emitter (shown above)</text>
+    <text class="code" x="14" y="48">graph.emitter(input)</text>
+    <text class="option" y="78">• Java stream of payloads or messages</text>
+    <text class="code" x="14" y="96">payloadSource, messageSource</text>
+    <text class="option" y="126">• Incoming connector</text>
+    <text class="code" x="14" y="144">incomingChannel</text>
+  </g>
+  <g transform="translate(429 186)">
+    <text class="label">Sink options</text>
+    <text class="option" y="30">• Java method handling each payload or message</text>
+    <text class="code" x="14" y="48">payloadSink, messageSink (shown above)</text>
+    <text class="option" y="78">• Java method handling an entire batch</text>
+    <text class="code" x="14" y="96">batchSink</text>
+    <text class="option" y="126">• Outgoing connector</text>
+    <text class="code" x="14" y="144">outgoingChannel</text>
+  </g>
+</svg>

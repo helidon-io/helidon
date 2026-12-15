@@ -1,5 +1,5 @@
 /*
- * Copyright (c) 2022, 2025 Oracle and/or its affiliates.
+ * Copyright (c) 2022, 2026 Oracle and/or its affiliates.
  *
  * Licensed under the Apache License, Version 2.0 (the "License");
  * you may not use this file except in compliance with the License.
@@ -16,6 +16,7 @@
 
 package io.helidon.webserver.tests.websocket;
 
+import java.io.ByteArrayOutputStream;
 import java.net.http.WebSocket;
 import java.nio.ByteBuffer;
 import java.util.Iterator;
@@ -64,8 +65,8 @@ class WsConversationClient implements Runnable, AutoCloseable {
     @Override
     public void close() {
         try {
-            socket.sendClose(WebSocket.NORMAL_CLOSURE, "bye")
-                    .get(10, TimeUnit.SECONDS);
+            socket.sendClose(WebSocket.NORMAL_CLOSURE, "bye").get(WAIT_SECONDS, TimeUnit.SECONDS);
+            listener.closed.get(WAIT_SECONDS, TimeUnit.SECONDS);
         } catch (Exception e) {
             throw new RuntimeException(e);
         }
@@ -88,43 +89,51 @@ class WsConversationClient implements Runnable, AutoCloseable {
         try {
             LOGGER.log(Level.FINE, () -> "Client: " + action);
             WsAction r = listener.received.poll(WAIT_SECONDS, TimeUnit.SECONDS);
-            assert r != null;
-            if (!r.equals(action)) {
-                socket.abort();
+            if (!action.equals(r)) {
+                throw new IllegalStateException("Client expected " + action + " but received " + r);
             }
         } catch (Exception e) {
             socket.abort();
+            throw new IllegalStateException("Failed while waiting for " + action, e);
         }
     }
 
     static class WsConversationListener implements java.net.http.WebSocket.Listener {
-        BlockingQueue<WsAction> received;
+        final BlockingQueue<WsAction> received = new LinkedBlockingQueue<>();
+        private final CompletableFuture<Void> closed = new CompletableFuture<>();
+        private final StringBuilder text = new StringBuilder();
+        private final ByteArrayOutputStream binary = new ByteArrayOutputStream();
 
         @Override
         public void onOpen(java.net.http.WebSocket webSocket) {
             webSocket.request(Integer.MAX_VALUE);
-            received = new LinkedBlockingQueue<>();
         }
 
         @Override
         public CompletionStage<?> onBinary(WebSocket webSocket, ByteBuffer data, boolean last) {
             byte[] bytes = new byte[data.remaining()];
             data.get(bytes);
-            WsAction action = new WsAction(RCV, BINARY, new String(bytes, UTF_8));
-            received.add(action);
+            binary.writeBytes(bytes);
+            if (last) {
+                received.add(new WsAction(RCV, BINARY, binary.toString(UTF_8)));
+                binary.reset();
+            }
             return CompletableFuture.completedFuture(null);
         }
 
         @Override
         public CompletionStage<?> onText(java.net.http.WebSocket webSocket, CharSequence data, boolean last) {
-            WsAction action = new WsAction(RCV, TEXT, data.toString());
-            received.add(action);
+            text.append(data);
+            if (last) {
+                received.add(new WsAction(RCV, TEXT, text.toString()));
+                text.setLength(0);
+            }
             return CompletableFuture.completedFuture(null);
         }
 
         @Override
         public CompletionStage<?> onClose(java.net.http.WebSocket webSocket, int statusCode, String reason) {
-            received = null;
+            closed.complete(null);
             return null;
         }
     }

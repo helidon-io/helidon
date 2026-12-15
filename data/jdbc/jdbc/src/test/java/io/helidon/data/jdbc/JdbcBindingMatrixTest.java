@@ -50,7 +50,7 @@ import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.reset;
 import static org.mockito.Mockito.verify;
-import static org.mockito.Mockito.verifyZeroInteractions;
+import static org.mockito.Mockito.verifyNoInteractions;
 import static org.mockito.Mockito.when;
 
 class JdbcBindingMatrixTest {
@@ -161,8 +161,8 @@ class JdbcBindingMatrixTest {
         }
 
         verify(dataSource, never()).getConnection();
-        verifyZeroInteractions(statement);
-        verifyZeroInteractions(resultSet);
+        verifyNoInteractions(statement);
+        verifyNoInteractions(resultSet);
     }
 
     /**
@@ -232,7 +232,7 @@ class JdbcBindingMatrixTest {
         assertThrows(IllegalStateException.class, stage::execute);
         assertThrows(NullPointerException.class, () -> stage.bind("other", null));
         assertThat(GeneratedJdbcData.bindNull(stage, "other", JDBCType.INTEGER), sameInstance(stage));
-        verifyZeroInteractions(dataSource);
+        verifyNoInteractions(dataSource);
         assertThat(stage.execute(), is(1L));
         verify(statement).setString(1, "first");
         verify(statement).setNull(2, JDBCType.INTEGER.getVendorTypeNumber());
@@ -253,7 +253,7 @@ class JdbcBindingMatrixTest {
         JdbcClient.Statement stage = factory.get();
         GeneratedJdbcData.bindNull(stage, "value", JDBCType.VARCHAR);
         assertThrows(IllegalArgumentException.class, () -> stage.bind("value", "VALUE_CANARY"));
-        verifyZeroInteractions(dataSource);
+        verifyNoInteractions(dataSource);
         stage.execute();
         verify(statement).setNull(1, JDBCType.VARCHAR.getVendorTypeNumber());
         verify(statement).setNull(2, JDBCType.VARCHAR.getVendorTypeNumber());
@@ -285,7 +285,7 @@ class JdbcBindingMatrixTest {
             executor.shutdownNow();
             assertThat(executor.awaitTermination(5, TimeUnit.SECONDS), is(true));
         }
-        verifyZeroInteractions(source);
+        verifyNoInteractions(source);
     }
 
     private void assertBinding(Object value) throws Exception {

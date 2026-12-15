@@ -747,12 +747,11 @@ public class Http1Connection implements ServerConnection, InterruptableTask<Void
                         .build();
             }
             if (chunkLength == 0) {
-                String end = reader.readLine();
-                if (!end.isEmpty()) {
-                    throw RequestException.builder()
-                            .type(EventType.BAD_REQUEST)
-                            .message("Invalid terminating chunk")
-                            .build();
+                if (reader.startsWithNewLine()) {
+                    reader.skip(2);
+                } else {
+                    // Consume trailer fields separately from the request headers.
+                    http1headers.readHeaders(prologue);
                 }
                 return null;
             }

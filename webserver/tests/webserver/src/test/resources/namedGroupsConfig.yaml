@@ -1,0 +1,118 @@
+#
+# Copyright (c) 2026 Oracle and/or its affiliates.
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+#
+
+server:
+  port: 0
+  tls:
+    protocols: [TLSv1.3]
+    named-groups: [X25519MLKEM768]
+    private-key: &server-key
+      keystore:
+        passphrase: helidon
+        resource:
+          resource-path: certificate.p12
+
+classical-server:
+  port: 0
+  tls:
+    protocols: [TLSv1.3]
+    named-groups: [x25519]
+    private-key: *server-key
+
+tls12-server:
+  port: 0
+  tls:
+    protocols: [TLSv1.2]
+    private-key: *server-key
+
+tls13-server:
+  port: 0
+  tls:
+    protocols: [TLSv1.3]
+    private-key: *server-key
+
+client:
+  tls:
+    protocols: [TLSv1.3]
+    named-groups: [X25519MLKEM768]
+    endpoint-identification-algorithm: NONE
+    trust: &client-trust
+      pem:
+        certificates:
+          resource:
+            resource-path: certificate.pem
+
+classical-client:
+  tls:
+    protocols: [TLSv1.3]
+    named-groups: [x25519]
+    endpoint-identification-algorithm: NONE
+    trust: *client-trust
+
+tls13-client:
+  tls:
+    protocols: [TLSv1.3]
+    endpoint-identification-algorithm: NONE
+    trust: *client-trust
+
+tls12-client:
+  tls:
+    protocols: [TLSv1.2]
+    endpoint-identification-algorithm: NONE
+    trust: *client-trust
+
+aes128-server:
+  port: 0
+  tls:
+    protocols: [TLSv1.3]
+    cipher-suite: [TLS_AES_128_GCM_SHA256]
+    private-key: *server-key
+
+aes256-server:
+  port: 0
+  tls:
+    protocols: [TLSv1.3]
+    cipher-suite: [TLS_AES_256_GCM_SHA384]
+    private-key: *server-key
+
+aes128-client:
+  tls:
+    protocols: [TLSv1.3]
+    cipher-suite: [TLS_AES_128_GCM_SHA256]
+    endpoint-identification-algorithm: NONE
+    trust: *client-trust
+
+aes256-client:
+  tls:
+    protocols: [TLSv1.3]
+    cipher-suite: [TLS_AES_256_GCM_SHA384]
+    endpoint-identification-algorithm: NONE
+    trust: *client-trust
+
+mtls-server:
+  port: 0
+  tls:
+    protocols: [TLSv1.3]
+    client-auth: REQUIRED
+    private-key: *server-key
+    trust: *client-trust
+
+mtls-client:
+  tls:
+    protocols: [TLSv1.3]
+    endpoint-identification-algorithm: NONE
+    private-key: *server-key
+    trust: *client-trust

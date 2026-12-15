@@ -1,5 +1,5 @@
 /*
- * Copyright (c) 2022, 2023 Oracle and/or its affiliates.
+ * Copyright (c) 2022, 2026 Oracle and/or its affiliates.
  *
  * Licensed under the Apache License, Version 2.0 (the "License");
  * you may not use this file except in compliance with the License.
@@ -16,10 +16,9 @@
 
 package io.helidon.webserver.tests.websocket;
 
-import java.util.Iterator;
 import java.util.Objects;
 import java.util.concurrent.BlockingQueue;
-import java.util.concurrent.Executors;
+import java.util.concurrent.FutureTask;
 import java.util.concurrent.LinkedBlockingQueue;
 import java.util.concurrent.TimeUnit;
 import java.util.logging.Level;
@@ -38,47 +37,30 @@ class WsConversationService implements WsListener {
     private static final Long WAIT_SECONDS = 10L;
     private static final Logger LOGGER = Logger.getLogger(WsConversationService.class.getName());
 
-    private WsConversation conversation;
-    private Iterator<WsAction> actions;
-    private BlockingQueue<WsAction> received;
-
-    WsConversationService() {
-    }
+    private final WsConversation conversation;
+    private final BlockingQueue<WsAction> received = new LinkedBlockingQueue<>();
+    private final FutureTask<Void> completed;
+    private WsSession session;
 
     WsConversationService(WsConversation conversation) {
-        this.conversation = conversation;
-    }
-
-    WsConversation conversation() {
-        return conversation;
-    }
-
-    void conversation(WsConversation conversation) {
-        this.conversation = conversation;
-    }
-
-    @Override
-    public void onOpen(WsSession session) {
-        Objects.requireNonNull(conversation);
-
-        received = new LinkedBlockingQueue<>();
-        actions = conversation.actions();
-        Executors.newThreadPerTaskExecutor(Thread.ofVirtual().factory()).submit(() -> {
+        this.conversation = Objects.requireNonNull(conversation);
+        completed = new FutureTask<>(() -> {
+            var actions = this.conversation.actions();
             while (actions.hasNext()) {
                 WsAction action = actions.next();
                 switch (action.op) {
                     case SND -> sendMessage(action, session);
-                    case RCV -> waitMessage(action, session);
+                    case RCV -> waitMessage(action);
                 }
             }
+            return null;
         });
     }
 
     @Override
-    public void onClose(WsSession session, int status, String reason) {
-        received = null;
-        actions = null;
-        conversation = null;
+    public void onOpen(WsSession session) {
+        this.session = session;
+        Thread.ofVirtual().start(completed);
     }
 
     @Override
@@ -92,8 +74,8 @@ class WsConversationService implements WsListener {
         received.add(new WsAction(WsAction.Operation.RCV, WsAction.OperationType.BINARY, buffer.readString(n, UTF_8)));
     }
 
-    @Override
-    public void onError(WsSession session, Throwable t) {
+    void await() throws Exception {
+        completed.get(WAIT_SECONDS, TimeUnit.SECONDS);
     }
 
     private void sendMessage(WsAction action, WsSession session) {
@@ -104,16 +86,11 @@ class WsConversationService implements WsListener {
         LOGGER.log(Level.FINE, () -> "Server: " + action);
     }
 
-    private void waitMessage(WsAction action, WsSession session) {
-        try {
-            LOGGER.log(Level.FINE, () -> "Server: " + action);
-            WsAction r = received.poll(WAIT_SECONDS, TimeUnit.SECONDS);
-            assert r != null;
-            if (!r.equals(action)) {
-                session.terminate();
-            }
-        } catch (Exception e) {
-            session.terminate();
+    private void waitMessage(WsAction action) throws InterruptedException {
+        LOGGER.log(Level.FINE, () -> "Server: " + action);
+        WsAction actual = received.poll(WAIT_SECONDS, TimeUnit.SECONDS);
+        if (!action.equals(actual)) {
+            throw new IllegalStateException("Server expected " + action + " but received " + actual);
         }
     }
 }
