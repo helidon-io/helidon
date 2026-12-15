@@ -1,7 +1,7 @@
 <!--@frontmatter
 site:
   title: "Helidon Core"
-  version: "27.0.3-SNAPSHOT"
+  version: "27.0.3"
 pages:
   - config/manifest.md
 -->
