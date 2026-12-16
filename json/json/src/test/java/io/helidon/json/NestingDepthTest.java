@@ -90,6 +90,26 @@ class NestingDepthTest {
         parser.skip();
     }
 
+    @ParameterizedTest
+    @EnumSource(ParserMethod.class)
+    void syntheticSkipCountsTheOuterObject(ParserMethod method) {
+        for (int depth : new int[] {JsonParser.MAX_NESTING_DEPTH - 1, JsonParser.MAX_NESTING_DEPTH}) {
+            JsonParser source = method.createParser("{\"a\":" + nestedArrays(depth) + "}");
+            source.nextToken();
+            JsonParser filtered = ObjectStartParser.create(source, 1);
+            filtered.nextToken();
+            JsonParser wrapper = ObjectStartParser.create(filtered);
+
+            if (depth < JsonParser.MAX_NESTING_DEPTH) {
+                wrapper.skip();
+                assertThat(wrapper.currentByte(), is((byte) '}'));
+            } else {
+                JsonException exception = assertThrows(JsonException.class, wrapper::skip);
+                assertThat(exception.getMessage(), containsString("Maximum JSON nesting depth exceeded"));
+            }
+        }
+    }
+
     private static String nestedArrays(int depth) {
         StringBuilder json = new StringBuilder(depth * 2 + 1);
         for (int i = 0; i < depth; i++) {

@@ -266,7 +266,9 @@ class MarkingTest {
         parser.mark();
 
         // Skip the value
+        assertThat(parser.nextToken(), is((byte) '"'));
         parser.skip();
+        assertThat(parser.nextToken(), is((byte) ','));
 
         // Reset and read instead
         parser.resetToMark();

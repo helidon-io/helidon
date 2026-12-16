@@ -16,6 +16,8 @@
 
 package io.helidon.json.tests;
 
+import java.util.concurrent.atomic.AtomicInteger;
+
 import io.helidon.json.binding.Json;
 import io.helidon.json.binding.JsonBinding;
 import io.helidon.testing.junit5.Testing;
@@ -28,6 +30,8 @@ import static org.hamcrest.MatcherAssert.assertThat;
 
 @Testing.Test
 public class GeneralBuilderSupportTest {
+
+    private static final ScopedValue<AtomicInteger> BUILDER_CONSTRUCTIONS = ScopedValue.newInstance();
 
     private final JsonBinding jsonBinding;
 
@@ -75,6 +79,18 @@ public class GeneralBuilderSupportTest {
                                                                               TestPojoWithSetterAndBuilder.class);
         assertThat(deserialized.value(), is("test"));
         assertThat(deserialized.value2(), is("test2"));
+    }
+
+    @ParameterizedTest
+    @EnumSource(BindingMethod.class)
+    void retainsBuilderAndPostBuildSetterWhenPropertyOrderChanges(BindingMethod method) {
+        String json = "{\"value\":\"first\",\"extra\":[1],\"value2\":\"assigned\",\"value\":\"last\"}";
+        var constructions = new AtomicInteger();
+        var result = ScopedValue.where(BUILDER_CONSTRUCTIONS, constructions)
+                .call(() -> method.deserialize(jsonBinding, json, TestPojoWithSetterAndBuilder.class));
+        assertThat(constructions.get(), is(1));
+        assertThat(result.value(), is("last"));
+        assertThat(result.value2(), is("assigned"));
     }
 
     @Json.Entity
@@ -193,6 +209,12 @@ public class GeneralBuilderSupportTest {
         static class Builder {
 
             private String value;
+
+            Builder() {
+                if (BUILDER_CONSTRUCTIONS.isBound()) {
+                    BUILDER_CONSTRUCTIONS.get().incrementAndGet();
+                }
+            }
 
             public Builder value(String value) {
                 this.value = value;
