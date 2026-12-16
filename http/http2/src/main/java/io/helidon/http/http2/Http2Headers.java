@@ -1762,18 +1762,19 @@ public class Http2Headers {
             return this;
         }
 
-        void decodedStatus(String status) {
-            if (status.length() != 3
-                    || status.charAt(0) < '0' || status.charAt(0) > '9'
-                    || status.charAt(1) < '0' || status.charAt(1) > '9'
-                    || status.charAt(2) < '0' || status.charAt(2) > '9') {
-                // Finish decoding so subsequent streams can use the connection's updated HPACK table.
-                this.status = null;
-                invalidStatus = true;
-                size++;
-                return;
+        void decodedStatus(String value) {
+            if (value.length() == 3) {
+                int hundreds = value.charAt(0) - '0';
+                int tens = value.charAt(1) - '0';
+                int units = value.charAt(2) - '0';
+                if (hundreds >= 0 && hundreds <= 9 && tens >= 0 && tens <= 9 && units >= 0 && units <= 9) {
+                    status(Status.create(hundreds * 100 + tens * 10 + units));
+                    return;
+                }
             }
-            status(status);
+            // Finish decoding so subsequent streams can use the connection's updated HPACK table.
+            invalidStatus = true;
+            size++;
         }
 
         void status(String status) {
