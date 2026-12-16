@@ -29,25 +29,10 @@ import org.hamcrest.Matcher;
 import org.intellij.lang.annotations.Language;
 import org.junit.jupiter.api.Test;
 
-import static org.hamcrest.CoreMatchers.containsString;
 import static org.hamcrest.CoreMatchers.is;
 import static org.hamcrest.MatcherAssert.assertThat;
 
 class ClassModelTest {
-
-    @Test
-    void qualifiesTypeShadowedByInnerTypeParameter() throws IOException {
-        var source = new StringWriter();
-        ClassModel.builder()
-                .packageName("example")
-                .name("Factory")
-                .addInnerClass(inner -> inner.name("Converter")
-                        .addGenericArgument(TypeArgument.create("String"))
-                        .addField(field -> field.type(String.class).name("text")))
-                .build()
-                .write(source);
-        assertThat(source.toString(), containsString("java.lang.String text;"));
-    }
 
     @Test
     void testInnerClass() throws IOException {

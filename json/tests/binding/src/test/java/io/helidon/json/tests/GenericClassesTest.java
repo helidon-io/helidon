@@ -220,6 +220,50 @@ public class GenericClassesTest {
         assertThat(method.deserialize(jsonBinding, json, type).values(), is(new String[] {"one"}));
     }
 
+    @ParameterizedTest
+    @EnumSource(BindingMethod.class)
+    void bindsArrayOfParameterizedComponents(BindingMethod method) {
+        var binding = JsonBinding.builder().addConverter(new CustomConverterTest.StringConverter()).build();
+        var type = new GenericType<ArrayValue<List<String>>>() { };
+        var value = method.deserialize(binding, "{\"values\":[[\"one\"]]}", type);
+        assertThat(value.values()[0], is(List.of("one_deserialized")));
+        assertThat(method.serialize(binding, value, type), is("{\"values\":[[\"one_deserialized_custom_converter\"]]}"));
+    }
+
+    @ParameterizedTest
+    @EnumSource(BindingMethod.class)
+    void bindsConcreteBuilderResult(BindingMethod method) {
+        var type = new GenericType<Built<Object>>() { };
+        var value = method.deserialize(jsonBinding, "{\"value\":23}", type);
+        assertThat(value.value(), is(23));
+        assertThat(method.serialize(jsonBinding, value, type), is("{\"value\":23}"));
+    }
+
+    @ParameterizedTest
+    @EnumSource(BindingMethod.class)
+    void distinguishesCollidingPropertyNamesWithStringTypeParameter(BindingMethod method) {
+        var type = new GenericType<Collision<Integer>>() { };
+        var value = method.deserialize(jsonBinding, "{\"liquid\":2,\"costarring\":1}", type);
+        assertThat(value, is(new Collision<>(1, 2)));
+    }
+
+    @ParameterizedTest
+    @EnumSource(BindingMethod.class)
+    void bindsTypeParametersNamedAfterAClassAndItsPackage(BindingMethod method) {
+        var type = new GenericType<Value<String, Integer>>() { };
+        var value = new Value<>("one", 2);
+        String json = method.serialize(jsonBinding, value, type);
+        assertThat(method.deserialize(jsonBinding, json, type), is(value));
+    }
+
+    @Json.Entity
+    record Collision<String>(int costarring, int liquid) {
+    }
+
+    @Json.Entity
+    record Value<Type, java>(Type first, java second) {
+    }
+
     @Json.Entity
     record ArrayValue<T>(T[] values) {
     }
@@ -238,6 +282,33 @@ public class GenericClassesTest {
         @Json.Creator
         static <A, B> Lists<A, B> of(List<A> first, List<B> second) {
             return new Lists<>(first, second);
+        }
+    }
+
+    @Json.Entity
+    @Json.BuilderInfo(Built.Builder.class)
+    static class Built<T> {
+        private final int value;
+
+        private Built(int value) {
+            this.value = value;
+        }
+
+        int value() {
+            return value;
+        }
+
+        static class Builder {
+            private int value;
+
+            Builder value(int value) {
+                this.value = value;
+                return this;
+            }
+
+            Built<Object> build() {
+                return new Built<>(value);
+            }
         }
     }
 

@@ -16,6 +16,8 @@
 
 package io.helidon.json.binding;
 
+import java.lang.reflect.GenericArrayType;
+import java.lang.reflect.Type;
 import java.util.List;
 
 import io.helidon.common.GenericType;
@@ -37,5 +39,27 @@ final class JsonBindingTypes {
     @SuppressWarnings("unchecked")
     static <T> GenericType<List<T>> listType(Class<? super T> itemType) {
         return (GenericType<List<T>>) LIST_TYPES.get(itemType);
+    }
+
+    record ArrayType(Type componentType) implements GenericArrayType {
+        @Override
+        public Type getGenericComponentType() {
+            return componentType;
+        }
+
+        @Override
+        public boolean equals(Object obj) {
+            return obj instanceof GenericArrayType other && componentType.equals(other.getGenericComponentType());
+        }
+
+        @Override
+        public int hashCode() {
+            return componentType.hashCode();
+        }
+
+        @Override
+        public String getTypeName() {
+            return componentType.getTypeName() + "[]";
+        }
     }
 }

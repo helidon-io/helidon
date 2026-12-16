@@ -23,6 +23,7 @@ import io.helidon.common.GenericType;
 import org.junit.jupiter.api.Test;
 
 import static org.hamcrest.MatcherAssert.assertThat;
+import static org.hamcrest.Matchers.is;
 import static org.hamcrest.Matchers.sameInstance;
 
 class JsonBindingTypesTest {
@@ -33,5 +34,17 @@ class JsonBindingTypesTest {
         for (int i = 0; i < 100; i++) {
             assertThat(JsonBindingTypes.listType(String.class), sameInstance(expected));
         }
+    }
+
+    @Test
+    void generatedArrayTypeMatchesReflectedType() {
+        var component = new GenericType<List<String>>() { };
+        var expected = new GenericType<List<String>[]>() { }.type();
+        var actual = JsonBindingConfigurator.arrayType(component.type());
+
+        assertThat(actual, is(expected));
+        assertThat(expected, is(actual));
+        assertThat(actual.hashCode(), is(expected.hashCode()));
+        assertThat(actual.getTypeName(), is(expected.getTypeName()));
     }
 }

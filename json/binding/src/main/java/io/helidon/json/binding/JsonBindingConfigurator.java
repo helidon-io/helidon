@@ -17,6 +17,7 @@
 package io.helidon.json.binding;
 
 import java.lang.reflect.Type;
+import java.util.Objects;
 
 import io.helidon.common.Api;
 import io.helidon.common.GenericType;
@@ -29,6 +30,18 @@ public interface JsonBindingConfigurator {
     /*
      * This type is used from generated code
      */
+
+    /**
+     * Resolve an array type for a component supplied to a generated converter.
+     *
+     * @param componentType the resolved component type
+     * @return the array class or generic array type
+     */
+    @Api.Internal
+    static Type arrayType(Type componentType) {
+        Objects.requireNonNull(componentType);
+        return componentType instanceof Class<?> clazz ? clazz.arrayType() : new JsonBindingTypes.ArrayType(componentType);
+    }
 
     /**
      * Return a deserializer for the specified type.

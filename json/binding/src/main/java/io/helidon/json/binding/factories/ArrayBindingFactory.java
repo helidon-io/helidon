@@ -17,6 +17,7 @@
 package io.helidon.json.binding.factories;
 
 import java.lang.reflect.Array;
+import java.lang.reflect.GenericArrayType;
 import java.lang.reflect.Type;
 import java.util.Set;
 
@@ -72,8 +73,7 @@ class ArrayBindingFactory implements JsonBindingFactory<Object[]> {
 
         private ArrayConverter(Type type) {
             this.type = GenericType.create(type);
-            Class<?> classType = (Class<?>) type;
-            this.componentType = classType.componentType();
+            this.componentType = this.type.rawType().componentType();
             emptyArray = createArrayInstance(0);
         }
 
@@ -135,10 +135,10 @@ class ArrayBindingFactory implements JsonBindingFactory<Object[]> {
         }
 
         @Override
-        @SuppressWarnings("unchecked")
         public void configure(JsonBindingConfigurator jsonBindingConfigurator) {
-            deserializer = (JsonDeserializer<Object>) jsonBindingConfigurator.deserializer(componentType);
-            serializer = (JsonSerializer<Object>) jsonBindingConfigurator.serializer(componentType);
+            Type component = type.type() instanceof GenericArrayType array ? array.getGenericComponentType() : componentType;
+            deserializer = jsonBindingConfigurator.deserializer(component);
+            serializer = jsonBindingConfigurator.serializer(component);
         }
 
         private Object[] createArrayInstance(int size) {

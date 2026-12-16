@@ -61,9 +61,13 @@ class JsonBindingFactoryGenerator {
                 .addConstructor(builder -> builder.accessModifier(AccessModifier.PACKAGE_PRIVATE)
                         .addParameter(param -> param.type(Type.class).name("type"))
                         .addContent("this.type = type;"));
-        annotatedType.declaredType().typeArguments().stream()
-                .map(TypeArgument::create)
-                .forEach(converterClassBuilder::addGenericArgument);
+        for (TypeName argument : annotatedType.declaredType().typeArguments()) {
+            var parameter = TypeArgument.builder().token(convertedTypeInfo.typeUse(argument).className());
+            for (TypeName bound : argument.upperBounds()) {
+                parameter.bound(convertedTypeInfo.typeUse(bound));
+            }
+            converterClassBuilder.addGenericArgument(parameter.build());
+        }
         JsonConverterGenerator.generateConverter(converterClassBuilder, convertedTypeInfo, true);
         classBuilder.addInnerClass(converterClassBuilder)
                 .addMethod(method -> addCreateDeserializerMethodClass(method, convertedTypeInfo))

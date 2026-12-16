@@ -526,10 +526,10 @@ class JsonConverterGenerator {
         if (type.array() && needsResolving(type)) {
             var component = runtimeType(method, type.componentType().orElseThrow(), resolved);
             String variable = "arrayType" + resolved.size();
-            // The array binding factory accepts a reifiable array class.
-            method.addContent(Type.class).addContent(" " + variable + " = ((").addContent(Class.class).addContent("<?>) ");
+            method.addContent(Type.class).addContent(" " + variable + " = ")
+                    .addContent(JsonTypes.JSON_BINDING_CONFIGURATOR).addContent(".arrayType(");
             component.accept(method);
-            method.addContentLine(").arrayType();");
+            method.addContentLine(");");
             Consumer<Method.Builder> reference = builder -> builder.addContent(variable);
             resolved.put(key, reference);
             return reference;
@@ -804,8 +804,7 @@ class JsonConverterGenerator {
             }
         } else if (hasBuilder) {
             BuilderInfo builderInfo = converterInfo.builderInfo().get();
-            method.addContent(converterInfo.instanceType())
-                    .addContent(" instance = builder.")
+            method.addContent("var instance = builder.")
                     .addContent(builderInfo.buildMethodName())
                     .addContentLine("();");
             for (JsonProperty property : jsonProperties) {
@@ -896,6 +895,7 @@ class JsonConverterGenerator {
                             method.addContentLine("case \"" + deserializationName + "\":");
                             method.increaseContentPadding();
                             addTypeHandling(property,
+                                            converterInfo,
                                             method,
                                             classBuilder,
                                             hasCreator,
@@ -920,6 +920,7 @@ class JsonConverterGenerator {
                             method.addContentLine("parser.clearMark();");
                         }
                         addTypeHandling(jsonProperty,
+                                        converterInfo,
                                         method,
                                         classBuilder,
                                         hasCreator,
@@ -1025,10 +1026,10 @@ class JsonConverterGenerator {
             creatorInfo.parameters()
                     .stream()
                     .map(parameterName -> creatorProperty(converterInfo, parameterName))
-                    .forEach(jsonProperty -> addPropertyVariable(method, jsonProperty));
+                    .forEach(jsonProperty -> addPropertyVariable(method, jsonProperty, converterInfo));
             jsonProperties.stream()
                     .filter(not(JsonProperty::usedInCreator))
-                    .forEach(jsonProperty -> addPropertyVariable(method, jsonProperty));
+                    .forEach(jsonProperty -> addPropertyVariable(method, jsonProperty, converterInfo));
         } else if (creatorKind == ElementKind.METHOD) {
             TypeName originalType = converterInfo.instanceType();
             method.addContent(originalType).addContent(" instance = ")
@@ -1048,7 +1049,7 @@ class JsonConverterGenerator {
                     //This property is handled by the builder
                     continue;
                 }
-                addPropertyVariable(method, jsonProperty);
+                addPropertyVariable(method, jsonProperty, converterInfo);
             }
         } else {
             TypeName originalType = converterInfo.instanceType();
@@ -1077,9 +1078,9 @@ class JsonConverterGenerator {
         return property;
     }
 
-    private static void addPropertyVariable(Method.Builder method, JsonProperty jsonProperty) {
+    private static void addPropertyVariable(Method.Builder method, JsonProperty jsonProperty, ConvertedTypeInfo converterInfo) {
         TypeName type = jsonProperty.deserializationType().orElseThrow();
-        method.addContent(ConvertedTypeInfo.typeUse(type))
+        method.addContent(converterInfo.typeUse(type))
                 .addContent(" " + jsonProperty.identifier() + PROPERTY_NAME_SUFFIX + " = ")
                 .addContentLine(DEFAULT_TYPE_VALUES.getOrDefault(type.genericTypeName(), DEFAULT_TYPE_VALUE).get() + ";");
     }
@@ -1124,6 +1125,7 @@ class JsonConverterGenerator {
 
     @SuppressWarnings("checkstyle:ParameterNumber")
     private static void addTypeHandling(JsonProperty jsonProperty,
+                                        ConvertedTypeInfo converterInfo,
                                         Method.Builder method,
                                         ClassBase.Builder<?, ?> classBuilder,
                                         boolean hasCreator,
@@ -1139,23 +1141,20 @@ class JsonConverterGenerator {
                                                                      hasCreator,
                                                                      hasBuilder,
                                                                      fieldNames),
-                                 () -> {
-                                     TypeName type = jsonProperty.deserializationType().orElseThrow();
-                                     createTypeDeserializer(jsonProperty,
-                                                            type,
-                                                            method,
-                                                            classBuilder,
-                                                            hasCreator,
-                                                            hasBuilder,
-                                                            processedTypes,
-                                                            toConfigure,
-                                                            fieldNames);
-                                 });
+                                 () -> createTypeDeserializer(jsonProperty,
+                                                              converterInfo,
+                                                              method,
+                                                              classBuilder,
+                                                              hasCreator,
+                                                              hasBuilder,
+                                                              processedTypes,
+                                                              toConfigure,
+                                                              fieldNames));
     }
 
     @SuppressWarnings("checkstyle:ParameterNumber")
     private static void createTypeDeserializer(JsonProperty jsonProperty,
-                                               TypeName type,
+                                               ConvertedTypeInfo converterInfo,
                                                Method.Builder method,
                                                ClassBase.Builder<?, ?> classBuilder,
                                                boolean hasCreator,
@@ -1163,15 +1162,15 @@ class JsonConverterGenerator {
                                                Set<String> processedTypes,
                                                Map<String, TypeToConfigure> toConfigure,
                                                GeneratedNames fieldNames) {
+        TypeName type = jsonProperty.deserializationType().orElseThrow();
         TypeName resolvedType = type.boxed();
         if (type.typeArguments().isEmpty()) {
             String converterFieldName = fieldNames.deserializer(type, "deserializer" + ensureUpperStart(type));
             if (!processedTypes.contains(converterFieldName)) {
                 //Deserializer for this type has not been created yet.
                 processedTypes.add(converterFieldName); //To ensure deserializer reusability
-                TypeName deserializerArgument = ConvertedTypeInfo.typeUse(resolvedType);
                 TypeName fieldType = TypeName.builder(JsonTypes.JSON_DESERIALIZER_TYPE)
-                        .addTypeArgument(deserializerArgument)
+                        .addTypeArgument(converterInfo.typeUse(resolvedType))
                         .build();
                 classBuilder.addField(builder -> builder.name(converterFieldName)
                         .isVolatile(true)
@@ -1186,7 +1185,7 @@ class JsonConverterGenerator {
             //Type contains generics
             String fieldName = fieldNames.unique("deserializer" + capitalize(jsonProperty.deserializationName().orElseThrow()));
             TypeName fieldType = TypeName.builder(JsonTypes.JSON_DESERIALIZER_TYPE)
-                    .addTypeArgument(ConvertedTypeInfo.typeUse(resolvedType))
+                    .addTypeArgument(converterInfo.typeUse(resolvedType))
                     .build();
             classBuilder.addField(builder -> builder.name(fieldName)
                     .isVolatile(true)
