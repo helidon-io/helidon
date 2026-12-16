@@ -21,6 +21,7 @@ import java.math.BigDecimal;
 import java.math.BigInteger;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.List;
 
 import io.helidon.json.JsonArray;
@@ -211,8 +212,54 @@ abstract class SmileParserTestBase {
     }
 
     @Test
+    void readsBigIntegersFromSmileFloatingPointExamples() {
+        // Smile 1.0.7, "Tokens: general": 29.9510f followed by -29.9510d, with no optional header.
+        byte[] bytes = {
+                (byte) 0xf8,
+                0x28, 0x04, 0x0f, 0x3e, 0x37, 0x26,
+                0x29, 0x01, 0x40, 0x1e, 0x7c, 0x6e, 0x4b, 0x63, 0x29, 0x7d, 0x7a,
+                (byte) 0xf9
+        };
+        JsonParser parser = createParser(bytes);
+        assertThat(parser.nextToken(), is((byte) '1'));
+        parser.mark();
+        assertThat(parser.readFloat(), is(29.9510f));
+        parser.resetToMark();
+        assertThat(parser.readBigInteger(), is(BigInteger.valueOf(29)));
+        assertThat(parser.nextToken(), is((byte) ','));
+        assertThat(parser.nextToken(), is((byte) '1'));
+        parser.mark();
+        assertThat(parser.readDouble(), is(-29.9510d));
+        parser.resetToMark();
+        assertThat(parser.readBigInteger(), is(BigInteger.valueOf(-29)));
+        assertThat(parser.nextToken(), is((byte) ']'));
+    }
+
+    @Test
+    void ignoresUnusedFloatingPointBits() {
+        // Smile 1.0.7 requires decoders to ignore padding even if the encoder sets those bits.
+        byte[] single = {0x28, 0x74, 0x0f, 0x3e, 0x37, 0x26};
+        byte[] wide = {0x29, 0x7f, 0x40, 0x1e, 0x7c, 0x6e, 0x4b, 0x63, 0x29, 0x7d, 0x7a};
+        assertThat(createParser(single).readFloat(), is(29.9510f));
+        assertThat(createParser(wide).readDouble(), is(-29.9510d));
+    }
+
+    @Test
+    void rejectsTruncatedFloatingPointTokens() {
+        for (byte[] token : List.of(new byte[] {0x28, 0, 0, 0, 0, 0}, new byte[] {0x29, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0})) {
+            for (int length = 1; length < token.length; length++) {
+                JsonParser parser = createParser(Arrays.copyOf(token, length));
+                assertThrows(JsonException.class, parser::readBigInteger);
+            }
+        }
+    }
+
+    @Test
     void testFloatingPointBigIntegerUsesJsonNumberConversion() throws Exception {
-        for (double value : new double[] {1.9, -1.9, 0.0, -0.0, 0x1.0p63, -0x1.0p64, 1e20,
+        for (double value : new double[] {1.9, -1.9, 0.0, -0.0, Math.nextDown(1.0), -Math.nextDown(1.0),
+                                          Math.nextDown(1e7), 1e7, Math.nextUp(1e7), -10_000_001.0,
+                                          Math.nextDown(0x1.0p53), 0x1.0p53, Math.nextUp(0x1.0p53),
+                                          1_000_000_000_000_000_128d, 0x1.0p63, -0x1.0p64, 1e20,
                                           Double.MIN_VALUE, Double.MAX_VALUE}) {
             byte[][] encodings = {
                     generateSmileBytes(gen -> gen.write(value)),
@@ -226,7 +273,8 @@ abstract class SmileParserTestBase {
                 assertThat(createParser(encoding).readJsonNumber().bigIntegerValue(), is(expected));
             }
         }
-        for (float value : new float[] {1.9f, -1.9f, 0.0f, -0.0f, 0x1.0p63f, -0x1.0p64f,
+        for (float value : new float[] {1.9f, -1.9f, 0.0f, -0.0f, Math.nextDown(1e7f), 1e7f, Math.nextUp(1e7f),
+                                        0x1.0p53f, 0x1.0p63f, -0x1.0p64f,
                                         Float.MIN_VALUE, Float.MAX_VALUE}) {
             byte[] encoding = generateSmileBytes(gen -> gen.write(value));
             JsonParser parser = createParser(encoding);
@@ -268,6 +316,32 @@ abstract class SmileParserTestBase {
                 assertThrows(JsonException.class, parser::readBigInteger);
             }
         }
+    }
+
+    @Test
+    void countsExpansionEvenWhenTheFloatingPointValueFitsInLong() throws Exception {
+        byte[] encoding = generateSmileBytes(gen -> {
+            gen.writeArrayStart();
+            for (int i = 0; i < 16; i++) {
+                gen.write(new BigDecimal("1E+4096"));
+            }
+            gen.write(10_000_001d);
+            gen.write(-1e7f);
+            gen.writeArrayEnd();
+        });
+        JsonParser parser = createParser(encoding);
+        for (int i = 0; i < 16; i++) {
+            parser.nextToken();
+            parser.readBigInteger();
+            parser.nextToken();
+        }
+        // No budget remains. 10000001 has scale zero, while -1.0E7 requires six trailing digits.
+        assertThat(parser.nextToken(), is((byte) '1'));
+        assertThat(parser.readBigInteger(), is(BigInteger.valueOf(10_000_001)));
+        assertThat(parser.nextToken(), is((byte) ','));
+        assertThat(parser.nextToken(), is((byte) '1'));
+        JsonException exception = assertThrows(JsonException.class, parser::readBigInteger);
+        assertThat(exception.getMessage(), containsString("65536"));
     }
 
     @Test
