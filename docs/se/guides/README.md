@@ -24,6 +24,7 @@ index:
 - [DbClient](dbclient.md)
 - [Health](health.md)
 - [LangChain4j](langchain4j.md)
+- [Logging](logging.md)
 - [Metrics](metrics.md)
 - [OIDC](oidc.md)
 - [Tracing](tracing.md)
