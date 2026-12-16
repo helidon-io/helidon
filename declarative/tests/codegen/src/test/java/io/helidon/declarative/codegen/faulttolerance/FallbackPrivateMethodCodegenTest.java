@@ -102,7 +102,9 @@ class FallbackPrivateMethodCodegenTest {
         assertThat(diagnostics, containsString("generated interceptors cannot call private methods"));
         assertThat(diagnostics, not(containsString("has private access")));
 
-        var generatedFallback = result.sourceOutput().resolve("com/example/FallbackService_hello__Fallback.java");
-        assertThat(Files.exists(generatedFallback), is(false));
+        try (var generatedSources = Files.walk(result.sourceOutput())) {
+            assertThat(generatedSources.anyMatch(it -> it.getFileName().toString().startsWith("FallbackService_hello__Fallback")),
+                       is(false));
+        }
     }
 }
