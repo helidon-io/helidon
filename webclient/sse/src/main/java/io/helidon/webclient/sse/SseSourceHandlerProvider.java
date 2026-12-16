@@ -66,6 +66,7 @@ public class SseSourceHandlerProvider implements SourceHandlerProvider<SseEvent>
             boolean emit = false;
             boolean first = true;
             boolean dataPresent = false;
+            StringBuilder comment = null;
             StringBuilder data = new StringBuilder();
             SseEvent.Builder sseBuilder = SseEvent.builder().mediaContext(mediaContext);
 
@@ -81,12 +82,16 @@ public class SseSourceHandlerProvider implements SourceHandlerProvider<SseEvent>
                         if (dataPresent) {
                             sseBuilder.data(data.toString());
                         }
+                        if (comment != null) {
+                            sseBuilder.comment(comment.toString());
+                        }
                         source.onEvent(sseBuilder.build());
                         data.setLength(0);
                         dataPresent = false;
                         sseBuilder = SseEvent.builder().mediaContext(mediaContext);
                         emit = false;
                     }
+                    comment = null;
                     continue;
                 }
                 emit = true;
@@ -104,7 +109,12 @@ public class SseSourceHandlerProvider implements SourceHandlerProvider<SseEvent>
                     long delay = Long.parseLong(skipPrefix(line));
                     sseBuilder.reconnectDelay(Duration.ofMillis(delay));
                 } else if (line.startsWith(":")) {
-                    sseBuilder.comment(line.length() > 1 ? line.substring(1) : "");
+                    if (comment == null) {
+                        comment = new StringBuilder();
+                    } else {
+                        comment.append('\n');
+                    }
+                    comment.append(line, 1, line.length());
                 } else {
                     emit = false;
                 }
