@@ -31,6 +31,7 @@ import io.helidon.common.types.ElementKind;
 import io.helidon.common.types.TypeInfo;
 import io.helidon.common.types.TypeName;
 import io.helidon.common.types.TypedElementInfo;
+import io.helidon.declarative.codegen.DeclarativeUtils;
 import io.helidon.declarative.codegen.common.DeclarativeElementInfo;
 import io.helidon.service.codegen.RegistryCodegenContext;
 import io.helidon.service.codegen.RegistryRoundContext;
@@ -52,7 +53,6 @@ abstract class FtHandler {
     }
 
     void process(RegistryRoundContext roundCtx, Map<TypeName, TypeInfo> types) {
-        int index = 0;
         Set<String> generatedTargets = new HashSet<>();
         for (TypeInfo enclosingType : types.values()) {
             if (enclosingType.kind() == ElementKind.INTERFACE) {
@@ -68,7 +68,7 @@ abstract class FtHandler {
                     continue;
                 }
 
-                var generatedType = generatedTypeName(enclosingType.typeName(), element, index);
+                var generatedType = generatedTypeName(enclosingType.typeName(), element, target);
                 process(roundCtx,
                         enclosingType,
                         element,
@@ -77,7 +77,6 @@ abstract class FtHandler {
                         classBuilder(enclosingType,
                                      element,
                                      generatedType));
-                index++;
             }
         }
     }
@@ -193,12 +192,12 @@ abstract class FtHandler {
                 .fqName() + "." + element.signature().text();
     }
 
-    private TypeName generatedTypeName(TypeName typeName, TypedElementInfo element, int index) {
+    private TypeName generatedTypeName(TypeName typeName, TypedElementInfo element, String target) {
+        String prefix = typeName.classNameWithEnclosingNames().replace('.', '_') + "_" + element.elementName();
+        String marker = "__" + annotation.className() + "_";
         return TypeName.builder()
                 .packageName(typeName.packageName())
-                .className(typeName.classNameWithEnclosingNames().replace('.', '_') + "_"
-                                   + element.elementName() + (index == 0 ? "" : "_" + index)
-                                   + "__" + annotation.className())
+                .className(DeclarativeUtils.generatedClassName(prefix, marker, target))
                 .build();
     }
 }
