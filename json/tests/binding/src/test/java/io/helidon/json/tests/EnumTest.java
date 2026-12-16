@@ -25,6 +25,7 @@ import io.helidon.json.JsonParser;
 import io.helidon.json.JsonValue;
 import io.helidon.json.binding.Json;
 import io.helidon.json.binding.JsonBinding;
+import io.helidon.json.smile.SmileConfig;
 import io.helidon.json.smile.SmileParser;
 import io.helidon.testing.junit5.Testing;
 
@@ -182,6 +183,9 @@ public class EnumTest {
         JsonParser parser = input.parser("[\"costarring\",\"liquid\",\"costar\\u0072ing\"]", jsonBinding);
         assertThat(jsonBinding.deserialize(parser, CollidingEnum[].class),
                    arrayContaining(CollidingEnum.costarring, CollidingEnum.liquid, CollidingEnum.costarring));
+        JsonParser unicode = input.parser("[\"CAFÉ\",\"变量\",\"CAFÉ\"]", jsonBinding);
+        assertThat(jsonBinding.deserialize(unicode, UnicodeEnum[].class),
+                   arrayContaining(UnicodeEnum.CAFÉ, UnicodeEnum.变量, UnicodeEnum.CAFÉ));
         assertThat(jsonBinding.deserialize(input.parser("\"CAF\\u00c9\"", jsonBinding), UnicodeEnum.class), is(UnicodeEnum.CAFÉ));
         assertThat(jsonBinding.deserialize(input.parser("\"\\uD801\\uDC00\"", jsonBinding), UnicodeEnum.class),
                    is(UnicodeEnum.𐐀));
@@ -193,7 +197,9 @@ public class EnumTest {
         SMALL_STREAM,
         JSON_VALUE,
         SMILE_ARRAY,
-        SMILE_STREAM;
+        SMILE_STREAM,
+        SHARED_SMILE_ARRAY,
+        SHARED_SMILE_STREAM;
 
         JsonParser parser(String json, JsonBinding binding) {
             if (this == SMALL_STREAM) {
@@ -203,8 +209,12 @@ public class EnumTest {
             if (this == JSON_VALUE) {
                 return JsonParser.create(value);
             }
-            byte[] smile = SmileBindingSupport.serializeSmile(binding, value);
-            return this == SMILE_ARRAY ? SmileParser.create(smile) : SmileParser.create(new ByteArrayInputStream(smile), 8);
+            boolean shared = this == SHARED_SMILE_ARRAY || this == SHARED_SMILE_STREAM;
+            SmileConfig config = SmileConfig.builder().sharedValueStrings(shared).build();
+            byte[] smile = SmileBindingSupport.serializeSmile(binding, value, config);
+            return this == SMILE_ARRAY || this == SHARED_SMILE_ARRAY
+                    ? SmileParser.create(smile)
+                    : SmileParser.create(new ByteArrayInputStream(smile), 8);
         }
     }
 

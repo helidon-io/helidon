@@ -23,12 +23,16 @@ import java.util.Objects;
 import java.util.TreeMap;
 
 final class RuntimeStringMatcher implements JsonStringMatcher {
+    private static final int MAX_LINEAR_NAMES = 8;
+
+    private final List<String> decodedNames;
     private final int[] offsets;
     private final Word[] edges;
     private final int[] targets;
 
     RuntimeStringMatcher(String[] names) {
         Objects.requireNonNull(names);
+        decodedNames = names.length <= MAX_LINEAR_NAMES ? List.of(names) : List.of();
         List<Map<Word, Integer>> states = new ArrayList<>();
         states.add(new TreeMap<>());
         int edgeCount = 0;
@@ -68,6 +72,13 @@ final class RuntimeStringMatcher implements JsonStringMatcher {
             }
         }
         offsets[states.size()] = edge;
+    }
+
+    @Override
+    public int match(String value) {
+        Objects.requireNonNull(value);
+        // Shared Smile references already have a decoded string. Avoid repacking it for small name sets.
+        return decodedNames.isEmpty() ? JsonStringMatcher.super.match(value) : decodedNames.indexOf(value);
     }
 
     @Override
