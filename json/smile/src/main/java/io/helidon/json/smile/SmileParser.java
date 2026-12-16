@@ -508,7 +508,13 @@ public final class SmileParser extends JsonParserBase {
         return Math.max(-1, ordinal);
     }
 
+    /**
+     * {@inheritDoc}
+     *
+     * @deprecated use {@link #readString(JsonStringMatcher)} to match complete string values
+     */
     @Override
+    @Deprecated(since = "28.0.0", forRemoval = true)
     public int readStringAsHash() {
         if (currentToken != '"') {
             throw createException("Hash calculation is intended only for String values");

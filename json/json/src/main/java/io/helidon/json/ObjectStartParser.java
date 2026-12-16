@@ -142,7 +142,13 @@ public final class ObjectStartParser extends JsonParserBase {
         return parser.readString(matcher);
     }
 
+    /**
+     * {@inheritDoc}
+     *
+     * @deprecated use {@link #readString(JsonStringMatcher)} to match complete string values
+     */
     @Override
+    @Deprecated(since = "28.0.0", forRemoval = true)
     public int readStringAsHash() {
         return parser.readStringAsHash();
     }
