@@ -240,6 +240,7 @@ public class Http2Headers {
         }
         BufferData data = BufferData.create(buffers);
         PseudoHeaders pseudoHeaders = new PseudoHeaders(caseSensitiveMethods);
+        pseudoHeaders.decodedOnly = writableHeaders.size() == 0;
         boolean lastIsPseudoHeader = true;
 
         while (true) {
@@ -443,6 +444,10 @@ public class Http2Headers {
     public void validateTrailers() throws Http2Exception {
         if (pseudoHeaders.size() != 0) {
             throw new Http2Exception(Http2ErrorCode.PROTOCOL, "Pseudo header in trailers");
+        }
+        // The decoder separates every pseudo-header. Only caller-supplied headers need another check.
+        if (pseudoHeaders.decodedOnly) {
+            return;
         }
         for (Header header : headers) {
             if (header.headerName().isPseudoHeader()) {
@@ -1627,6 +1632,7 @@ public class Http2Headers {
         private String scheme;
         private Status status;
         private boolean invalidStatus;
+        private boolean decodedOnly;
         private int size;
 
         private PseudoHeaders() {
@@ -1691,18 +1697,19 @@ public class Http2Headers {
             return this;
         }
 
-        void decodedStatus(String status) {
-            if (status.length() != 3
-                    || status.charAt(0) < '0' || status.charAt(0) > '9'
-                    || status.charAt(1) < '0' || status.charAt(1) > '9'
-                    || status.charAt(2) < '0' || status.charAt(2) > '9') {
-                // Finish decoding so subsequent streams can use the connection's updated HPACK table.
-                this.status = null;
-                invalidStatus = true;
-                size++;
-                return;
+        void decodedStatus(String value) {
+            if (value.length() == 3) {
+                int hundreds = value.charAt(0) - '0';
+                int tens = value.charAt(1) - '0';
+                int units = value.charAt(2) - '0';
+                if (hundreds >= 0 && hundreds <= 9 && tens >= 0 && tens <= 9 && units >= 0 && units <= 9) {
+                    status(Status.create(hundreds * 100 + tens * 10 + units));
+                    return;
+                }
             }
-            status(status);
+            // Finish decoding so subsequent streams can use the connection's updated HPACK table.
+            invalidStatus = true;
+            size++;
         }
 
         void status(String status) {

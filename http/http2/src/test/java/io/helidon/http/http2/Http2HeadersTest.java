@@ -114,6 +114,14 @@ class Http2HeadersTest {
     }
 
     @Test
+    void trailersRejectPseudoHeaderFromDecodeBasis() {
+        Http2Headers basis = Http2Headers.create(WritableHeaders.create().add(HeaderNames.create(":unknown"), "x"));
+        Http2Headers trailers = headers(literalWithNewName("grpc-status", "0"), DynamicTable.create(4096), basis);
+
+        assertThat(assertThrows(Http2Exception.class, trailers::validateTrailers).code(), is(Http2ErrorCode.PROTOCOL));
+    }
+
+    @Test
     void responseRejectsAuthorityAfterDecodingEntireHeaderBlock() {
         for (String authority : new String[] {literalWithIndexedName(1, "example.com"),
                 literalWithNewName(":authority", "example.com")}) {
@@ -131,27 +139,10 @@ class Http2HeadersTest {
     }
 
     @ParameterizedTest
-    @ValueSource(strings = {"", "1http", "+http", ".http", "-http", "ht_tp", "http:", "ht tp"})
+    @ValueSource(strings = {"", "1http", "+http", ".http", "-http", "ht_tp", "http:", "ht tp", "\u00e9", "h\u00e9"})
     void requestRejectsInvalidSchemeAfterDecodingEntireHeaderBlock(String scheme) {
         for (String encoded : new String[] {literalWithIndexedName(6, scheme),
                 literalWithNewName(":scheme", scheme)}) {
-            DynamicTable table = DynamicTable.create(Http2Settings.create());
-            Http2Headers request = headers("82 " + encoded + " 84 01 " + lengthAndValue("example.com")
-                                                   + " " + literalWithNewName("x-proof", "decoded"), table);
-
-            Http2Exception exception = assertThrows(Http2Exception.class, request::validateRequest);
-            assertThat(exception.code(), is(Http2ErrorCode.PROTOCOL));
-
-            Http2Headers valid = headers("82 86 84 01 " + lengthAndValue("example.com") + " be", table);
-            valid.validateRequest();
-            assertThat(valid.httpHeaders().get(HeaderNames.create("x-proof")).get(), is("decoded"));
-        }
-    }
-
-    @ParameterizedTest
-    @ValueSource(strings = {"01 e9", "02 68e9"})
-    void requestRejectsLatin1SchemeAfterDecodingEntireHeaderBlock(String rawValue) {
-        for (String encoded : new String[] {"46 " + rawValue, "40 07 3a736368656d65 " + rawValue}) {
             DynamicTable table = DynamicTable.create(Http2Settings.create());
             Http2Headers request = headers("82 " + encoded + " 84 01 " + lengthAndValue("example.com")
                                                    + " " + literalWithNewName("x-proof", "decoded"), table);
@@ -1012,6 +1003,10 @@ class Http2HeadersTest {
     }
 
     private Http2Headers headers(String hexEncoded, DynamicTable dynamicTable) {
+        return headers(hexEncoded, dynamicTable, Http2Headers.create(WritableHeaders.create()));
+    }
+
+    private Http2Headers headers(String hexEncoded, DynamicTable dynamicTable, Http2Headers basis) {
         BufferData data = data(hexEncoded);
         Http2FrameHeader header = Http2FrameHeader.create(data.available(),
                                                           Http2FrameTypes.HEADERS,
@@ -1023,6 +1018,7 @@ class Http2HeadersTest {
         return Http2Headers.create(stream,
                                    dynamicTable,
                                    Http2HuffmanDecoder.create(),
+                                   basis,
                                    new Http2FrameData(header, data));
     }
 

@@ -2563,12 +2563,7 @@ class Http2ClientConnectionTest {
     }
 
     private static Http2FrameData rawHeaderFrame(int streamId, BufferData data) {
-        Http2FrameHeader header = Http2FrameHeader.create(data.available(),
-                                                          Http2FrameTypes.HEADERS,
-                                                          Http2Flag.HeaderFlags.create(Http2Flag.END_OF_HEADERS
-                                                                                               | Http2Flag.END_OF_STREAM),
-                                                          streamId);
-        return new Http2FrameData(header, data);
+        return rawHeaderFrame(streamId, data, Http2Flag.END_OF_HEADERS | Http2Flag.END_OF_STREAM);
     }
 
     private static Http2FrameData rawSettingsFrame(long... identifierValues) {
