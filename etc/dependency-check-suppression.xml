@@ -15,75 +15,6 @@
 </suppress>
 
 <!--
-    These are FPs.
-    See https://github.com/jeremylong/DependencyCheck/issues/5973
--->
-<suppress>
-    <packageUrl regex="true">^pkg:maven/org\.codehaus\.plexus/plexus\-(cipher|classworlds|component-annotations|interpolation|container-default|sec-dispatcher)@.*$</packageUrl>
-    <cve>CVE-2022-4244</cve>
-    <cve>CVE-2022-4245</cve>
-</suppress>
-
-<!-- False Positives. This was identifying Helidon's dbclient mongodb support artifact with MongoDB itself
--->
-<suppress>
-   <notes><![CDATA[
-   file name: io.helidon.dbclient:helidon-dbclient-mongodb:4.0.0-SNAPSHOT
-   ]]></notes>
-   <packageUrl regex="true">^pkg:maven/io\.helidon\.dbclient/helidon\-dbclient\-mongodb@.*$</packageUrl>
-   <cpe>cpe:/a:mongodb:mongodb</cpe>
-</suppress>
-
-<!-- False Positive.
-     This is against an old version of prometheusa (not prometheus metrics nor micrometer)
- -->
-<suppress>
-   <notes><![CDATA[
-   file name: prometheus-metrics-core-1.2.1.jar
-   ]]></notes>
-   <packageUrl regex="true">^pkg:maven/io\.prometheus/prometheus-metrics-(.*)@.*$</packageUrl>
-   <cve>CVE-2019-3826</cve>
-</suppress>
-
-<!-- False Positive.
-     This CVE is against prometheus server (not client libraries).
- -->
-<suppress>
-    <notes><![CDATA[
-    file name: prometheus-metrics-core-1.3.10.jar
-    ]]></notes>
-    <packageUrl regex="true">^pkg:maven/io\.prometheus/prometheus-metrics-.*@.*$</packageUrl>
-    <cve>CVE-2026-42154</cve>
-</suppress>
-<suppress>
-    <notes><![CDATA[
-    file name: micrometer-registry-prometheus-1.15.2.jar
-    ]]></notes>
-    <packageUrl regex="true">^pkg:maven/io\.micrometer/micrometer-registry-prometheus.*@.*$</packageUrl>
-    <cve>CVE-2026-42154</cve>
-</suppress>
-
-<!-- False Positives.
-     This CVE is against the XML Database component of Oracle Database Server.
-     The below are client libraries for XML and XML JDBC support.
--->
-
-<suppress>
-   <notes><![CDATA[
-   file name: xdb-23.6.0.24.10.jar
-   ]]></notes>
-   <packageUrl regex="true">^pkg:maven/com\.oracle\.database\.xml/xdb@.*$</packageUrl>
-   <cve>CVE-2025-30694</cve>
-</suppress>
-<suppress>
-   <notes><![CDATA[
-   file name: xmlparserv2_sans_jaxp_services-23.6.0.24.10.jar
-   ]]></notes>
-   <packageUrl regex="true">^pkg:maven/com\.oracle\.database\.xml/xmlparserv2_sans_jaxp_services@.*$</packageUrl>
-   <cve>CVE-2025-30694</cve>
-</suppress>
-
-<!--
      This CVE is old and was fixed in Kotlin 1.4.21. The CPE recently changed in NVD.
      Will keep an eye on this to see if the CPE in NVD is bad, or if there is something new.
 -->
@@ -108,38 +39,9 @@
     <packageUrl regex="true">^pkg:maven/io\.opentelemetry\.proto/opentelemetry-proto@.*$</packageUrl>
     <cve>CVE-2026-39882</cve>
 </suppress>
-<suppress>
-    <notes><![CDATA[
-    file name: opentelemetry-semconv-1.43.0.jar
-    ]]></notes>
-    <packageUrl regex="true">^pkg:maven/io\.opentelemetry\.semconv/opentelemetry-semconv@.*$</packageUrl>
-    <cve>CVE-2026-29181</cve>
-</suppress>
-<suppress>
-    <notes><![CDATA[
-    file name: opentelemetry-semconv-1.43.0.jar
-    ]]></notes>
-    <packageUrl regex="true">^pkg:maven/io\.opentelemetry\.semconv/opentelemetry-semconv@.*$</packageUrl>
-    <cve>CVE-2026-39883</cve>
-</suppress>
-<suppress>
-    <notes><![CDATA[
-    file name: opentelemetry-semconv-1.43.0.jar
-    ]]></notes>
-    <packageUrl regex="true">^pkg:maven/io\.opentelemetry\.semconv/opentelemetry-semconv@.*$</packageUrl>
-    <cve>CVE-2026-39882</cve>
-</suppress>
-
 <!--
    These CVEs are against OpenTelemetry dotnet, not Java
 -->
-<suppress>
-    <notes><![CDATA[
-    file name: opentelemetry-proto-1.5.0-alpha.jar
-    ]]></notes>
-    <packageUrl regex="true">^pkg:maven/io\.opentelemetry\.proto/opentelemetry-proto@.*$</packageUrl>
-    <cve>CVE-2026-41078</cve>
-</suppress>
 <suppress>
     <notes><![CDATA[
     file name: opentelemetry-proto-1.5.0-alpha.jar
@@ -166,14 +68,6 @@
     <packageUrl regex="true">^pkg:maven/io\.opentelemetry\.proto/opentelemetry-proto@.*$</packageUrl>
     <cve>CVE-2026-54285</cve>
 </suppress>
-<suppress>
-    <notes><![CDATA[
-    file name: opentelemetry-semconv-1.43.0.jar
-    ]]></notes>
-    <packageUrl regex="true">^pkg:maven/io\.opentelemetry\.semconv/opentelemetry-semconv@.*$</packageUrl>
-    <cve>CVE-2026-54285</cve>
-</suppress>
-
 <!-- False Positive
   This CVE is againt OpenTelemetry-Go, not Java
 -->
@@ -184,21 +78,6 @@
     <packageUrl regex="true">^pkg:maven/io\.opentelemetry\.proto/opentelemetry-.*@.*$</packageUrl>
     <cve>CVE-2026-41178</cve>
 </suppress>
-<suppress>
-    <notes><![CDATA[
-    file name: opentelemetry-semconv-1.43.0.jar
-    ]]></notes>
-    <packageUrl regex="true">^pkg:maven/io\.opentelemetry\.semconv/opentelemetry-semconv@.*$</packageUrl>
-    <cve>CVE-2026-24051</cve>
-</suppress>
-<suppress>
-    <notes><![CDATA[
-    file name: opentelemetry-semconv-1.43.0.jar
-    ]]></notes>
-    <packageUrl regex="true">^pkg:maven/io\.opentelemetry\.semconv/opentelemetry-semconv@.*$</packageUrl>
-    <cve>CVE-2026-41178</cve>
-</suppress>
-
 <!-- False Positive
   This CVE is againt OpenTelemetry-cpp, not Java
 -->
@@ -211,75 +90,6 @@
 </suppress>
 
 
-
-<!-- False Positive.
-     This CVE is against gRPC-Go servers not gRPC Java
--->
-<suppress>
-   <notes><![CDATA[
-   file name: grpc-core-1.65.1.jar
-   ]]></notes>
-   <packageUrl regex="true">^pkg:maven/io\.grpc/grpc.*@.*$</packageUrl>
-   <cve>CVE-2026-33186</cve>
-</suppress>
-<suppress>
-   <notes><![CDATA[
-   file name: grpc-protobuf-1.65.1.jar
-   ]]></notes>
-   <packageUrl regex="true">^pkg:maven/io\.grpc/grpc-protobuf@.*$</packageUrl>
-   <cve>CVE-2026-33186</cve>
-</suppress>
-
-
-<!--
-  This CVE is fixed in 3.6.1: https://github.com/codehaus-plexus/plexus-utils/releases/tag/plexus-utils-3.6.1
-  But NVD CPE data only states it as fixed in 4.0.3: https://nvd.nist.gov/vuln/detail/CVE-2025-67030
-  I have e-mailed a correction request to NVD. For now we exclude it as a false positive.
--->
-<suppress>
-    <notes><![CDATA[
-    file name: plexus-utils-3.6.1.jar
-    ]]></notes>
-    <packageUrl regex="true">^pkg:maven/org\.codehaus\.plexus/plexus-utils@.*$</packageUrl>
-    <cve>CVE-2025-67030</cve>
-</suppress>
-
-<!-- False Positive
-     These CVEs are against GraphQL, not dataloader.
-     https://github.com/dependency-check/DependencyCheck/issues/8387
--->
-<suppress>
-    <notes><![CDATA[
-    file name: java-dataloader-3.3.0.jar
-    ]]></notes>
-    <packageUrl regex="true">^pkg:maven/com\.graphql-java/java-dataloader@.*$</packageUrl>
-    <cve>CVE-2022-37734</cve>
-</suppress>
-<suppress>
-    <notes><![CDATA[
-    file name: java-dataloader-3.3.0.jar
-    ]]></notes>
-    <packageUrl regex="true">^pkg:maven/com\.graphql-java/java-dataloader@.*$</packageUrl>
-    <cve>CVE-2023-28867</cve>
-</suppress>
-
-<!-- False Positive
-     These CVEs are against micrometer server, not clinet libraries
--->
-<suppress>
-    <notes><![CDATA[
-    file name: micrometer-core-1.15.2.jar
-    ]]></notes>
-    <packageUrl regex="true">^pkg:maven/io\.micrometer/micrometer-core@.*$</packageUrl>
-    <vulnerabilityName>CVE-2026-40983</vulnerabilityName>
-</suppress>
-<suppress>
-    <notes><![CDATA[
-    file name: micrometer-core-1.15.2.jar
-    ]]></notes>
-    <packageUrl regex="true">^pkg:maven/io\.micrometer/micrometer-core@.*$</packageUrl>
-    <vulnerabilityName>CVE-2026-40984</vulnerabilityName>
-</suppress>
 
 <!-- Under dispute
      These CVEs are being disputed. For details see:
@@ -300,23 +110,8 @@
     file name: HdrHistogram-2.2.2.jar
     ]]></notes>
     <packageUrl regex="true">^pkg:maven/org\.hdrhistogram/HdrHistogram@.*$</packageUrl>
-    <vulnerabilityName>CVE-2026-14685</vulnerabilityName>
-</suppress>
-<suppress>
-    <notes><![CDATA[
-    file name: HdrHistogram-2.2.2.jar
-    ]]></notes>
-    <packageUrl regex="true">^pkg:maven/org\.hdrhistogram/HdrHistogram@.*$</packageUrl>
     <vulnerabilityName>CVE-2026-14686</vulnerabilityName>
 </suppress>
-<suppress>
-    <notes><![CDATA[
-    file name: HdrHistogram-2.2.2.jar
-    ]]></notes>
-    <packageUrl regex="true">^pkg:maven/org\.hdrhistogram/HdrHistogram@.*$</packageUrl>
-    <vulnerabilityName>CVE-2026-14684</vulnerabilityName>
-</suppress>
-
 <!--
   This CVE only applies when using the KAPT incremental build cache (typically with Gradle).
   We do not use Kotlin nor the Kotlin Compiler or KAPT at build time. Kotlin would only be
@@ -329,19 +124,6 @@
     ]]></notes>
     <packageUrl regex="true">^pkg:maven/org\.jetbrains\.kotlin/kotlin-stdlib.*@.*$</packageUrl>
     <cve>CVE-2026-53914</cve>
-</suppress>
-
-<!--
-  This CVE applies to processing Kotlin Multiplatform dependency metadata at build time.
-  Helidon does not use Kotlin Multiplatform build tooling. Kotlin standard library artifacts
-  are transitive runtime dependencies and do not perform the affected metadata processing.
--->
-<suppress>
-    <notes><![CDATA[
-    Kotlin standard library runtime dependencies; Kotlin Multiplatform build tooling is not used.
-    ]]></notes>
-    <packageUrl regex="true">^pkg:maven/org\.jetbrains\.kotlin/kotlin-stdlib.*@.*$</packageUrl>
-    <cve>CVE-2026-135284</cve>
 </suppress>
 
 <!--
