@@ -15,21 +15,6 @@
    <cve>CVE-2021-34371</cve>
 </suppress>
 
-<!-- False Positive
-     This CVE is against the GlassFish application server, but is mistakenly being
-     identified in various org.glassfish artifacts
-https://github.com/jeremylong/DependencyCheck/issues/7021
-https://github.com/jeremylong/DependencyCheck/issues/7020
-https://github.com/jeremylong/DependencyCheck/issues/7019
--->
-<suppress>
-   <notes><![CDATA[
-   file name: jakarta.el-4.0.2.jar
-   ]]></notes>
-   <packageUrl regex="true">^pkg:maven/org\.glassfish.*/(jakarta\.el|jakarta\.json|jaxb-core|jaxb-runtime|osgi-resource-locator|txw2)@.*$</packageUrl>
-   <cve>CVE-2024-9329</cve>
-</suppress>
-
 <!--
     These CVEs are against DOMPurify brought in by javascript in the smallrye UI component.
     In 4.x we made this component "provided". We can't do that in 2.x and 3.x due to compatiblity concerns.
@@ -77,36 +62,6 @@ https://github.com/jeremylong/DependencyCheck/issues/7019
     <packageUrl regex="true">^pkg:javascript/DOMPurify@.*$</packageUrl>
     <vulnerabilityName>CVE-2026-41239</vulnerabilityName>
 </suppress>
-<suppress>
-    <notes><![CDATA[
-    file name: smallrye-open-api-ui-3.13.0.jar: swagger-ui-bundle.js
-    ]]></notes>
-    <packageUrl regex="true">^pkg:javascript/DOMPurify@.*$</packageUrl>
-    <vulnerabilityName>GHSA-39q2-94rc-95cp</vulnerabilityName>
-</suppress>
-<suppress>
-    <notes><![CDATA[
-    file name: smallrye-open-api-ui-3.13.0.jar: swagger-ui-bundle.js
-    ]]></notes>
-    <packageUrl regex="true">^pkg:javascript/DOMPurify@.*$</packageUrl>
-    <vulnerabilityName>GHSA-cj63-jhhr-wcxv</vulnerabilityName>
-</suppress>
-<suppress>
-    <notes><![CDATA[
-    file name: smallrye-open-api-ui-3.13.0.jar: swagger-ui-bundle.js
-    ]]></notes>
-    <packageUrl regex="true">^pkg:javascript/DOMPurify@.*$</packageUrl>
-    <vulnerabilityName>GHSA-cjmm-f4jc-qw8r</vulnerabilityName>
-</suppress>
-<suppress>
-    <notes><![CDATA[
-    file name: smallrye-open-api-ui-3.13.0.jar: swagger-ui-bundle.js
-    ]]></notes>
-    <packageUrl regex="true">^pkg:javascript/DOMPurify@.*$</packageUrl>
-    <vulnerabilityName>GHSA-h8r8-wccr-v5f2</vulnerabilityName>
-</suppress>
-
-
 <!--
    These CVEs are against OpenTelemetry-Go, not Java
 -->
@@ -177,52 +132,6 @@ https://github.com/jeremylong/DependencyCheck/issues/7019
    <cve>CVE-2021-34371</cve>
 </suppress>
 
-<!-- False positive.
-     This CVE is against the H2 web admin console which we do not use
--->
-<suppress>
-   <notes><![CDATA[
-   file name: h2-2.1.212.jar
-   ]]></notes>
-   <packageUrl regex="true">^pkg:maven/com\.h2database/h2@.*$</packageUrl>
-   <cve>CVE-2022-45868</cve>
-</suppress>
-
-<!-- okhttp is a transitive fourth party dependency of Jaeger client. This CVE is considered
-     by the okhttp team as not exploitable unless the class in question is used
-     directly by an application (highly unlikely). See https://github.com/square/okhttp/issues/6724
-     They have only fixed this in 4.9.3 and newer. We can't force upgrade due to a tangle of
-     dependencies, compatibility, and issues with dependency convergence.
--->
-<suppress>
-   <notes><![CDATA[
-   file name: okhttp-3.14.9.jar
-   ]]></notes>
-   <packageUrl regex="true">^pkg:maven/com\.squareup\.okhttp3/okhttp@.*$</packageUrl>
-   <vulnerabilityName>CVE-2021-0341</vulnerabilityName>
-</suppress>
-
-<!-- False Positive. This CVE is against graphql-java, not the microprofile-graphql-api
--->
-<suppress>
-   <notes><![CDATA[
-   file name: microprofile-graphql-api-2.0.jar
-   ]]></notes>
-   <packageUrl regex="true">^pkg:maven/org\.eclipse\.microprofile\.graphql/microprofile\-graphql\-api@.*$</packageUrl>
-   <cve>CVE-2022-37734</cve>
-</suppress>
-
-<!-- False Positive. This CVE is against graphql-java, not graphql-java-dataloader
-     See https://github.com/jeremylong/DependencyCheck/issues/5641
--->
-<suppress>
-   <notes><![CDATA[
-   file name: java-dataloader-3.1.0.jar
-   ]]></notes>
-   <packageUrl regex="true">^pkg:maven/com\.graphql\-java/java\-dataloader@.*$</packageUrl>
-   <cve>CVE-2023-28867</cve>
-</suppress>
-
 <!-- False Positive. This CVE is against H2 1.x.
 -->
 <suppress>
@@ -231,17 +140,6 @@ https://github.com/jeremylong/DependencyCheck/issues/7019
    ]]></notes>
    <packageUrl regex="true">^pkg:maven/com\.h2database/h2@.*$</packageUrl>
    <vulnerabilityName>CVE-2018-14335</vulnerabilityName>
-</suppress>
-
-<!-- This is a low priority CVE against a deprecated method in Guava. We don't use guava directly.
-     This CVE bounces in and out of being "fixed" in version 30 and later.
--->
-<suppress>
-   <notes><![CDATA[
-   file name: guava-31.1-jre.jar
-   ]]></notes>
-   <packageUrl regex="true">^pkg:maven/com\.google\.guava/guava@.*$</packageUrl>
-   <vulnerabilityName>CVE-2020-8908</vulnerabilityName>
 </suppress>
 
 <!-- False Positive. These do not apply to server Java deployment and certainly not to our use of graalvm SDK.
@@ -261,135 +159,9 @@ https://github.com/jeremylong/DependencyCheck/issues/7019
    <notes><![CDATA[
    file name: graal-sdk-22.3.0.jar
    ]]></notes>
-   <packageUrl regex="true">^pkg:maven/org\.graalvm\.sdk/graal\-sdk@.*$</packageUrl>
-   <vulnerabilityName>CVE-2024-20932</vulnerabilityName>
-</suppress>
-<suppress>
-   <notes><![CDATA[
-   file name: graal-sdk-22.3.0.jar
-   ]]></notes>
    <packageUrl regex="true">^pkg:maven/org\.graalvm\.sdk/graal-sdk@.*$</packageUrl>
    <vulnerabilityName>CVE-2025-21502</vulnerabilityName>
 </suppress>
-<suppress>
-   <notes><![CDATA[
-   file name: graal-sdk-22.3.0.jar
-   ]]></notes>
-   <packageUrl regex="true">^pkg:maven/org\.graalvm\.sdk/graal-sdk@.*$</packageUrl>
-   <vulnerabilityName>CVE-2023-22044</vulnerabilityName>
-</suppress>
-
-<!-- This low priority CVE does not apply to our use of the graalvm sdk.
--->
-<suppress>
-   <notes><![CDATA[
-   file name: graal-sdk-22.3.0.jar
-   ]]></notes>
-   <packageUrl regex="true">^pkg:maven/org\.graalvm\.sdk/graal-sdk@.*$</packageUrl>
-   <vulnerabilityName>CVE-2024-21138</vulnerabilityName>
-</suppress>
-<suppress>
-   <notes><![CDATA[
-   file name: graal-sdk-22.3.0.jar
-   ]]></notes>
-   <packageUrl regex="true">^pkg:maven/org\.graalvm\.sdk/graal-sdk@.*$</packageUrl>
-   <vulnerabilityName>CVE-2024-21235</vulnerabilityName>
-</suppress>
-<suppress>
-   <notes><![CDATA[
-   file name: graal-sdk-22.3.0.jar
-   ]]></notes>
-   <packageUrl regex="true">^pkg:maven/org\.graalvm\.sdk/graal-sdk@.*$</packageUrl>
-   <vulnerabilityName>CVE-2024-21211</vulnerabilityName>
-</suppress>
-<suppress>
-   <notes><![CDATA[
-   file name: graal-sdk-22.3.0.jar
-   ]]></notes>
-   <packageUrl regex="true">^pkg:maven/org\.graalvm\.sdk/graal-sdk@.*$</packageUrl>
-   <vulnerabilityName>CVE-2023-22045</vulnerabilityName>
-</suppress>
-<suppress>
-   <notes><![CDATA[
-   file name: graal-sdk-22.3.0.jar
-   ]]></notes>
-   <packageUrl regex="true">^pkg:maven/org\.graalvm\.sdk/graal-sdk@.*$</packageUrl>
-   <vulnerabilityName>CVE-2024-21094</vulnerabilityName>
-</suppress>
-
-
-<!--
-    This CVE is is concerning proper use of Netty's hostname verification. Helidon enables hostname
-    verification by default and therefore this CVE does not apply. Some more info on the CVE here:
-    https://github.com/jeremylong/DependencyCheck/issues/5912
--->
-<suppress>
-   <notes><![CDATA[
-   file name: netty-transport-4.1.100.Final.jar
-   ]]></notes>
-   <packageUrl regex="true">^pkg:maven/io\.netty/netty\-.*@.*$</packageUrl>
-   <cve>CVE-2023-4586</cve>
-</suppress>
-
-<!--
-    This is a FP. We have upgrade jgit to a fixed version, but it is still getting flagged.
-    Probably due to the funky version string used by jgit. See
-    https://github.com/jeremylong/DependencyCheck/issues/5943
--->
-<suppress>
-   <notes><![CDATA[
-   file name: org.eclipse.jgit-6.7.0.202309050840-r.jar
-   ]]></notes>
-   <packageUrl regex="true">^pkg:maven/org\.eclipse\.jgit/org\.eclipse\.jgit@.*$</packageUrl>
-   <cve>CVE-2023-4759</cve>
-</suppress>
-
-<!--
-    False Positives. These CVEs are against the Brave web browser, not brave-opentracing.
--->
-<suppress>
-   <notes><![CDATA[
-   file name: brave-opentracing-1.0.0.jar
-   ]]></notes>
-   <packageUrl regex="true">^pkg:maven/io\.opentracing\.brave/brave\-opentracing@.*$</packageUrl>
-   <cve>CVE-2022-47932</cve>
-</suppress>
-<suppress>
-   <notes><![CDATA[
-   file name: brave-opentracing-1.0.0.jar
-   ]]></notes>
-   <packageUrl regex="true">^pkg:maven/io\.opentracing\.brave/brave\-opentracing@.*$</packageUrl>
-   <cve>CVE-2022-47933</cve>
-</suppress>
-<suppress>
-   <notes><![CDATA[
-   file name: brave-opentracing-1.0.0.jar
-   ]]></notes>
-   <packageUrl regex="true">^pkg:maven/io\.opentracing\.brave/brave\-opentracing@.*$</packageUrl>
-   <cve>CVE-2022-47934</cve>
-</suppress>
-<suppress>
-   <notes><![CDATA[
-   file name: brave-opentracing-1.0.0.jar
-   ]]></notes>
-   <packageUrl regex="true">^pkg:maven/io\.opentracing\.brave/brave\-opentracing@.*$</packageUrl>
-   <cve>CVE-2021-22929</cve>
-</suppress>
-<suppress>
-   <notes><![CDATA[
-   file name: brave-opentracing-1.0.0.jar
-   ]]></notes>
-   <packageUrl regex="true">^pkg:maven/io\.opentracing\.brave/brave\-opentracing@.*$</packageUrl>
-   <cve>CVE-2022-30334</cve>
-</suppress>
-<suppress>
-   <notes><![CDATA[
-   file name: brave-opentracing-1.0.0.jar
-   ]]></notes>
-   <packageUrl regex="true">^pkg:maven/io\.opentracing\.brave/brave\-opentracing@.*$</packageUrl>
-   <cve>CVE-2023-28360</cve>
-</suppress>
-
 <!-- False Positives.
      This CVE is against the XML Database component of Oracle Database Server.
      The below are client libraries for XML and XML JDBC support.
@@ -408,48 +180,6 @@ https://github.com/jeremylong/DependencyCheck/issues/7019
    <packageUrl regex="true">^pkg:maven/com\.oracle\.database\.xml/xmlparserv2@.*$</packageUrl>
    <cve>CVE-2025-30694</cve>
 </suppress>
-
-<!-- False Positive.
-     This CVE is against grpc/grpc C++ not gRPC Java
-     https://github.com/grpc/grpc/issues/36245
--->
-<suppress>
-   <notes><![CDATA[
-   file name: grpc-core-1.65.1.jar
-   ]]></notes>
-   <packageUrl regex="true">^pkg:maven/io\.grpc/grpc.*@.*$</packageUrl>
-   <cve>CVE-2024-7246</cve>
-</suppress>
-<!-- False Positive.
-     This CVE is against gRPC-C++ - gRPC-C++ servers not gRPC Java
-     https://github.com/grpc/grpc/issues/36245
--->
-<suppress>
-   <notes><![CDATA[
-   file name: grpc-core-1.65.1.jar
-   ]]></notes>
-   <packageUrl regex="true">^pkg:maven/io\.grpc/grpc.*@.*$</packageUrl>
-   <cve>CVE-2024-11407</cve>
-</suppress>
-<!-- False Positive.
-     This CVE is against gRPC-Go servers not gRPC Java
--->
-<suppress>
-   <notes><![CDATA[
-   file name: grpc-core-1.65.1.jar
-   ]]></notes>
-   <packageUrl regex="true">^pkg:maven/io\.grpc/grpc.*@.*$</packageUrl>
-   <cve>CVE-2026-33186</cve>
-</suppress>
-<suppress>
-   <notes><![CDATA[
-   file name: grpc-protobuf-1.65.1.jar
-   ]]></notes>
-   <packageUrl regex="true">^pkg:maven/io\.grpc/grpc-protobuf@.*$</packageUrl>
-   <cve>CVE-2026-33186</cve>
-</suppress>
-
-
 
 <!-- False Positive.
      This CVE is against Neo4J database, not the driver
@@ -509,13 +239,6 @@ https://github.com/jeremylong/DependencyCheck/issues/7019
     file name: io.helidon.integrations.neo4j:helidon-integrations-neo4j:3.2.19-SNAPSHOT
     ]]></notes>
     <packageUrl regex="true">^pkg:maven/io\.helidon\.integrations\.neo4j/helidon-integrations-neo4j@.*$</packageUrl>
-    <cve>CVE-2026-1471</cve>
-</suppress>
-<suppress>
-    <notes><![CDATA[
-    file name: io.helidon.integrations.neo4j:helidon-integrations-neo4j:3.2.19-SNAPSHOT
-    ]]></notes>
-    <packageUrl regex="true">^pkg:maven/io\.helidon\.integrations\.neo4j/helidon-integrations-neo4j@.*$</packageUrl>
     <cve>CVE-2026-1497</cve>
 </suppress>
 <suppress>
@@ -541,37 +264,6 @@ https://github.com/jeremylong/DependencyCheck/issues/7019
    <cve>CVE-2020-29582</cve>
 </suppress>
 
-<!-- False Positive.
-     This CVE is against Prometheus server, not simple client
--->
-<suppress>
-   <notes><![CDATA[
-   file name: simpleclient-0.9.0.jar
-   ]]></notes>
-   <packageUrl regex="true">^pkg:maven/io\.prometheus/simpleclient@.*$</packageUrl>
-   <cve>CVE-2026-42154</cve>
-</suppress>
-<suppress>
-    <notes><![CDATA[
-    file name: simpleclient_common-0.9.0.jar
-    ]]></notes>
-    <packageUrl regex="true">^pkg:maven/io\.prometheus/simpleclient_common@.*$</packageUrl>
-    <cve>CVE-2026-42154</cve>
-</suppress>
-
-<!-- False Positive
-     This CVE is againt Netty 4.2 not 4.1. The CVE references the class io.netty.handler.codec.http3.QpackDecoder
-     which is in Netty's HTTP3 support. Netty 4.1 does not have this class (nor does Netty 4.1 have HTTP3 support).
-     https://github.com/dependency-check/DependencyCheck/issues/8566
--->
-<suppress>
-    <notes><![CDATA[
-    file name: netty-transport-4.1.135.Final.jar
-    ]]></notes>
-    <packageUrl regex="true">^pkg:maven/io\.netty/netty-.*@.*$</packageUrl>
-    <cve>CVE-2026-42582</cve>
-</suppress>
-
 <!-- Under dispute
      These CVEs are being disputed. For details see:
      https://github.com/HdrHistogram/HdrHistogram/issues/222
@@ -591,23 +283,8 @@ https://github.com/jeremylong/DependencyCheck/issues/7019
     file name: HdrHistogram-2.2.2.jar
     ]]></notes>
     <packageUrl regex="true">^pkg:maven/org\.hdrhistogram/HdrHistogram@.*$</packageUrl>
-    <vulnerabilityName>CVE-2026-14685</vulnerabilityName>
-</suppress>
-<suppress>
-    <notes><![CDATA[
-    file name: HdrHistogram-2.2.2.jar
-    ]]></notes>
-    <packageUrl regex="true">^pkg:maven/org\.hdrhistogram/HdrHistogram@.*$</packageUrl>
     <vulnerabilityName>CVE-2026-14686</vulnerabilityName>
 </suppress>
-<suppress>
-    <notes><![CDATA[
-    file name: HdrHistogram-2.2.2.jar
-    ]]></notes>
-    <packageUrl regex="true">^pkg:maven/org\.hdrhistogram/HdrHistogram@.*$</packageUrl>
-    <vulnerabilityName>CVE-2026-14684</vulnerabilityName>
-</suppress>
-
 <!--
   This CVE only applies when using the KAPT incremental build cache (typically with Gradle).
   We do not use Kotlin nor the Kotlin Compiler or KAPT at build time. Kotlin would only be
@@ -620,19 +297,6 @@ https://github.com/jeremylong/DependencyCheck/issues/7019
     ]]></notes>
     <packageUrl regex="true">^pkg:maven/org\.jetbrains\.kotlin/kotlin-stdlib.*@.*$</packageUrl>
     <cve>CVE-2026-53914</cve>
-</suppress>
-
-<!--
-  This CVE applies to processing Kotlin Multiplatform dependency metadata at build time.
-  Helidon does not use Kotlin Multiplatform build tooling. Kotlin standard library artifacts
-  are transitive runtime dependencies and do not perform the affected metadata processing.
--->
-<suppress>
-    <notes><![CDATA[
-    Kotlin standard library runtime dependencies; Kotlin Multiplatform build tooling is not used.
-    ]]></notes>
-    <packageUrl regex="true">^pkg:maven/org\.jetbrains\.kotlin/kotlin-stdlib.*@.*$</packageUrl>
-    <cve>CVE-2026-135284</cve>
 </suppress>
 
 
