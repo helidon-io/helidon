@@ -1493,6 +1493,37 @@ abstract class SmileParserTestBase {
     }
 
     @Test
+    void skipEmptyStringsPreservesSharedKeysAndValues() throws Exception {
+        SmileConfig config = SmileConfig.builder().sharedKeyStrings(true).sharedValueStrings(true).build();
+        byte[] bytes = generateSmileBytes(config, generator -> generator.writeArrayStart()
+                .write("")
+                .writeObjectStart()
+                .write("", "")
+                .write("key", "value")
+                .writeObjectEnd()
+                .writeObjectStart()
+                .write("key", "value")
+                .writeObjectEnd()
+                .writeArrayEnd());
+
+        JsonParser parser = createParser(bytes);
+        assertThat(parser.nextToken(), is((byte) '"'));
+        parser.skip();
+        assertThat(parser.nextToken(), is((byte) ','));
+        assertThat(parser.nextToken(), is((byte) '{'));
+        parser.skip();
+        assertThat(parser.nextToken(), is((byte) ','));
+        assertThat(parser.nextToken(), is((byte) '{'));
+        assertThat(parser.nextToken(), is((byte) '"'));
+        assertThat(parser.readString(), is("key"));
+        assertThat(parser.nextToken(), is((byte) ':'));
+        assertThat(parser.nextToken(), is((byte) '"'));
+        assertThat(parser.readString(), is("value"));
+        assertThat(parser.nextToken(), is((byte) '}'));
+        assertThat(parser.nextToken(), is((byte) ']'));
+    }
+
+    @Test
     public void testSkipStringRejectsMalformedUtf8() {
         byte[] smileData = new byte[] {0x3A, 0x29, 0x0A, 0x01, (byte) 0xF8, (byte) 0x80, (byte) 0xC3, 0x28,
                 (byte) 0xF9};

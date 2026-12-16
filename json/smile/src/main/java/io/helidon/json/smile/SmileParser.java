@@ -1171,8 +1171,7 @@ public final class SmileParser extends JsonParserBase {
     }
 
     private void skipString() {
-        String shared = decodeSharedStringReference();
-        if (shared != null) {
+        if (currentByte == SmileConstants.TOKEN_EMPTY_STRING || decodeSharedStringReference() != null) {
             if (keyExpected) {
                 keyExpected = false;
                 forcedEvent = Bytes.COLON_BYTE;

@@ -69,6 +69,27 @@ class PolymorphicOrderTest {
 
     @ParameterizedTest
     @EnumSource(Input.class)
+    void preservesEmptyStringsOnEitherSideOfDiscriminator(Input input) {
+        for (String json : List.of("{\"name\":\"\",\"kind\":\"sample\",\"count\":7}",
+                                   "{\"kind\":\"sample\",\"name\":\"\",\"count\":7}")) {
+            assertThat(binding.deserialize(input.parser(json), Base.class), is(new Sample("", 7, null)));
+        }
+    }
+
+    @ParameterizedTest
+    @EnumSource(Input.class)
+    void emptySubtypeContainerLeavesTypePropertyAsData(Input input) {
+        var expected = new EmptySubtypes("x", "value");
+        for (String json : List.of("{\"name\":\"x\",\"@type\":\"value\"}", "{\"@type\":\"value\",\"name\":\"x\"}",
+                                   binding.serialize(expected))) {
+            assertThat(binding.deserialize(input.parser(json), EmptySubtypes.class), is(expected));
+        }
+        assertThat(binding.deserialize(input.parser("{\"name\":\"x\"}"), EmptySubtypes.class),
+                   is(new EmptySubtypes("x", null)));
+    }
+
+    @ParameterizedTest
+    @EnumSource(Input.class)
     void preservesLargeNestedPrefixAndFollowingArrayElement(Input input) {
         String name = "x".repeat(32_768);
         String first = "{\"name\":\"" + name + "\",\"nested\":{\"kind\":\"unrelated\",\"numbers\":[1,2,3]},"
@@ -484,5 +505,10 @@ class PolymorphicOrderTest {
 
     @Json.Entity
     record DefaultOnlyValue(String name, @Json.Property("@type") String type) implements DefaultOnly {
+    }
+
+    @Json.Entity
+    @Json.Subtypes({})
+    record EmptySubtypes(String name, @Json.Property("@type") String type) {
     }
 }

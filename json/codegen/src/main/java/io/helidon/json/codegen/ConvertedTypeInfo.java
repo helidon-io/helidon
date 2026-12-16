@@ -266,7 +266,7 @@ record ConvertedTypeInfo(TypeName converterType,
                                                + " cannot declare named subtypes or a different default subtype", typeInfo);
         }
         boolean classConverterMethods = !typeInfo.elementModifiers().contains(Modifier.ABSTRACT) && defaultSubtype.isEmpty();
-        if (polymorphic.isPresent() && classConverterMethods && subtypeAnnotations.isEmpty()) {
+        if (classConverterMethods && subtypeAnnotations.isEmpty()) {
             return Optional.empty();
         }
         Map<String, TypeName> aliases = new LinkedHashMap<>();
