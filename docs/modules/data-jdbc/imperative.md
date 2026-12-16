@@ -8,7 +8,9 @@ description: "Use Helidon Data JDBC with the imperative programming model"
 The Data JDBC imperative programming model builds each database operation
 through `JdbcClient`. An operation combines SQL, positional parameters, and a
 result mapping, then executes when the application invokes a terminal method.
-Helidon materializes the complete result before that method returns.
+Use `one()`, `optional()`, or `list()` for detached results. Use `handle(...)` to
+calculate a value from a query stream or `process(...)` to consume rows inside a
+callback. See [Streaming Query Results](streaming.md#imperative-queries).
 
 The imperative and [declarative programming models](declarative.md) can coexist
 in the same application. The declarative model is useful when Helidon can
@@ -297,11 +299,13 @@ safe.
 
 ## Resource Management
 
-Helidon materializes each result before returning it and closes the result set
-and prepared statement. Outside a local transaction, Helidon also closes the
-connection used by the operation. A local transaction retains its connection
-until the transaction completes. The API does not return streams, cursors, or
-iterators that expose JDBC resources.
+Helidon closes the result set and prepared statement before returning a
+materialized result. With `handle(...)` and `process(...)`, Helidon reads rows
+as the callback needs them and attempts to release any remaining resources when
+the callback exits. Keep stream access inside that callback.
+
+Outside a participating local transaction, the operation owns its connection
+lease. A participating transaction retains its connection until completion.
 
 `JdbcClient` is safe to share. Each operation begins with a new call to
 `JdbcClient.create`. The statement and result objects belong to one operation

@@ -16,10 +16,14 @@
 package io.helidon.data.jdbc;
 
 import java.util.List;
+import java.util.Objects;
 import java.util.Optional;
+import java.util.function.Consumer;
+import java.util.function.Function;
+import java.util.stream.Stream;
 
 /**
- * Materialized cardinality stage for a mapped JDBC result.
+ * Provides the result stage for a mapped JDBC query or generated keys.
  *
  * @param <T> mapped type
  */
@@ -84,11 +88,21 @@ final class JdbcRows<T> implements JdbcClient.Rows<T> {
                 : statement.optionalScalar(optionalScalarType, plan);
     }
 
-    /**
-     * Executes and materializes every row.
-     *
-     * @return mapped values in encounter order
-     */
+    @Override
+    public <R> R handle(Function<Stream<T>, R> calculation) {
+        Objects.requireNonNull(calculation, "The stream calculation must not be null.");
+        return statement.handle(mapper, plan, calculation);
+    }
+
+    @Override
+    public void process(Consumer<Stream<T>> action) {
+        Objects.requireNonNull(action, "The stream consumer must not be null.");
+        statement.handle(mapper, plan, stream -> {
+            action.accept(stream);
+            return Boolean.TRUE;
+        });
+    }
+
     @Override
     public List<T> list() {
         return statement.list(mapper, plan);
