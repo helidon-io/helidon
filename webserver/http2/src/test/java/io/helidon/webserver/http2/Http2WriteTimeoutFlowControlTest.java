@@ -157,11 +157,22 @@ class Http2WriteTimeoutFlowControlTest {
                     () -> assertThat("Terminal DATA fails after timeout", writeFailure.get(), instanceOf(Http2Exception.class)),
                     () -> assertThat("Terminal DATA is cancelled", ((Http2Exception) writeFailure.get()).code(),
                                      is(Http2ErrorCode.CANCEL)));
+
+            // The stream still has to write its reset after the terminal DATA write fails.
+            executor.shutdown();
+            assertThat("Stream finishes cancellation before connection teardown",
+                       executor.awaitTermination(TEST_TIMEOUT.toMillis(), TimeUnit.MILLISECONDS), is(true));
         } finally {
             releaseWriter.countDown();
-            executor.shutdownNow();
-            boolean streamsFinished = executor.awaitTermination(TEST_TIMEOUT.toMillis(), TimeUnit.MILLISECONDS);
-            releaseReader.countDown();
+            boolean streamsFinished;
+            try {
+                if (!executor.isTerminated()) {
+                    executor.shutdownNow();
+                }
+                streamsFinished = executor.awaitTermination(TEST_TIMEOUT.toMillis(), TimeUnit.MILLISECONDS);
+            } finally {
+                releaseReader.countDown();
+            }
             boolean connectionFinished = connectionThread.join(TEST_TIMEOUT);
             if (!connectionFinished) {
                 connectionThread.interrupt();
