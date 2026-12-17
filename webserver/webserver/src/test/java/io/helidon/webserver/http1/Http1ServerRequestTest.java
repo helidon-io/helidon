@@ -60,6 +60,24 @@ class Http1ServerRequestTest {
         assertThrows(NullPointerException.class, request::matchingPattern);
     }
 
+    @Test
+    void matchingPatternSupplierMustNotRetryAfterFailure() {
+        Http1ServerRequest request = request();
+        AtomicInteger invocations = new AtomicInteger();
+
+        request.matchingPattern(() -> {
+            invocations.incrementAndGet();
+            throw new IllegalStateException("Pattern evaluation failed");
+        });
+
+        assertThat(invocations.get(), is(0));
+
+        assertThrows(IllegalStateException.class, request::matchingPattern);
+        assertThrows(IllegalStateException.class, request::matchingPattern);
+
+        assertThat(invocations.get(), is(1));
+    }
+
     private static Http1ServerRequest request() {
         return Http1ServerRequest.create(mock(ConnectionContext.class), HttpSecurity.create(),
                                          HttpPrologue.create("HTTP/1.1", "HTTP", "1.1", Method.GET, "/resource", false),

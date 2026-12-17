@@ -236,8 +236,20 @@ abstract class Http1ServerRequest implements RoutingRequest {
     @Override
     public RoutingRequest matchingPattern(Supplier<Optional<String>> matchingPattern) {
         Objects.requireNonNull(matchingPattern, "Parameter 'matchingPattern' is null!");
-        this.matchingPatternSupplier = LazyValue.create(() -> Objects.requireNonNull(matchingPattern.get(),
-                                                                                     "Matching pattern supplier returned null"));
+        LazyValue<Supplier<Optional<String>>> outcome = LazyValue.create(() -> {
+            try {
+                Optional<String> result = Objects.requireNonNull(
+                        matchingPattern.get(),
+                        "Matching pattern supplier returned null");
+                return () -> result;
+            } catch (RuntimeException | Error failure) {
+                return () -> {
+                    throw failure;
+                };
+            }
+        });
+
+        this.matchingPatternSupplier = () -> outcome.get().get();
         this.matchingPattern = null;
         return this;
     }
