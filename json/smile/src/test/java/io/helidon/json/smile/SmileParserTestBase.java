@@ -21,6 +21,7 @@ import java.math.BigDecimal;
 import java.math.BigInteger;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.List;
 
 import io.helidon.json.JsonArray;
@@ -208,6 +209,194 @@ abstract class SmileParserTestBase {
 
         assertThat(result, is(testValue));
         assertThat(parser.hasNext(), is(false));
+    }
+
+    @Test
+    void readsBigIntegersFromSmileFloatingPointExamples() {
+        // Smile 1.0.7, "Tokens: general": 29.9510f followed by -29.9510d, with no optional header.
+        byte[] bytes = {
+                (byte) 0xf8,
+                0x28, 0x04, 0x0f, 0x3e, 0x37, 0x26,
+                0x29, 0x01, 0x40, 0x1e, 0x7c, 0x6e, 0x4b, 0x63, 0x29, 0x7d, 0x7a,
+                (byte) 0xf9
+        };
+        JsonParser parser = createParser(bytes);
+        assertThat(parser.nextToken(), is((byte) '1'));
+        parser.mark();
+        assertThat(parser.readFloat(), is(29.9510f));
+        parser.resetToMark();
+        assertThat(parser.readBigInteger(), is(BigInteger.valueOf(29)));
+        assertThat(parser.nextToken(), is((byte) ','));
+        assertThat(parser.nextToken(), is((byte) '1'));
+        parser.mark();
+        assertThat(parser.readDouble(), is(-29.9510d));
+        parser.resetToMark();
+        assertThat(parser.readBigInteger(), is(BigInteger.valueOf(-29)));
+        assertThat(parser.nextToken(), is((byte) ']'));
+    }
+
+    @Test
+    void ignoresUnusedFloatingPointBits() {
+        // Smile 1.0.7 requires decoders to ignore padding even if the encoder sets those bits.
+        byte[] single = {0x28, 0x74, 0x0f, 0x3e, 0x37, 0x26};
+        byte[] wide = {0x29, 0x7f, 0x40, 0x1e, 0x7c, 0x6e, 0x4b, 0x63, 0x29, 0x7d, 0x7a};
+        assertThat(createParser(single).readFloat(), is(29.9510f));
+        assertThat(createParser(wide).readDouble(), is(-29.9510d));
+    }
+
+    @Test
+    void rejectsTruncatedFloatingPointTokens() {
+        for (byte[] token : List.of(new byte[] {0x28, 0, 0, 0, 0, 0}, new byte[] {0x29, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0})) {
+            for (int length = 1; length < token.length; length++) {
+                JsonParser parser = createParser(Arrays.copyOf(token, length));
+                assertThrows(JsonException.class, parser::readBigInteger);
+            }
+        }
+    }
+
+    @Test
+    void testFloatingPointBigIntegerUsesJsonNumberConversion() throws Exception {
+        for (double value : new double[] {1.9, -1.9, 0.0, -0.0, Math.nextDown(1.0), -Math.nextDown(1.0),
+                                          Math.nextDown(1e7), 1e7, Math.nextUp(1e7), -10_000_001.0,
+                                          Math.nextDown(0x1.0p53), 0x1.0p53, Math.nextUp(0x1.0p53),
+                                          1_000_000_000_000_000_128d, 0x1.0p63, -0x1.0p64, 1e20,
+                                          Double.MIN_VALUE, Double.MAX_VALUE}) {
+            byte[][] encodings = {
+                    generateSmileBytes(gen -> gen.write(value)),
+                    generateSmileBytes(gen -> gen.write(BigDecimal.valueOf(value)))
+            };
+            BigInteger expected = JsonNumber.create(value).bigIntegerValue();
+            for (byte[] encoding : encodings) {
+                JsonParser parser = createParser(encoding);
+                assertThat("Value " + value, parser.readBigInteger(), is(expected));
+                assertThat(parser.hasNext(), is(false));
+                assertThat(createParser(encoding).readJsonNumber().bigIntegerValue(), is(expected));
+            }
+        }
+        for (float value : new float[] {1.9f, -1.9f, 0.0f, -0.0f, Math.nextDown(1e7f), 1e7f, Math.nextUp(1e7f),
+                                        0x1.0p53f, 0x1.0p63f, -0x1.0p64f,
+                                        Float.MIN_VALUE, Float.MAX_VALUE}) {
+            byte[] encoding = generateSmileBytes(gen -> gen.write(value));
+            JsonParser parser = createParser(encoding);
+            BigInteger expected = JsonNumber.create(value).bigIntegerValue();
+            assertThat("Value " + value, parser.readBigInteger(), is(expected));
+            assertThat(parser.hasNext(), is(false));
+            assertThat(createParser(encoding).readJsonNumber().bigIntegerValue(), is(expected));
+        }
+    }
+
+    @Test
+    void testFloatingPointBigIntegerDoesNotNarrowToLong() throws Exception {
+        byte[] encoding = generateSmileBytes(gen -> {
+            gen.writeArrayStart();
+            gen.write(1e20);
+            gen.write(-1e20);
+            gen.write(7);
+            gen.writeArrayEnd();
+        });
+        JsonParser parser = createParser(encoding);
+        List<BigInteger> expected = List.of(BigInteger.TEN.pow(20), BigInteger.TEN.pow(20).negate(), BigInteger.valueOf(7));
+        for (int i = 0; i < expected.size(); i++) {
+            assertThat(parser.nextToken(), is((byte) '1'));
+            assertThat(parser.readBigInteger(), is(expected.get(i)));
+            assertThat(parser.nextToken(), is(i + 1 == expected.size() ? (byte) ']' : (byte) ','));
+        }
+        assertThat(parser.hasNext(), is(false));
+    }
+
+    @Test
+    void testNonFiniteBigIntegerConversionFails() throws Exception {
+        for (double value : new double[] {Double.NaN, Double.POSITIVE_INFINITY, Double.NEGATIVE_INFINITY}) {
+            byte[][] encodings = {
+                    generateSmileBytes(gen -> gen.write(value)),
+                    generateSmileBytes(gen -> gen.write((float) value))
+            };
+            for (byte[] encoding : encodings) {
+                JsonParser parser = createParser(encoding);
+                assertThrows(JsonException.class, parser::readBigInteger);
+            }
+        }
+    }
+
+    @Test
+    void countsExpansionEvenWhenTheFloatingPointValueFitsInLong() throws Exception {
+        byte[] encoding = generateSmileBytes(gen -> {
+            gen.writeArrayStart();
+            for (int i = 0; i < 16; i++) {
+                gen.write(new BigDecimal("1E+4096"));
+            }
+            gen.write(10_000_001d);
+            gen.write(-1e7f);
+            gen.writeArrayEnd();
+        });
+        JsonParser parser = createParser(encoding);
+        for (int i = 0; i < 16; i++) {
+            parser.nextToken();
+            parser.readBigInteger();
+            parser.nextToken();
+        }
+        // No budget remains. 10000001 has scale zero, while -1.0E7 requires six trailing digits.
+        assertThat(parser.nextToken(), is((byte) '1'));
+        assertThat(parser.readBigInteger(), is(BigInteger.valueOf(10_000_001)));
+        assertThat(parser.nextToken(), is((byte) ','));
+        assertThat(parser.nextToken(), is((byte) '1'));
+        JsonException exception = assertThrows(JsonException.class, parser::readBigInteger);
+        assertThat(exception.getMessage(), containsString("65536"));
+    }
+
+    @Test
+    void chargesCanonicalExpansionForExactFloatingPointIntegers() throws Exception {
+        byte[] encoding = generateSmileBytes(gen -> {
+            gen.writeArrayStart();
+            for (int i = 0; i < 15; i++) {
+                gen.write(new BigDecimal("1E+4096"));
+            }
+            gen.write(new BigDecimal("1E+4080"));
+            gen.write(1e7f);
+            gen.write(-1e10);
+            gen.write(12_345_670d);
+            gen.write(12_345_670d);
+            gen.writeArrayEnd();
+        });
+        JsonParser parser = createParser(encoding);
+        for (int i = 0; i < 16; i++) {
+            parser.nextToken();
+            parser.readBigInteger();
+            parser.nextToken();
+        }
+        // Exactly 16 digits remain. The three canonical scales are -6, -9 and -1.
+        for (long expected : new long[] {10_000_000, -10_000_000_000L, 12_345_670}) {
+            assertThat(parser.nextToken(), is((byte) '1'));
+            assertThat(parser.readBigInteger(), is(BigInteger.valueOf(expected)));
+            assertThat(parser.nextToken(), is((byte) ','));
+        }
+        assertThat(parser.nextToken(), is((byte) '1'));
+        JsonException exception = assertThrows(JsonException.class, parser::readBigInteger);
+        assertThat(exception.getMessage(), containsString("65536"));
+    }
+
+    @Test
+    void testFloatingPointBigIntegerRetainsAggregateExpansionBudget() throws Exception {
+        double value = Double.MAX_VALUE;
+        BigDecimal decimal = BigDecimal.valueOf(value);
+        int permittedConversions = 65_536 / -decimal.scale();
+        byte[] encoding = generateSmileBytes(gen -> {
+            gen.writeArrayStart();
+            for (int i = 0; i <= permittedConversions; i++) {
+                gen.write(value);
+            }
+            gen.writeArrayEnd();
+        });
+        JsonParser parser = createParser(encoding);
+        BigInteger expected = decimal.toBigInteger();
+        for (int i = 0; i < permittedConversions; i++) {
+            assertThat(parser.nextToken(), is((byte) '1'));
+            assertThat(parser.readBigInteger(), is(expected));
+            assertThat(parser.nextToken(), is((byte) ','));
+        }
+        assertThat(parser.nextToken(), is((byte) '1'));
+        JsonException exception = assertThrows(JsonException.class, parser::readBigInteger);
+        assertThat(exception.getMessage(), containsString("65536"));
     }
 
     @Test

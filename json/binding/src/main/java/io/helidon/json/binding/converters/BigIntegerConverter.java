@@ -17,6 +17,7 @@
 package io.helidon.json.binding.converters;
 
 import java.math.BigInteger;
+import java.util.Objects;
 
 import io.helidon.common.GenericType;
 import io.helidon.common.Weight;
@@ -35,6 +36,22 @@ class BigIntegerConverter implements JsonConverter<BigInteger> {
     @Override
     public BigInteger deserialize(JsonParser parser) {
         return parser.readBigInteger();
+    }
+
+    @Override
+    public BigInteger deserializeMapKey(JsonParser parser) {
+        String key = Objects.requireNonNull(parser).readString();
+        // BigInteger also accepts non-ASCII digits that would alias distinct JSON member names.
+        for (int i = 0; i < key.length(); i++) {
+            if (key.charAt(i) > 0x7F) {
+                throw parser.createException("Expected an ASCII integer map key");
+            }
+        }
+        try {
+            return new BigInteger(key);
+        } catch (NumberFormatException e) {
+            throw parser.createException("Expected an integer map key", e);
+        }
     }
 
     @Override
