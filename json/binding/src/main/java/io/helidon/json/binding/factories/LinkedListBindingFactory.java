@@ -34,22 +34,22 @@ class LinkedListBindingFactory extends ListBindingFactory {
 
     @Override
     public JsonDeserializer<List<?>> createDeserializer(Class<? extends List<?>> type) {
-        return new LinkedListConverter(type);
+        return new LinkedListConverter(type, true);
     }
 
     @Override
     public JsonDeserializer<List<?>> createDeserializer(GenericType<? extends List<?>> type) {
-        return new LinkedListConverter(type.type());
+        return new LinkedListConverter(type.type(), true);
     }
 
     @Override
     public JsonSerializer<List<?>> createSerializer(Class<? extends List<?>> type) {
-        return new LinkedListConverter(type);
+        return new LinkedListConverter(type, false);
     }
 
     @Override
     public JsonSerializer<List<?>> createSerializer(GenericType<? extends List<?>> type) {
-        return new LinkedListConverter(type.type());
+        return new LinkedListConverter(type.type(), false);
     }
 
     @Override
@@ -59,8 +59,8 @@ class LinkedListBindingFactory extends ListBindingFactory {
 
     private static final class LinkedListConverter extends ListConverter {
 
-        LinkedListConverter(Type type) {
-            super(type);
+        LinkedListConverter(Type type, boolean deserializing) {
+            super(type, deserializing);
         }
 
         @Override

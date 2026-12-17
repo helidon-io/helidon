@@ -52,7 +52,7 @@ import static java.util.function.Predicate.not;
 record ConvertedTypeInfo(TypeName converterType,
                          TypeName originalType,
                          TypeName wildcardsGenerics,
-                         TypeName objectsGenerics,
+                         Map<String, TypeName> converterParameters,
                          boolean nullable,
                          boolean failOnUnknown,
                          Map<String, String> extraProperties,
@@ -60,8 +60,7 @@ record ConvertedTypeInfo(TypeName converterType,
                          Comparator<String> orderedProperties,
                          CreatorInfo creatorInfo,
                          Optional<BuilderInfo> builderInfo,
-                         Optional<PolymorphicInfo> polymorphicInfo,
-                         Map<TypeName, Integer> genericParamsWithIndexes) {
+                         Optional<PolymorphicInfo> polymorphicInfo) {
 
     private static final Set<ElementSignature> IGNORED_METHODS = Set.of(
             // equals, hash code and toString
@@ -99,7 +98,6 @@ record ConvertedTypeInfo(TypeName converterType,
                 .orElse(JsonCodegenOptions.CODEGEN_JSON_ORDER.value(ctx.options()));
         Map<String, JsonProperty.Builder> properties = new LinkedHashMap<>();
         Map<String, Map<String, TypeName>> resolvedGenerics = new LinkedHashMap<>();
-        Map<TypeName, Integer> genericParamsWithIndexes = obtainGenericParamsWithIndexes(typeInfo);
         discoverAllPossibleGenerics(typeInfo, resolvedGenerics, Map.of());
         discoverFields(properties, typeInfo, nullable, resolvedGenerics);
         discoverGetAndSetMethods(properties, typeInfo, recordAccessors, resolvedGenerics);
@@ -132,7 +130,7 @@ record ConvertedTypeInfo(TypeName converterType,
         return new ConvertedTypeInfo(converterTypeName,
                                      typeName,
                                      transformGenerics(typeName, TypeArgument.create("?")),
-                                     transformGenerics(typeName, TypeArgument.create(OBJECT)),
+                                     converterParameters(typeName, jsonProperties, builderInfo, polymorphismInfo),
                                      nullable,
                                      failOnUnknown,
                                      extraProperties,
@@ -140,8 +138,7 @@ record ConvertedTypeInfo(TypeName converterType,
                                      orderComparator,
                                      creatorInfo,
                                      builderInfo,
-                                     polymorphismInfo,
-                                     genericParamsWithIndexes);
+                                     polymorphismInfo);
     }
 
     static boolean needsResolving(TypeName typeName) {
@@ -151,6 +148,54 @@ record ConvertedTypeInfo(TypeName converterType,
             }
         }
         return typeName.generic();
+    }
+
+    TypeName instanceType() {
+        return typeUse(originalType);
+    }
+
+    // Only rename variables in emitted Java types. Property names and runtime lookup still use the entity's variables.
+    TypeName typeUse(TypeName type) {
+        return resolveGenerics(type, converterParameters);
+    }
+
+    private static Map<String, TypeName> converterParameters(TypeName type,
+                                                             Map<String, JsonProperty> properties,
+                                                             Optional<BuilderInfo> builderInfo,
+                                                             Optional<PolymorphicInfo> polymorphismInfo) {
+        if (type.typeArguments().isEmpty()) {
+            return Map.of();
+        }
+        Set<String> reserved = new HashSet<>();
+        reserveTypeNames(type, reserved);
+        builderInfo.ifPresent(builder -> reserveTypeNames(builder.builderType(), reserved));
+        polymorphismInfo.ifPresent(poly -> {
+            poly.aliases().values().forEach(t -> reserveTypeNames(t, reserved));
+            poly.defaultSubtype().ifPresent(t -> reserveTypeNames(t, reserved));
+        });
+        for (JsonProperty property : properties.values()) {
+            property.serializationType().ifPresent(t -> reserveTypeNames(t, reserved));
+            property.deserializationType().ifPresent(t -> reserveTypeNames(t, reserved));
+            property.serializer().ifPresent(t -> reserveTypeNames(t, reserved));
+            property.deserializer().ifPresent(t -> reserveTypeNames(t, reserved));
+        }
+        GeneratedNames names = new GeneratedNames(reserved);
+        Map<String, TypeName> parameters = new HashMap<>();
+        for (TypeName argument : type.typeArguments()) {
+            String name = names.unique("T" + parameters.size());
+            parameters.put(argument.className(), TypeName.createFromGenericDeclaration(name));
+        }
+        return Map.copyOf(parameters);
+    }
+
+    private static void reserveTypeNames(TypeName type, Set<String> reserved) {
+        if (!type.generic()) {
+            reserved.add(type.className());
+            reserved.addAll(type.enclosingNames());
+        }
+        type.typeArguments().forEach(t -> reserveTypeNames(t, reserved));
+        type.upperBounds().forEach(t -> reserveTypeNames(t, reserved));
+        type.lowerBounds().forEach(t -> reserveTypeNames(t, reserved));
     }
 
     private static void discoverExtraProperties(SequencedMap<String, String> extraProperties,
@@ -218,17 +263,6 @@ record ConvertedTypeInfo(TypeName converterType,
 
         boolean classConverterMethods = !typeInfo.elementModifiers().contains(Modifier.ABSTRACT) && defaultSubtype.isEmpty();
         return Optional.of(new PolymorphicInfo(key, defaultSubtype, aliases, classConverterMethods));
-    }
-
-    private static Map<TypeName, Integer> obtainGenericParamsWithIndexes(TypeInfo typeInfo) {
-        //We need to find all the generic parameters of the currently created type. No super types needed.
-        //This is needed for later converter generation, so we can determine a proper index to get the runtime type from
-        List<TypeName> typeArguments = typeInfo.typeName().typeArguments();
-        Map<TypeName, Integer> argumentsWithIndexes = new HashMap<>();
-        for (int i = 0; i < typeArguments.size(); i++) {
-            argumentsWithIndexes.put(typeArguments.get(i), i);
-        }
-        return argumentsWithIndexes;
     }
 
     private static void discoverAllPossibleGenerics(TypeInfo typeInfo,
@@ -527,6 +561,18 @@ record ConvertedTypeInfo(TypeName converterType,
         } else if (creator.accessModifier() == AccessModifier.PRIVATE) {
             throw new CodegenException("Creator has to be non-private", typeInfo);
         }
+        Map<String, TypeName> creatorTypes = resolvedGenerics.getOrDefault(typeInfo.typeName().fqName(), Map.of());
+        if (creatorKind == ElementKind.METHOD && creator.typeName().fqName().equals(typeInfo.typeName().fqName())) {
+            // A static factory declares its own variables, whose positions in the return type bind them to the entity.
+            List<TypeName> returned = creator.typeName().typeArguments();
+            creatorTypes = new HashMap<>(creatorTypes);
+            for (int i = 0; i < returned.size(); i++) {
+                TypeName argument = returned.get(i);
+                if (argument.generic() && !argument.wildcard() && !argument.array()) {
+                    creatorTypes.put(argument.className(), typeInfo.typeName().typeArguments().get(i));
+                }
+            }
+        }
         String creatorMethod = creator.elementName();
         List<String> parameterNames = new ArrayList<>();
         for (TypedElementInfo parameter : creator.parameterArguments()) {
@@ -535,7 +581,7 @@ record ConvertedTypeInfo(TypeName converterType,
             JsonProperty.Builder builder = properties.computeIfAbsent(parameterName, name -> JsonProperty.builder())
                     .usedInCreator(true)
                     .deserializationNameIfNotSet(parameterName)
-                    .deserializationType(resolveGenerics(parameter.typeName(), typeInfo, resolvedGenerics))
+                    .deserializationType(resolveGenerics(parameter.typeName(), creatorTypes))
                     .deserializationName(obtainStringFromAnnotation(parameter, JsonTypes.JSON_PROPERTY))
                     .deserializer(obtainTypeNameFromAnnotation(parameter, JsonTypes.JSON_CONVERTER))
                     .deserializer(obtainTypeNameFromAnnotation(parameter, JsonTypes.JSON_DESERIALIZER));
@@ -547,16 +593,33 @@ record ConvertedTypeInfo(TypeName converterType,
     private static TypeName resolveGenerics(TypeName elementTypeName,
                                             TypeInfo typeInfo,
                                             Map<String, Map<String, TypeName>> resolvedGenerics) {
+        return resolveGenerics(elementTypeName, resolvedGenerics.getOrDefault(typeInfo.typeName().fqName(), Map.of()));
+    }
+
+    private static TypeName resolveGenerics(TypeName elementTypeName, Map<String, TypeName> typeGenerics) {
         if (needsResolving(elementTypeName)) {
+            if (elementTypeName.array()) {
+                TypeName component = resolveGenerics(elementTypeName.componentType().orElseThrow(), typeGenerics);
+                return TypeName.builder(component)
+                        .componentType(component)
+                        .annotations(elementTypeName.annotations())
+                        .array(true)
+                        .build();
+            }
+            if (elementTypeName.wildcard()) {
+                return TypeName.builder(elementTypeName)
+                        .upperBounds(elementTypeName.upperBounds().stream().map(t -> resolveGenerics(t, typeGenerics)).toList())
+                        .lowerBounds(elementTypeName.lowerBounds().stream().map(t -> resolveGenerics(t, typeGenerics)).toList())
+                        .build();
+            }
             if (elementTypeName.generic()) {
-                var typeGenerics = resolvedGenerics.getOrDefault(typeInfo.typeName().fqName(), Map.of());
-                return typeGenerics.getOrDefault(elementTypeName.name(), elementTypeName);
+                return typeGenerics.getOrDefault(elementTypeName.className(), elementTypeName);
             }
             TypeName.Builder builder = TypeName.builder()
                     .from(elementTypeName)
                     .typeArguments(List.of());
             elementTypeName.typeArguments().forEach(
-                    arg -> builder.addTypeArgument(resolveGenerics(arg, typeInfo, resolvedGenerics)));
+                    arg -> builder.addTypeArgument(resolveGenerics(arg, typeGenerics)));
             return builder.build();
         }
         return elementTypeName;
