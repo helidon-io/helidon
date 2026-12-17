@@ -23,6 +23,7 @@ import java.util.List;
 import java.util.concurrent.atomic.AtomicInteger;
 
 import io.helidon.telemetry.logging.LogBridge;
+import io.helidon.telemetry.logging.LogBridgeContext;
 
 import io.opentelemetry.api.common.AttributeKey;
 import io.opentelemetry.api.logs.Severity;
@@ -30,6 +31,8 @@ import io.opentelemetry.api.trace.Span;
 import io.opentelemetry.api.trace.SpanContext;
 import io.opentelemetry.api.trace.TraceFlags;
 import io.opentelemetry.api.trace.TraceState;
+import io.opentelemetry.context.Context;
+import org.apache.logging.log4j.CloseableThreadContext;
 import org.apache.logging.log4j.Level;
 import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.ThreadContext;
@@ -37,6 +40,7 @@ import org.apache.logging.log4j.core.Appender;
 import org.apache.logging.log4j.core.LoggerContext;
 import org.apache.logging.log4j.core.appender.NullAppender;
 import org.apache.logging.log4j.core.config.DefaultConfiguration;
+import org.apache.logging.log4j.core.impl.ContextDataFactory;
 import org.apache.logging.log4j.core.impl.Log4jLogEvent;
 import org.apache.logging.log4j.core.selector.ClassLoaderContextSelector;
 import org.apache.logging.log4j.message.Message;
@@ -59,6 +63,16 @@ class Log4jTelemetryTest {
         } catch (RuntimeException | Error failure) {
             bridge.close();
             throw failure;
+        }
+    }
+
+    private static Log4jLogEvent producedEvent(Context producer, Context applicationMdc) {
+        try (var _ = producer.makeCurrent();
+             var _ = CloseableThreadContext.put("otel.internal.context", "application-owned")) {
+            var builder = Log4jLogEvent.newBuilder().setLevel(Level.ERROR).setMessage(new SimpleMessage("producer-event"));
+            var data = ContextDataFactory.createContextData(builder.build().getContextData());
+            data.putValue("otel.internal.context", applicationMdc);
+            return builder.setContextData(data).build();
         }
     }
 
@@ -241,6 +255,36 @@ class Log4jTelemetryTest {
             appender.append(Log4jLogEvent.newBuilder().setLevel(Level.ERROR).setMessage(new SimpleMessage("unnamed")).build());
             assertThat(support.records.size(), is(1));
             assertThat(support.records.getFirst().getInstrumentationScopeInfo().getName(), is("ROOT"));
+        }
+    }
+
+    @Test
+    void deliveryUnderAnotherSpanPreservesRootProducerContext() {
+        try (var support = new BridgeTestSupport(); var bridge = startBridge(support)) {
+            var logging = (LoggerContext) LogManager.getContext(false);
+            var appender = logging.getConfiguration().getRootLogger().getAppenders().values().stream()
+                    .filter(candidate -> candidate.getName().startsWith("helidon-otel-logging-")).findFirst().orElseThrow();
+            var producerSpan = SpanContext.create("11111111111111111111111111111111", "2222222222222222",
+                                                  TraceFlags.getSampled(), TraceState.getDefault());
+            var deliverySpan = SpanContext.create("33333333333333333333333333333333", "4444444444444444",
+                                                  TraceFlags.getSampled(), TraceState.getDefault());
+            var delivery = LogBridgeContext.withOrigin(Context.root().with(Span.wrap(deliverySpan)),
+                                                       LogBridgeContext.Origin.RUNTIME);
+            var producer = LogBridgeContext.withOrigin(Context.root().with(Span.wrap(producerSpan)),
+                                                       LogBridgeContext.Origin.APPLICATION);
+
+            var root = producedEvent(Context.root(), delivery);
+            var correlated = producedEvent(producer, delivery);
+            try (var _ = delivery.makeCurrent()) {
+                appender.append(root);
+                appender.append(correlated);
+            }
+
+            assertThat(root.getContextData().<Context>getValue("otel.internal.context"), sameInstance(delivery));
+            assertThat(correlated.getContextData().<Context>getValue("otel.internal.context"), sameInstance(delivery));
+            assertThat(support.origins, is(List.of(LogBridgeContext.Origin.UNKNOWN, LogBridgeContext.Origin.APPLICATION)));
+            assertThat(support.records.stream().map(record -> record.getSpanContext()).toList(),
+                       is(List.of(SpanContext.getInvalid(), producerSpan)));
         }
     }
 

@@ -16,6 +16,7 @@
 package io.helidon.telemetry.logging.log4j2;
 
 import java.util.List;
+import java.util.Map;
 import java.util.concurrent.atomic.AtomicInteger;
 
 import io.helidon.telemetry.logging.LogBridgeContext;
@@ -27,10 +28,14 @@ import org.apache.logging.log4j.core.ContextDataInjector;
 import org.apache.logging.log4j.core.config.Property;
 import org.apache.logging.log4j.core.impl.ContextDataFactory;
 import org.apache.logging.log4j.core.impl.Log4jLogEvent;
+import org.apache.logging.log4j.core.impl.ThreadContextDataInjector;
 import org.apache.logging.log4j.core.layout.PatternLayout;
+import org.apache.logging.log4j.core.lookup.ContextMapLookup;
+import org.apache.logging.log4j.core.util.ContextDataProvider;
 import org.apache.logging.log4j.util.ReadOnlyStringMap;
 import org.apache.logging.log4j.util.SortedArrayStringMap;
 import org.apache.logging.log4j.util.StringMap;
+import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.ValueSource;
 
@@ -107,22 +112,59 @@ class LogBridgeContextDataInjectorTest {
         assertThat(LogBridgeContextDataInjector.context(record), sameInstance(producer));
     }
 
+    @Test
+    void nativeLookupIncludesProviderOnlyValues() {
+        var providers = ThreadContextDataInjector.contextDataProviders;
+        ContextDataProvider provider = () -> Map.of("provider-only", "provided");
+        providers.add(provider);
+        try {
+            assertThat(new ContextMapLookup().lookup("provider-only"), is("provided"));
+        } finally {
+            providers.remove(provider);
+        }
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void nativeMdcPreservesApplicationEntries(boolean raw) {
+        var application = Context.root().with(ContextKey.named("application-key"), "application-value");
+        var injector = injector(true, Map.of("helidon.otel.logging.context", "application-owned",
+                                            "otel.internal.context", "also-application-owned",
+                                            "otel.internal.context.1", "first-alternate-owned",
+                                            "application-context", application));
+        var producer = Context.root().with(ContextKey.named("producer"), "value");
+        try (var _ = producer.makeCurrent()) {
+            var data = raw ? injector.rawContextData() : injector.injectContextData(List.of(), new SortedArrayStringMap());
+            var record = event(data);
+            String rendered = PatternLayout.newBuilder().withPattern("%X").build().toSerializable(record);
+            assertThat(rendered, containsString("helidon.otel.logging.context=application-owned"));
+            assertThat(rendered, containsString("otel.internal.context=also-application-owned"));
+            assertThat(rendered, containsString("otel.internal.context.1=first-alternate-owned"));
+            assertThat(record.getContextData().<Context>getValue("application-context"), sameInstance(application));
+            assertThat(LogBridgeContextDataInjector.context(record), sameInstance(producer));
+        }
+    }
+
     private static Log4jLogEvent event(ReadOnlyStringMap data) {
         return Log4jLogEvent.newBuilder().setContextData(ContextDataFactory.createContextData(data)).build();
     }
 
     private static LogBridgeContextDataInjector injector(boolean frozen) {
+        return injector(frozen, Map.of("application", "value"));
+    }
+
+    private static LogBridgeContextDataInjector injector(boolean frozen, Map<String, ?> entries) {
         // Initialize native event machinery before temporarily selecting our test delegate.
         Log4jLogEvent.newBuilder().build();
         var data = new SortedArrayStringMap();
-        data.putValue("application", "value");
+        entries.forEach(data::putValue);
         if (frozen) {
             data.freeze();
         }
         Delegate.data = data;
         String previous = System.setProperty(DELEGATE, Delegate.class.getName());
         try {
-            // Exercise the upstream injector's supported delegate extension point.
+            // Exercise custom native context data through the configured delegate.
             return new LogBridgeContextDataInjector();
         } finally {
             if (previous == null) {

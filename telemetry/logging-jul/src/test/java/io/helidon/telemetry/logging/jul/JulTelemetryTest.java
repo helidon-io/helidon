@@ -56,6 +56,7 @@ import org.junit.jupiter.api.parallel.Resources;
 
 import static org.hamcrest.MatcherAssert.assertThat;
 import static org.hamcrest.Matchers.is;
+import static org.hamcrest.Matchers.nullValue;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 
 class JulTelemetryTest {
@@ -345,6 +346,19 @@ class JulTelemetryTest {
                 assertThat(record.getAttributes().get(AttributeKey.stringKey("exception.type")),
                            is(IllegalStateException.class.getName()));
             }
+        }
+    }
+
+    @Test
+    void exportsAnExceptionWithoutAMessage() {
+        try (var support = new BridgeTestSupport(); var bridge = startBridge(support)) {
+            Logger.getLogger("exception-only").log(Level.WARNING, (String) null, new IllegalStateException("synthetic"));
+
+            assertThat(support.records.size(), is(1));
+            var exported = support.records.getFirst();
+            assertThat(exported.getBodyValue(), nullValue());
+            assertThat(exported.getAttributes().get(AttributeKey.stringKey("exception.type")),
+                       is(IllegalStateException.class.getName()));
         }
     }
 

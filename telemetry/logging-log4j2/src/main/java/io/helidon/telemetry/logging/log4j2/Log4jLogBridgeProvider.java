@@ -89,7 +89,7 @@ public final class Log4jLogBridgeProvider implements LogBridgeProvider {
                         var logger = loggers.computeIfAbsent(loggerName.isEmpty() ? "ROOT" : loggerName,
                                                             context.telemetry().getLogsBridge()::get);
                         if (logger.isEnabled(severity(event.getLevel()), producer)) {
-                            delegate.append(event);
+                            delegate.append(LogBridgeContextDataInjector.forOpenTelemetry(event));
                         }
                     });
                 }

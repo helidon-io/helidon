@@ -101,8 +101,11 @@ final class TelemetryLogHandler extends Handler {
                 .setTimestamp(record.getInstant())
                 .setObservedTimestamp(System.currentTimeMillis(), TimeUnit.MILLISECONDS)
                 .setSeverity(severity)
-                .setSeverityText(record.getLevel().getName())
-                .setBody(formatter.formatMessage(record));
+                .setSeverityText(record.getLevel().getName());
+        String message = formatter.formatMessage(record);
+        if (message != null) {
+            builder.setBody(message);
+        }
         if (record.getLoggerName() != null) {
             builder.setAttribute(LOGGER_NAME, record.getLoggerName());
         }

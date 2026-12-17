@@ -38,6 +38,7 @@ import io.opentelemetry.sdk.logs.SdkLoggerProvider;
 import io.opentelemetry.sdk.logs.data.LogRecordData;
 import io.opentelemetry.sdk.logs.export.LogRecordExporter;
 import io.opentelemetry.sdk.logs.export.SimpleLogRecordProcessor;
+import org.apache.logging.log4j.CloseableThreadContext;
 import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.core.async.AsyncLoggerContext;
 import org.junit.jupiter.api.io.TempDir;
@@ -146,7 +147,8 @@ class Log4jAsyncTest {
             var parent = SpanContext.create("11111111111111111111111111111111", "2222222222222222",
                                             TraceFlags.getSampled(), TraceState.builder().put("vendor", "producer-state").build());
             try (var _ = Span.wrap(parent).makeCurrent();
-                 var _ = LogBridgeContext.withOrigin(Context.current(), LogBridgeContext.Origin.APPLICATION).makeCurrent()) {
+                 var _ = LogBridgeContext.withOrigin(Context.current(), LogBridgeContext.Origin.APPLICATION).makeCurrent();
+                 var _ = CloseableThreadContext.put("otel.internal.context", "application-owned")) {
                 LogManager.getLogger("async-application").error("async-record");
             }
             LogManager.getLogger("async-application").error("async-delivery-barrier");

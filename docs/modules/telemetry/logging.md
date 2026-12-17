@@ -44,16 +44,34 @@ JUL uses the record's logger name as its instrumentation scope, with
 `io.helidon.telemetry.logging` as the fallback for unnamed records. Its fine-grained
 levels retain numerical ordering: `FINEST`, `FINER`, `FINE`, and `CONFIG` map to
 `TRACE`, `DEBUG`, `DEBUG2`, and `DEBUG3`.
-Log4j 2 selects a full-context injector through `log4j2.component.properties`
-at JVM bootstrap. This preserves producer context, including trace state, with
-asynchronous loggers. An application-provided context-data injector must delegate
-to the preview delegation API
-`io.helidon.telemetry.logging.log4j2.LogBridgeContextDataInjector`; changing
-injectors after Log4j initializes is not supported. Captured context is carried
-as opaque values when rendered by ordinary MDC layouts; its keys and values
-are not added to native log output. Optional MDC and source-location attributes are not
-enabled automatically. `System.Logger` records are captured when routed through
-the matching Helidon logging integration.
+`System.Logger` records are captured when routed through the matching Helidon
+logging integration.
+
+### Log4j 2 Bootstrap
+
+Log4j 2 must select Helidon's context-data injector or one that delegates to it
+before Log4j initializes. This preserves producer context and export suppression
+with asynchronous loggers. The adapter supplies a `log4j2.component.properties`
+resource that selects
+`io.helidon.telemetry.logging.log4j2.LogBridgeContextDataInjector`. Make both the
+resource and injector class visible to Log4j at bootstrap. If a parent class
+loader loads Log4j, placing the adapter only in a child application loader can
+leave the resource or class invisible during selection.
+
+If more than one resource sets the injector property, select the intended
+class explicitly with the `log4j2.ContextDataInjector` JVM system property.
+For example, if `com.example.logging.ApplicationContextDataInjector` delegates
+to Helidon's injector, start the JVM with:
+
+```shell
+-Dlog4j2.ContextDataInjector=com.example.logging.ApplicationContextDataInjector
+```
+
+The custom injector must retain Helidon's captured event data and delegate
+native lookups through `getValue`. Captured producer context renders as an
+opaque value in ordinary MDC layouts. Log4j continues to render application MDC
+entries as supplied. The adapter does not enable optional MDC or source-location
+attributes in exported records.
 
 ## Explicit Record Origin
 
@@ -141,13 +159,20 @@ During shutdown:
    SDKs and application-owned logging contexts open.
 
 Start is permitted once, and `active()` reports whether the registration is active.
-A stopped Logback context terminates its registration: it becomes inactive and
-will not attach again after backend restart. Close that registration and create
-a fresh bridge after restarting the backend. A Logback configuration reset
-preserves an active registration. A failed start or stop keeps the registration stopping,
-with reattachment disabled. Stop and close are idempotent after success and
-retryable after failure. Backend configuration reload reattaches an active
-adapter's hook; shutdown removes only integration-owned hooks and listeners.
+A failed start or stop keeps the registration stopping, with reattachment
+disabled. Stop and close are idempotent after success and retryable after
+failure. Shutdown removes only integration-owned hooks and listeners.
+
+If the application configures its backend programmatically, finish the initial
+Log4j 2 configuration or Logback reset and configuration before starting the
+bridge. During normal operation, keep the bridge active across an in-place
+Log4j 2 reconfiguration or Logback reset. The bridge reattaches its hook during
+the backend callback. If a reconfiguration or reset is part of shutdown, stop
+the bridge first so its hook stays detached. Before replacing or stopping the
+native context, shut down the bridge using the sequence above. If the Logback
+context stops first, its registration becomes inactive. Close it and create a
+fresh bridge after restarting the backend.
+
 A standalone JUL `LogManager.reset()` removes handlers without notifying configuration
 listeners: capture stops and `active()` reports false until a configuration read or
 update notifies the registration and restores its handler. The adapter does not
