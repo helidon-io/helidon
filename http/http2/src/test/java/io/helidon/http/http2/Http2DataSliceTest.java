@@ -34,6 +34,7 @@ import io.helidon.http.Status;
 import io.helidon.http.WritableHeaders;
 
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.Timeout;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.CsvSource;
 import org.junit.jupiter.params.provider.ValueSource;
@@ -235,6 +236,7 @@ class Http2DataSliceTest {
     }
 
     @Test
+    @Timeout(10)
     void partialCreditStillUsesOriginalControllerAndCompletesOnce() {
         byte[] bytes = guardedPayload();
         byte[] expected = Arrays.copyOfRange(bytes, OFFSET, OFFSET + LENGTH);
