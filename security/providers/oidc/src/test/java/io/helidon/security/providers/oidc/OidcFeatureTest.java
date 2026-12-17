@@ -262,6 +262,32 @@ class OidcFeatureTest {
         assertThrows(IllegalArgumentException.class, () -> OidcFeature.create(config));
     }
 
+    @TestFactory
+    Stream<DynamicTest> logoutSelectsTenantFromQueryThenCookieThenDefault() {
+        URI namedEndpoint = URI.create("http://idp.example.test/named/logout");
+        TenantConfig namedTenant = TenantConfig.tenantBuilder()
+                .name("named")
+                .clientId("id")
+                .clientSecret("secret")
+                .identityUri(URI.create("http://idp.example.test/identity"))
+                .logoutEndpointUri(namedEndpoint)
+                .signJwk(TEST_KEYS)
+                .oidcMetadataWellKnown(false)
+                .build();
+        Consumer<OidcConfig.Builder> config = builder -> builder.useParam(true)
+                .useCookie(true)
+                .paramTenantName("tenant")
+                .addTenantConfig(namedTenant);
+
+        return Stream.of(
+                dynamicTest("query tenant takes precedence over cookie",
+                            () -> assertLogoutEndpoint("tenant=" + DEFAULT_TENANT_ID, "named", config, DEFAULT_LOGOUT_ENDPOINT)),
+                dynamicTest("missing query tenant falls back to cookie",
+                            () -> assertLogoutEndpoint("state=ok", "named", config, namedEndpoint)),
+                dynamicTest("missing query tenant and cookie fall back to default",
+                            () -> assertLogoutEndpoint("state=ok", DEFAULT_TENANT_ID, config, DEFAULT_LOGOUT_ENDPOINT)));
+    }
+
     @Test
     void testLogoutRejectsInvalidState() throws Exception {
         String state = "probe%0d%0aX-Reproducer:%20injected";
@@ -991,9 +1017,18 @@ class OidcFeatureTest {
         }
     }
 
+    private static void assertLogoutEndpoint(String query,
+                                             String cookieTenant,
+                                             Consumer<OidcConfig.Builder> config,
+                                             URI expectedEndpoint) throws Exception {
+        String response = logoutExchange(query, DEFAULT_LOGOUT_ENDPOINT, ID_TOKEN, true, null, cookieTenant, config, null);
+        assertThat(response, startsWith("HTTP/1.1 307"));
+        assertThat(response, containsString("\r\nLocation: " + expectedEndpoint + "?id_token_hint="));
+    }
+
     private static String logoutFailure(RuntimeException failure,
                                         Consumer<HttpRouting.Builder> routingCustomizer) throws Exception {
-        return logoutResponse("ok",
+        return logoutExchange("state=ok",
                               DEFAULT_LOGOUT_ENDPOINT,
                               ID_TOKEN,
                               true,
@@ -1077,11 +1112,11 @@ class OidcFeatureTest {
                                          String discoveredOrigin,
                                          String tenantName,
                                          Consumer<OidcConfig.Builder> customizer) throws Exception {
-        return logoutResponse(state, logoutEndpoint, idToken, validateResponseHeaders, discoveredOrigin,
+        return logoutExchange("state=" + state, logoutEndpoint, idToken, validateResponseHeaders, discoveredOrigin,
                               tenantName, customizer, null);
     }
 
-    private static String logoutResponse(String state,
+    private static String logoutExchange(String query,
                                          URI logoutEndpoint,
                                          String idToken,
                                          boolean validateResponseHeaders,
@@ -1158,7 +1193,7 @@ class OidcFeatureTest {
                 forwarded = "Forwarded: for=client.example;host=" + discoveredOrigin.substring(schemeSeparator + 3)
                         + ";proto=" + discoveredOrigin.substring(0, schemeSeparator) + "\r\n";
             }
-            output.write(("GET /oidc/logout?state=" + state + " HTTP/1.1\r\n"
+            output.write(("GET /oidc/logout?" + query + " HTTP/1.1\r\n"
                     + "Host: " + host + "\r\n"
                     + forwarded
                     + "Cookie: " + cookies + "\r\n"
