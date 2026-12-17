@@ -44,6 +44,15 @@ class StreamBuffer {
     }
 
     InboundItem poll(Duration timeout) {
+        return poll(timeout, false);
+    }
+
+    // Preserve queued payload-bearing frames. A zero timeout probes only framing already available.
+    InboundItem pollFraming(Duration timeout) {
+        return poll(timeout, true);
+    }
+
+    private InboundItem poll(Duration timeout, boolean framingOnly) {
         RuntimeException failure = this.failure;
         if (failure != null) {
             throw failure;
@@ -52,6 +61,9 @@ class StreamBuffer {
             // Block deque thread when queue is empty
             // avoid CPU burning
             if (!dequeSemaphore.tryAcquire(timeout.toMillis(), TimeUnit.MILLISECONDS)) {
+                if (framingOnly && timeout.isZero()) {
+                    return null;
+                }
                 throw new StreamTimeoutException(stream, streamId, timeout);
             }
         } catch (InterruptedException e) {
@@ -62,6 +74,12 @@ class StreamBuffer {
             failure = this.failure;
             if (failure != null) {
                 throw failure;
+            }
+            InboundItem item = buffer.peek();
+            if (framingOnly && Http2ClientStream.hasPayload(item)) {
+                // Leave payload queued so cancellation returns its flow-control credit.
+                dequeSemaphore.release();
+                return item;
             }
             return buffer.poll();
         } finally {
@@ -87,6 +105,10 @@ class StreamBuffer {
             streamLock.unlock();
             dequeSemaphore.release();
         }
+    }
+
+    RuntimeException failure() {
+        return failure;
     }
 
     int failAndDiscard(RuntimeException failure) {
