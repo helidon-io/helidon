@@ -323,9 +323,6 @@ class Http2ClientConnectionTest {
             try {
                 invalidStream.writeHeaders(requestHeaders(), true);
                 siblingStream.writeHeaders(requestHeaders(), true);
-                assertThat(test.initialWriteNowCallsCompleted.await(TEST_WAIT_TIMEOUT.toMillis(), TimeUnit.MILLISECONDS),
-                           is(true));
-                test.writtenFrames.clear();
 
                 BufferData block = BufferData.create(128);
                 if (name.equals("authority")) {
@@ -349,12 +346,9 @@ class Http2ClientConnectionTest {
                 Http2Exception failure = assertThrows(Http2Exception.class,
                                                       () -> invalidStream.readHeaders(TEST_WAIT_TIMEOUT));
                 assertThat(failure.code(), is(Http2ErrorCode.PROTOCOL));
-                BufferData written = test.writtenFrames.poll(TEST_WAIT_TIMEOUT.toMillis(), TimeUnit.MILLISECONDS);
-                assertThat(written, notNullValue());
-                Http2FrameHeader reset = Http2FrameHeader.create(written);
-                assertThat(reset.type(), is(Http2FrameType.RST_STREAM));
-                assertThat(reset.streamId(), is(invalidStream.streamId()));
-                assertThat(Http2RstStream.create(written).errorCode(), is(Http2ErrorCode.PROTOCOL));
+                Http2FrameData reset = test.awaitWrittenFrame(Http2FrameType.RST_STREAM);
+                assertThat(reset.header().streamId(), is(invalidStream.streamId()));
+                assertThat(Http2RstStream.create(reset.data()).errorCode(), is(Http2ErrorCode.PROTOCOL));
 
                 // Static :status: 200 followed by dynamic table entry 62 (x-sync: ok).
                 test.offerInbound(rawHeaderFrame(siblingStream.streamId(), BufferData.create(new byte[] {(byte) 0x88,

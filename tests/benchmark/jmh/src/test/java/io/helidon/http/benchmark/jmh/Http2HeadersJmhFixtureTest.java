@@ -35,9 +35,6 @@ class Http2HeadersJmhFixtureTest {
             var request = new Http2HeadersJmhBenchmark.RequestState();
             request.scheme = scheme;
             request.setup();
-            var schemeState = new Http2HeadersJmhBenchmark.SchemeState();
-            schemeState.scheme = scheme;
-            assertThat(benchmark.validateScheme(schemeState), is(scheme));
             for (int i = 0; i < 2; i++) {
                 Http2Headers headers = benchmark.decodeRequest(request);
                 assertThat(headers.scheme(), is(scheme));

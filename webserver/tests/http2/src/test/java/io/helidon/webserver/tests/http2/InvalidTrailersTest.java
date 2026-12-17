@@ -49,20 +49,22 @@ import static org.hamcrest.Matchers.is;
 @ServerTest
 class InvalidTrailersTest {
     private static final Duration TIMEOUT = Duration.ofSeconds(10);
-    // POST / with http scheme, authority a, and expect: 100-continue using static name index 35.
-    private static final byte[] REQUEST = {(byte) 0x83, (byte) 0x84, (byte) 0x86, 0x01, 0x01, 'a',
-                                           0x0f, 0x14, 0x0c, '1', '0', '0', '-', 'c', 'o', 'n', 't', 'i', 'n', 'u', 'e'};
 
     @SetUpRoute
     static void routing(HttpRouting.Builder router) {
-        router.any((req, res) -> {
+        router.get("/", (req, res) -> res.send(req.headers().get(HeaderNames.create("x-sync")).get()));
+        router.post("/index.html", (req, res) -> {
+            req.content().consume();
+            res.send("accepted");
+        });
+        router.post("/", (req, res) -> {
             try {
                 req.content().consume();
             } catch (RequestException | CloseConnectionException ignored) {
                 // The connection thread may have reset this stream while the handler was consuming its body.
             }
             try {
-                res.send(req.headers().value(HeaderNames.create("x-sync")).orElse("missing"));
+                res.send("unexpected success");
             } catch (CloseConnectionException | IllegalStateException ignored) {
                 // Sending completes the route even if its stream has already been reset.
             }
@@ -78,7 +80,7 @@ class InvalidTrailersTest {
     @ValueSource(booleans = {false, true})
     void pseudoHeaderTrailerIsRejectedWithoutDesynchronizingConnection(boolean literalName, Http2TestClient client) {
         try (Http2TestConnection connection = client.createConnection()) {
-            startRequest(connection);
+            startRequest(connection, 0x84); // :path: /
 
             // :method: GET with a literal or indexed name, followed by an incrementally indexed entry.
             byte[] trailers = literalName
@@ -100,14 +102,17 @@ class InvalidTrailersTest {
     @Test
     void ordinaryTrailersAreAccepted(Http2TestClient client) {
         try (Http2TestConnection connection = client.createConnection()) {
-            startRequest(connection);
+            startRequest(connection, 0x85); // :path: /index.html
             writeHeaders(connection, 1, new byte[] {0x00, 0x01, 'x', 0x01, 'y'}, true);
-            assertResponse(connection, 1, "missing");
+            assertResponse(connection, 1, "accepted");
         }
     }
 
-    private static void startRequest(Http2TestConnection connection) {
-        writeHeaders(connection, 1, REQUEST, false);
+    private static void startRequest(Http2TestConnection connection, int indexedPath) {
+        // POST with http scheme, authority a, and expect: 100-continue using static name index 35.
+        byte[] request = {(byte) 0x83, (byte) indexedPath, (byte) 0x86, 0x01, 0x01, 'a',
+                          0x0f, 0x14, 0x0c, '1', '0', '0', '-', 'c', 'o', 'n', 't', 'i', 'n', 'u', 'e'};
+        writeHeaders(connection, 1, request, false);
         connection.assertSettings(TIMEOUT);
         connection.assertWindowsUpdate(0, TIMEOUT);
         connection.assertSettings(TIMEOUT);

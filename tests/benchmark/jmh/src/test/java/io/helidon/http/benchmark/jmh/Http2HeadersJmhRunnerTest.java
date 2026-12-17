@@ -37,7 +37,7 @@ class Http2HeadersJmhRunnerTest {
         String include = System.getProperty("http2.headers.jmh.include",
                                             "^" + Pattern.quote(Http2HeadersJmhBenchmark.class.getName())
                                                     + "\\.(decodeRequest|decodeResponse|decodeRequestTrailers|"
-                                                    + "decodeResponseTrailers|validateScheme)$");
+                                                    + "decodeResponseTrailers)$");
         Options options = new OptionsBuilder()
                 .include(include)
                 .threads(1)

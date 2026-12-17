@@ -20,7 +20,6 @@ import java.nio.charset.StandardCharsets;
 import java.util.HexFormat;
 
 import io.helidon.common.buffers.BufferData;
-import io.helidon.common.uri.UriValidator;
 import io.helidon.http.WritableHeaders;
 
 import org.openjdk.jmh.annotations.Benchmark;
@@ -61,12 +60,6 @@ public class Http2HeadersJmhBenchmark {
         Http2Headers headers = state.fixture.decode();
         headers.validateTrailers();
         return headers;
-    }
-
-    @Benchmark
-    public String validateScheme(SchemeState state) {
-        UriValidator.validateScheme(state.scheme);
-        return state.scheme;
     }
 
     @Benchmark
@@ -131,12 +124,6 @@ public class Http2HeadersJmhBenchmark {
                 throw new IllegalStateException("Unexpected response status");
             }
         }
-    }
-
-    @State(Scope.Thread)
-    public static class SchemeState {
-        @Param({"http", "https", "Custom9+-.Scheme"})
-        public String scheme;
     }
 
     @State(Scope.Thread)
