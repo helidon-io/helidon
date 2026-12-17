@@ -16,13 +16,17 @@
 
 package io.helidon.telemetry.otelconfig;
 
+import java.net.MalformedURLException;
 import java.net.URI;
+import java.nio.file.Path;
 import java.time.Duration;
 import java.util.HashMap;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Optional;
 import java.util.Set;
 import java.util.function.Supplier;
+import java.util.regex.Pattern;
 
 import io.helidon.common.Errors;
 import io.helidon.config.Config;
@@ -32,6 +36,7 @@ import io.helidon.config.ConfigValue;
 import io.opentelemetry.api.logs.Severity;
 import io.opentelemetry.sdk.common.InternalTelemetryVersion;
 import io.opentelemetry.sdk.common.export.MemoryMode;
+import io.opentelemetry.sdk.metrics.InstrumentType;
 
 final class TelemetryConfigValidation {
     private TelemetryConfigValidation() {
@@ -45,55 +50,71 @@ final class TelemetryConfigValidation {
         }
         validatePropagators(config.get("propagators"), errors);
 
-        var tracing = config.get("signals.tracing");
-        validateSampler(tracing.get("sampler"), errors);
-        validateLimits(tracing.get("span-limits"), "signals.tracing.span-limits",
-                       List.of("max-attributes", "max-events", "max-links", "max-attributes-per-event",
-                               "max-attributes-per-link", "max-attribute-value-length"), errors);
-        var traceExporters = validateExporters(tracing, "signals.tracing", SpanExporterType.OTLP, errors);
-        validateProcessors(tracing, "signals.tracing", traceExporters, errors);
-
-        var metrics = config.get("signals.metrics");
-        var metricExporters = validateExporters(metrics, "signals.metrics", MetricExporterType.OTLP, errors);
-        validateReaders(metrics, metricExporters, errors);
-        validateViews(metrics, errors);
-
-        var logging = config.get("signals.logging");
-        read(() -> logging.get("minimum-severity").as(Severity.class),
-             "signals.logging.minimum-severity", "must be a severity", errors);
-        for (var key : List.of("enabled", "trace-based")) {
-            read(logging.get(key)::asBoolean, "signals.logging." + key, "must be a boolean", errors);
-        }
-        validateLimits(logging.get("log-limits"), "signals.logging.log-limits",
-                       List.of("max-number-of-attributes", "max-attribute-value-length"), errors);
-        var logExporters = validateExporters(logging, "signals.logging", LogExporterType.OTLP, errors);
-        validateProcessors(logging, "signals.logging", logExporters, errors);
-
+        validateTracing(config.get("signals.tracing"), Set.of(), errors);
+        validateMetrics(config.get("signals.metrics"), Set.of(), errors);
+        validateLogging(config.get("signals.logging"), Set.of(), errors);
         errors.collect().checkValid();
     }
 
-    static void validateExporterNames(Config exporter) {
-        var key = exporter.key();
-        if (key.isRoot() || !"exporters".equals(key.parent().name())) {
-            return;
-        }
-
-        // Standalone signal builders map one exporter at a time. Check the list before mapping the first.
-        var exporters = exporter.root().get(key.parent());
-        var entries = exporters.asNodeList().orElseGet(List::of);
-        if (entries.size() > 1 && key.equals(entries.getFirst().key())) {
-            var errors = Errors.collector();
-            validateExporterNames(entries, exporters.key().toString(), errors);
-            errors.collect().checkValid();
-        }
+    static void validateTracing(Config config, Set<String> configuredExporters) {
+        var errors = Errors.collector();
+        validateTracing(config, configuredExporters, errors);
+        errors.collect().checkValid();
     }
 
-    private static <T extends Enum<T>> Optional<Set<String>> validateExporters(Config config,
-                                                                              String signal,
+    static void validateMetrics(Config config, Set<String> configuredExporters) {
+        var errors = Errors.collector();
+        validateMetrics(config, configuredExporters, errors);
+        errors.collect().checkValid();
+    }
+
+    static void validateLogging(Config config, Set<String> configuredExporters) {
+        var errors = Errors.collector();
+        validateLogging(config, configuredExporters, errors);
+        errors.collect().checkValid();
+    }
+
+    private static void validateTracing(Config config, Set<String> configuredExporters, Errors.Collector errors) {
+        String prefix = fieldPrefix(config);
+        validateSampler(config.get("sampler"), prefix + "sampler", errors);
+        validateLimits(config.get("span-limits"), prefix + "span-limits",
+                       List.of("max-attributes", "max-events", "max-links", "max-attributes-per-event",
+                               "max-attributes-per-link", "max-attribute-value-length"), errors);
+        var exporters = validateExporters(config.get("exporters"), prefix + "exporters", SpanExporterType.OTLP,
+                                          configuredExporters, errors);
+        validateProcessors(config.get("processors"), prefix + "processors", exporters, errors);
+        validateAttributes(config.get("attributes"), prefix + "attributes", errors);
+    }
+
+    private static void validateMetrics(Config config, Set<String> configuredExporters, Errors.Collector errors) {
+        String prefix = fieldPrefix(config);
+        var exporters = validateExporters(config.get("exporters"), prefix + "exporters", MetricExporterType.OTLP,
+                                          configuredExporters, errors);
+        validateReaders(config.get("readers"), prefix + "readers", exporters, errors);
+        validateViews(config.get("views"), prefix + "views", errors);
+        validateAttributes(config.get("attributes"), prefix + "attributes", errors);
+    }
+
+    private static void validateLogging(Config config, Set<String> configuredExporters, Errors.Collector errors) {
+        String prefix = fieldPrefix(config);
+        read(() -> config.get("minimum-severity").as(Severity.class),
+             prefix + "minimum-severity", "must be a severity", errors);
+        for (var key : List.of("enabled", "trace-based")) {
+            read(config.get(key)::asBoolean, prefix + key, "must be a boolean", errors);
+        }
+        validateLimits(config.get("log-limits"), prefix + "log-limits",
+                       List.of("max-number-of-attributes", "max-attribute-value-length"), errors);
+        var exporters = validateExporters(config.get("exporters"), prefix + "exporters", LogExporterType.OTLP,
+                                          configuredExporters, errors);
+        validateProcessors(config.get("processors"), prefix + "processors", exporters, errors);
+        validateAttributes(config.get("attributes"), prefix + "attributes", errors);
+    }
+
+    private static <T extends Enum<T>> Optional<Set<String>> validateExporters(Config exporterNodes,
+                                                                              String field,
                                                                               T otlp,
+                                                                              Set<String> configuredExporters,
                                                                               Errors.Collector errors) {
-        String field = signal + ".exporters";
-        var exporterNodes = config.get("exporters");
         var exporterList = exporterNodes.exists()
                 ? read(exporterNodes::asNodeList, field, "must be a list of configuration entries", errors)
                 : Optional.of(List.<Config>of());
@@ -105,14 +126,20 @@ final class TelemetryConfigValidation {
             var typeNode = exporter.get("type");
             var type = read(() -> typeNode.as(otlp.getDeclaringClass()),
                             entry + ".type", "must be a supported exporter type", errors);
-            if (!typeNode.exists() || type.filter(otlp::equals).isPresent()) {
-                validateOtlpExporter(exporter, entry, errors);
+            boolean usesOtlp = !typeNode.exists() || type.filter(otlp::equals).isPresent();
+            boolean metricExporter = otlp == MetricExporterType.OTLP;
+            if (usesOtlp || metricExporter) {
+                validateOtlpExporter(exporter, entry, usesOtlp, errors);
             }
-            if (otlp == MetricExporterType.OTLP) {
+            if (metricExporter) {
                 validateMetricExporterPreferences(exporter, entry, errors);
             }
         }
-        return names;
+        return names.map(declaredNames -> {
+            var available = new HashSet<>(configuredExporters);
+            available.addAll(declaredNames);
+            return available;
+        });
     }
 
     private static Optional<Set<String>> validateExporterNames(List<Config> exporters,
@@ -138,11 +165,17 @@ final class TelemetryConfigValidation {
         return complete ? Optional.of(Set.copyOf(firstDefinitions.keySet())) : Optional.empty();
     }
 
-    private static void validateOtlpExporter(Config config, String field, Errors.Collector errors) {
-        OtlpExporterConfigSupport.CustomMethods.validateClientTls(config, field + ".client", errors);
+    private static void validateOtlpExporter(Config config, String field, boolean usesOtlp, Errors.Collector errors) {
+        if (usesOtlp) {
+            OtlpExporterConfigSupport.CustomMethods.validateClientTls(config, field + ".client", errors);
+        }
         read(() -> config.get("protocol").as(OtlpExporterProtocolType::from),
              field + ".protocol", "must be http/proto or grpc", errors);
-        read(() -> config.get("endpoint").as(URI.class), field + ".endpoint", "must be a URI", errors);
+        var endpoint = read(() -> config.get("endpoint").as(URI.class), field + ".endpoint", "must be a URI", errors);
+        if (usesOtlp) {
+            endpoint.ifPresent(uri -> validateEndpoint(uri, field + ".endpoint", errors));
+        }
+        read(config.get("headers").detach()::asMap, field + ".headers", "must contain string values", errors);
         read(() -> config.get("compression").as(CompressionType.class),
              field + ".compression", "must be a supported compression type", errors);
         read(() -> config.get("memory-mode").as(MemoryMode.class),
@@ -150,13 +183,73 @@ final class TelemetryConfigValidation {
         read(() -> config.get("internal-telemetry-version").as(InternalTelemetryVersion.class),
              field + ".internal-telemetry-version", "must be a supported internal telemetry version", errors);
         for (var key : List.of("timeout", "connect-timeout")) {
-            read(() -> config.get(key).as(Duration.class), field + "." + key, "must be a duration", errors);
+            if (usesOtlp) {
+                validateDuration(config.get(key), field + "." + key, errors);
+            } else {
+                read(() -> config.get(key).as(Duration.class), field + "." + key, "must be a duration", errors);
+            }
+        }
+        validateRetryPolicy(config.get("retry-policy"), field + ".retry-policy", errors);
+        for (var key : List.of("client.key", "client.certificate", "certificate")) {
+            validateCertificateResource(config.get(key), field + "." + key, errors);
         }
     }
 
-    private static void validateProcessors(Config config, String signal, Optional<Set<String>> names, Errors.Collector errors) {
-        String field = signal + ".processors";
-        var processors = nodes(config.get("processors"), field, errors);
+    private static void validateEndpoint(URI endpoint, String field, Errors.Collector errors) {
+        String scheme = endpoint.getScheme();
+        if (!"http".equals(scheme) && !"https".equals(scheme)) {
+            errors.fatal(field + " must use the http or https scheme");
+            return;
+        }
+        if (endpoint.getHost() == null) {
+            // Match the SDK's URL fallback for hosts that URI does not recognize.
+            try {
+                if (endpoint.toURL().getHost().isEmpty()) {
+                    errors.fatal(field + " must specify a host");
+                }
+            } catch (MalformedURLException _) {
+                errors.fatal(field + " must specify a valid host");
+            }
+        }
+    }
+
+    private static void validateRetryPolicy(Config config, String field, Errors.Collector errors) {
+        var attempts = read(config.get("max-attempts")::asInt, field + ".max-attempts", "must be an integer", errors);
+        if (attempts.filter(value -> value < 2 || value > 5).isPresent()) {
+            errors.fatal(field + ".max-attempts must be between 2 and 5 inclusive");
+        }
+        for (var key : List.of("initial-backoff", "max-backoff")) {
+            var duration = validateDuration(config.get(key), field + "." + key, errors);
+            if (duration.filter(value -> value.isNegative() || value.isZero()).isPresent()) {
+                errors.fatal(field + "." + key + " must be greater than zero");
+            }
+        }
+        var multiplier = read(config.get("max-backoff-multiplier")::asDouble,
+                              field + ".max-backoff-multiplier", "must be a number", errors);
+        if (multiplier.filter(value -> !(value > 0)).isPresent()) {
+            errors.fatal(field + ".max-backoff-multiplier must be greater than zero");
+        }
+    }
+
+    private static void validateCertificateResource(Config config, String field, Errors.Collector errors) {
+        if (!config.exists()) {
+            return;
+        }
+        var sources = List.of("path", "resource-path", "uri", "content-plain", "content");
+        if (sources.stream().noneMatch(key -> config.get(key).exists())) {
+            errors.fatal(field + " must specify path, resource-path, uri, content-plain, or content");
+        }
+        read(() -> config.get("path").as(Path.class), field + ".path", "must be a file path", errors);
+        read(() -> config.get("uri").as(URI.class), field + ".uri", "must be a URI", errors);
+        for (var key : List.of("resource-path", "content-plain", "content", "proxy-host", "description")) {
+            read(config.get(key)::asString, field + "." + key, "must be a string", errors);
+        }
+        read(config.get("proxy-port")::asInt, field + ".proxy-port", "must be an integer", errors);
+        read(config.get("use-proxy")::asBoolean, field + ".use-proxy", "must be a boolean", errors);
+    }
+
+    private static void validateProcessors(Config config, String field, Optional<Set<String>> names, Errors.Collector errors) {
+        var processors = nodes(config, field, errors);
         for (int i = 0; i < processors.size(); i++) {
             String entry = field + "[" + i + "]";
             var processor = processors.get(i);
@@ -173,8 +266,7 @@ final class TelemetryConfigValidation {
                     }
                 }
                 for (var key : List.of("schedule-delay", "timeout")) {
-                    var duration = read(() -> processor.get(key).as(Duration.class),
-                                        entry + "." + key, "must be a duration", errors);
+                    var duration = validateDuration(processor.get(key), entry + "." + key, errors);
                     if (duration.filter(Duration::isNegative).isPresent()) {
                         errors.fatal(entry + "." + key + " must be non-negative");
                     }
@@ -191,15 +283,13 @@ final class TelemetryConfigValidation {
         }
     }
 
-    private static void validateReaders(Config config, Optional<Set<String>> names, Errors.Collector errors) {
-        String field = "signals.metrics.readers";
-        var readers = nodes(config.get("readers"), field, errors);
+    private static void validateReaders(Config config, String field, Optional<Set<String>> names, Errors.Collector errors) {
+        var readers = nodes(config, field, errors);
         for (int i = 0; i < readers.size(); i++) {
             String entry = field + "[" + i + "]";
             var reader = readers.get(i);
             read(() -> reader.get("type").as(MetricReaderType.class), entry + ".type", "must be periodic", errors);
-            var interval = read(() -> reader.get("interval").as(Duration.class),
-                                entry + ".interval", "must be a duration", errors);
+            var interval = validateDuration(reader.get("interval"), entry + ".interval", errors);
             if (interval.filter(value -> value.isZero() || value.isNegative()).isPresent()) {
                 errors.fatal(entry + ".interval must be greater than zero");
             }
@@ -211,18 +301,18 @@ final class TelemetryConfigValidation {
         }
     }
 
-    private static void validateSampler(Config config, Errors.Collector errors) {
+    private static void validateSampler(Config config, String field, Errors.Collector errors) {
         var type = read(() -> config.get("type").as(SamplerType.class),
-                        "signals.tracing.sampler.type", "must be a supported sampler type", errors);
+                        field + ".type", "must be a supported sampler type", errors);
         var paramNode = config.get("param");
-        var param = read(paramNode::asDouble, "signals.tracing.sampler.param", "must be a number", errors);
+        var param = read(paramNode::asDouble, field + ".param", "must be a number", errors);
         if (type.filter(value -> value == SamplerType.TRACEIDRATIO
                 || value == SamplerType.PARENTBASED_TRACEIDRATIO).isPresent()) {
             if (!paramNode.exists()) {
-                errors.fatal("signals.tracing.sampler.param is required for ratio-based sampling");
+                errors.fatal(field + ".param is required for ratio-based sampling");
             }
             if (param.filter(value -> !(value >= 0 && value <= 1)).isPresent()) {
-                errors.fatal("signals.tracing.sampler.param must be between 0 and 1 inclusive");
+                errors.fatal(field + ".param must be between 0 and 1 inclusive");
             }
         }
     }
@@ -251,9 +341,8 @@ final class TelemetryConfigValidation {
         }
     }
 
-    private static void validateViews(Config config, Errors.Collector errors) {
-        String field = "signals.metrics.views";
-        var views = nodes(config.get("views"), field, errors);
+    private static void validateViews(Config config, String field, Errors.Collector errors) {
+        var views = nodes(config, field, errors);
         for (int i = 0; i < views.size(); i++) {
             var view = views.get(i);
             String entry = field + "[" + i + "]";
@@ -262,8 +351,58 @@ final class TelemetryConfigValidation {
             if (limit.isPresent() && limit.get() <= 0) {
                 errors.fatal(limitField + " must be greater than zero");
             }
+            for (var key : List.of("name", "description")) {
+                read(view.get(key)::asString, entry + "." + key, "must be a string", errors);
+            }
+            read(() -> view.get("attribute-filter").as(node -> Pattern.compile(node.asString().get())),
+                 entry + ".attribute-filter", "must be a regular expression", errors);
+            validateInstrumentSelector(view.get("instrument-selector"), entry + ".instrument-selector", errors);
             validateAggregation(view.get("aggregation"), entry + ".aggregation", AggregationType.class, errors);
         }
+    }
+
+    private static void validateInstrumentSelector(Config config, String field, Errors.Collector errors) {
+        if (!config.exists()) {
+            errors.fatal(field + " is required");
+            return;
+        }
+        read(() -> config.get("type").as(InstrumentType.class),
+             field + ".type", "must be a supported instrument type", errors);
+        for (var key : List.of("name", "unit", "meter-name", "meter-version", "meter-schema-url")) {
+            read(config.get(key)::asString, field + "." + key, "must be a string", errors);
+        }
+    }
+
+    private static void validateAttributes(Config config, String field, Errors.Collector errors) {
+        read(config.get("strings").detach()::asMap, field + ".strings", "must contain string values", errors);
+        validateAttributeValues(config.get("booleans"), field + ".booleans", Boolean.class, "a boolean", errors);
+        validateAttributeValues(config.get("longs"), field + ".longs", Long.class, "a long", errors);
+        validateAttributeValues(config.get("doubles"), field + ".doubles", Double.class, "a double", errors);
+    }
+
+    private static <T> void validateAttributeValues(Config config,
+                                                     String field,
+                                                     Class<T> type,
+                                                     String expectedType,
+                                                     Errors.Collector errors) {
+        config.detach().traverse().filter(Config::hasValue)
+                .forEach(node -> read(() -> node.as(type), field + "." + node.key(), "must be " + expectedType, errors));
+    }
+
+    private static String fieldPrefix(Config config) {
+        return config.key().isRoot() ? "" : config.key() + ".";
+    }
+
+    private static Optional<Duration> validateDuration(Config config, String field, Errors.Collector errors) {
+        var duration = read(() -> config.as(Duration.class), field, "must be a duration", errors);
+        duration.ifPresent(value -> {
+            try {
+                value.toNanos();
+            } catch (ArithmeticException _) {
+                errors.fatal(field + " must fit in a signed 64-bit count of nanoseconds");
+            }
+        });
+        return duration;
     }
 
     private static void validateMetricExporterPreferences(Config config, String field, Errors.Collector errors) {

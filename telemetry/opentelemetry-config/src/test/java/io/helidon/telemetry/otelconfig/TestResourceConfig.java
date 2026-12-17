@@ -430,6 +430,121 @@ class TestResourceConfig {
     }
 
     @Test
+    void testStandaloneLoggingReportsErrorsBeforeMapping() {
+        var config = Config.just(ConfigSources.create(
+                """
+                        minimum-severity: invalid
+                        log-limits:
+                          max-number-of-attributes: -1
+                        exporters:
+                          - endpoint: https:/missing-host
+                            retry-policy:
+                              max-attempts: 1
+                              max-backoff: PT0S
+                        processors:
+                          - type: simple
+                            exporters: [first, second]
+                        attributes:
+                          longs:
+                            requests: invalid
+                        """,
+                MediaTypes.APPLICATION_YAML));
+
+        var failure = assertThrows(Errors.ErrorMessagesException.class,
+                                   () -> OpenTelemetryLoggingConfig.builder().config(config));
+        assertAll(
+                () -> assertThat(failure.getMessages(), hasSize(8)),
+                () -> assertThat(failure.getMessage(), containsString("minimum-severity must be a severity")),
+                () -> assertThat(failure.getMessage(), containsString("log-limits.max-number-of-attributes")),
+                () -> assertThat(failure.getMessage(), containsString("exporters[0].endpoint must specify a host")),
+                () -> assertThat(failure.getMessage(), containsString("exporters[0].retry-policy.max-attempts")),
+                () -> assertThat(failure.getMessage(), containsString("exporters[0].retry-policy.max-backoff")),
+                () -> assertThat(failure.getMessage(), containsString("processors[0].exporters[0] must reference")),
+                () -> assertThat(failure.getMessage(), containsString("processors[0].exporters[1] must reference")),
+                () -> assertThat(failure.getMessage(), containsString("attributes.longs.requests must be a long")));
+    }
+
+    @Test
+    void testStandaloneTracingReportsErrorsBeforeMapping() {
+        var config = Config.just(ConfigSources.create(
+                """
+                        sampler:
+                          type: invalid
+                        span-limits:
+                          max-attributes-per-event: -1
+                        exporters:
+                          - name: local
+                            type: console
+                          - name: local
+                            type: console
+                        processors:
+                          - type: batch
+                            exporters: [missing]
+                        """,
+                MediaTypes.APPLICATION_YAML));
+
+        var failure = assertThrows(Errors.ErrorMessagesException.class, () -> OpenTelemetryTracingConfig.create(config));
+        assertAll(
+                () -> assertThat(failure.getMessages(), hasSize(4)),
+                () -> assertThat(failure.getMessage(), containsString("sampler.type must be a supported sampler type")),
+                () -> assertThat(failure.getMessage(), containsString("span-limits.max-attributes-per-event")),
+                () -> assertThat(failure.getMessage(), containsString("exporters[1].name must be unique")),
+                () -> assertThat(failure.getMessage(), containsString("processors[0].exporters[0] must reference")));
+    }
+
+    @Test
+    void testStandaloneMetricsReportsErrorsBeforeMapping() {
+        var config = Config.just(ConfigSources.create(
+                """
+                        readers:
+                          - exporter: missing
+                            interval: invalid
+                        exporters:
+                          - type: console
+                            temporality-preference: invalid
+                        views:
+                          - aggregation:
+                              type: sum
+                            attribute-filter: '['
+                            cardinality-limit: 0
+                        """,
+                MediaTypes.APPLICATION_YAML));
+
+        var failure = assertThrows(Errors.ErrorMessagesException.class, () -> OpenTelemetryMetricsConfig.create(config));
+        assertAll(
+                () -> assertThat(failure.getMessages(), hasSize(6)),
+                () -> assertThat(failure.getMessage(), containsString("readers[0].interval must be a duration")),
+                () -> assertThat(failure.getMessage(), containsString("readers[0].exporter must reference")),
+                () -> assertThat(failure.getMessage(), containsString("exporters[0].temporality-preference")),
+                () -> assertThat(failure.getMessage(), containsString("views[0].attribute-filter must be a regular expression")),
+                () -> assertThat(failure.getMessage(), containsString("views[0].instrument-selector is required")),
+                () -> assertThat(failure.getMessage(), containsString("views[0].cardinality-limit must be greater than zero")));
+    }
+
+    @Test
+    void testStandaloneMetricsCanReferenceProgrammaticExporter() {
+        var config = Config.just(ConfigSources.create(
+                """
+                        readers:
+                          - exporter: local
+                        """,
+                MediaTypes.APPLICATION_YAML));
+        var exporter = new CapturingMetricExporter();
+        var metrics = OpenTelemetryMetricsConfig.builder()
+                .putExporter("local", exporter)
+                .config(config)
+                .build();
+        var telemetry = OpenTelemetryConfig.builder().service("test-otel").metrics(metrics).buildPrototype();
+
+        try (var sdk = telemetry.openTelemetrySdk()) {
+            sdk.getMeter("test").counterBuilder("test-counter").build().add(1);
+            sdk.getSdkMeterProvider().forceFlush().join(5, TimeUnit.SECONDS);
+        }
+
+        assertThat(exporter.resource().getAttribute(ServiceAttributes.SERVICE_NAME), is("test-otel"));
+    }
+
+    @Test
     void testOmittedResourceSettingsPreserveDefaults() {
         var spanExporter = new CapturingSpanExporter();
         var telemetryConfig = OpenTelemetryConfig.builder()

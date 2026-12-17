@@ -32,6 +32,10 @@ class OpenTelemetryLoggingConfigSupport {
     private OpenTelemetryLoggingConfigSupport() {
     }
 
+    static void validateConfiguration(OpenTelemetryLoggingConfig.BuilderBase<?, ?> builder, Config config) {
+        TelemetryConfigValidation.validateLogging(config, builder.exporterConfigs().keySet());
+    }
+
     static class BuilderDecorator implements Prototype.BuilderDecorator<OpenTelemetryLoggingConfig.BuilderBase<?, ?>> {
 
         @Override
@@ -76,7 +80,6 @@ class OpenTelemetryLoggingConfigSupport {
 
         @Prototype.ConfigFactoryMethod
         static LogRecordExporter createLogRecordExporter(Config config) {
-            TelemetryConfigValidation.validateExporterNames(config);
             return OtlpExporterConfigSupport.CustomMethods.createLogRecordExporter(config);
         }
 

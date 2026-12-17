@@ -35,7 +35,7 @@ import io.opentelemetry.sdk.logs.export.LogRecordExporter;
  * OpenTelemetry defaults.
  */
 @Api.Preview
-@Prototype.Configured
+@Prototype.Configured(validator = OpenTelemetryLoggingConfigSupport.class)
 @Prototype.Blueprint(decorator = OpenTelemetryLoggingConfigSupport.BuilderDecorator.class)
 @Prototype.CustomMethods(OpenTelemetryLoggingConfigSupport.CustomMethods.class)
 interface OpenTelemetryLoggingConfigBlueprint {

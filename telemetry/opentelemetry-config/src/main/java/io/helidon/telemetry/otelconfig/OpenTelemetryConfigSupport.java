@@ -47,6 +47,10 @@ final class OpenTelemetryConfigSupport {
     private OpenTelemetryConfigSupport() {
     }
 
+    static void validateConfiguration(OpenTelemetryConfig.BuilderBase<?, ?> builder, Config config) {
+        TelemetryConfigValidation.validate(config);
+    }
+
     private static OpenTelemetrySdk noopOpenTelemetrySdk() {
         return OpenTelemetrySdk.builder().build();
     }
@@ -215,12 +219,6 @@ final class OpenTelemetryConfigSupport {
     static class CustomMethods {
 
         private CustomMethods() {
-        }
-
-        @Prototype.ConfigFactoryMethod("configValidated")
-        static boolean validateConfiguration(Config config) {
-            TelemetryConfigValidation.validate(config);
-            return true;
         }
 
         /**

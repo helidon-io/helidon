@@ -220,6 +220,15 @@ public final class Prototype {
          * @return whether to include this type in generated configuration metadata
          */
         boolean metadata() default true;
+
+        /**
+         * Optional type with a static {@code validateConfiguration(builder, config)} method. The generated
+         * builder calls the method before applying any values from the configuration node. The parameters
+         * must accept the generated builder base and {@code io.helidon.config.Config}, respectively.
+         *
+         * @return type declaring the configuration validator
+         */
+        Class<?> validator() default Configured.class;
     }
 
     /**

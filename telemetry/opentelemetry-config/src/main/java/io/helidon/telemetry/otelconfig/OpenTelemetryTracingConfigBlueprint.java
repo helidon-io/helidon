@@ -34,7 +34,7 @@ import io.opentelemetry.sdk.trace.samplers.Sampler;
  * OpenTelemetry tracer settings. Optional values left unspecified in the configuration defer to the OpenTelemetry defaults.
  */
 @Api.Preview
-@Prototype.Configured
+@Prototype.Configured(validator = OpenTelemetryTracingConfigSupport.class)
 @Prototype.Blueprint(decorator = OpenTelemetryTracingConfigSupport.BuilderDecorator.class)
 @Prototype.CustomMethods(OpenTelemetryTracingConfigSupport.CustomMethods.class)
 interface OpenTelemetryTracingConfigBlueprint {

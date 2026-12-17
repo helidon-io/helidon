@@ -31,21 +31,10 @@ import io.opentelemetry.sdk.OpenTelemetrySdk;
  */
 @Api.Preview
 @Prototype.Blueprint(decorator = OpenTelemetryConfigSupport.BuildDecorator.class)
-@Prototype.Configured("telemetry")
+@Prototype.Configured(value = "telemetry", validator = OpenTelemetryConfigSupport.class)
 @Prototype.CustomMethods(OpenTelemetryConfigSupport.CustomMethods.class)
 @Prototype.IncludeDefaultMethods("resource")
 interface OpenTelemetryConfigBlueprint extends Prototype.Factory<HelidonOpenTelemetry> {
-
-    /**
-     * Records validation of the configuration node before the generated builder reads individual settings.
-     *
-     * @hidden internal use only
-     * @return whether configuration validation completed
-     */
-    @Option.Configured(merge = true, metadata = false)
-    @Option.Access("")
-    @Option.Redundant
-    boolean configValidated();
 
     /**
      * Service name used in sending telemetry data to the collector.

@@ -28,6 +28,13 @@ import io.opentelemetry.sdk.trace.samplers.Sampler;
 
 class OpenTelemetryTracingConfigSupport {
 
+    private OpenTelemetryTracingConfigSupport() {
+    }
+
+    static void validateConfiguration(OpenTelemetryTracingConfig.BuilderBase<?, ?> builder, Config config) {
+        TelemetryConfigValidation.validateTracing(config, builder.exporterConfigs().keySet());
+    }
+
     static class BuilderDecorator implements Prototype.BuilderDecorator<OpenTelemetryTracingConfig.BuilderBase<?, ?>> {
 
         @Override
@@ -80,7 +87,6 @@ class OpenTelemetryTracingConfigSupport {
 
         @Prototype.ConfigFactoryMethod("exporterConfigs")
         static SpanExporter createExporterConfigs(Config config) {
-            TelemetryConfigValidation.validateExporterNames(config);
             return OtlpExporterConfigSupport.CustomMethods.createSpanExporter(config);
         }
 

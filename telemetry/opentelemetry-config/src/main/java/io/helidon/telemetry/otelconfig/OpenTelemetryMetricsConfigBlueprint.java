@@ -32,7 +32,7 @@ import io.opentelemetry.sdk.metrics.export.MetricReader;
  * OpenTelemetry metrics settings.
  */
 @Api.Preview
-@Prototype.Configured
+@Prototype.Configured(validator = OpenTelemetryMetricsConfigSupport.class)
 @Prototype.Blueprint(decorator = OpenTelemetryMetricsConfigSupport.BuilderDecorator.class)
 @Prototype.CustomMethods(OpenTelemetryMetricsConfigSupport.CustomMethods.class)
 interface OpenTelemetryMetricsConfigBlueprint {

@@ -52,6 +52,10 @@ class OpenTelemetryMetricsConfigSupport {
     private OpenTelemetryMetricsConfigSupport() {
     }
 
+    static void validateConfiguration(OpenTelemetryMetricsConfig.BuilderBase<?, ?> builder, Config config) {
+        TelemetryConfigValidation.validateMetrics(config, builder.exporters().keySet());
+    }
+
     static void validateReaderExporter(Optional<String> reference, Set<String> exporters, String field, Errors.Collector errors) {
         if (reference.isPresent() && !exporters.contains(reference.get())) {
             errors.fatal(field + " must reference a configured exporter");
@@ -205,7 +209,6 @@ class OpenTelemetryMetricsConfigSupport {
 
         @Prototype.ConfigFactoryMethod
         public static MetricExporter createExporter(Config config) {
-            TelemetryConfigValidation.validateExporterNames(config);
             var type = config.get("type").as(MetricExporterType.class).orElse(MetricExporterType.OTLP);
             if (type == MetricExporterType.OTLP) {
                 OtlpExporterConfigSupport.CustomMethods.validateClientTls(config);
