@@ -36,7 +36,7 @@ class Http2HeadersJmhRunnerTest {
     void runExactBenchmarks() throws RunnerException {
         String include = System.getProperty("http2.headers.jmh.include",
                                             "^" + Pattern.quote(Http2HeadersJmhBenchmark.class.getName())
-                                                    + "\\.(decodeRequest|decodeResponse|validateScheme)$");
+                                                    + "\\.(decodeRequest|decodeResponse)$");
         Options options = new OptionsBuilder()
                 .include(include)
                 .threads(1)

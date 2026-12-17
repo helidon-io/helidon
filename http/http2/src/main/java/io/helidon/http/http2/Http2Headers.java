@@ -530,6 +530,9 @@ public class Http2Headers {
      */
     @Api.Internal
     public void write(DynamicTable table, Http2HuffmanEncoder huffman, BufferData growingBuffer) {
+        if (pseudoHeaders.invalidStatus) {
+            throw new Http2Exception(Http2ErrorCode.PROTOCOL, "Invalid :status pseudo header");
+        }
         int initialBufferSize = growingBuffer.available();
         table.beginEncoding();
         try {

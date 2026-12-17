@@ -277,10 +277,10 @@ Use separate matched JFR allocation and scheduling/lock profiles to inspect the 
 waits, watchdog workers, and fixture-barrier waits. This workload does not measure TLS, remote-network latency, or gRPC
 serialization, and reports no fairness or independent-arrival latency metric.
 
-## HTTP/2 header decoding and scheme validation
+## HTTP/2 header decoding and validation
 
-`Http2HeadersJmhBenchmark` measures pre-encoded HPACK request and response decoding together with semantic validation,
-and separately measures URI scheme validation. Requests cover `http`, `https`, and a custom scheme; responses cover
+`Http2HeadersJmhBenchmark` measures pre-encoded HPACK request and response decoding together with semantic validation.
+Requests cover `http`, `https`, and a custom scheme. Responses cover
 status 200 and 299. The common request fields use static indexes; custom scheme and status 299 values use indexed names
 with literal values. The fixtures do not insert dynamic-table entries. Decoding reuses thread-local input buffers and
 decoder state, and includes the allocations performed by decoding and validation. Encoding, TCP, TLS, and routing are
