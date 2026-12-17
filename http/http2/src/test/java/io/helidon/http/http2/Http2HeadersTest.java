@@ -134,7 +134,7 @@ class Http2HeadersTest {
     }
 
     @ParameterizedTest
-    @ValueSource(strings = {"", "1http", "+http", ".http", "-http", "ht_tp", "http:", "ht tp"})
+    @ValueSource(strings = {"", "1http", "+http", ".http", "-http", "ht_tp", "http:", "ht tp", "\u00e9", "h\u00e9"})
     void requestRejectsInvalidSchemeAfterDecodingEntireHeaderBlock(String scheme) {
         for (String encoded : new String[] {literalWithIndexedName(6, scheme),
                 literalWithNewName(":scheme", scheme)}) {
