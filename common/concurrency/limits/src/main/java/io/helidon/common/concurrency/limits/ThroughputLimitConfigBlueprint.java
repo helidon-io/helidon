@@ -56,7 +56,7 @@ interface ThroughputLimitConfigBlueprint extends Prototype.Factory<ThroughputLim
     /**
      * Number of operations to allow during the relevant time window.
      * Defaults to {@value ThroughputLimit#DEFAULT_AMOUNT}.
-     * When set to {@code 0}, we switch to unlimited.
+     * When set to {@code 0}, execution is unlimited unless a supplied semaphore limits concurrency.
      *
      * @return number of permits
      */
@@ -118,10 +118,13 @@ interface ThroughputLimitConfigBlueprint extends Prototype.Factory<ThroughputLim
 
     /**
      * Explicitly configured semaphore.
-     * Note that if this is set, all other configuration is ignored.
+     * With an amount of {@code 0}, each accepted operation holds one permit until work completes.
+     * With a positive amount, permits are replenished by the configured rate-limiting algorithm.
      *
      * @return semaphore instance
+     * @deprecated use {@link FixedLimit} for concurrency limiting, or configure a throughput amount and duration
      */
+    @Deprecated(since = "28.0.0")
     Optional<Semaphore> semaphore();
 
     /**

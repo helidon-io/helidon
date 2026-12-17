@@ -34,6 +34,7 @@ import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.CsvSource;
 import org.junit.jupiter.params.provider.EnumSource;
+import org.junit.jupiter.params.provider.ValueSource;
 
 import static org.hamcrest.CoreMatchers.is;
 import static org.hamcrest.MatcherAssert.assertThat;
@@ -42,9 +43,41 @@ import static org.hamcrest.Matchers.hasSize;
 import static org.hamcrest.Matchers.lessThanOrEqualTo;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 
+@SuppressWarnings("deprecation")
 public class ThroughputLimitTest {
     private static final int TEST_TIMEOUT_SECONDS = 10;
     private static final int RELEASE_TIMEOUT_SECONDS = 30;
+
+    @Test
+    void suppliedSemaphoreLimitsConcurrentWork() throws Exception {
+        var semaphore = new Semaphore(1);
+        var limiter = ThroughputLimit.create(semaphore);
+
+        assertSuppliedSemaphore(limiter, semaphore);
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void zeroRateBuilderUsesSuppliedSemaphore(boolean explicitZero) throws Exception {
+        var semaphore = new Semaphore(1);
+        var builder = ThroughputLimit.builder().semaphore(semaphore);
+        if (explicitZero) {
+            builder.amount(0);
+        }
+
+        assertSuppliedSemaphore(builder.build(), semaphore);
+    }
+
+    @Test
+    void emptySuppliedSemaphoreWaitsForExternalRelease() throws Exception {
+        var semaphore = new Semaphore(0);
+        var limiter = ThroughputLimit.create(semaphore);
+
+        assertThat("An empty supplied semaphore rejects work", limiter.tryAcquireOutcome(false).disposition(),
+                   is(LimitAlgorithm.Outcome.Disposition.REJECTED));
+        semaphore.release();
+        assertSuppliedSemaphore(limiter, semaphore);
+    }
 
     @Test
     public void testUnlimited() throws InterruptedException {
@@ -761,6 +794,16 @@ public class ThroughputLimitTest {
         assertThat(algorithm + " queued request", outcome.disposition(), is(LimitAlgorithm.Outcome.Disposition.ACCEPTED));
         assertThat(outcome.timing(), is(LimitAlgorithm.Outcome.Timing.DEFERRED));
         ((LimitAlgorithm.Outcome.Accepted) outcome).token().success();
+    }
+
+    private void assertSuppliedSemaphore(ThroughputLimit limiter, Semaphore semaphore) throws Exception {
+        limiter.call(() -> {
+            assertThat("Work holds the supplied permit", semaphore.availablePermits(), is(0));
+            assertThat("Further work is rejected while the permit is held", limiter.tryAcquireOutcome(false).disposition(),
+                       is(LimitAlgorithm.Outcome.Disposition.REJECTED));
+            return null;
+        });
+        assertThat("Completing work returns the supplied permit", semaphore.availablePermits(), is(1));
     }
 
     private void assertAccepted(ThroughputLimit limiter, int count) {
