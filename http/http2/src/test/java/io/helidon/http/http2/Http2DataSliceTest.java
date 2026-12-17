@@ -265,8 +265,9 @@ class Http2DataSliceTest {
     private static byte[] guardedPayload() {
         byte[] bytes = new byte[LENGTH + 2 * OFFSET];
         Arrays.fill(bytes, (byte) 90);
+        // Include the high byte of the offset so the 8 KiB and 16 KiB ranges have distinct contents.
         for (int i = 0; i < LENGTH; i++) {
-            bytes[OFFSET + i] = (byte) (i * 31 + 7);
+            bytes[OFFSET + i] = (byte) (i ^ (i >>> Byte.SIZE));
         }
         return bytes;
     }
