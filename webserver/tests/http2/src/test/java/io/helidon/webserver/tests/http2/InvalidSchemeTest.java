@@ -81,7 +81,7 @@ class InvalidSchemeTest {
 
             // Refer to the dynamic entry inserted after the invalid pseudo-header.
             writeHeaders(connection, 3, new byte[] {(byte) 0x82, (byte) 0x84, (byte) 0x86, 0x01, 0x01, 'a', (byte) 0xbe});
-            assertThat(connection.assertHeaders(3, TIMEOUT).status(), is(Status.OK_200));
+            assertThat(ResetPingSupport.headers(connection, 3, TIMEOUT).status(), is(Status.OK_200));
             byte[] body = connection.assertNextFrame(Http2FrameType.DATA, TIMEOUT).data().readBytes();
             assertThat(new String(body, StandardCharsets.UTF_8), is("ok"));
             assertThat(INVOCATIONS.get(), is(1));
