@@ -16,20 +16,27 @@
 
 package io.helidon.json.tests;
 
+import java.io.Serializable;
 import java.lang.reflect.Modifier;
 import java.util.List;
 import java.util.Map;
 
 import io.helidon.common.GenericType;
+import io.helidon.json.JsonParser;
 import io.helidon.json.binding.Json;
 import io.helidon.json.binding.JsonBinding;
+import io.helidon.json.binding.JsonBindingException;
+import io.helidon.json.binding.JsonDeserializer;
 import io.helidon.testing.junit5.Testing;
 
+import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.EnumSource;
 
 import static org.hamcrest.MatcherAssert.assertThat;
+import static org.hamcrest.Matchers.containsString;
 import static org.hamcrest.Matchers.is;
+import static org.junit.jupiter.api.Assertions.assertThrows;
 
 @Testing.Test
 public class GenericClassesTest {
@@ -254,6 +261,153 @@ public class GenericClassesTest {
         var value = new Value<>("one", 2);
         String json = method.serialize(jsonBinding, value, type);
         assertThat(method.deserialize(jsonBinding, json, type), is(value));
+    }
+
+    @ParameterizedTest
+    @EnumSource(BindingMethod.class)
+    void usesAnnotatedDeserializerForAssignableTypeArguments(BindingMethod method) {
+        String json = "{\"value\":\"hello\"}";
+        var strings = new GenericType<Annotated<String>>() { };
+        var objects = new GenericType<Annotated<Object>>() { };
+        var sequences = new GenericType<Annotated<CharSequence>>() { };
+
+        assertThat(method.deserialize(jsonBinding, json, strings).value, is("custom-hello"));
+        assertThat(method.deserialize(jsonBinding, json, objects).value, is("custom-hello"));
+        assertThat(method.deserialize(jsonBinding, json, sequences).value, is("custom-hello"));
+        assertThat(method.deserialize(jsonBinding, "{\"value\":null}", strings).value, is("custom-null"));
+    }
+
+    @Test
+    void rejectsIncompatibleDeserializerDuringConfiguration() {
+        var integers = new GenericType<Annotated<Integer>>() { };
+        var binding = JsonBinding.create();
+
+        for (int i = 0; i < 2; i++) {
+            JsonBindingException error = assertThrows(JsonBindingException.class, () -> binding.deserialize("{}", integers));
+            assertThat(error.getMessage(), containsString("value"));
+            assertThat(error.getMessage(), containsString("java.lang.Integer"));
+            assertThat(error.getMessage(), containsString("java.lang.String"));
+        }
+        Annotated<Integer> bean = new Annotated<>();
+        bean.value = 42;
+        assertThat(binding.serialize(bean, integers), is("{\"value\":42}"));
+    }
+
+    @Test
+    void rejectsIncompatibleDeserializerInNestedBindingsOnEveryAttempt() {
+        var binding = JsonBinding.create();
+        var type = new GenericType<List<Annotated<Integer>>>() { };
+        for (int i = 0; i < 2; i++) {
+            assertThrows(JsonBindingException.class, () -> binding.deserialize("[]", type));
+        }
+    }
+
+    @Test
+    void checksParameterizedDeserializerArguments() {
+        var strings = new GenericType<AnnotatedList<String>>() { };
+        var integers = new GenericType<AnnotatedList<Integer>>() { };
+        var json = "{\"values\":\"hello\"}";
+
+        assertThat(jsonBinding.deserialize(json, strings).values(), is(List.of("hello")));
+        JsonBindingException error = assertThrows(JsonBindingException.class, () -> jsonBinding.deserialize("{}", integers));
+        assertThat(error.getMessage(), containsString("java.util.List<java.lang.Integer>"));
+        assertThat(error.getMessage(), containsString("java.util.List<java.lang.String>"));
+    }
+
+    @Test
+    void configuresOnlyTheRequestedDirectionForNestedGenericBindings() {
+        var binding = JsonBinding.create();
+        var input = new GenericType<List<Envelope<Annotated<CharSequence>>>>() { };
+        var output = new GenericType<List<Envelope<Annotated<Integer>>>>() { };
+
+        var values = binding.deserialize("[{\"value\":{\"value\":\"hello\"}}]", input);
+        assertThat(values.getFirst().value().value, is("custom-hello"));
+        Annotated<Integer> bean = new Annotated<>();
+        bean.value = 42;
+        assertThat(binding.serialize(List.of(new Envelope<>(bean)), output), is("[{\"value\":{\"value\":42}}]"));
+    }
+
+    @Test
+    void checksWildcardBoundsOnAnnotatedProperties() {
+        var compatible = new GenericType<AnnotatedWildcard<CharSequence>>() { };
+        var incompatible = new GenericType<AnnotatedWildcard<Number>>() { };
+        var bounded = new GenericType<AnnotatedNumber<?>>() { };
+        var explicit = new GenericType<AnnotatedNumber<? extends Serializable>>() { };
+        var boundedList = new GenericType<AnnotatedBoundedList<?>>() { };
+
+        assertThat(jsonBinding.deserialize("{\"values\":\"hello\"}", compatible).values().getFirst(), is("hello"));
+        assertThrows(JsonBindingException.class, () -> jsonBinding.deserialize("{}", incompatible));
+        assertThrows(JsonBindingException.class, () -> jsonBinding.deserialize("{}", bounded));
+        assertThrows(JsonBindingException.class, () -> jsonBinding.deserialize("{}", explicit));
+        assertThrows(JsonBindingException.class, () -> jsonBinding.deserialize("{}", boundedList));
+    }
+
+    @Test
+    void preservesLowerBoundAlongsideDeclaredUpperBound() {
+        var compatible = new GenericType<AnnotatedSequence<? super String>>() { };
+        var incompatible = new GenericType<AnnotatedSequence<? super StringBuilder>>() { };
+
+        assertThat(jsonBinding.deserialize("{\"values\":\"hello\"}", compatible).values().getFirst(), is("hello"));
+        assertThrows(JsonBindingException.class, () -> jsonBinding.deserialize("{}", incompatible));
+    }
+
+    @Json.Entity
+    record AnnotatedSequence<T extends CharSequence>(@Json.Deserializer(StringListDeserializer.class) List<T> values) {
+    }
+
+    @Json.Entity
+    record AnnotatedWildcard<T>(@Json.Deserializer(StringListDeserializer.class) List<? extends T> values) {
+    }
+
+    @Json.Entity
+    static class AnnotatedNumber<T extends Number> {
+        @Json.Deserializer(StringValueDeserializer.class)
+        T number;
+    }
+
+    @Json.Entity
+    static class AnnotatedBoundedList<T extends List<Integer>> {
+        @Json.Deserializer(StringListDeserializer.class)
+        T values;
+    }
+
+    @Json.Entity
+    static class Annotated<T> {
+        @Json.Deserializer(StringValueDeserializer.class)
+        T value;
+    }
+
+    @Json.Entity
+    record AnnotatedList<T>(@Json.Deserializer(StringListDeserializer.class) List<T> values) {
+    }
+
+    static class StringValueDeserializer implements JsonDeserializer<String> {
+        @Override
+        public String deserialize(JsonParser parser) {
+            return "custom-" + parser.readString();
+        }
+
+        @Override
+        public String deserializeNull() {
+            return "custom-null";
+        }
+
+        @Override
+        public GenericType<String> type() {
+            return GenericType.STRING;
+        }
+    }
+
+    static class StringListDeserializer implements JsonDeserializer<List<String>> {
+        @Override
+        public List<String> deserialize(JsonParser parser) {
+            return List.of(parser.readString());
+        }
+
+        @Override
+        public GenericType<List<String>> type() {
+            return new GenericType<>() { };
+        }
     }
 
     @Json.Entity

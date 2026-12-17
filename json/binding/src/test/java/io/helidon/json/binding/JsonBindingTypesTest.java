@@ -16,15 +16,19 @@
 
 package io.helidon.json.binding;
 
+import java.util.ArrayList;
+import java.util.Collection;
 import java.util.List;
 
 import io.helidon.common.GenericType;
+import io.helidon.json.JsonParser;
 
 import org.junit.jupiter.api.Test;
 
 import static org.hamcrest.MatcherAssert.assertThat;
 import static org.hamcrest.Matchers.is;
 import static org.hamcrest.Matchers.sameInstance;
+import static org.junit.jupiter.api.Assertions.assertThrows;
 
 class JsonBindingTypesTest {
     @Test
@@ -46,5 +50,82 @@ class JsonBindingTypesTest {
         assertThat(expected, is(actual));
         assertThat(actual.hashCode(), is(expected.hashCode()));
         assertThat(actual.getTypeName(), is(expected.getTypeName()));
+    }
+
+    @Test
+    void checksInheritedTypeArguments() {
+        var actual = new TypedDeserializer<>(new GenericType<ArrayList<String>>() { });
+        var expected = new GenericType<Collection<String>>() { };
+        var wildcard = new GenericType<List<? extends CharSequence>>() { };
+        var incompatible = new GenericType<Collection<CharSequence>>() { };
+
+        assertThat(JsonBindingConfigurator.checkedDeserializer(expected, actual, "items"), sameInstance(actual));
+        assertThat(JsonBindingConfigurator.checkedDeserializer(wildcard, actual, "items"), sameInstance(actual));
+        assertThrows(JsonBindingException.class,
+                     () -> JsonBindingConfigurator.checkedDeserializer(incompatible, actual, "items"));
+    }
+
+    @Test
+    void checksGenericArrayComponents() {
+        var actual = new TypedDeserializer<>(new GenericType<List<String>[]>() { });
+        var expected = new GenericType<Collection<String>[]>() { };
+        var incompatible = new GenericType<List<Integer>[]>() { };
+
+        assertThat(JsonBindingConfigurator.checkedDeserializer(expected, actual, "items"), sameInstance(actual));
+        assertThrows(JsonBindingException.class,
+                     () -> JsonBindingConfigurator.checkedDeserializer(incompatible, actual, "items"));
+    }
+
+    @Test
+    void checksOwnerTypeArguments() {
+        var actual = new TypedDeserializer<>(new GenericType<Outer<String>.Inner>() { });
+        var incompatible = new GenericType<Outer<Integer>.Inner>() { };
+
+        assertThrows(JsonBindingException.class,
+                     () -> JsonBindingConfigurator.checkedDeserializer(incompatible, actual, "value"));
+    }
+
+    @Test
+    void matchesNestedTypeTokens() {
+        var type = GenericType.<List<List<String>>>builder()
+                .baseType(List.class)
+                .addGenericParameter(item -> item.baseType(List.class).addGenericParameter(String.class))
+                .build();
+        var actual = new TypedDeserializer<>(type);
+        var expected = new GenericType<List<List<String>>>() { };
+        var incompatible = new GenericType<List<List<Integer>>>() { };
+
+        assertThat(JsonBindingConfigurator.checkedDeserializer(expected, actual, "items"), sameInstance(actual));
+        assertThrows(JsonBindingException.class,
+                     () -> JsonBindingConfigurator.checkedDeserializer(incompatible, actual, "items"));
+    }
+
+    @Test
+    void resolvesInheritedArrayArguments() {
+        var actual = new TypedDeserializer<>(new GenericType<Rows<String>>() { });
+        var expected = new GenericType<List<String[]>>() { };
+        var wildcard = new GenericType<List<?>>() { };
+        var incompatible = new GenericType<List<Integer[]>>() { };
+
+        assertThat(JsonBindingConfigurator.checkedDeserializer(expected, actual, "rows"), sameInstance(actual));
+        assertThat(JsonBindingConfigurator.checkedDeserializer(wildcard, actual, "rows"), sameInstance(actual));
+        assertThrows(JsonBindingException.class,
+                     () -> JsonBindingConfigurator.checkedDeserializer(incompatible, actual, "rows"));
+    }
+
+    private abstract static class Rows<T> extends ArrayList<T[]> {
+    }
+
+    private static class Outer<T> {
+        class Inner {
+            T value;
+        }
+    }
+
+    private record TypedDeserializer<T>(GenericType<T> type) implements JsonDeserializer<T> {
+        @Override
+        public T deserialize(JsonParser parser) {
+            throw new AssertionError("Checking a deserializer must not read a value");
+        }
     }
 }

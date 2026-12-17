@@ -18,7 +18,9 @@ package io.helidon.json.codegen;
 
 import java.lang.reflect.ParameterizedType;
 import java.lang.reflect.Type;
+import java.lang.reflect.WildcardType;
 import java.nio.charset.StandardCharsets;
+import java.util.Collection;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.List;
@@ -454,7 +456,7 @@ class JsonConverterGenerator {
             method.addContentLine("this.configurator = " + CONFIGURE_PARAM + ";");
         }
 
-        initializeNoRuntimeResolving(method, toConfigure);
+        initializeNoRuntimeResolving(method, toConfigure.values());
     }
 
     private static void addConfigurationFactory(Method.Builder method,
@@ -469,14 +471,25 @@ class JsonConverterGenerator {
             method.addContentLine("this.configurator = " + CONFIGURE_PARAM + ";");
         }
 
-        initializeNoRuntimeResolving(method, toConfigure);
+        // A nested property can support one direction without a codec for the other.
+        var codecs = toConfigure.values().stream()
+                .collect(Collectors.partitioningBy(entry -> entry.mode() == TypeConfigMode.DESERIALIZATION));
+        method.addContentLine("if (deserializing) {");
+        initializeFactory(method, codecs.get(true), convertedTypeInfo);
+        method.addContent("}").addContentLine(" else {");
+        initializeFactory(method, codecs.get(false), convertedTypeInfo);
+        method.addContentLine("}");
+    }
 
-        List<TypeToConfigure> needsRuntimeResolving = toConfigure.values()
-                .stream()
+    private static void initializeFactory(Method.Builder method,
+                                          Collection<TypeToConfigure> toConfigure,
+                                          ConvertedTypeInfo convertedTypeInfo) {
+        List<TypeToConfigure> needsRuntimeResolving = toConfigure.stream()
                 .filter(it -> needsResolving(it.resolved))
                 .toList();
 
         if (needsRuntimeResolving.isEmpty()) {
+            initializeNoRuntimeResolving(method, toConfigure);
             return;
         }
 
@@ -496,11 +509,56 @@ class JsonConverterGenerator {
         }
         method.addContentLine("}");
 
+        if (needsRuntimeResolving.stream().anyMatch(entry -> entry.custom().isPresent())) {
+            addDeclaredBounds(method, parameters, resolved);
+        }
+
+        // Check the annotations before looking up any other codecs, which may refer back to this converter.
         for (TypeToConfigure entry : needsRuntimeResolving) {
-            var argument = runtimeType(method, entry.resolved(), resolved);
-            method.addContent(entry.fieldName() + " = " + CONFIGURE_PARAM + "." + entry.mode().method + "(");
-            argument.accept(method);
-            method.addContentLine(");");
+            if (entry.custom().isPresent()) {
+                var custom = entry.custom().get();
+                var argument = runtimeType(method, entry.resolved(), resolved, true);
+                method.addContent(entry.fieldName() + " = ")
+                        .addContent(JsonTypes.JSON_BINDING_CONFIGURATOR).addContent(".checkedDeserializer(");
+                argument.accept(method);
+                method.addContent(", " + custom.reference() + ", ").addContentLiteral(custom.property()).addContentLine(");");
+            }
+        }
+        initializeNoRuntimeResolving(method, toConfigure);
+        for (TypeToConfigure entry : needsRuntimeResolving) {
+            if (entry.custom().isEmpty()) {
+                var argument = runtimeType(method, entry.resolved(), resolved, false);
+                method.addContent(entry.fieldName() + " = " + CONFIGURE_PARAM + "." + entry.mode().method + "(");
+                argument.accept(method);
+                method.addContentLine(");");
+            }
+        }
+    }
+
+    private static void addDeclaredBounds(Method.Builder method,
+                                           List<TypeName> parameters,
+                                           Map<String, Consumer<Method.Builder>> resolved) {
+        for (int i = 0; i < parameters.size(); i++) {
+            List<TypeName> bounds = parameters.get(i).upperBounds();
+            if (bounds.isEmpty() || bounds.equals(List.of(TypeNames.OBJECT))) {
+                continue;
+            }
+            // The requested wildcard and the entity's declared bounds must all hold.
+            String variable = "typeArguments[" + i + "]";
+            method.addContent("if (" + variable + " instanceof ").addContent(WildcardType.class)
+                    .addContentLine(" wildcard) {");
+            // Resolved variables declared within this block cannot be reused outside it.
+            var scoped = new HashMap<>(resolved);
+            var arguments = bounds.stream().map(bound -> runtimeType(method, bound, scoped, true)).toList();
+            method.addContentLine("typeArguments = typeArguments.clone();")
+                    .addContent(variable + " = ").addContent(JsonTypes.JSON_BINDING_CONFIGURATOR)
+                    .addContent(".wildcardType(").addContent(List.class).addContent(".of(wildcard.getUpperBounds()[0]");
+            for (var argument : arguments) {
+                method.addContent(", ");
+                argument.accept(method);
+            }
+            method.addContent("), ").addContent(List.class).addContentLine(".of(wildcard.getLowerBounds()));")
+                    .addContentLine("}");
         }
     }
 
@@ -513,18 +571,38 @@ class JsonConverterGenerator {
 
     private static Consumer<Method.Builder> runtimeType(Method.Builder method,
                                                         TypeName type,
-                                                        Map<String, Consumer<Method.Builder>> resolved) {
+                                                        Map<String, Consumer<Method.Builder>> resolved,
+                                                        boolean preserveWildcards) {
         if (type.wildcard()) {
-            TypeName bound = type.upperBounds().isEmpty() ? TypeNames.OBJECT : type.upperBounds().getFirst();
-            return runtimeType(method, bound, resolved);
+            TypeName upper = type.upperBounds().isEmpty() ? TypeNames.OBJECT : type.upperBounds().getFirst();
+            if (!preserveWildcards) {
+                return runtimeType(method, upper, resolved, false);
+            }
+            boolean lower = !type.lowerBounds().isEmpty();
+            var bound = runtimeType(method, lower ? type.lowerBounds().getFirst() : upper, resolved, true);
+            return builder -> {
+                builder.addContent(JsonTypes.JSON_BINDING_CONFIGURATOR).addContent(".wildcardType(")
+                        .addContent(List.class).addContent(".of(");
+                if (lower) {
+                    builder.addContent(Object.class).addContent(".class), ").addContent(List.class).addContent(".of(");
+                    bound.accept(builder);
+                } else {
+                    bound.accept(builder);
+                    builder.addContent("), ").addContent(List.class).addContent(".of(");
+                }
+                builder.addContent("))");
+            };
         }
         String key = type.generic() && !type.array() ? type.className() : type.resolvedName();
+        if (preserveWildcards && key.contains("?")) {
+            key = "declared:" + key;
+        }
         var existing = resolved.get(key);
         if (existing != null) {
             return existing;
         }
         if (type.array() && needsResolving(type)) {
-            var component = runtimeType(method, type.componentType().orElseThrow(), resolved);
+            var component = runtimeType(method, type.componentType().orElseThrow(), resolved, preserveWildcards);
             String variable = "arrayType" + resolved.size();
             method.addContent(Type.class).addContent(" " + variable + " = ")
                     .addContent(JsonTypes.JSON_BINDING_CONFIGURATOR).addContent(".arrayType(");
@@ -537,7 +615,9 @@ class JsonConverterGenerator {
         if (type.typeArguments().isEmpty()) {
             return builder -> builder.addContent(type).addContent(".class");
         }
-        var arguments = type.typeArguments().stream().map(arg -> runtimeType(method, arg, resolved)).toList();
+        var arguments = type.typeArguments().stream()
+                .map(arg -> runtimeType(method, arg, resolved, preserveWildcards))
+                .toList();
         String variable = "genericType" + resolved.size();
         method.addContent("var " + variable + " = ").addContent(TypeNames.GENERIC_TYPE).addContentLine(".builder()")
                 .increaseContentPadding()
@@ -554,8 +634,8 @@ class JsonConverterGenerator {
         return reference;
     }
 
-    private static void initializeNoRuntimeResolving(Executable.Builder<?, ?> method, Map<String, TypeToConfigure> toConfigure) {
-        List<TypeToConfigure> doNotNeedRuntimeResolving = toConfigure.values()
+    private static void initializeNoRuntimeResolving(Executable.Builder<?, ?> method, Collection<TypeToConfigure> toConfigure) {
+        List<TypeToConfigure> doNotNeedRuntimeResolving = toConfigure
                 .stream()
                 .filter(not(it -> needsResolving(it.resolved)))
                 .toList();
@@ -865,7 +945,6 @@ class JsonConverterGenerator {
             if (switchUsed) {
                 method.addContentLine("switch(hash) {");
             }
-            Set<String> processedTypes = new HashSet<>(); //Used to identify already configured type deserializers
             boolean first = true;
             for (Map.Entry<Integer, List<JsonProperty>> entry : hashes.entrySet()) {
                     JsonProperty jsonProperty = entry.getValue().getFirst();
@@ -900,7 +979,6 @@ class JsonConverterGenerator {
                                             classBuilder,
                                             hasCreator,
                                             hasBuilder,
-                                            processedTypes,
                                             toConfigure,
                                             fieldNames);
                             method.addContentLine("break;");
@@ -925,7 +1003,6 @@ class JsonConverterGenerator {
                                         classBuilder,
                                         hasCreator,
                                         hasBuilder,
-                                        processedTypes,
                                         toConfigure,
                                         fieldNames);
                     }
@@ -1124,95 +1201,46 @@ class JsonConverterGenerator {
     }
 
     @SuppressWarnings("checkstyle:ParameterNumber")
-    private static void addTypeHandling(JsonProperty jsonProperty,
+    private static void addTypeHandling(JsonProperty property,
                                         ConvertedTypeInfo converterInfo,
                                         Method.Builder method,
                                         ClassBase.Builder<?, ?> classBuilder,
                                         boolean hasCreator,
                                         boolean hasBuilder,
-                                        Set<String> processedTypes,
                                         Map<String, TypeToConfigure> toConfigure,
                                         GeneratedNames fieldNames) {
-        jsonProperty.deserializer()
-                .ifPresentOrElse(deserializer -> addUserDeserializer(jsonProperty,
-                                                                     deserializer,
-                                                                     method,
-                                                                     classBuilder,
-                                                                     hasCreator,
-                                                                     hasBuilder,
-                                                                     fieldNames),
-                                 () -> createTypeDeserializer(jsonProperty,
-                                                              converterInfo,
-                                                              method,
-                                                              classBuilder,
-                                                              hasCreator,
-                                                              hasBuilder,
-                                                              processedTypes,
-                                                              toConfigure,
-                                                              fieldNames));
-    }
-
-    @SuppressWarnings("checkstyle:ParameterNumber")
-    private static void createTypeDeserializer(JsonProperty jsonProperty,
-                                               ConvertedTypeInfo converterInfo,
-                                               Method.Builder method,
-                                               ClassBase.Builder<?, ?> classBuilder,
-                                               boolean hasCreator,
-                                               boolean hasBuilder,
-                                               Set<String> processedTypes,
-                                               Map<String, TypeToConfigure> toConfigure,
-                                               GeneratedNames fieldNames) {
-        TypeName type = jsonProperty.deserializationType().orElseThrow();
-        TypeName resolvedType = type.boxed();
-        if (type.typeArguments().isEmpty()) {
-            String converterFieldName = fieldNames.deserializer(type, "deserializer" + ensureUpperStart(type));
-            if (!processedTypes.contains(converterFieldName)) {
-                //Deserializer for this type has not been created yet.
-                processedTypes.add(converterFieldName); //To ensure deserializer reusability
-                TypeName fieldType = TypeName.builder(JsonTypes.JSON_DESERIALIZER_TYPE)
-                        .addTypeArgument(converterInfo.typeUse(resolvedType))
-                        .build();
-                classBuilder.addField(builder -> builder.name(converterFieldName)
-                        .isVolatile(true)
-                        .type(fieldType));
-                toConfigure.putIfAbsent(converterFieldName, new TypeToConfigure(TypeConfigMode.DESERIALIZATION,
-                                                                                converterFieldName,
-                                                                                resolvedType,
-                                                                                type));
-            }
-            valueWritingMethod(jsonProperty, method, hasCreator, hasBuilder, converterFieldName);
-        } else {
-            //Type contains generics
-            String fieldName = fieldNames.unique("deserializer" + capitalize(jsonProperty.deserializationName().orElseThrow()));
-            TypeName fieldType = TypeName.builder(JsonTypes.JSON_DESERIALIZER_TYPE)
-                    .addTypeArgument(converterInfo.typeUse(resolvedType))
-                    .build();
-            classBuilder.addField(builder -> builder.name(fieldName)
-                    .isVolatile(true)
-                    .type(fieldType));
-            toConfigure.putIfAbsent(fieldName, new TypeToConfigure(TypeConfigMode.DESERIALIZATION,
-                                                                   fieldName,
-                                                                   resolvedType,
-                                                                   type));
-            valueWritingMethod(jsonProperty, method, hasCreator, hasBuilder, fieldName);
+        TypeName type = property.deserializationType().orElseThrow();
+        String name = property.deserializationName().orElseThrow();
+        Optional<CustomDeserializer> custom = property.deserializer().map(deserializer -> {
+            String constant = fieldNames.unique(constantName(name) + "_DESERIALIZER");
+            classBuilder.addField(field -> field.name(constant)
+                    .type(deserializer)
+                    .isStatic(true)
+                    .isFinal(true)
+                    .addContent("new ").addContent(deserializer).addContent("()"));
+            return new CustomDeserializer(constant, name);
+        });
+        if (custom.isPresent() && (!needsResolving(type) || converterInfo.converterParameters().isEmpty())) {
+            valueWritingMethod(property, method, hasCreator, hasBuilder, custom.get().reference());
+            return;
         }
-    }
 
-    private static void addUserDeserializer(JsonProperty property,
-                                            TypeName deserializer,
-                                            Method.Builder method,
-                                            ClassBase.Builder<?, ?> classBuilder,
-                                            boolean hasCreator,
-                                            boolean builderInfo,
-                                            GeneratedNames fieldNames) {
-        String constantName = fieldNames.unique(constantName(property.deserializationName().orElseThrow()) + "_DESERIALIZER");
-        classBuilder.addField(field -> field.name(constantName)
-                .type(deserializer)
-                .isStatic(true)
-                .isFinal(true)
-                .addContent("new ").addContent(deserializer).addContent("()"));
-
-        valueWritingMethod(property, method, hasCreator, builderInfo, constantName);
+        // A custom deserializer belongs to one property, even if other fields have the same generic type.
+        String fieldName = custom.isPresent() || !type.typeArguments().isEmpty()
+                ? fieldNames.unique("deserializer" + capitalize(name))
+                : fieldNames.deserializer(type, "deserializer" + ensureUpperStart(type));
+        if (!toConfigure.containsKey(fieldName)) {
+            TypeName fieldType = TypeName.builder(JsonTypes.JSON_DESERIALIZER_TYPE)
+                    .addTypeArgument(converterInfo.typeUse(type.boxed()))
+                    .build();
+            classBuilder.addField(field -> field.name(fieldName).isVolatile(true).type(fieldType));
+            toConfigure.put(fieldName, new TypeToConfigure(TypeConfigMode.DESERIALIZATION,
+                                                           fieldName,
+                                                           type.boxed(),
+                                                           type,
+                                                           custom));
+        }
+        valueWritingMethod(property, method, hasCreator, hasBuilder, fieldName);
     }
 
     private static void valueWritingMethod(JsonProperty property,
@@ -1285,7 +1313,14 @@ class JsonConverterGenerator {
     private record TypeToConfigure(TypeConfigMode mode,
                                    String fieldName,
                                    TypeName resolved,
-                                   TypeName original) {
+                                   TypeName original,
+                                   Optional<CustomDeserializer> custom) {
+        private TypeToConfigure(TypeConfigMode mode, String fieldName, TypeName resolved, TypeName original) {
+            this(mode, fieldName, resolved, original, Optional.empty());
+        }
+    }
+
+    private record CustomDeserializer(String reference, String property) {
     }
 
     private record AliasInfo(String alias, TypeName boundType) {

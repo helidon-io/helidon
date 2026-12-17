@@ -40,22 +40,22 @@ class ListBindingFactory implements JsonBindingFactory<List<?>> {
 
     @Override
     public JsonDeserializer<List<?>> createDeserializer(Class<? extends List<?>> type) {
-        return new ListConverter(type);
+        return new ListConverter(type, true);
     }
 
     @Override
     public JsonDeserializer<List<?>> createDeserializer(GenericType<? extends List<?>> type) {
-        return new ListConverter(type.type());
+        return new ListConverter(type.type(), true);
     }
 
     @Override
     public JsonSerializer<List<?>> createSerializer(Class<? extends List<?>> type) {
-        return new ListConverter(type);
+        return new ListConverter(type, false);
     }
 
     @Override
     public JsonSerializer<List<?>> createSerializer(GenericType<? extends List<?>> type) {
-        return new ListConverter(type.type());
+        return new ListConverter(type.type(), false);
     }
 
     @Override
@@ -65,12 +65,14 @@ class ListBindingFactory implements JsonBindingFactory<List<?>> {
 
     static class ListConverter implements JsonConverter<List<?>> {
 
+        private final boolean deserializing;
         private final GenericType<List<?>> type;
         private final Type componentType;
         private volatile JsonDeserializer<Object> deserializer;
         private volatile JsonSerializer<Object> serializer;
 
-        ListConverter(Type type) {
+        ListConverter(Type type, boolean deserializing) {
+            this.deserializing = deserializing;
             this.type = GenericType.create(type);
             if (type instanceof ParameterizedType parameterizedType) {
                 componentType = parameterizedType.getActualTypeArguments()[0];
@@ -162,8 +164,11 @@ class ListBindingFactory implements JsonBindingFactory<List<?>> {
 
         @Override
         public void configure(JsonBindingConfigurator jsonBindingConfigurator) {
-            deserializer = jsonBindingConfigurator.deserializer(componentType);
-            serializer = jsonBindingConfigurator.serializer(componentType);
+            if (deserializing) {
+                deserializer = jsonBindingConfigurator.deserializer(componentType);
+            } else {
+                serializer = jsonBindingConfigurator.serializer(componentType);
+            }
         }
 
         List<Object> createInstance(int capacity) {

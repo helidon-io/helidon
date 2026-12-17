@@ -40,22 +40,22 @@ class ArrayBindingFactory implements JsonBindingFactory<Object[]> {
 
     @Override
     public JsonDeserializer<Object[]> createDeserializer(Class<? extends Object[]> type) {
-        return new ArrayConverter(type);
+        return new ArrayConverter(type, true);
     }
 
     @Override
     public JsonDeserializer<Object[]> createDeserializer(GenericType<? extends Object[]> type) {
-        return new ArrayConverter(type.type());
+        return new ArrayConverter(type.type(), true);
     }
 
     @Override
     public JsonSerializer<Object[]> createSerializer(Class<? extends Object[]> type) {
-        return new ArrayConverter(type);
+        return new ArrayConverter(type, false);
     }
 
     @Override
     public JsonSerializer<Object[]> createSerializer(GenericType<? extends Object[]> type) {
-        return new ArrayConverter(type.type());
+        return new ArrayConverter(type.type(), false);
     }
 
     @Override
@@ -65,13 +65,15 @@ class ArrayBindingFactory implements JsonBindingFactory<Object[]> {
 
     private static class ArrayConverter implements JsonConverter<Object[]> {
 
+        private final boolean deserializing;
         private final GenericType<Object[]> type;
         private final Class<?> componentType;
         private final Object[] emptyArray;
         private JsonDeserializer<Object> deserializer;
         private JsonSerializer<Object> serializer;
 
-        private ArrayConverter(Type type) {
+        private ArrayConverter(Type type, boolean deserializing) {
+            this.deserializing = deserializing;
             this.type = GenericType.create(type);
             this.componentType = this.type.rawType().componentType();
             emptyArray = createArrayInstance(0);
@@ -137,8 +139,11 @@ class ArrayBindingFactory implements JsonBindingFactory<Object[]> {
         @Override
         public void configure(JsonBindingConfigurator jsonBindingConfigurator) {
             Type component = type.type() instanceof GenericArrayType array ? array.getGenericComponentType() : componentType;
-            deserializer = jsonBindingConfigurator.deserializer(component);
-            serializer = jsonBindingConfigurator.serializer(component);
+            if (deserializing) {
+                deserializer = jsonBindingConfigurator.deserializer(component);
+            } else {
+                serializer = jsonBindingConfigurator.serializer(component);
+            }
         }
 
         private Object[] createArrayInstance(int size) {
