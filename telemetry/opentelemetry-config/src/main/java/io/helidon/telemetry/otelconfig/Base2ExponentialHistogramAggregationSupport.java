@@ -28,6 +28,10 @@ class Base2ExponentialHistogramAggregationSupport {
      */
     static final boolean DEFAULT_RECORD_MIN_MAX = true;
 
+    // The SDK does not expose its default bucket and scale limits separately from its default aggregation.
+    private static final int DEFAULT_MAX_BUCKETS = 160;
+    private static final int DEFAULT_MAX_SCALE = 20;
+
     private Base2ExponentialHistogramAggregationSupport() {
     }
 
@@ -35,13 +39,8 @@ class Base2ExponentialHistogramAggregationSupport {
 
         @Override
         public void decorate(Base2ExponentialHistogramAggregationConfig.BuilderBase<?, ?> target) {
-            /*
-            The OTel default values for maxBuckets and maxScale are not publicly accessible. Rather than declare
-            defaults for these settings in our config based on the current non-public internal defaults in OTel which could
-            change over time, our config insists that users who specify one specify both. Other config code relies on this.
-             */
             if (target.maxBuckets().isPresent() != target.maxScale().isPresent()) {
-                throw new ConfigException("Max buckets and max scale must either both be present or both be absent");
+                throw new ConfigException("max-buckets and max-scale must be configured together");
             }
         }
     }
@@ -58,11 +57,12 @@ class Base2ExponentialHistogramAggregationSupport {
          */
         @Prototype.PrototypeMethod
         static Aggregation aggregation(Base2ExponentialHistogramAggregationConfig config) {
-            return config.maxBuckets().isPresent()
-                    ? Base2ExponentialHistogramAggregation.create(config.maxBuckets().get(),
-                                                                  config.maxScale().get(),
-                                                                  config.recordMinMax())
-                    : Base2ExponentialHistogramAggregation.getDefault();
+            if (config.maxBuckets().isEmpty() && config.recordMinMax() == DEFAULT_RECORD_MIN_MAX) {
+                return Base2ExponentialHistogramAggregation.getDefault();
+            }
+            return Base2ExponentialHistogramAggregation.create(config.maxBuckets().orElse(DEFAULT_MAX_BUCKETS),
+                                                              config.maxScale().orElse(DEFAULT_MAX_SCALE),
+                                                              config.recordMinMax());
         }
     }
 }

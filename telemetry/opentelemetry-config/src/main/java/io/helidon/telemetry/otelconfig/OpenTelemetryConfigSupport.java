@@ -16,8 +16,15 @@
 
 package io.helidon.telemetry.otelconfig;
 
+import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.Collections;
+import java.util.IdentityHashMap;
 import java.util.List;
+import java.util.Objects;
+import java.util.Set;
+import java.util.concurrent.TimeUnit;
+import java.util.function.Supplier;
 import java.util.stream.Stream;
 
 import io.helidon.builder.api.Prototype;
@@ -29,6 +36,7 @@ import io.opentelemetry.api.common.AttributesBuilder;
 import io.opentelemetry.context.propagation.ContextPropagators;
 import io.opentelemetry.context.propagation.TextMapPropagator;
 import io.opentelemetry.sdk.OpenTelemetrySdk;
+import io.opentelemetry.sdk.common.CompletableResultCode;
 import io.opentelemetry.sdk.resources.Resource;
 import io.opentelemetry.semconv.ContainerAttributes;
 import io.opentelemetry.semconv.DeploymentAttributes;
@@ -43,7 +51,7 @@ final class OpenTelemetryConfigSupport {
         return OpenTelemetrySdk.builder().build();
     }
 
-    private static OpenTelemetry openTelemetry(OpenTelemetryConfig.BuilderBase<?, ?> target) {
+    private static OpenTelemetrySdk buildSdk(OpenTelemetryConfig.BuilderBase<?, ?> target) {
         var openTelemetrySdkBuilder = OpenTelemetrySdk.builder();
 
         if (!target.propagators().isEmpty()) {
@@ -84,9 +92,51 @@ final class OpenTelemetryConfigSupport {
             openTelemetrySdkBuilder.setLoggerProvider(sdkLoggerProviderBuilder.build());
         }
 
-        var sdk = openTelemetrySdkBuilder.build();
-        target.openTelemetrySdk(sdk);
-        return sdk;
+        return openTelemetrySdkBuilder.build();
+    }
+
+    private static void shutDownAfterFailedStartup(OpenTelemetryConfig.BuilderBase<?, ?> target, Throwable startupFailure) {
+        // A provider constructor can fail after starting some of its components, without returning a provider to close.
+        Set<Object> closing = Collections.newSetFromMap(new IdentityHashMap<>());
+        List<CompletableResultCode> pending = new ArrayList<>();
+        target.logging().ifPresent(config -> config.processors()
+                .forEach(processor -> shutDown(processor, processor::shutdown, closing, pending, startupFailure)));
+        target.metrics().ifPresent(config -> config.readers()
+                .forEach(reader -> shutDown(reader, reader::shutdown, closing, pending, startupFailure)));
+        target.tracing().ifPresent(config -> config.processors()
+                .forEach(processor -> shutDown(processor, processor::shutdown, closing, pending, startupFailure)));
+
+        CompletableResultCode.ofAll(pending).join(10, TimeUnit.SECONDS);
+        for (var result : pending) {
+            if (result.isSuccess()) {
+                continue;
+            }
+            var failure = result.getFailureThrowable();
+            if (failure == null) {
+                failure = new IllegalStateException(result.isDone()
+                                                            ? "OpenTelemetry component shutdown failed"
+                                                            : "OpenTelemetry component shutdown did not complete");
+            }
+            if (failure != startupFailure) {
+                startupFailure.addSuppressed(failure);
+            }
+        }
+    }
+
+    private static void shutDown(Object component,
+                                 Supplier<CompletableResultCode> shutdown,
+                                 Set<Object> closing,
+                                 List<CompletableResultCode> pending,
+                                 Throwable startupFailure) {
+        if (closing.add(component)) {
+            try {
+                pending.add(Objects.requireNonNull(shutdown.get(), "OpenTelemetry component shutdown result is required"));
+            } catch (RuntimeException | Error failure) {
+                if (failure != startupFailure) {
+                    startupFailure.addSuppressed(failure);
+                }
+            }
+        }
     }
 
     private static Resource resource(OpenTelemetryConfig.BuilderBase<?, ?> target,
@@ -146,7 +196,14 @@ final class OpenTelemetryConfigSupport {
             }
 
             if (target.enabled()) {
-                target.openTelemetry(openTelemetry(target));
+                OpenTelemetrySdk sdk;
+                try {
+                    sdk = buildSdk(target);
+                } catch (RuntimeException | Error failure) {
+                    shutDownAfterFailedStartup(target, failure);
+                    throw failure;
+                }
+                target.openTelemetrySdk(sdk).openTelemetry(sdk);
             } else {
                 target.openTelemetrySdk(noopOpenTelemetrySdk())
                         .openTelemetry(OpenTelemetry.noop());
@@ -158,6 +215,12 @@ final class OpenTelemetryConfigSupport {
     static class CustomMethods {
 
         private CustomMethods() {
+        }
+
+        @Prototype.ConfigFactoryMethod("configValidated")
+        static boolean validateConfiguration(Config config) {
+            TelemetryConfigValidation.validate(config);
+            return true;
         }
 
         /**

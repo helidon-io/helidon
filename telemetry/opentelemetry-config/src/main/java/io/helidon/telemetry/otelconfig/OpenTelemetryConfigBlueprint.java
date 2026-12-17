@@ -37,6 +37,17 @@ import io.opentelemetry.sdk.OpenTelemetrySdk;
 interface OpenTelemetryConfigBlueprint extends Prototype.Factory<HelidonOpenTelemetry> {
 
     /**
+     * Records validation of the configuration node before the generated builder reads individual settings.
+     *
+     * @hidden internal use only
+     * @return whether configuration validation completed
+     */
+    @Option.Configured(merge = true, metadata = false)
+    @Option.Access("")
+    @Option.Redundant
+    boolean configValidated();
+
+    /**
      * Service name used in sending telemetry data to the collector.
      *
      * @return service name

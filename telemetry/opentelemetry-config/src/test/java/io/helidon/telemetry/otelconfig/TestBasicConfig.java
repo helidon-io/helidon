@@ -18,6 +18,7 @@ package io.helidon.telemetry.otelconfig;
 
 import java.time.Duration;
 
+import io.helidon.common.Errors;
 import io.helidon.common.media.type.MediaTypes;
 import io.helidon.common.testing.junit5.OptionalMatcher;
 import io.helidon.config.Config;
@@ -28,15 +29,20 @@ import io.opentelemetry.context.propagation.ContextPropagators;
 import io.opentelemetry.exporter.logging.LoggingSpanExporter;
 import io.opentelemetry.exporter.otlp.http.trace.OtlpHttpSpanExporter;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 
 import static org.hamcrest.MatcherAssert.assertThat;
 import static org.hamcrest.Matchers.allOf;
+import static org.hamcrest.Matchers.containsString;
 import static org.hamcrest.Matchers.equalTo;
 import static org.hamcrest.Matchers.hasItems;
 import static org.hamcrest.Matchers.instanceOf;
 import static org.hamcrest.Matchers.is;
 import static org.hamcrest.Matchers.iterableWithSize;
 import static org.hamcrest.Matchers.notNullValue;
+import static org.junit.jupiter.api.Assertions.assertAll;
+import static org.junit.jupiter.api.Assertions.assertThrows;
 
 class TestBasicConfig {
 
@@ -119,6 +125,59 @@ class TestBasicConfig {
         assertThat("Global", openTelemetry.global(), is(true));
         assertThat("Registered", openTelemetry.registered(), is(true));
         assertThat("Enabled", openTelemetry.enabled(), is(true));
+    }
+
+    @Test
+    void testConfiguredSpanLimits() {
+        var config = Config.just(ConfigSources.create(
+                """
+                        service: test-otel
+                        global: false
+                        signals:
+                          tracing:
+                            span-limits:
+                              max-attributes: 10
+                              max-events: 11
+                              max-links: 12
+                              max-attributes-per-event: 13
+                              max-attributes-per-link: 14
+                              max-attribute-value-length: 15
+                        """,
+                MediaTypes.APPLICATION_YAML));
+
+        try (var sdk = OpenTelemetryConfig.create(config).openTelemetrySdk()) {
+            var limits = sdk.getSdkTracerProvider().getSpanLimits();
+            assertAll(
+                    () -> assertThat("Span attributes", limits.getMaxNumberOfAttributes(), is(10)),
+                    () -> assertThat("Span events", limits.getMaxNumberOfEvents(), is(11)),
+                    () -> assertThat("Span links", limits.getMaxNumberOfLinks(), is(12)),
+                    () -> assertThat("Event attributes", limits.getMaxNumberOfAttributesPerEvent(), is(13)),
+                    () -> assertThat("Link attributes", limits.getMaxNumberOfAttributesPerLink(), is(14)),
+                    () -> assertThat("Attribute value length", limits.getMaxAttributeValueLength(), is(15)));
+        }
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"tracing", "logging"})
+    void testRejectsUnconfiguredProcessorExporters(String signal) {
+        var config = Config.just(ConfigSources.create(
+                """
+                        service: test-otel
+                        global: false
+                        signals:
+                          %s:
+                            processors:
+                              - type: simple
+                                exporters: [first, second]
+                        """.formatted(signal),
+                MediaTypes.APPLICATION_YAML));
+
+        var failure = assertThrows(Errors.ErrorMessagesException.class,
+                                   () -> OpenTelemetryConfig.create(config).openTelemetrySdk().close());
+        assertThat(failure.getMessage(),
+                   allOf(containsString("processors[0].exporters[0]"),
+                         containsString("processors[0].exporters[1]"),
+                         containsString("must reference a configured exporter")));
     }
 
     @Test

@@ -17,7 +17,6 @@
 package io.helidon.telemetry.otelconfig;
 
 import io.helidon.builder.api.Prototype;
-import io.helidon.common.Errors;
 import io.helidon.config.Config;
 
 import io.opentelemetry.api.common.Attributes;
@@ -29,8 +28,6 @@ import io.opentelemetry.sdk.trace.samplers.Sampler;
 
 class OpenTelemetryTracingConfigSupport {
 
-    private static final System.Logger LOGGER = System.getLogger(OpenTelemetryTracingConfigSupport.class.getName());
-
     static class BuilderDecorator implements Prototype.BuilderDecorator<OpenTelemetryTracingConfig.BuilderBase<?, ?>> {
 
         @Override
@@ -38,7 +35,7 @@ class OpenTelemetryTracingConfigSupport {
 
             // Associate each processor with either its named exporter(s) or all exporters.
 
-            Errors.Collector errorsCollector = Errors.collector();
+            OtelConfigSupport.validateProcessorExporters(target.processorConfigs(), target.exporterConfigs().keySet());
 
             var sdkTracerProviderBuilder = SdkTracerProvider.builder();
 
@@ -48,15 +45,13 @@ class OpenTelemetryTracingConfigSupport {
             // Add configured processors to any the app added programmatically.
             target.addProcessors(target.processorConfigs().stream()
                                          .map(processorConfig -> OtelConfigSupport.createSpanProcessor(processorConfig,
-                                                                                                       target.exporterConfigs(),
-                                                                                                       errorsCollector))
+                                                                                                       target.exporterConfigs()))
                                          .toList());
 
             target.processors().forEach(sdkTracerProviderBuilder::addSpanProcessor);
 
             // Exporters are not set on the SDK builder directly; they are used to prepare the processors (above).
 
-            errorsCollector.collect().log(LOGGER);
             target.tracingBuilderInfo(new TracingBuilderInfo(sdkTracerProviderBuilder,
                                                              target.attributes().orElseGet(Attributes::builder)));
         }
@@ -85,6 +80,7 @@ class OpenTelemetryTracingConfigSupport {
 
         @Prototype.ConfigFactoryMethod("exporterConfigs")
         static SpanExporter createExporterConfigs(Config config) {
+            TelemetryConfigValidation.validateExporterNames(config);
             return OtlpExporterConfigSupport.CustomMethods.createSpanExporter(config);
         }
 

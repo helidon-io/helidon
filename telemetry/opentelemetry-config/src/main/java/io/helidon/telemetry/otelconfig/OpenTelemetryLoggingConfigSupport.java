@@ -17,7 +17,6 @@
 package io.helidon.telemetry.otelconfig;
 
 import io.helidon.builder.api.Prototype;
-import io.helidon.common.Errors;
 import io.helidon.config.Config;
 
 import io.opentelemetry.api.common.Attributes;
@@ -30,8 +29,6 @@ import io.opentelemetry.sdk.logs.internal.SdkLoggerProviderUtil;
 
 class OpenTelemetryLoggingConfigSupport {
 
-    private static final System.Logger LOGGER = System.getLogger(OpenTelemetryLoggingConfigSupport.class.getName());
-
     private OpenTelemetryLoggingConfigSupport() {
     }
 
@@ -42,7 +39,7 @@ class OpenTelemetryLoggingConfigSupport {
 
             // Associate each processor with either its named exporter(s) or all exporters.
 
-            Errors.Collector errorsCollector = Errors.collector();
+            OtelConfigSupport.validateProcessorExporters(target.processorConfigs(), target.exporterConfigs().keySet());
 
             var loggerConfigBuilder = LoggerConfig.builder();
             target.enabled().ifPresent(loggerConfigBuilder::setEnabled);
@@ -56,17 +53,16 @@ class OpenTelemetryLoggingConfigSupport {
             target.logLimits().ifPresent(limits -> sdkLoggerProviderBuilder.setLogLimits(() -> limits));
 
             // Add configured processors to any the app added programmatically.
-            target.addProcessors(target.processorConfigs().stream()
-                                         .map(processorConfig -> OtelConfigSupport.createLogRecordProcessor(processorConfig,
-                                                                                                       target.exporterConfigs(),
-                                                                                                       errorsCollector))
+            target.addProcessors(target.processorConfigs()
+                                         .stream()
+                                         .map(config -> OtelConfigSupport.createLogRecordProcessor(config,
+                                                                                                  target.exporterConfigs()))
                                          .toList());
 
             target.processors().forEach(sdkLoggerProviderBuilder::addLogRecordProcessor);
 
             // Exporters are not set on the SDK builder directly; they are used to prepare the processors (above).
 
-            errorsCollector.collect().log(LOGGER);
             target.loggingBuilderInfo(new LoggingBuilderInfo(sdkLoggerProviderBuilder,
                                                              target.attributes().orElseGet(Attributes::builder)));
 
@@ -80,6 +76,7 @@ class OpenTelemetryLoggingConfigSupport {
 
         @Prototype.ConfigFactoryMethod
         static LogRecordExporter createLogRecordExporter(Config config) {
+            TelemetryConfigValidation.validateExporterNames(config);
             return OtlpExporterConfigSupport.CustomMethods.createLogRecordExporter(config);
         }
 

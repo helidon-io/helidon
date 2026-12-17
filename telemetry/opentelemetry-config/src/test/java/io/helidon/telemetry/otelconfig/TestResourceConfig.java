@@ -18,9 +18,13 @@ package io.helidon.telemetry.otelconfig;
 
 import java.util.Collection;
 import java.util.List;
+import java.util.Set;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
+import java.util.stream.Collectors;
 
+import io.helidon.common.Errors;
 import io.helidon.common.media.type.MediaTypes;
 import io.helidon.config.Config;
 import io.helidon.config.ConfigSources;
@@ -36,7 +40,9 @@ import io.opentelemetry.sdk.metrics.Aggregation;
 import io.opentelemetry.sdk.metrics.InstrumentType;
 import io.opentelemetry.sdk.metrics.data.AggregationTemporality;
 import io.opentelemetry.sdk.metrics.data.MetricData;
+import io.opentelemetry.sdk.metrics.export.CollectionRegistration;
 import io.opentelemetry.sdk.metrics.export.MetricExporter;
+import io.opentelemetry.sdk.metrics.export.MetricReader;
 import io.opentelemetry.sdk.metrics.export.PeriodicMetricReader;
 import io.opentelemetry.sdk.resources.Resource;
 import io.opentelemetry.sdk.trace.data.SpanData;
@@ -46,11 +52,20 @@ import io.opentelemetry.semconv.ContainerAttributes;
 import io.opentelemetry.semconv.DeploymentAttributes;
 import io.opentelemetry.semconv.ServiceAttributes;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 
 import static org.hamcrest.MatcherAssert.assertThat;
+import static org.hamcrest.Matchers.arrayContaining;
+import static org.hamcrest.Matchers.containsString;
+import static org.hamcrest.Matchers.empty;
+import static org.hamcrest.Matchers.hasSize;
 import static org.hamcrest.Matchers.is;
 import static org.hamcrest.Matchers.notNullValue;
+import static org.hamcrest.Matchers.nullValue;
 import static org.hamcrest.Matchers.sameInstance;
+import static org.junit.jupiter.api.Assertions.assertAll;
+import static org.junit.jupiter.api.Assertions.assertThrows;
 
 class TestResourceConfig {
 
@@ -204,6 +219,217 @@ class TestResourceConfig {
     }
 
     @Test
+    void testExporterDefinitionsAloneDoNotStartExporting() {
+        var spanExporter = new CapturingSpanExporter();
+        var metricExporter = new CapturingMetricExporter();
+        var secondMetricExporter = new CapturingMetricExporter();
+        var logExporter = new CapturingLogRecordExporter();
+        var telemetryConfig = OpenTelemetryConfig.builder()
+                .service("test-otel")
+                .global(false)
+                .tracing(OpenTelemetryTracingConfig.builder().putExporterConfig("spans", spanExporter).build())
+                .metrics(OpenTelemetryMetricsConfig.builder()
+                                 .putExporter("metrics", metricExporter)
+                                 .putExporter("other-metrics", secondMetricExporter)
+                                 .build())
+                .logging(OpenTelemetryLoggingConfig.builder().putExporterConfig("logs", logExporter).build())
+                .buildPrototype();
+
+        try (var sdk = telemetryConfig.openTelemetrySdk()) {
+            sdk.getTracer("test").spanBuilder("test-span").startSpan().end();
+            sdk.getMeter("test").counterBuilder("test-counter").build().add(1);
+            sdk.getLogsBridge().get("test").logRecordBuilder().setBody("test-log").emit();
+            sdk.getSdkTracerProvider().forceFlush().join(5, TimeUnit.SECONDS);
+            sdk.getSdkMeterProvider().forceFlush().join(5, TimeUnit.SECONDS);
+            sdk.getSdkLoggerProvider().forceFlush().join(5, TimeUnit.SECONDS);
+        }
+
+        assertAll(
+                () -> assertThat("Exported span resource", spanExporter.resource(), is(nullValue())),
+                () -> assertThat("Exported metric resource", metricExporter.resource(), is(nullValue())),
+                () -> assertThat("Second exported metric resource", secondMetricExporter.resource(), is(nullValue())),
+                () -> assertThat("Exported log resource", logExporter.resource(), is(nullValue())),
+                () -> assertThat("Unused span exporter shutdowns", spanExporter.shutdowns(), is(0)),
+                () -> assertThat("Unused log exporter shutdowns", logExporter.shutdowns(), is(0)));
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void testReaderRegistrationFailureShutsDownPipelineComponents(boolean throwDuringShutdown) {
+        var spanExporter = new CapturingSpanExporter();
+        var logExporter = new CapturingLogRecordExporter();
+        var registrationFailure = new IllegalStateException("Reader failed during registration");
+        var shutdownFailure = new IllegalStateException("Reader failed during shutdown");
+        var reader = new FailingMetricReader(registrationFailure, shutdownFailure, throwDuringShutdown);
+        var builder = OpenTelemetryConfig.builder()
+                .service("test-otel")
+                .global(false)
+                .tracing(OpenTelemetryTracingConfig.builder()
+                                 .addProcessor(SimpleSpanProcessor.create(spanExporter))
+                                 .build())
+                .metrics(OpenTelemetryMetricsConfig.builder().addReader(reader).build())
+                .logging(OpenTelemetryLoggingConfig.builder()
+                                 .addProcessor(SimpleLogRecordProcessor.create(logExporter))
+                                 .build());
+
+        var failure = assertThrows(IllegalStateException.class, builder::buildPrototype);
+        assertAll(
+                () -> assertThat("Original startup failure", failure, sameInstance(registrationFailure)),
+                () -> assertThat("Cleanup failure", failure.getSuppressed(), arrayContaining(sameInstance(shutdownFailure))),
+                () -> assertThat("Reader shutdowns", reader.shutdowns(), is(1)),
+                () -> assertThat("Trace exporter shutdowns", spanExporter.shutdowns(), is(1)),
+                () -> assertThat("Log exporter shutdowns", logExporter.shutdowns(), is(1)));
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {
+            "metrics: {readers: [{exporter: missing}]}",
+            "logging: {processors: [{type: simple, exporters: [missing]}]}"
+    })
+    void testLaterSignalConfigurationFailureDoesNotStartBatchWorkers(String invalidSignal) {
+        var config = Config.just(ConfigSources.create(
+                """
+                        service: test-otel
+                        global: false
+                        signals:
+                          tracing:
+                            exporters:
+                              - type: console
+                            processors:
+                              - type: batch
+                          %s
+                        """.formatted(invalidSignal),
+                MediaTypes.APPLICATION_YAML));
+
+        var existingWorkers = batchWorkers();
+        var failure = assertThrows(Errors.ErrorMessagesException.class, () -> OpenTelemetryConfig.create(config));
+        var newWorkers = batchWorkers();
+        newWorkers.removeAll(existingWorkers);
+        assertAll(
+                () -> assertThat(failure.getMessage(), containsString("must reference a configured exporter")),
+                () -> assertThat("Batch workers started by failed configuration", newWorkers, empty()));
+    }
+
+    @Test
+    void testReportsConfigurationErrorsAcrossSignalsTogether() {
+        var config = Config.just(ConfigSources.create(
+                """
+                        service: test-otel
+                        global: false
+                        propagators: [tracecontext, unknown, missing]
+                        signals:
+                          tracing:
+                            span-limits:
+                              max-attributes-per-event: -1
+                              max-attributes-per-link: -2
+                            exporters:
+                              - type: console
+                            processors:
+                              - type: batch
+                          metrics:
+                            exporters:
+                              - name: remote
+                                client:
+                                  key:
+                                    resource-path: missing-key.pem
+                              - name: local
+                                type: console
+                            readers:
+                              - exporter: unknown
+                              - interval: PT0S
+                          logging:
+                            exporters:
+                              - protocol: unsupported
+                            log-limits:
+                              max-number-of-attributes: -1
+                            processors:
+                              - type: simple
+                                exporters: [unknown]
+                        """,
+                MediaTypes.APPLICATION_YAML));
+
+        var failure = assertThrows(Errors.ErrorMessagesException.class, () -> OpenTelemetryConfig.create(config));
+        assertAll(
+                () -> assertThat(failure.getMessages(), hasSize(11)),
+                () -> assertThat(failure.getMessage(), containsString("propagators[1] must be a supported propagator")),
+                () -> assertThat(failure.getMessage(), containsString("propagators[2] must be a supported propagator")),
+                () -> assertThat(failure.getMessage(), containsString("signals.tracing.span-limits.max-attributes-per-event")),
+                () -> assertThat(failure.getMessage(), containsString("signals.tracing.span-limits.max-attributes-per-link")),
+                () -> assertThat(failure.getMessage(), containsString("signals.metrics.readers[0].exporter must reference")),
+                () -> assertThat(failure.getMessage(), containsString("signals.metrics.readers[1].exporter is required")),
+                () -> assertThat(failure.getMessage(), containsString("signals.metrics.readers[1].interval must be greater than zero")),
+                () -> assertThat(failure.getMessage(), containsString("signals.metrics.exporters[0].client.certificate is required")),
+                () -> assertThat(failure.getMessage(), containsString("signals.logging.exporters[0].protocol must be http/proto or grpc")),
+                () -> assertThat(failure.getMessage(), containsString("signals.logging.log-limits.max-number-of-attributes")),
+                () -> assertThat(failure.getMessage(), containsString("signals.logging.processors[0].exporters[0] must reference")));
+    }
+
+    @Test
+    void testReportsDuplicateExporterNamesTogether() {
+        var config = Config.just(ConfigSources.create(
+                """
+                        service: test-otel
+                        global: false
+                        signals:
+                          tracing:
+                            exporters:
+                              - name: collector
+                                type: console
+                              - name: collector
+                                type: console
+                          metrics:
+                            exporters:
+                              - name: collector
+                                type: console
+                              - name: collector
+                                type: console
+                              - name: collector
+                                type: console
+                          logging:
+                            exporters:
+                              - type: console
+                              - name: "0"
+                                type: console
+                        """,
+                MediaTypes.APPLICATION_YAML));
+
+        var failure = assertThrows(Errors.ErrorMessagesException.class, () -> OpenTelemetryConfig.create(config));
+        assertAll(
+                () -> assertThat(failure.getMessages(), hasSize(4)),
+                () -> assertThat(failure.getMessage(), containsString("signals.tracing.exporters[1].name must be unique")),
+                () -> assertThat(failure.getMessage(), containsString("signals.metrics.exporters[1].name must be unique")),
+                () -> assertThat(failure.getMessage(), containsString("signals.metrics.exporters[2].name must be unique")),
+                () -> assertThat(failure.getMessage(), containsString("signals.logging.exporters[1].name must be unique")));
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"tracing", "metrics", "logging"})
+    void testSignalConfigRejectsDuplicateExporterNamesBeforeLoadingResources(String signal) {
+        var config = Config.just(ConfigSources.create(
+                """
+                        exporters:
+                          - name: remote
+                            certificate:
+                              resource-path: missing-certificate-for-duplicate-exporter-test.pem
+                          - name: collector
+                            type: console
+                          - name: collector
+                            type: console
+                        """,
+                MediaTypes.APPLICATION_YAML));
+
+        var failure = assertThrows(Errors.ErrorMessagesException.class, () -> {
+            switch (signal) {
+                case "tracing" -> OpenTelemetryTracingConfig.create(config);
+                case "metrics" -> OpenTelemetryMetricsConfig.create(config);
+                case "logging" -> OpenTelemetryLoggingConfig.create(config);
+                default -> throw new IllegalArgumentException("Unexpected signal");
+            }
+        });
+        assertThat(failure.getMessage(), containsString("exporters[2].name must be unique"));
+    }
+
+    @Test
     void testOmittedResourceSettingsPreserveDefaults() {
         var spanExporter = new CapturingSpanExporter();
         var telemetryConfig = OpenTelemetryConfig.builder()
@@ -273,8 +499,16 @@ class TestResourceConfig {
         return CompletableResultCode.ofSuccess();
     }
 
+    private static Set<Thread> batchWorkers() {
+        return Thread.getAllStackTraces().keySet().stream()
+                .filter(thread -> thread.getName().startsWith("BatchSpanProcessor_WorkerThread")
+                        || thread.getName().startsWith("BatchLogRecordProcessor_WorkerThread"))
+                .collect(Collectors.toSet());
+    }
+
     private static final class CapturingSpanExporter implements SpanExporter {
         private final AtomicReference<Resource> resource = new AtomicReference<>();
+        private final AtomicInteger shutdowns = new AtomicInteger();
 
         @Override
         public CompletableResultCode export(Collection<SpanData> spans) {
@@ -289,11 +523,16 @@ class TestResourceConfig {
 
         @Override
         public CompletableResultCode shutdown() {
+            shutdowns.incrementAndGet();
             return success();
         }
 
         private Resource resource() {
             return resource.get();
+        }
+
+        private int shutdowns() {
+            return shutdowns.get();
         }
     }
 
@@ -333,6 +572,7 @@ class TestResourceConfig {
 
     private static final class CapturingLogRecordExporter implements LogRecordExporter {
         private final AtomicReference<Resource> resource = new AtomicReference<>();
+        private final AtomicInteger shutdowns = new AtomicInteger();
 
         @Override
         public CompletableResultCode export(Collection<LogRecordData> logs) {
@@ -347,11 +587,59 @@ class TestResourceConfig {
 
         @Override
         public CompletableResultCode shutdown() {
+            shutdowns.incrementAndGet();
             return success();
         }
 
         private Resource resource() {
             return resource.get();
+        }
+
+        private int shutdowns() {
+            return shutdowns.get();
+        }
+    }
+
+    private static final class FailingMetricReader implements MetricReader {
+        private final IllegalStateException registrationFailure;
+        private final IllegalStateException shutdownFailure;
+        private final boolean throwDuringShutdown;
+        private int shutdowns;
+
+        private FailingMetricReader(IllegalStateException registrationFailure,
+                                    IllegalStateException shutdownFailure,
+                                    boolean throwDuringShutdown) {
+            this.registrationFailure = registrationFailure;
+            this.shutdownFailure = shutdownFailure;
+            this.throwDuringShutdown = throwDuringShutdown;
+        }
+
+        @Override
+        public void register(CollectionRegistration registration) {
+            throw registrationFailure;
+        }
+
+        @Override
+        public AggregationTemporality getAggregationTemporality(InstrumentType instrumentType) {
+            return AggregationTemporality.CUMULATIVE;
+        }
+
+        @Override
+        public CompletableResultCode forceFlush() {
+            return success();
+        }
+
+        @Override
+        public CompletableResultCode shutdown() {
+            shutdowns++;
+            if (throwDuringShutdown) {
+                throw shutdownFailure;
+            }
+            return CompletableResultCode.ofExceptionalFailure(shutdownFailure);
+        }
+
+        private int shutdowns() {
+            return shutdowns;
         }
     }
 }
