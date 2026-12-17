@@ -663,7 +663,9 @@ class Http2ConnectionWriterTest {
         BufferData source = BufferData.create(bytes, 1, expected.length);
         Http2FrameHeader header = Http2FrameHeader.create(expected.length, Http2FrameTypes.DATA,
                                                           Http2Flag.DataFlags.create(Http2Flag.END_OF_STREAM), 1);
-        ConnectionFlowControl connection = ConnectionFlowControl.serverBuilder((id, update) -> { }).build();
+        ConnectionFlowControl connection = ConnectionFlowControl.serverBuilder((id, update) -> { })
+                .blockTimeout(Duration.ofDays(1))
+                .build();
         connection.resetMaxFrameSize(frameSize);
         DataWriter transport = mock(DataWriter.class);
         List<Integer> lengths = new ArrayList<>();
