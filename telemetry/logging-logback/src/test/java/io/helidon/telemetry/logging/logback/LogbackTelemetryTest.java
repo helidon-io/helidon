@@ -17,6 +17,7 @@ package io.helidon.telemetry.logging.logback;
 
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
@@ -172,7 +173,10 @@ class LogbackTelemetryTest {
         };
         var tail = new Listener() { };
         logging.addListener(blocker);
-        try (var support = new BridgeTestSupport(); var bridge = startBridge(support)) {
+        // Reset and stop need independent workers even when the common pool has only one.
+        try (var support = new BridgeTestSupport();
+             var bridge = startBridge(support);
+             var executor = Executors.newFixedThreadPool(2)) {
             logging.addListener(tail);
             var reset = CompletableFuture.runAsync(() -> {
                 var configuration = logging.getConfigurationLock();
@@ -182,7 +186,7 @@ class LogbackTelemetryTest {
                 } finally {
                     configuration.unlock();
                 }
-            });
+            }, executor);
             assertThat(entered.await(5, TimeUnit.SECONDS), is(true));
             var stopping = new CountDownLatch(1);
             var stopThread = new AtomicReference<Thread>();
@@ -190,7 +194,7 @@ class LogbackTelemetryTest {
                 stopThread.set(Thread.currentThread());
                 stopping.countDown();
                 bridge.stop();
-            });
+            }, executor);
             try {
                 assertThat(stopping.await(5, TimeUnit.SECONDS), is(true));
                 MatcherWithRetry.assertThatWithRetry("Stop reached the native configuration lock",
