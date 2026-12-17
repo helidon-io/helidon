@@ -429,17 +429,22 @@ final class TelemetryConfigValidation {
         var aggregation = type.map(Enum::name).orElse("");
         switch (aggregation) {
             case "EXPLICIT_BUCKET_HISTOGRAM" -> validateBoundaries(config, field, errors);
-            case "BASE2_EXPONENTIAL_BUCKET_HISTOGRAM" -> {
-                read(config.get("record-min-max")::asBoolean, field + ".record-min-max", "must be a boolean", errors);
-                read(config.get("max-buckets")::asInt, field + ".max-buckets", "must be an integer", errors);
-                read(config.get("max-scale")::asInt, field + ".max-scale", "must be an integer", errors);
-                if (config.get("max-buckets").exists() != config.get("max-scale").exists()) {
-                    errors.fatal(field + ".max-buckets and " + field + ".max-scale must be configured together");
-                }
-            }
+            case "BASE2_EXPONENTIAL_BUCKET_HISTOGRAM" -> validateExponentialBounds(config, field, errors);
             default -> {
                 // Other aggregation types do not have bucket settings.
             }
+        }
+    }
+
+    private static void validateExponentialBounds(Config config, String field, Errors.Collector errors) {
+        read(config.get("record-min-max")::asBoolean, field + ".record-min-max", "must be a boolean", errors);
+        var buckets = read(config.get("max-buckets")::asInt, field + ".max-buckets", "must be an integer", errors);
+        if (buckets.filter(value -> value < 2).isPresent()) {
+            errors.fatal(field + ".max-buckets must be at least 2");
+        }
+        var scale = read(config.get("max-scale")::asInt, field + ".max-scale", "must be an integer", errors);
+        if (scale.filter(value -> value < -10 || value > 20).isPresent()) {
+            errors.fatal(field + ".max-scale must be between -10 and 20 inclusive");
         }
     }
 

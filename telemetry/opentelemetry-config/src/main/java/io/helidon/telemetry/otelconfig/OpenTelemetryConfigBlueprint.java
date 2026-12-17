@@ -36,6 +36,7 @@ import io.opentelemetry.sdk.OpenTelemetrySdk;
 @Prototype.IncludeDefaultMethods("resource")
 interface OpenTelemetryConfigBlueprint extends Prototype.Factory<HelidonOpenTelemetry> {
 
+    // Keep this option first so validation runs before the generated builder maps the other settings.
     /**
      * Share the prepared OpenTelemetry SDK.
      *

@@ -53,14 +53,15 @@ class OpenTelemetryLoggingConfigSupport {
 
             OtelConfigSupport.validateProcessorExporters(target.processorConfigs(), target.exporterConfigs().keySet());
 
-            var loggerConfigBuilder = LoggerConfig.builder();
-            target.enabled().ifPresent(loggerConfigBuilder::setEnabled);
-            target.minimumSeverity().ifPresent(loggerConfigBuilder::setMinimumSeverity);
-            target.traceBased().ifPresent(loggerConfigBuilder::setTraceBased);
-
             var sdkLoggerProviderBuilder = SdkLoggerProvider.builder();
-            var loggerConfig = loggerConfigBuilder.build();
-            SdkLoggerProviderUtil.setLoggerConfigurator(sdkLoggerProviderBuilder, _ -> loggerConfig);
+            if (target.enabled().isPresent() || target.minimumSeverity().isPresent() || target.traceBased().isPresent()) {
+                var loggerConfigBuilder = LoggerConfig.builder();
+                target.enabled().ifPresent(loggerConfigBuilder::setEnabled);
+                target.minimumSeverity().ifPresent(loggerConfigBuilder::setMinimumSeverity);
+                target.traceBased().ifPresent(loggerConfigBuilder::setTraceBased);
+                var loggerConfig = loggerConfigBuilder.build();
+                SdkLoggerProviderUtil.setLoggerConfigurator(sdkLoggerProviderBuilder, _ -> loggerConfig);
+            }
 
             target.logLimits().ifPresent(limits -> sdkLoggerProviderBuilder.setLogLimits(() -> limits));
 

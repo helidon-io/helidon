@@ -37,6 +37,7 @@ import io.opentelemetry.sdk.metrics.export.MetricReader;
 @Prototype.CustomMethods(OpenTelemetryMetricsConfigSupport.CustomMethods.class)
 interface OpenTelemetryMetricsConfigBlueprint {
 
+    // Keep this option first so validation runs before the generated builder maps the other settings.
     /**
      * Information shared with the parent prototype.
      *

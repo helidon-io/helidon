@@ -867,8 +867,10 @@ OpenTelemetry allows control over how each exporter aggregates histogram data
 prior to transmission to a backend.
 
 Set `record-min-max: false` to omit the minimum and maximum from histogram
-points in a metric view or in an exporter's default histogram aggregation. If
-you omit bucket settings, the aggregation uses the SDK's default bucket settings.
+points in a metric view or in an exporter's default histogram aggregation. For a
+base-2 exponential histogram, configure `max-buckets`, `max-scale`, and
+`record-min-max` independently. OpenTelemetry supplies the defaults for omitted
+histogram options.
 
 #### Configuration options
 

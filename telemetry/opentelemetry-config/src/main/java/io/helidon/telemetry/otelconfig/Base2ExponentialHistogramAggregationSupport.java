@@ -17,32 +17,17 @@
 package io.helidon.telemetry.otelconfig;
 
 import io.helidon.builder.api.Prototype;
-import io.helidon.config.ConfigException;
 
 import io.opentelemetry.sdk.metrics.Aggregation;
-import io.opentelemetry.sdk.metrics.internal.view.Base2ExponentialHistogramAggregation;
+import io.opentelemetry.sdk.metrics.Base2ExponentialHistogramOptions;
 
 class Base2ExponentialHistogramAggregationSupport {
-    /**
-     * Helidon-supplied default value for {@code recordMinMax} for backward compatibility.
-     */
-    static final boolean DEFAULT_RECORD_MIN_MAX = true;
-
-    // The SDK does not expose its default bucket and scale limits separately from its default aggregation.
-    private static final int DEFAULT_MAX_BUCKETS = 160;
-    private static final int DEFAULT_MAX_SCALE = 20;
 
     private Base2ExponentialHistogramAggregationSupport() {
     }
 
-    static class BuilderDecorator implements Prototype.BuilderDecorator<Base2ExponentialHistogramAggregationConfig.BuilderBase<?, ?>> {
-
-        @Override
-        public void decorate(Base2ExponentialHistogramAggregationConfig.BuilderBase<?, ?> target) {
-            if (target.maxBuckets().isPresent() != target.maxScale().isPresent()) {
-                throw new ConfigException("max-buckets and max-scale must be configured together");
-            }
-        }
+    static boolean defaultRecordMinMax() {
+        return Base2ExponentialHistogramOptions.getDefault().getRecordMinMax();
     }
 
     static class CustomMethods {
@@ -57,12 +42,13 @@ class Base2ExponentialHistogramAggregationSupport {
          */
         @Prototype.PrototypeMethod
         static Aggregation aggregation(Base2ExponentialHistogramAggregationConfig config) {
-            if (config.maxBuckets().isEmpty() && config.recordMinMax() == DEFAULT_RECORD_MIN_MAX) {
-                return Base2ExponentialHistogramAggregation.getDefault();
+            var options = Base2ExponentialHistogramOptions.builder();
+            config.maxBuckets().ifPresent(options::setMaxBuckets);
+            config.maxScale().ifPresent(options::setMaxScale);
+            if (config.recordMinMax() != defaultRecordMinMax()) {
+                options.setRecordMinMax(config.recordMinMax());
             }
-            return Base2ExponentialHistogramAggregation.create(config.maxBuckets().orElse(DEFAULT_MAX_BUCKETS),
-                                                              config.maxScale().orElse(DEFAULT_MAX_SCALE),
-                                                              config.recordMinMax());
+            return Aggregation.base2ExponentialBucketHistogram(options.build());
         }
     }
 }

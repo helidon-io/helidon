@@ -41,13 +41,13 @@ interface ExplicitBucketHistogramAggregationConfigBlueprint {
     List<Double> bucketBoundaries();
 
     /**
-     * Whether the min and max should be recorded.
+     * Whether the min and max should be recorded. Defaults to the OpenTelemetry SDK setting.
      *
      * @return whether to record min and max
      */
     @Option.Configured
-    @Option.DefaultBoolean(ExplicitBucketHistogramAggregationSupport.DEFAULT_RECORD_MIN_MAX)
+    @Option.DefaultMethod(type = ExplicitBucketHistogramAggregationSupport.class, value = "defaultRecordMinMax")
     default boolean recordMinMax() {
-        return ExplicitBucketHistogramAggregationSupport.DEFAULT_RECORD_MIN_MAX;
+        return ExplicitBucketHistogramAggregationSupport.defaultRecordMinMax();
     }
 }

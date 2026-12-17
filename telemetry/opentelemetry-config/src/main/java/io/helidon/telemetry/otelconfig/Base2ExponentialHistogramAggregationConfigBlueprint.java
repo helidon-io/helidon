@@ -27,7 +27,7 @@ import io.helidon.common.Api;
  */
 @Api.Preview
 @Prototype.Configured
-@Prototype.Blueprint(decorator = Base2ExponentialHistogramAggregationSupport.BuilderDecorator.class)
+@Prototype.Blueprint
 @Prototype.CustomMethods(Base2ExponentialHistogramAggregationSupport.CustomMethods.class)
 @Prototype.IncludeDefaultMethods
 interface Base2ExponentialHistogramAggregationConfigBlueprint {
@@ -49,14 +49,14 @@ interface Base2ExponentialHistogramAggregationConfigBlueprint {
     Optional<Integer> maxScale();
 
     /**
-     * Whether the min and max should be recorded.
+     * Whether the min and max should be recorded. Defaults to the OpenTelemetry SDK setting.
      *
      * @return whether to record min and max
      */
-    @Option.DefaultBoolean(Base2ExponentialHistogramAggregationSupport.DEFAULT_RECORD_MIN_MAX)
+    @Option.DefaultMethod(type = Base2ExponentialHistogramAggregationSupport.class, value = "defaultRecordMinMax")
     @Option.Configured
     default boolean recordMinMax() {
-        return Base2ExponentialHistogramAggregationSupport.DEFAULT_RECORD_MIN_MAX;
+        return Base2ExponentialHistogramAggregationSupport.defaultRecordMinMax();
     }
 
 }

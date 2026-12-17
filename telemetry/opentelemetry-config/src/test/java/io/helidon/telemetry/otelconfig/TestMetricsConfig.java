@@ -195,6 +195,60 @@ class TestMetricsConfig {
 
     @ParameterizedTest
     @CsvSource({
+            "max-buckets, 2",
+            "max-scale, 0"
+    })
+    void testExponentialHistogramBoundsCanBeConfiguredIndependently(String setting, int value) {
+        var config = Config.just(ConfigSources.create(
+                """
+                        views:
+                          - instrument-selector:
+                              name: test-histogram
+                            aggregation:
+                              type: base2-exponential-bucket-histogram
+                              %s: %d
+                        """.formatted(setting, value),
+                MediaTypes.APPLICATION_YAML));
+        var reader = new CumulativeMetricReader(DefaultAggregationSelector.getDefault());
+        var metricsConfig = OpenTelemetryMetricsConfig.builder().config(config).registerMetricReader(reader).build();
+
+        try (var sdk = sdk(metricsConfig)) {
+            var histogram = sdk.getMeter("test-meter").histogramBuilder("test-histogram").build();
+            histogram.record(1);
+            histogram.record(2);
+            var point = reader.collect().iterator().next().getExponentialHistogramData().getPoints().iterator().next();
+            assertAll(
+                    () -> assertThat(point.getScale(), is(0)),
+                    () -> assertThat(point.getPositiveBuckets().getBucketCounts(), contains(1L, 1L)),
+                    () -> assertThat(point.hasMin(), is(true)),
+                    () -> assertThat(point.hasMax(), is(true)));
+        }
+    }
+
+    @Test
+    void testReportsInvalidExponentialHistogramOptionsTogether() {
+        var config = Config.just(ConfigSources.create(
+                """
+                        views:
+                          - instrument-selector:
+                              name: test-histogram
+                            aggregation:
+                              type: base2-exponential-bucket-histogram
+                              max-buckets: 1
+                              max-scale: 21
+                        """,
+                MediaTypes.APPLICATION_YAML));
+
+        var failure = assertThrows(Errors.ErrorMessagesException.class, () -> OpenTelemetryMetricsConfig.create(config));
+        assertAll(
+                () -> assertThat(failure.getMessages(), hasSize(2)),
+                () -> assertThat(failure.getMessage(), containsString("views[0].aggregation.max-buckets must be at least 2")),
+                () -> assertThat(failure.getMessage(),
+                                 containsString("views[0].aggregation.max-scale must be between -10 and 20 inclusive")));
+    }
+
+    @ParameterizedTest
+    @CsvSource({
             "otlp, explicit-bucket-histogram, HISTOGRAM",
             "otlp, base2-exponential-bucket-histogram, EXPONENTIAL_HISTOGRAM",
             "console, explicit-bucket-histogram, HISTOGRAM",

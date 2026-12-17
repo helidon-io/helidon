@@ -40,6 +40,7 @@ import io.opentelemetry.sdk.logs.export.LogRecordExporter;
 @Prototype.CustomMethods(OpenTelemetryLoggingConfigSupport.CustomMethods.class)
 interface OpenTelemetryLoggingConfigBlueprint {
 
+    // Keep this option first so validation runs before the generated builder maps the other settings.
     /**
      * Information shared with the parent prototype.
      *
