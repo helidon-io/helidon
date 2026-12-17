@@ -628,33 +628,33 @@ each to use as follows:
   `exporter` on each configured reader.
 - A configured processor or reader uses the default OTLP HTTP/protobuf exporter
   when its signal has no exporter configuration and it names no exporter.
-- Exporting requires a configured processor or reader. Entries under
-  `exporters` define the destinations those components can use.
+- To export a signal using declarative configuration, configure a processor or
+  reader for it. Entries under `exporters` define destinations for those
+  components.
 
 The following examples show increasingly-complicated scenarios using tracing as
 the signal:
 
-- Default
-- Minimal configuration
+- Default exporter
+- Minimal configuration with an explicit exporter
 - Maximum flexibility
-
-For many applications the default and minimal scenarios work well.
 
 #### Default
 
-This scenario includes no configuration at all for either processors or
-exporters.
+Helidon builds the tracing SDK directly. You can omit `processors` when the
+Helidon configuration should send no spans. Defining an exporter alone does
+not create a processor.
 
-Helidon configures the sampler. Exporting spans requires a processor or
-exporter configuration.
+To export spans with the default OTLP HTTP/protobuf exporter, configure a
+processor and omit `exporters` from both the processor and the tracing signal.
 
 ```yaml
 telemetry:
   service: "inventory"
   signals:
     tracing:
-      sampler:
-        type: always_off
+      processors:
+        - type: batch
 ```
 
 #### Minimal configuration
@@ -715,14 +715,14 @@ See [Configuration options][io-helidon-telem-7].
 <!--/include-->
 
 
-OpenTelemetry applies the defaults described in the next table.
+These defaults apply when Helidon configures tracing.
 
-| Setting       | OpenTelemetry default (and OpenTelemetry doc link)                                                             |
-|---------------|----------------------------------------------------------------------------------------------------------------|
-| `exporters`   | OTLP HTTP/protobuf when a configured processor needs an exporter                                                |
-| `processors`  | None. A configured [`batch` processor][batch-with-defau] uses the SDK defaults for omitted settings.           |
-| `sampler`     | [`parentbased_always_on`][batch-with-defau] - see "Properties for sampler"                                     |
-| `span-limits` | See [tracing][batch-with-defau] "Properties for span limits"                                                   |
+| Setting       | Default                                                                                               |
+|---------------|-------------------------------------------------------------------------------------------------------|
+| `exporters`   | OTLP HTTP/protobuf when the signal defines no exporters and the configured processor names none       |
+| `processors`  | None. A configured [`batch` processor][batch-with-defau] uses the SDK defaults for omitted settings.  |
+| `sampler`     | [`parentbased_always_on`][batch-with-defau] - see "Properties for sampler"                             |
+| `span-limits` | See [tracing][batch-with-defau] "Properties for span limits"                                           |
 
 ### Span Sampler
 
