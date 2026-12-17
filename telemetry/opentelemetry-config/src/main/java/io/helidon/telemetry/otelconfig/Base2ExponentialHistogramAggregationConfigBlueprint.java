@@ -49,7 +49,7 @@ interface Base2ExponentialHistogramAggregationConfigBlueprint {
     Optional<Integer> maxScale();
 
     /**
-     * Whether the min and max should be recorded. Defaults to the OpenTelemetry SDK setting.
+     * Whether to record the minimum and maximum, using the OpenTelemetry SDK default when omitted.
      *
      * @return whether to record min and max
      */

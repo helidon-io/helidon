@@ -12,7 +12,6 @@ Settings for explicit bucket histogram default aggregation
 <tr>
 <th>Key</th>
 <th>Type</th>
-<th>Default</th>
 <th>Description</th>
 </tr>
 </thead>
@@ -24,10 +23,7 @@ Settings for explicit bucket histogram default aggregation
 <td>
 <code>Boolean</code>
 </td>
-<td>
-<code>true</code>
-</td>
-<td>Whether the min and max should be recorded</td>
+<td>Whether to record the minimum and maximum, using the OpenTelemetry SDK default when omitted</td>
 </tr>
 <tr>
 <td>
@@ -35,8 +31,6 @@ Settings for explicit bucket histogram default aggregation
 </td>
 <td>
 <code>List&lt;<wbr>Double&gt;</code>
-</td>
-<td>
 </td>
 <td>Explicit bucket boundaries</td>
 </tr>
