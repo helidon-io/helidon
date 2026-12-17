@@ -162,7 +162,9 @@ class ConnectionFlowControlCloseTest {
     }
 
     private static void cleanup(Thread thread) throws InterruptedException {
-        thread.interrupt();
-        assertThat("Flow-control writer terminates during cleanup", thread.join(TEST_TIMEOUT), is(true));
+        if (thread.isAlive()) {
+            thread.interrupt();
+            assertThat("Flow-control writer terminates during cleanup", thread.join(TEST_TIMEOUT), is(true));
+        }
     }
 }
