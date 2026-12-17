@@ -35,10 +35,21 @@ import io.opentelemetry.sdk.logs.export.LogRecordExporter;
  * OpenTelemetry defaults.
  */
 @Api.Preview
-@Prototype.Configured(validator = OpenTelemetryLoggingConfigSupport.class)
+@Prototype.Configured
 @Prototype.Blueprint(decorator = OpenTelemetryLoggingConfigSupport.BuilderDecorator.class)
 @Prototype.CustomMethods(OpenTelemetryLoggingConfigSupport.CustomMethods.class)
 interface OpenTelemetryLoggingConfigBlueprint {
+
+    /**
+     * Information shared with the parent prototype.
+     *
+     * @hidden internal use only
+     * @return shared logging builder information
+     */
+    @Option.Configured(merge = true, metadata = false)
+    @Option.Decorator(OpenTelemetryLoggingConfigSupport.ConfigValidator.class)
+    @Option.Access("")
+    LoggingBuilderInfo loggingBuilderInfo();
 
     /**
      * Whether the OpenTelemetry logger should be enabled; passed to OpenTelemetry.
@@ -113,14 +124,5 @@ interface OpenTelemetryLoggingConfigBlueprint {
      */
     @Option.Configured
     Optional<AttributesBuilder> attributes();
-
-    /**
-     * Information shared with the parent prototype.
-     *
-     * @hidden internal use only
-     * @return shared logging builder information
-     */
-    @Option.Access("")
-    LoggingBuilderInfo loggingBuilderInfo();
 
 }

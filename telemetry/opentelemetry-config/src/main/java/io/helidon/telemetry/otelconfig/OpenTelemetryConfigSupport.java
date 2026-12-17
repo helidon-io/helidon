@@ -47,10 +47,6 @@ final class OpenTelemetryConfigSupport {
     private OpenTelemetryConfigSupport() {
     }
 
-    static void validateConfiguration(OpenTelemetryConfig.BuilderBase<?, ?> builder, Config config) {
-        TelemetryConfigValidation.validate(config);
-    }
-
     private static OpenTelemetrySdk noopOpenTelemetrySdk() {
         return OpenTelemetrySdk.builder().build();
     }
@@ -65,10 +61,10 @@ final class OpenTelemetryConfigSupport {
 
         if (target.tracing().isPresent()) {
             var tracingConfig = target.tracing().get();
-            var tracingBuilderInfo = tracingConfig.tracingBuilderInfo();
+            var tracingBuilderInfo = (TracingBuilderInfo.Prepared) tracingConfig.tracingBuilderInfo();
             var sdkTracerProviderBuilder = tracingBuilderInfo.sdkTracerProviderBuilder();
 
-            var resource = resource(target, tracingConfig.tracingBuilderInfo().attributesBuilder());
+            var resource = resource(target, tracingBuilderInfo.attributesBuilder());
             sdkTracerProviderBuilder.setResource(resource);
 
             openTelemetrySdkBuilder.setTracerProvider(sdkTracerProviderBuilder.build());
@@ -76,10 +72,10 @@ final class OpenTelemetryConfigSupport {
 
         if (target.metrics().isPresent()) {
             var metricsConfig = target.metrics().get();
-            var metricsBuilderInfo = metricsConfig.metricsBuilderInfo();
+            var metricsBuilderInfo = (MetricsBuilderInfo.Prepared) metricsConfig.metricsBuilderInfo();
             var sdkMeterProviderBuilder = metricsBuilderInfo.sdkMeterProviderBuilder();
 
-            var resource = resource(target, metricsConfig.metricsBuilderInfo().attributesBuilder());
+            var resource = resource(target, metricsBuilderInfo.attributesBuilder());
             sdkMeterProviderBuilder.setResource(resource);
 
             openTelemetrySdkBuilder.setMeterProvider(sdkMeterProviderBuilder.build());
@@ -87,10 +83,10 @@ final class OpenTelemetryConfigSupport {
 
         if (target.logging().isPresent()) {
             var loggingConfig = target.logging().get();
-            var loggingBuilderInfo = loggingConfig.loggingBuilderInfo();
+            var loggingBuilderInfo = (LoggingBuilderInfo.Prepared) loggingConfig.loggingBuilderInfo();
             var sdkLoggerProviderBuilder = loggingBuilderInfo.sdkLoggerProviderBuilder();
 
-            var resource = resource(target, loggingConfig.loggingBuilderInfo().attributesBuilder());
+            var resource = resource(target, loggingBuilderInfo.attributesBuilder());
             sdkLoggerProviderBuilder.setResource(resource);
 
             openTelemetrySdkBuilder.setLoggerProvider(sdkLoggerProviderBuilder.build());
@@ -219,6 +215,13 @@ final class OpenTelemetryConfigSupport {
     static class CustomMethods {
 
         private CustomMethods() {
+        }
+
+        @Prototype.ConfigFactoryMethod("openTelemetrySdk")
+        static OpenTelemetrySdk validateConfiguration(Config config) {
+            TelemetryConfigValidation.validate(config);
+            // An absent mapping result leaves the SDK option for the build decorator.
+            return null;
         }
 
         /**

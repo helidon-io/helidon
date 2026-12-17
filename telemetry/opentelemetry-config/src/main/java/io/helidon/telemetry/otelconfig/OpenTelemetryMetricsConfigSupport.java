@@ -52,10 +52,6 @@ class OpenTelemetryMetricsConfigSupport {
     private OpenTelemetryMetricsConfigSupport() {
     }
 
-    static void validateConfiguration(OpenTelemetryMetricsConfig.BuilderBase<?, ?> builder, Config config) {
-        TelemetryConfigValidation.validateMetrics(config, builder.exporters().keySet());
-    }
-
     static void validateReaderExporter(Optional<String> reference, Set<String> exporters, String field, Errors.Collector errors) {
         if (reference.isPresent() && !exporters.contains(reference.get())) {
             errors.fatal(field + " must reference a configured exporter");
@@ -143,6 +139,18 @@ class OpenTelemetryMetricsConfigSupport {
         return builder.build();
     }
 
+    static class ConfigValidator
+            implements Prototype.OptionDecorator<OpenTelemetryMetricsConfig.BuilderBase<?, ?>, MetricsBuilderInfo> {
+
+        @Override
+        public void decorate(OpenTelemetryMetricsConfig.BuilderBase<?, ?> target, MetricsBuilderInfo info) {
+            if (info instanceof MetricsBuilderInfo.BeforeMapping beforeMapping) {
+                beforeMapping.pending().validate(config -> TelemetryConfigValidation.validateMetrics(
+                        config, target.exporters().keySet()));
+            }
+        }
+    }
+
     static class BuilderDecorator implements Prototype.BuilderDecorator<OpenTelemetryMetricsConfig.BuilderBase<?, ?>> {
 
         @Override
@@ -168,14 +176,19 @@ class OpenTelemetryMetricsConfigSupport {
                     .forEach(viewRegistration -> sdkMetricsProviderBuilder.registerView(viewRegistration.instrumentSelector,
                                                                                         viewRegistration.view));
 
-            target.metricsBuilderInfo(new MetricsBuilderInfo(sdkMetricsProviderBuilder,
-                                                             target.attributes().orElseGet(Attributes::builder)));
+            var attributes = target.attributes().orElseGet(Attributes::builder);
+            target.metricsBuilderInfo(new MetricsBuilderInfo.Prepared(sdkMetricsProviderBuilder, attributes));
         }
     }
 
     static class CustomMethods {
 
         private CustomMethods() {
+        }
+
+        @Prototype.ConfigFactoryMethod("metricsBuilderInfo")
+        static MetricsBuilderInfo prepareValidation(Config config) {
+            return new MetricsBuilderInfo.BeforeMapping(new TelemetryConfigValidation.Pending(config));
         }
 
         /**

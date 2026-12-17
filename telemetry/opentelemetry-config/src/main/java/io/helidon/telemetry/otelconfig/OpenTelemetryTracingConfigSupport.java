@@ -31,8 +31,16 @@ class OpenTelemetryTracingConfigSupport {
     private OpenTelemetryTracingConfigSupport() {
     }
 
-    static void validateConfiguration(OpenTelemetryTracingConfig.BuilderBase<?, ?> builder, Config config) {
-        TelemetryConfigValidation.validateTracing(config, builder.exporterConfigs().keySet());
+    static class ConfigValidator
+            implements Prototype.OptionDecorator<OpenTelemetryTracingConfig.BuilderBase<?, ?>, TracingBuilderInfo> {
+
+        @Override
+        public void decorate(OpenTelemetryTracingConfig.BuilderBase<?, ?> target, TracingBuilderInfo info) {
+            if (info instanceof TracingBuilderInfo.BeforeMapping beforeMapping) {
+                beforeMapping.pending().validate(config -> TelemetryConfigValidation.validateTracing(
+                        config, target.exporterConfigs().keySet()));
+            }
+        }
     }
 
     static class BuilderDecorator implements Prototype.BuilderDecorator<OpenTelemetryTracingConfig.BuilderBase<?, ?>> {
@@ -59,8 +67,8 @@ class OpenTelemetryTracingConfigSupport {
 
             // Exporters are not set on the SDK builder directly; they are used to prepare the processors (above).
 
-            target.tracingBuilderInfo(new TracingBuilderInfo(sdkTracerProviderBuilder,
-                                                             target.attributes().orElseGet(Attributes::builder)));
+            var attributes = target.attributes().orElseGet(Attributes::builder);
+            target.tracingBuilderInfo(new TracingBuilderInfo.Prepared(sdkTracerProviderBuilder, attributes));
         }
 
     }
@@ -68,6 +76,11 @@ class OpenTelemetryTracingConfigSupport {
     static class CustomMethods {
 
         private CustomMethods() {
+        }
+
+        @Prototype.ConfigFactoryMethod("tracingBuilderInfo")
+        static TracingBuilderInfo prepareValidation(Config config) {
+            return new TracingBuilderInfo.BeforeMapping(new TelemetryConfigValidation.Pending(config));
         }
 
         @Prototype.ConfigFactoryMethod("processorConfigs")

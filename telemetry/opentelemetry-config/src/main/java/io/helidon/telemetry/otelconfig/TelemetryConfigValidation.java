@@ -25,6 +25,7 @@ import java.util.HashSet;
 import java.util.List;
 import java.util.Optional;
 import java.util.Set;
+import java.util.function.Consumer;
 import java.util.function.Supplier;
 import java.util.regex.Pattern;
 
@@ -471,6 +472,21 @@ final class TelemetryConfigValidation {
         } catch (ConfigException | IllegalArgumentException _) {
             errors.fatal(field + " " + constraint);
             return Optional.empty();
+        }
+    }
+
+    static final class Pending {
+        private Optional<Config> config;
+
+        Pending(Config config) {
+            this.config = Optional.of(config);
+        }
+
+        void validate(Consumer<Config> validator) {
+            // A copied builder can retain this option. Validate only the input to the original mapping.
+            var pending = config;
+            config = Optional.empty();
+            pending.ifPresent(validator);
         }
     }
 }

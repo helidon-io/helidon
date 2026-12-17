@@ -96,12 +96,12 @@ class TestAttributeValueConversions {
             .metrics()
             .get();
 
-    static final Map<AttributeKey<?>, Object> tracingAttrs = tracingConfig.tracingBuilderInfo()
+    static final Map<AttributeKey<?>, Object> tracingAttrs = ((TracingBuilderInfo.Prepared) tracingConfig.tracingBuilderInfo())
             .attributesBuilder()
             .build()
             .asMap();
 
-    static final Map<AttributeKey<?>, Object> metricsAttrs = metricsConfig.metricsBuilderInfo()
+    static final Map<AttributeKey<?>, Object> metricsAttrs = ((MetricsBuilderInfo.Prepared) metricsConfig.metricsBuilderInfo())
             .attributesBuilder()
             .build()
             .asMap();

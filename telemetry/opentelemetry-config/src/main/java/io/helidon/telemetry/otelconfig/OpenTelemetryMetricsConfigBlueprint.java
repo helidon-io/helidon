@@ -32,10 +32,21 @@ import io.opentelemetry.sdk.metrics.export.MetricReader;
  * OpenTelemetry metrics settings.
  */
 @Api.Preview
-@Prototype.Configured(validator = OpenTelemetryMetricsConfigSupport.class)
+@Prototype.Configured
 @Prototype.Blueprint(decorator = OpenTelemetryMetricsConfigSupport.BuilderDecorator.class)
 @Prototype.CustomMethods(OpenTelemetryMetricsConfigSupport.CustomMethods.class)
 interface OpenTelemetryMetricsConfigBlueprint {
+
+    /**
+     * Information shared with the parent prototype.
+     *
+     * @hidden internal use only
+     * @return shared metrics builder information
+     */
+    @Option.Configured(merge = true, metadata = false)
+    @Option.Decorator(OpenTelemetryMetricsConfigSupport.ConfigValidator.class)
+    @Option.Access("")
+    MetricsBuilderInfo metricsBuilderInfo();
 
     /**
      * Constructed metric readers.
@@ -80,14 +91,5 @@ interface OpenTelemetryMetricsConfigBlueprint {
     @Option.Access("")
     @Option.Configured("views")
     List<OpenTelemetryMetricsConfigSupport.ViewRegistration> viewRegistrations();
-
-    /**
-     * Information shared with the parent prototype.
-     *
-     * @hidden internal use only
-     * @return shared metrics builder information
-     */
-    @Option.Access("")
-    MetricsBuilderInfo metricsBuilderInfo();
 
 }

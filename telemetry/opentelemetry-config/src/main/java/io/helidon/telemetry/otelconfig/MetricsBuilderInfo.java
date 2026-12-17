@@ -19,7 +19,11 @@ package io.helidon.telemetry.otelconfig;
 import io.opentelemetry.api.common.AttributesBuilder;
 import io.opentelemetry.sdk.metrics.SdkMeterProviderBuilder;
 
-record MetricsBuilderInfo(SdkMeterProviderBuilder sdkMeterProviderBuilder,
-                          AttributesBuilder attributesBuilder) {
+sealed interface MetricsBuilderInfo {
+    record Prepared(SdkMeterProviderBuilder sdkMeterProviderBuilder,
+                    AttributesBuilder attributesBuilder) implements MetricsBuilderInfo {
+    }
 
+    record BeforeMapping(TelemetryConfigValidation.Pending pending) implements MetricsBuilderInfo {
+    }
 }

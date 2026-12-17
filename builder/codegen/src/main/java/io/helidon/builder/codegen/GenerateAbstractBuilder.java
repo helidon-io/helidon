@@ -351,12 +351,6 @@ final class GenerateAbstractBuilder {
                 .addContent(Objects.class)
                 .addContentLine(".requireNonNull(config);");
 
-        prototypeInfo.blueprint()
-                .findAnnotation(Types.PROTOTYPE_CONFIGURED)
-                .flatMap(annotation -> annotation.typeValue("validator"))
-                .filter(type -> !type.equals(Types.PROTOTYPE_CONFIGURED))
-                .ifPresent(type -> builder.addContent(type).addContentLine(".validateConfiguration(this, config);"));
-
         if (prototypeInfo.superPrototype().isPresent()) {
             builder.addContentLine("super.config(config);");
         } else {

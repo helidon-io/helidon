@@ -522,7 +522,7 @@ class TestResourceConfig {
     }
 
     @Test
-    void testStandaloneMetricsCanReferenceProgrammaticExporter() {
+    void testStandaloneMetricsCanCopyBuilderWithProgrammaticExporter() {
         var config = Config.just(ConfigSources.create(
                 """
                         readers:
@@ -530,10 +530,10 @@ class TestResourceConfig {
                         """,
                 MediaTypes.APPLICATION_YAML));
         var exporter = new CapturingMetricExporter();
-        var metrics = OpenTelemetryMetricsConfig.builder()
+        var builder = OpenTelemetryMetricsConfig.builder()
                 .putExporter("local", exporter)
-                .config(config)
-                .build();
+                .config(config);
+        var metrics = OpenTelemetryMetricsConfig.builder().from(builder).build();
         var telemetry = OpenTelemetryConfig.builder().service("test-otel").metrics(metrics).buildPrototype();
 
         try (var sdk = telemetry.openTelemetrySdk()) {

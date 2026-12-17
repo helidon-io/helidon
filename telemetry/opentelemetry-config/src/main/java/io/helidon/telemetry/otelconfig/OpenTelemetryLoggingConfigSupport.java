@@ -32,8 +32,16 @@ class OpenTelemetryLoggingConfigSupport {
     private OpenTelemetryLoggingConfigSupport() {
     }
 
-    static void validateConfiguration(OpenTelemetryLoggingConfig.BuilderBase<?, ?> builder, Config config) {
-        TelemetryConfigValidation.validateLogging(config, builder.exporterConfigs().keySet());
+    static class ConfigValidator
+            implements Prototype.OptionDecorator<OpenTelemetryLoggingConfig.BuilderBase<?, ?>, LoggingBuilderInfo> {
+
+        @Override
+        public void decorate(OpenTelemetryLoggingConfig.BuilderBase<?, ?> target, LoggingBuilderInfo info) {
+            if (info instanceof LoggingBuilderInfo.BeforeMapping beforeMapping) {
+                beforeMapping.pending().validate(config -> TelemetryConfigValidation.validateLogging(
+                        config, target.exporterConfigs().keySet()));
+            }
+        }
     }
 
     static class BuilderDecorator implements Prototype.BuilderDecorator<OpenTelemetryLoggingConfig.BuilderBase<?, ?>> {
@@ -67,8 +75,8 @@ class OpenTelemetryLoggingConfigSupport {
 
             // Exporters are not set on the SDK builder directly; they are used to prepare the processors (above).
 
-            target.loggingBuilderInfo(new LoggingBuilderInfo(sdkLoggerProviderBuilder,
-                                                             target.attributes().orElseGet(Attributes::builder)));
+            var attributes = target.attributes().orElseGet(Attributes::builder);
+            target.loggingBuilderInfo(new LoggingBuilderInfo.Prepared(sdkLoggerProviderBuilder, attributes));
 
         }
     }
@@ -76,6 +84,11 @@ class OpenTelemetryLoggingConfigSupport {
     static class CustomMethods {
 
         private CustomMethods() {
+        }
+
+        @Prototype.ConfigFactoryMethod("loggingBuilderInfo")
+        static LoggingBuilderInfo prepareValidation(Config config) {
+            return new LoggingBuilderInfo.BeforeMapping(new TelemetryConfigValidation.Pending(config));
         }
 
         @Prototype.ConfigFactoryMethod
