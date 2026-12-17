@@ -317,6 +317,12 @@ public interface MeterRegistry extends Wrapper {
 
     /**
      * Enroll a listener to be notified when a {@link io.helidon.metrics.api.Meter} is added.
+     * <p>
+     * Meter-added listeners may execute while registry locks are held. Do not wait for another
+     * thread whose work requires the same registry locks, including registering or removing
+     * meters. Schedule that work and return from the listener; wait only outside the callback.
+     * Creating an instrumented component or recording its first operation can indirectly
+     * register meters, so such work may also reach this listener.
      *
      * @param onAddListener listener to invoke upon each meter registration
      * @return the meter registry
@@ -371,6 +377,11 @@ public interface MeterRegistry extends Wrapper {
 
         /**
          * Records a subscriber to meter-added events.
+         * <p>
+         * Meter-added listeners may execute while registry locks are held. Do not wait for another
+         * thread whose work requires the same registry locks, including registering or removing
+         * meters. Schedule that work and return from the listener; wait only outside the callback.
+         * See {@link MeterRegistry#onMeterAdded(Consumer)}.
          *
          * @param addListener listener for meter-added events
          * @return updated builder
