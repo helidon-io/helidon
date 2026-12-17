@@ -205,6 +205,10 @@ abstract class WindowSizeImpl implements WindowSize {
         void connectionClosed() {
             updateLock.lock();
             try {
+                // Client streams share a connection window and each reports the same connection closure.
+                if (connectionClosed) {
+                    return;
+                }
                 connectionClosed = true;
                 updated.signalAll();
                 signalConnectionWindowWaiters();

@@ -95,16 +95,31 @@ class ConnectionFlowControlCloseTest {
     @Test
     void connectionCloseCancelsExistingAndFutureStreamWindows() {
         ConnectionFlowControl connection = connection();
-        FlowControlImpl.Outbound stream = (FlowControlImpl.Outbound) stream(connection, 1);
+        FlowControl.Outbound stream = stream(connection, 1);
 
         connection.connectionClosed();
 
         assertStreamWindowClosed(stream);
-        assertStreamWindowClosed((FlowControlImpl.Outbound) stream(connection, 3));
+        assertStreamWindowClosed(stream(connection, 3));
     }
 
-    private static void assertStreamWindowClosed(FlowControlImpl.Outbound stream) {
-        WindowSize.Outbound window = (WindowSize.Outbound) stream.streamWindowSize();
+    @Test
+    void repeatedClientConnectionCloseStillClosesEachStreamWindow() {
+        ConnectionFlowControl connection = ConnectionFlowControl.clientBuilder((_, _) -> { }).build();
+        FlowControl.Outbound first = stream(connection, 1);
+        FlowControl.Outbound second = stream(connection, 3);
+
+        first.connectionClosed();
+        assertStreamWindowClosed(first);
+        assertCancellation(assertThrows(Http2Exception.class, second::blockTillUpdate));
+
+        second.connectionClosed();
+        assertStreamWindowClosed(second);
+    }
+
+    private static void assertStreamWindowClosed(FlowControl.Outbound stream) {
+        // Check the stream window directly so the closed connection window cannot mask a missing stream close.
+        WindowSize.Outbound window = (WindowSize.Outbound) ((FlowControlImpl.Outbound) stream).streamWindowSize();
         assertCancellation(assertThrows(Http2Exception.class, window::blockTillUpdate));
     }
 
