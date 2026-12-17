@@ -38,6 +38,8 @@ import io.helidon.webserver.testing.junit5.SetUpServer;
 import io.helidon.webserver.testing.junit5.http2.Http2TestClient;
 import io.helidon.webserver.testing.junit5.http2.Http2TestConnection;
 
+import org.junit.jupiter.api.parallel.Execution;
+import org.junit.jupiter.api.parallel.ExecutionMode;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.ValueSource;
 
@@ -64,6 +66,7 @@ class InvalidSchemeTest {
 
     @ParameterizedTest
     @ValueSource(booleans = {false, true})
+    @Execution(ExecutionMode.SAME_THREAD) // The two cases share the route's invocation counter.
     void invalidSchemeIsRejectedWithoutDesynchronizingConnection(boolean literalName, Http2TestClient client) {
         INVOCATIONS.set(0);
         try (Http2TestConnection connection = client.createConnection()) {
