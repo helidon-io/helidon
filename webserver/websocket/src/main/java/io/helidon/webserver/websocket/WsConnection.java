@@ -303,27 +303,6 @@ public class WsConnection implements ServerConnection, WsSession {
         return sendClose(code, reason);
     }
 
-    private WsSession sendClose(int code, String reason) {
-        return sendClose(code, reason, false);
-    }
-
-    private WsSession sendClose(int code, String reason, boolean skipIfTimedOut) {
-        sendLock.lock();
-        try {
-            if (skipIfTimedOut && ctx.writeTimedOut()) {
-                return this;
-            }
-            byte[] reasonBytes = reason.getBytes(StandardCharsets.UTF_8);
-            BufferData bufferData = BufferData.create(2 + reasonBytes.length);
-            bufferData.writeInt16(code);
-            bufferData.write(reasonBytes);
-
-            return sendLocked(ServerWsFrame.control(WsOpCode.CLOSE, bufferData));
-        } finally {
-            sendLock.unlock();
-        }
-    }
-
     @Override
     public WsSession terminate() {
         close(WsCloseCodes.NORMAL_CLOSE, "Terminate");
@@ -379,6 +358,31 @@ public class WsConnection implements ServerConnection, WsSession {
         return prologue;
     }
 
+    private static CloseConnectionException writeTimeoutException() {
+        return new CloseConnectionException("WebSocket connection closed", new SocketTimeoutException("Socket write timed out"));
+    }
+
+    private WsSession sendClose(int code, String reason) {
+        return sendClose(code, reason, false);
+    }
+
+    private WsSession sendClose(int code, String reason, boolean skipIfTimedOut) {
+        sendLock.lock();
+        try {
+            if (skipIfTimedOut && ctx.writeTimedOut()) {
+                return this;
+            }
+            byte[] reasonBytes = reason.getBytes(StandardCharsets.UTF_8);
+            BufferData bufferData = BufferData.create(2 + reasonBytes.length);
+            bufferData.writeInt16(code);
+            bufferData.write(reasonBytes);
+
+            return sendLocked(ServerWsFrame.control(WsOpCode.CLOSE, bufferData));
+        } finally {
+            sendLock.unlock();
+        }
+    }
+
     private void checkWriteTimeout() {
         if (ctx.writeTimedOut()) {
             throw writeTimeoutException();
@@ -389,10 +393,6 @@ public class WsConnection implements ServerConnection, WsSession {
         if (ctx.writeTimedOut()) {
             throw new IgnoreTaskException(writeTimeoutException());
         }
-    }
-
-    private static CloseConnectionException writeTimeoutException() {
-        return new CloseConnectionException("WebSocket connection closed", new SocketTimeoutException("Socket write timed out"));
     }
 
     private <T> T callWithinLimit(Limit limit, Callable<T> task) throws Exception {
