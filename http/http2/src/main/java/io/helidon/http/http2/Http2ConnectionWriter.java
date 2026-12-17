@@ -168,9 +168,7 @@ public class Http2ConnectionWriter implements Http2StreamWriter {
     public void writeData(Http2FrameData frame, FlowControl.Outbound flowControl) {
         Objects.requireNonNull(frame);
         Objects.requireNonNull(flowControl);
-        for (Http2FrameData f : frame.split(dataFragmentSize(flowControl))) {
-            splitAndWrite(f, flowControl, null);
-        }
+        splitAndWrite(frame, flowControl, null);
     }
 
     /**
@@ -320,9 +318,7 @@ public class Http2ConnectionWriter implements Http2StreamWriter {
         Objects.requireNonNull(beforeCut);
         Objects.requireNonNull(beforeFinalFrame);
         throwIfTerminalFailure();
-        for (Http2FrameData part : frame.split(dataFragmentSize(flowControl))) {
-            splitAndWrite(part, flowControl, null, context, beforeCut, beforeFinalFrame);
-        }
+        splitAndWrite(frame, flowControl, null, context, beforeCut, beforeFinalFrame);
     }
 
     @Override
@@ -459,9 +455,7 @@ public class Http2ConnectionWriter implements Http2StreamWriter {
         Objects.requireNonNull(frame);
         Objects.requireNonNull(flowControl);
         Objects.requireNonNull(observer);
-        for (Http2FrameData f : frame.split(dataFragmentSize(flowControl))) {
-            splitAndWrite(f, flowControl, observer);
-        }
+        splitAndWrite(frame, flowControl, observer);
     }
 
     /**
@@ -899,7 +893,7 @@ public class Http2ConnectionWriter implements Http2StreamWriter {
     }
 
     private void noLockWrite(Http2FrameData frame) {
-        writer.writeNow(noLockFrameBuffer(frame));
+        writer.writeNow(noLockFrameBuffer(frame, false));
         applyAcknowledgedHeaderTableSizeUpdates(frame.header());
     }
 
@@ -912,14 +906,14 @@ public class Http2ConnectionWriter implements Http2StreamWriter {
         applyAcknowledgedHeaderTableSizeUpdates(second.header());
     }
 
-    private BufferData noLockFrameBuffer(Http2FrameData frame) {
+    private BufferData noLockFrameBuffer(Http2FrameData frame, boolean ownedPayload) {
         BufferData headerData = noLockFrameHeader(frame);
-        return frame.header().length() == 0 ? headerData : BufferData.create(headerData, noLockFrameData(frame));
+        return frame.header().length() == 0 ? headerData : BufferData.create(headerData, noLockFrameData(frame, ownedPayload));
     }
 
     private void noLockFrameBuffers(Http2FrameData frame, BufferData[] batch, int offset) {
         batch[offset] = noLockFrameHeader(frame);
-        batch[offset + 1] = frame.header().length() == 0 ? BufferData.empty() : noLockFrameData(frame);
+        batch[offset + 1] = frame.header().length() == 0 ? BufferData.empty() : noLockFrameData(frame, false);
     }
 
     private BufferData noLockFrameHeader(Http2FrameData frame) {
@@ -933,8 +927,8 @@ public class Http2ConnectionWriter implements Http2StreamWriter {
         return headerData;
     }
 
-    private BufferData noLockFrameData(Http2FrameData frame) {
-        BufferData data = frame.data().copy();
+    private BufferData noLockFrameData(Http2FrameData frame, boolean ownedPayload) {
+        BufferData data = ownedPayload ? frame.data() : frame.data().copy();
         listener.frame(ctx, frame.header().streamId(), data);
         return data;
     }
@@ -970,6 +964,21 @@ public class Http2ConnectionWriter implements Http2StreamWriter {
     }
 
     private <T> int splitAndWrite(Http2FrameData frame,
+                                  FlowControl.Outbound flowControl,
+                                  DataWriteObserver observer,
+                                  T context,
+                                  Consumer<? super T> beforeCut,
+                                  Consumer<? super T> beforeFinalFrame) {
+        int written = 0;
+        // split returns the original frame when it fits, otherwise it copies every fragment before publication.
+        for (Http2FrameData part : frame.split(dataFragmentSize(flowControl))) {
+            written += writeFragment(part, part != frame, flowControl, observer, context, beforeCut, beforeFinalFrame);
+        }
+        return written;
+    }
+
+    private <T> int writeFragment(Http2FrameData frame,
+                                  boolean copiedFragment,
                                   FlowControl.Outbound flowControl,
                                   DataWriteObserver observer,
                                   T context,
@@ -1042,7 +1051,9 @@ public class Http2ConnectionWriter implements Http2StreamWriter {
                         if (beforeFinalFrame != null && currFrame.header().flags(Http2FrameTypes.DATA).endOfStream()) {
                             beforeFinalFrame.accept(context);
                         }
-                        noLockWriteData(currFrame, flowControl);
+                        // Custom controllers can retain the frame. A retained suffix can rewind into a sent prefix.
+                        boolean ownedPayload = nativeFlowControl != null && copiedFragment && currFrame == frame;
+                        noLockWriteData(currFrame, flowControl, ownedPayload);
                         written += Http2FrameHeader.LENGTH + currFrame.header().length();
                         connectionWakeupPending = false;
                         if (fragment != null) {
@@ -1051,8 +1062,8 @@ public class Http2ConnectionWriter implements Http2StreamWriter {
                         completed = true;
                         break;
                     } else if (splitFrames.length == 2) {
-                        // write send-able part and block until window update with the rest
-                        noLockWriteData(splitFrames[0], flowControl);
+                        // The native cut always copies the prefix into a fresh, exact-sized buffer.
+                        noLockWriteData(splitFrames[0], flowControl, nativeFlowControl != null);
                         written += Http2FrameHeader.LENGTH + splitFrames[0].header().length();
                         connectionWakeupPending = false;
                     }
@@ -1104,13 +1115,13 @@ public class Http2ConnectionWriter implements Http2StreamWriter {
         return written;
     }
 
-    private void noLockWriteData(Http2FrameData frame, FlowControl.Outbound flowControl) {
+    private void noLockWriteData(Http2FrameData frame, FlowControl.Outbound flowControl, boolean ownedPayload) {
         if (watchdog != null) {
             // A rejected reservation is stream-local, as on the unbound path.
             flowControl.decrementWindowSize(frame.header().length());
             try {
                 // Reserve before listeners can reenter the writer and consume shared connection credit.
-                writer.writeNow(noLockFrameBuffer(frame));
+                writer.writeNow(noLockFrameBuffer(frame, ownedPayload));
                 applyAcknowledgedHeaderTableSizeUpdates(frame.header());
             } catch (Throwable t) {
                 // Preparation may fail after reservation; this writer must not be reused.
@@ -1119,7 +1130,7 @@ public class Http2ConnectionWriter implements Http2StreamWriter {
             }
             return;
         }
-        BufferData data = noLockFrameBuffer(frame);
+        BufferData data = noLockFrameBuffer(frame, ownedPayload);
         // The peer can replenish credit as soon as DATA is visible, before the transport write returns.
         flowControl.decrementWindowSize(frame.header().length());
         try {
@@ -1277,12 +1288,8 @@ public class Http2ConnectionWriter implements Http2StreamWriter {
             boolean mayFinish = endWriter != Thread.currentThread();
             boolean success = false;
             try {
-                int written = 0;
                 throwIfTerminalFailure();
-                for (Http2FrameData part : frame.split(dataFragmentSize(outbound))) {
-                    written += splitAndWrite(part, outbound, null, this,
-                                             BoundStream::checkWritable, BoundStream::beginEnd);
-                }
+                int written = splitAndWrite(frame, outbound, null, this, BoundStream::checkWritable, BoundStream::beginEnd);
                 success = true;
                 return written;
             } finally {

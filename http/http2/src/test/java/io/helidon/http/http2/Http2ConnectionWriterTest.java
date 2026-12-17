@@ -19,6 +19,8 @@ package io.helidon.http.http2;
 import java.io.IOException;
 import java.io.UncheckedIOException;
 import java.time.Duration;
+import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.List;
 import java.util.Queue;
 import java.util.concurrent.ConcurrentLinkedQueue;
@@ -43,6 +45,7 @@ import io.helidon.http.WritableHeaders;
 
 import org.junit.jupiter.api.RepeatedTest;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.Timeout;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.CsvSource;
 import org.junit.jupiter.params.provider.EnumSource;
@@ -649,6 +652,97 @@ class Http2ConnectionWriterTest {
             writerThread.interrupt();
             writerThread.join(2000);
         }
+    }
+
+    @ParameterizedTest
+    @CsvSource({"false, 9, 9", "true, 9, 9", "false, 4, 9", "true, 4, 9", "false, 4, 2", "true, 4, 2"})
+    @Timeout(10)
+    void dataFragmentsKeepExactRangesDuringPublication(boolean bound, int frameSize, int credit) {
+        byte[] bytes = {90, 1, 2, 3, 4, 5, 6, 7, 8, 9, 91};
+        byte[] expected = Arrays.copyOfRange(bytes, 1, 10);
+        BufferData source = BufferData.create(bytes, 1, expected.length);
+        Http2FrameHeader header = Http2FrameHeader.create(expected.length, Http2FrameTypes.DATA,
+                                                          Http2Flag.DataFlags.create(Http2Flag.END_OF_STREAM), 1);
+        ConnectionFlowControl connection = ConnectionFlowControl.serverBuilder((id, update) -> { }).build();
+        connection.resetMaxFrameSize(frameSize);
+        DataWriter transport = mock(DataWriter.class);
+        List<Integer> lengths = new ArrayList<>();
+        Http2FrameListener listener = new Http2FrameListener() {
+            @Override
+            public void frame(SocketContext ctx, int streamId, BufferData data) {
+                // A rewind must not expose the source offset or an already published prefix.
+                int remaining = data.available();
+                assertThat(data.rewind().available(), is(remaining));
+            }
+        };
+        Http2ConnectionWriter writer = bound
+                ? new Http2ConnectionWriter(mock(SocketContext.class), transport, List.of(listener), connection)
+                : new Http2ConnectionWriter(mock(SocketContext.class), transport, List.of(listener));
+        StreamFlowControl stream = connection.createStreamFlowControl(1, 65535, 16384);
+        FlowControl.Outbound outbound = stream.outbound();
+        outbound.resetStreamWindowSize(credit);
+        AtomicInteger completed = new AtomicInteger();
+        BufferData received = BufferData.create(expected.length);
+        doAnswer(invocation -> {
+            // All fragments must already be isolated from the caller when the first write starts.
+            assertThat(source.available(), is(0));
+            Arrays.fill(bytes, (byte) 99);
+            BufferData wire = invocation.getArgument(0);
+            Http2FrameHeader sent = Http2FrameHeader.create(wire);
+            assertThat(sent.streamId(), is(1));
+            assertThat(sent.length(), is(wire.available()));
+            lengths.add(sent.length());
+            received.write(wire.readBytes());
+            assertThat(sent.flags(Http2FrameTypes.DATA).endOfStream(), is(received.available() == expected.length));
+            if (outbound.getRemainingWindowSize() == 0) {
+                outbound.incrementStreamWindowSize(expected.length);
+            }
+            return null;
+        }).when(transport).writeNow(any(BufferData.class));
+        try {
+            Http2StreamWriter target = bound ? writer.streamWriter(1, stream, completed::incrementAndGet) : writer;
+            target.writeData(new Http2FrameData(header, source), outbound);
+            assertThat(received.readBytes(), is(expected));
+            assertThat(completed.get(), is(bound ? 1 : 0));
+            assertThat(connection.outbound().getRemainingWindowSize(), is(65535 - expected.length));
+            if (credit < frameSize) {
+                assertThat(lengths, is(List.of(2, 2, 4, 1)));
+            } else {
+                assertThat(lengths, is(frameSize == expected.length ? List.of(9) : List.of(4, 4, 1)));
+            }
+        } finally {
+            writer.connectionClosed();
+        }
+    }
+
+    @Test
+    @Timeout(10)
+    void customControllerCannotChangePublishedFragments() {
+        ConnectionFlowControl connection = ConnectionFlowControl.serverBuilder((id, update) -> { }).build();
+        connection.resetMaxFrameSize(2);
+        FlowControl.Outbound outbound = connection.createStreamFlowControl(1, 65535, 16384).outbound();
+        FlowControl.Outbound controller = mock(FlowControl.Outbound.class, delegatesTo(outbound));
+        AtomicReference<BufferData> retained = new AtomicReference<>();
+        doAnswer(invocation -> {
+            Http2FrameData frame = invocation.getArgument(0);
+            retained.set(frame.data());
+            return outbound.cut(frame);
+        }).when(controller).cut(any(Http2FrameData.class));
+        DataWriter transport = mock(DataWriter.class);
+        BufferData received = BufferData.create(4);
+        doAnswer(invocation -> {
+            BufferData wire = invocation.getArgument(0);
+            wire.skip(Http2FrameHeader.LENGTH);
+            retained.get().reset().write(new byte[] {99, 99});
+            received.write(wire.readBytes());
+            return null;
+        }).when(transport).writeNow(any(BufferData.class));
+        Http2ConnectionWriter writer = new Http2ConnectionWriter(mock(SocketContext.class), transport, List.of());
+        byte[] payload = {1, 2, 3, 4};
+        Http2FrameHeader header = Http2FrameHeader.create(payload.length, Http2FrameTypes.DATA,
+                                                          Http2Flag.DataFlags.create(Http2Flag.END_OF_STREAM), 1);
+        writer.writeData(new Http2FrameData(header, BufferData.create(payload)), controller);
+        assertThat(received.readBytes(), is(new byte[] {1, 2, 3, 4}));
     }
 
     @Test
