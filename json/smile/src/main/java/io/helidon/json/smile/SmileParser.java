@@ -808,7 +808,7 @@ public final class SmileParser extends JsonParserBase {
             toReturn = toBigInteger(this, decodeBigDecimal());
         } else if (b == SmileConstants.TOKEN_FLOAT64 || b == SmileConstants.TOKEN_FLOAT32) {
             double value = b == SmileConstants.TOKEN_FLOAT64 ? decodeDouble() : decodeFloat();
-            toReturn = SmileNumbers.floatingPointToBigInteger(this, value);
+            toReturn = toBigInteger(this, value);
         } else {
             throw createException("Unsupported numeric value");
         }

@@ -43,7 +43,7 @@ import org.openjdk.jmh.annotations.Warmup;
 /**
  * Deserializes 100 Smile numbers as a list of big integers. The integer control has the same
  * results as the two small floating-point cases. Wide values exceed the small-integer cache,
- * and the expansion case exercises decimal conversion.
+ * and the expansion cases isolate exact integers that fit in a long from the mixed-magnitude case.
  */
 @BenchmarkMode(Mode.Throughput)
 @OutputTimeUnit(TimeUnit.SECONDS)
@@ -55,6 +55,7 @@ public class SmileBigIntegerJmhBenchmark {
     private static final GenericType<List<BigInteger>> TYPE = new GenericType<>() { };
     private static final double[] SMALL = {1.9, -1.9, 0.125, 3.14, 11.6, -7.25, 4.75, -9.1, 0.1, 15.375};
     private static final double[] WIDE = {10_000_000.25, -2_000_000_001d, 2_500_000_000_001d, 0x1.fffffffffffffp52};
+    private static final double[] EXACT = {1e7, -1e10};
     private static final double[] EXPANDING = {1e7, -1e10, 1e20, -1e25};
 
     @Param
@@ -76,6 +77,8 @@ public class SmileBigIntegerJmhBenchmark {
                 case FLOAT64 -> generator.write(value);
                 case INTEGER -> generator.write((int) value);
                 case WIDE_FLOAT64 -> generator.write(WIDE[i % WIDE.length]);
+                case EXACT_FLOAT32 -> generator.write((float) EXACT[i % EXACT.length]);
+                case EXACT_FLOAT64 -> generator.write(EXACT[i % EXACT.length]);
                 case EXPANSION -> generator.write(EXPANDING[i % EXPANDING.length]);
                 }
             }
@@ -98,6 +101,6 @@ public class SmileBigIntegerJmhBenchmark {
      * Numeric representations in the Smile array.
      */
     public enum Input {
-        FLOAT32, FLOAT64, INTEGER, WIDE_FLOAT64, EXPANSION
+        FLOAT32, FLOAT64, INTEGER, WIDE_FLOAT64, EXACT_FLOAT32, EXACT_FLOAT64, EXPANSION
     }
 }

@@ -82,6 +82,25 @@ class BigIntegerParserTest {
     }
 
     @ParameterizedTest
+    @EnumSource(ParserMethod.class)
+    void checksBigIntegerBoundariesAcrossRefills(ParserMethod method) {
+        JsonParser parser = method.createParser("[12.34,1e2 ,\"1.9\" ]");
+        parser.nextToken();
+        assertThat(parser.readBigInteger(), is(BigInteger.valueOf(12)));
+        assertThat(parser.nextToken(), is((byte) ','));
+        parser.nextToken();
+        assertThat(parser.readBigInteger(), is(BigInteger.valueOf(100)));
+        assertThat(parser.nextToken(), is((byte) ','));
+        parser.nextToken();
+        assertThat(parser.readBigInteger(), is(BigInteger.ONE));
+        assertThat(parser.currentByte(), is((byte) '"'));
+        assertThat(parser.nextToken(), is((byte) ']'));
+
+        JsonParser invalid = method.createParser("1234e2x");
+        assertThrows(JsonException.class, invalid::readBigInteger);
+    }
+
+    @ParameterizedTest
     @ValueSource(strings = {"1.", ".5", "-.5", "+1.0", "01.0", "00e3", "-01e3", "1.e3", "1.E-3", "--1",
                             "1e", "1e+", "\"1e3x\"", "\"1.9",
                             "null", "true", "{}", "[]"})

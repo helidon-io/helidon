@@ -93,6 +93,35 @@ class BigIntegerBindingTest {
 
     @ParameterizedTest
     @EnumSource(BindingMethod.class)
+    void rejectsNonIntegerMapKeys(BindingMethod method) {
+        GenericType<Map<BigInteger, String>> type = new GenericType<>() { };
+        for (String json : List.of("{\"1\":\"a\",\"1.9\":\"b\"}",
+                                   "{\"1e0\"  :\"a\",\"1\":\"b\"}",
+                                   "{\"1\":\"a\",\"١\":\"b\"}",
+                                   "{\"1\":\"a\",1.9 :\"b\"}")) {
+            assertThrows(JsonException.class, () -> method.deserialize(binding, json, type), json);
+        }
+    }
+
+    @ParameterizedTest
+    @EnumSource(BindingMethod.class)
+    void convertsQuotedValuesIndependentlyOfIntegerKeys(BindingMethod method) {
+        GenericType<Map<BigInteger, BigInteger>> type = new GenericType<>() { };
+        Map<BigInteger, BigInteger> result = method.deserialize(binding, "{\"1\":\"1.9\",\"-2\":\"1e3\"}", type);
+
+        assertThat(result, is(Map.of(BigInteger.ONE, BigInteger.ONE, BigInteger.valueOf(-2), BigInteger.valueOf(1000))));
+    }
+
+    @ParameterizedTest
+    @EnumSource(BindingMethod.class)
+    void rejectsInvalidNumberSuffix(BindingMethod method) {
+        for (String json : List.of("1e3x", "1.9x", "1x", "1.9é")) {
+            assertThrows(JsonException.class, () -> method.deserialize(binding, json, BigInteger.class), json);
+        }
+    }
+
+    @ParameterizedTest
+    @EnumSource(BindingMethod.class)
     void rejectsExcessiveExpansion(BindingMethod method) {
         assertThrows(JsonException.class, () -> method.deserialize(binding, "1e4097", BigInteger.class));
         GenericType<List<BigInteger>> type = new GenericType<>() { };

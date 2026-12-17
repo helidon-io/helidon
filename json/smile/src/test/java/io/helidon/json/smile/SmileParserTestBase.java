@@ -345,6 +345,37 @@ abstract class SmileParserTestBase {
     }
 
     @Test
+    void chargesCanonicalExpansionForExactFloatingPointIntegers() throws Exception {
+        byte[] encoding = generateSmileBytes(gen -> {
+            gen.writeArrayStart();
+            for (int i = 0; i < 15; i++) {
+                gen.write(new BigDecimal("1E+4096"));
+            }
+            gen.write(new BigDecimal("1E+4080"));
+            gen.write(1e7f);
+            gen.write(-1e10);
+            gen.write(12_345_670d);
+            gen.write(12_345_670d);
+            gen.writeArrayEnd();
+        });
+        JsonParser parser = createParser(encoding);
+        for (int i = 0; i < 16; i++) {
+            parser.nextToken();
+            parser.readBigInteger();
+            parser.nextToken();
+        }
+        // Exactly 16 digits remain. The three canonical scales are -6, -9 and -1.
+        for (long expected : new long[] {10_000_000, -10_000_000_000L, 12_345_670}) {
+            assertThat(parser.nextToken(), is((byte) '1'));
+            assertThat(parser.readBigInteger(), is(BigInteger.valueOf(expected)));
+            assertThat(parser.nextToken(), is((byte) ','));
+        }
+        assertThat(parser.nextToken(), is((byte) '1'));
+        JsonException exception = assertThrows(JsonException.class, parser::readBigInteger);
+        assertThat(exception.getMessage(), containsString("65536"));
+    }
+
+    @Test
     void testFloatingPointBigIntegerRetainsAggregateExpansionBudget() throws Exception {
         double value = Double.MAX_VALUE;
         BigDecimal decimal = BigDecimal.valueOf(value);

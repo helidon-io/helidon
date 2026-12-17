@@ -16,15 +16,8 @@
 
 package io.helidon.json.smile;
 
-import java.math.BigDecimal;
-import java.math.BigInteger;
-
-import io.helidon.json.JsonParserBase;
-
-import static io.helidon.json.JsonParserSupport.toBigInteger;
-
 /**
- * Common decoding and integer conversion for Smile floating-point tokens.
+ * Common decoding for Smile floating-point tokens.
  */
 final class SmileNumbers {
     private SmileNumbers() {
@@ -41,23 +34,6 @@ final class SmileNumbers {
         long high = ((bytes[offset] & 1) << 7) | (bytes[offset + 1] & 0x7f);
         long bits = (high << 56) | ((long) decode28(bytes, offset + 2) << 28) | decode28(bytes, offset + 6);
         return Double.longBitsToDouble(bits);
-    }
-
-    static BigInteger floatingPointToBigInteger(JsonParserBase parser, double value) {
-        double magnitude = Math.abs(value);
-        // Below 2^53 every integer is representable. The canonical decimal cannot cross an integer boundary.
-        if (magnitude < 0x1.0p53) {
-            long integer = (long) value;
-            // Double.toString switches to scientific notation at 10^7. Only whole multiples of ten
-            // can then have negative scale and need to count against the decimal expansion budget.
-            if (magnitude < 1e7 || value != integer || integer % 10 != 0) {
-                return BigInteger.valueOf(integer);
-            }
-        }
-        if (!Double.isFinite(value)) {
-            throw parser.createException("Cannot convert a non-finite value to BigInteger");
-        }
-        return toBigInteger(parser, BigDecimal.valueOf(value));
     }
 
     private static int decode28(byte[] bytes, int offset) {
