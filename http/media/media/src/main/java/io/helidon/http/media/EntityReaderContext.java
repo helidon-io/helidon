@@ -67,4 +67,14 @@ public interface EntityReaderContext {
                InputStream stream,
                Headers requestHeaders,
                Headers responseHeaders);
+
+    /**
+     * Notify the owning entity that a streaming reader reached its expected end and has no buffered entity bytes
+     * left over. The reader still owns and closes the input. The owning entity may use this notification to finish
+     * reading its framing during close.
+     *
+     * @param stream input supplied to the streaming reader
+     */
+    default void streamCompleted(InputStream stream) {
+    }
 }
