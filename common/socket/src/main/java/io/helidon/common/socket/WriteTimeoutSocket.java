@@ -14,13 +14,14 @@
  * limitations under the License.
  */
 
-package io.helidon.webserver;
+package io.helidon.common.socket;
 
 import java.net.SocketTimeoutException;
 import java.nio.channels.ClosedChannelException;
 import java.time.Duration;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Objects;
 import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.ScheduledFuture;
@@ -30,16 +31,14 @@ import java.util.concurrent.locks.ReentrantLock;
 import java.util.function.Consumer;
 import java.util.function.LongSupplier;
 
+import io.helidon.common.Api;
 import io.helidon.common.buffers.BufferData;
-import io.helidon.common.socket.HelidonSocket;
-import io.helidon.common.socket.PeerInfo;
-import io.helidon.common.socket.SocketWriterException;
-import io.helidon.common.socket.TlsNioSocket;
 
 /**
  * Enforces a deadline for each complete transport write.
  */
-final class WriteTimeoutSocket implements HelidonSocket {
+@Api.Internal
+public final class WriteTimeoutSocket implements HelidonSocket {
     private static final Consumer<Runnable> CONTROL_WRITE = Runnable::run;
 
     private final HelidonSocket delegate;
@@ -61,22 +60,46 @@ final class WriteTimeoutSocket implements HelidonSocket {
     private boolean closing;
     private boolean closed;
 
-    WriteTimeoutSocket(HelidonSocket delegate,
-                       Duration timeout,
-                       ScheduledExecutorService scheduler,
-                       Runnable recordTimeout,
-                       Runnable abort,
-                       LongSupplier nanoTime) {
-        this.delegate = delegate;
+    private WriteTimeoutSocket(HelidonSocket delegate,
+                               Duration timeout,
+                               ScheduledExecutorService scheduler,
+                               Runnable recordTimeout,
+                               Runnable abort,
+                               LongSupplier nanoTime) {
+        this.delegate = Objects.requireNonNull(delegate);
         this.bufferWrite = delegate::write;
-        this.timeoutNanos = timeout.toNanos();
-        this.scheduler = scheduler;
-        this.recordTimeout = recordTimeout;
-        this.abort = abort;
-        this.nanoTime = nanoTime;
+        this.timeoutNanos = Objects.requireNonNull(timeout).toNanos();
+        if (timeoutNanos <= 0) {
+            throw new IllegalArgumentException("Write timeout must be positive");
+        }
+        this.scheduler = Objects.requireNonNull(scheduler);
+        this.recordTimeout = Objects.requireNonNull(recordTimeout);
+        this.abort = Objects.requireNonNull(abort);
+        this.nanoTime = Objects.requireNonNull(nanoTime);
         if (delegate instanceof TlsNioSocket tlsSocket) {
             tlsSocket.controlWriteGuard(this::writeControl);
         }
+    }
+
+    /**
+     * Wrap a socket before its first use to enforce a deadline for each complete buffer write.
+     * For NIO TLS sockets this also covers handshake and shutdown control buffers.
+     *
+     * @param delegate socket to wrap
+     * @param timeout positive write timeout representable in nanoseconds
+     * @param scheduler caller-owned scheduler for checking deadlines
+     * @param recordTimeout synchronous callback to record expiry before aborting the connection
+     * @param abort action to abort the underlying connection
+     * @param nanoTime monotonic clock in nanoseconds
+     * @return socket with per-write deadlines
+     */
+    public static HelidonSocket create(HelidonSocket delegate,
+                                       Duration timeout,
+                                       ScheduledExecutorService scheduler,
+                                       Runnable recordTimeout,
+                                       Runnable abort,
+                                       LongSupplier nanoTime) {
+        return new WriteTimeoutSocket(delegate, timeout, scheduler, recordTimeout, abort, nanoTime);
     }
 
     @Override

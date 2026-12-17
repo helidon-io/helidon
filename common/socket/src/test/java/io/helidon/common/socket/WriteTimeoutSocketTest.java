@@ -14,7 +14,7 @@
  * limitations under the License.
  */
 
-package io.helidon.webserver;
+package io.helidon.common.socket;
 
 import java.net.SocketTimeoutException;
 import java.nio.ByteBuffer;
@@ -42,9 +42,6 @@ import javax.net.ssl.SSLEngineResult;
 import javax.net.ssl.SSLSession;
 
 import io.helidon.common.buffers.BufferData;
-import io.helidon.common.socket.HelidonSocket;
-import io.helidon.common.socket.SocketWriterException;
-import io.helidon.common.socket.TlsNioSocket;
 
 import org.junit.jupiter.api.Test;
 
@@ -66,6 +63,16 @@ import static org.mockito.Mockito.when;
 import static org.mockito.Mockito.withSettings;
 
 class WriteTimeoutSocketTest {
+    @Test
+    void rejectsNonPositiveTimeout() {
+        var delegate = mock(HelidonSocket.class);
+        var scheduler = mock(ScheduledExecutorService.class);
+        for (Duration timeout : List.of(Duration.ZERO, Duration.ofNanos(-1))) {
+            assertThrows(IllegalArgumentException.class,
+                         () -> WriteTimeoutSocket.create(delegate, timeout, scheduler, () -> { }, () -> { }, System::nanoTime));
+        }
+    }
+
     @Test
     void eachWriteGetsItsOwnDeadline() {
         var fixture = new Fixture();
@@ -495,7 +502,7 @@ class WriteTimeoutSocketTest {
             return future;
         });
         var recordTimeout = mock(Runnable.class);
-        var socket = new WriteTimeoutSocket(delegate, Duration.ofSeconds(60), scheduler, recordTimeout, () -> {
+        var socket = WriteTimeoutSocket.create(delegate, Duration.ofSeconds(60), scheduler, recordTimeout, () -> {
             aborts.incrementAndGet();
             aborted.countDown();
         }, nanoTime);
@@ -590,7 +597,7 @@ class WriteTimeoutSocketTest {
         private final List<Runnable> tasks = new ArrayList<>();
         private final ScheduledFuture<?> future = mock(ScheduledFuture.class);
         private final ScheduledExecutorService scheduler = mock(ScheduledExecutorService.class);
-        private final WriteTimeoutSocket socket;
+        private final HelidonSocket socket;
 
         private Fixture() {
             this(mock(HelidonSocket.class));
@@ -602,7 +609,7 @@ class WriteTimeoutSocketTest {
                 tasks.add(invocation.getArgument(0));
                 return future;
             });
-            socket = new WriteTimeoutSocket(delegate, Duration.ofNanos(10), scheduler, recordTimeout, abort, clock::get);
+            socket = WriteTimeoutSocket.create(delegate, Duration.ofNanos(10), scheduler, recordTimeout, abort, clock::get);
         }
     }
 

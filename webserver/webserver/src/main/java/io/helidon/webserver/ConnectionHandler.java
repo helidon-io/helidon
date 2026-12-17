@@ -56,6 +56,7 @@ import io.helidon.common.socket.SocketWriter;
 import io.helidon.common.socket.SocketWriterException;
 import io.helidon.common.socket.TlsNioSocket;
 import io.helidon.common.socket.TlsSocket;
+import io.helidon.common.socket.WriteTimeoutSocket;
 import io.helidon.common.task.InterruptableTask;
 import io.helidon.common.tls.Tls;
 import io.helidon.http.HttpException;
@@ -568,19 +569,19 @@ class ConnectionHandler implements InterruptableTask<Void>, ConnectionContext, C
         if (writeTimeoutExecutor == null) {
             return transport;
         }
-        return new WriteTimeoutSocket(transport,
-                                      listenerConfig.writeTimeout().orElseThrow(),
-                                      writeTimeoutExecutor,
-                                      this::recordWriteTimeout,
-                                      () -> {
-                                          abortSocket();
-                                          ServerConnection protocol = connection;
-                                          if (protocol != null) {
-                                              protocol.onWriteTimeout();
-                                          }
-                                          transport.log(LOGGER, DEBUG, "socket write timed out");
-                                      },
-                                      System::nanoTime);
+        return WriteTimeoutSocket.create(transport,
+                                         listenerConfig.writeTimeout().orElseThrow(),
+                                         writeTimeoutExecutor,
+                                         this::recordWriteTimeout,
+                                         () -> {
+                                             abortSocket();
+                                             ServerConnection protocol = connection;
+                                             if (protocol != null) {
+                                                 protocol.onWriteTimeout();
+                                             }
+                                             transport.log(LOGGER, DEBUG, "socket write timed out");
+                                         },
+                                         System::nanoTime);
     }
 
     private void recordWriteTimeout() {

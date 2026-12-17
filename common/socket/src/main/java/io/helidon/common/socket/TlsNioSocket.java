@@ -240,8 +240,7 @@ public final class TlsNioSocket extends NioSocket {
      *
      * @param guard guard for handshake and closure writes
      */
-    @Api.Internal
-    public void controlWriteGuard(Consumer<Runnable> guard) {
+    void controlWriteGuard(Consumer<Runnable> guard) {
         Objects.requireNonNull(guard, "control write guard");
         Runnable send = this::sendNetData;
         this.sendControlData = () -> guard.accept(send);
