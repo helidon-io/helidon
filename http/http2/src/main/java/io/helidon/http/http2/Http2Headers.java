@@ -545,6 +545,8 @@ public class Http2Headers {
      * @param table         dynamic table to use
      * @param huffman       huffman encoder to use
      * @param growingBuffer buffer to write to
+     * @throws Http2Exception with code {@link Http2ErrorCode#PROTOCOL} if a decoded {@code :status} does not consist
+     *         of three ASCII digits. The buffer and dynamic table are unchanged in this case.
      */
     public void write(DynamicTable table, Http2HuffmanEncoder huffman, BufferData growingBuffer) {
         if (pseudoHeaders.invalidStatus) {
