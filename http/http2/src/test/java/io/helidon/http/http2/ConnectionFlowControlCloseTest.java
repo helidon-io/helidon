@@ -153,10 +153,12 @@ class ConnectionFlowControlCloseTest {
 
     private static void awaitWait(Thread thread) {
         long deadline = System.nanoTime() + TEST_TIMEOUT.toNanos();
-        while (thread.getState() != Thread.State.TIMED_WAITING && System.nanoTime() < deadline) {
+        Thread.State state = thread.getState();
+        while (state != Thread.State.TIMED_WAITING && System.nanoTime() < deadline) {
             LockSupport.parkNanos(TimeUnit.MILLISECONDS.toNanos(1));
+            state = thread.getState();
         }
-        assertThat("Writer reached its flow-control condition", thread.getState(), is(Thread.State.TIMED_WAITING));
+        assertThat("Writer reached its flow-control condition", state, is(Thread.State.TIMED_WAITING));
     }
 
     private static void cleanup(Thread thread) throws InterruptedException {

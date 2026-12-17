@@ -232,9 +232,11 @@ class Http2WriteTimeoutFlowControlTest {
 
     private static void awaitFlowControlWait(Thread thread) {
         long deadline = System.nanoTime() + TEST_TIMEOUT.toNanos();
-        while (thread.getState() != Thread.State.TIMED_WAITING && System.nanoTime() < deadline) {
+        Thread.State state = thread.getState();
+        while (state != Thread.State.TIMED_WAITING && System.nanoTime() < deadline) {
             LockSupport.parkNanos(TimeUnit.MILLISECONDS.toNanos(1));
+            state = thread.getState();
         }
-        assertThat("Terminal DATA entered its flow-control condition", thread.getState(), is(Thread.State.TIMED_WAITING));
+        assertThat("Terminal DATA entered its flow-control condition", state, is(Thread.State.TIMED_WAITING));
     }
 }
