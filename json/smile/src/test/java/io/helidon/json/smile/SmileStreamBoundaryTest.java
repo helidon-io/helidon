@@ -256,6 +256,95 @@ class SmileStreamBoundaryTest {
     }
 
     @ParameterizedTest
+    @ValueSource(ints = {7, 4096})
+    void readsSuccessiveRawBinaryValuesWithoutDoublingTheBuffer(int maxRead) {
+        byte[] first = new byte[65_536];
+        byte[] second = new byte[first.length + 4096];
+        Arrays.fill(first, (byte) 0xFF);
+        Arrays.fill(second, (byte) 0xA5);
+        var output = new ByteArrayOutputStream();
+        try (JsonGenerator generator = SmileGenerator.create(output, SmileConfig.builder().rawBinaryEnabled(true).build())) {
+            generator.writeArrayStart().writeBinary(first).writeBinary(second).writeArrayEnd();
+        }
+        ShortReadInputStream stream = new ShortReadInputStream(output.toByteArray(), maxRead);
+        JsonParser parser = SmileParser.create(stream);
+
+        assertThat(parser.nextToken(), is((byte) 'B'));
+        assertThat(parser.readBinary(), is(first));
+        assertThat(parser.nextToken(), is((byte) ','));
+        assertThat(parser.nextToken(), is((byte) 'B'));
+        assertThat(parser.readBinary(), is(second));
+        assertThat(parser.nextToken(), is((byte) ']'));
+        assertThat(parser.hasNext(), is(false));
+        assertThat(stream.largestBuffer, lessThanOrEqualTo(second.length + 512));
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void replaysMarkedArrayAcrossLongStringRefills(boolean skip) {
+        JsonArray expected = JsonArray.createStrings(List.of("a".repeat(257), "tail"));
+        byte[] encoded = encode(expected::toJson, false);
+        byte[] bytes = document(encoded, 11, true);
+        JsonParser parser = SmileParser.create(new ShortReadInputStream(bytes, 7), 16);
+        ValueCase value = new ValueCase("array starting with a long string", encoded, expected, ValueKind.ARRAY, 0);
+
+        assertValueAndTail(parser, value, 11, skip, true);
+    }
+
+    @ParameterizedTest(name = "{0}, buffer={1} (0 means byte array), decimal={2}")
+    @MethodSource("truncatedMagnitudes")
+    void rejectsTruncatedMagnitudeWhenSkipping(String name, int bufferSize, boolean decimal, byte[] length) {
+        var encoded = new ByteArrayOutputStream();
+        if (decimal) {
+            encoded.write(SmileConstants.TOKEN_BIG_DEC);
+            encoded.write(0x80); // Scale zero
+        } else {
+            encoded.write(SmileConstants.TOKEN_BIG_INT);
+        }
+        encoded.writeBytes(length);
+        byte[] bytes = document(encoded.toByteArray(), 11, true);
+        JsonParser parser = bufferSize == 0
+                ? SmileParser.create(bytes)
+                : SmileParser.create(new ShortReadInputStream(bytes, 1), bufferSize);
+        assertPrefix(parser, 11);
+        assertThat(parser.nextToken(), is((byte) '1'));
+        assertThrows(JsonException.class, parser::skip, name);
+    }
+
+    @ParameterizedTest
+    @ValueSource(ints = {0, 5, 16, 512})
+    void rejectsEndMarkerInsideSkippedSevenBitBinary(int bufferSize) {
+        byte[] bytes = {0x3A, 0x29, 0x0A, 0, SmileConstants.TOKEN_BINARY_7BIT, (byte) 0x81, 0, SmileConstants.END_OF_CONTENT};
+        JsonParser parser = bufferSize == 0
+                ? SmileParser.create(bytes)
+                : SmileParser.create(new ShortReadInputStream(bytes, 1), bufferSize);
+
+        assertThat(parser.currentByte(), is((byte) 'B'));
+        assertThrows(JsonException.class, parser::skip);
+    }
+
+    @ParameterizedTest
+    @ValueSource(ints = {0, 5, 16, 512})
+    void skipsValidMagnitudesAndPreservesFollowingValue(int bufferSize) {
+        byte[] encoded = {SmileConstants.TOKEN_BIG_INT, (byte) 0x81, 0, 1,
+                          SmileConstants.TOKEN_BIG_DEC, (byte) 0x82, (byte) 0x81, 0, 1};
+        byte[] bytes = document(encoded, 11, true);
+        JsonParser parser = bufferSize == 0
+                ? SmileParser.create(bytes)
+                : SmileParser.create(new ShortReadInputStream(bytes, 1), bufferSize);
+
+        assertPrefix(parser, 11);
+        for (int i = 0; i < 2; i++) {
+            assertThat(parser.nextToken(), is((byte) '1'));
+            parser.skip();
+            assertThat(parser.nextToken(), is((byte) ','));
+        }
+        assertThat(parser.nextToken(), is((byte) 't'));
+        assertThat(parser.readBoolean(), is(true));
+        assertThat(parser.nextToken(), is((byte) ']'));
+    }
+
+    @ParameterizedTest
     @ValueSource(booleans = {false, true})
     void preservesMarkedArrayWithLinearBufferAllocation(boolean skip) {
         List<String> values = IntStream.range(0, 4096).mapToObj(i -> "item" + i).toList();
@@ -286,6 +375,19 @@ class SmileStreamBoundaryTest {
 
         assertThat("Retained-buffer allocation must stay linear in the marked input size",
                    stream.allocatedBufferCapacity, lessThanOrEqualTo(4L * bytes.length));
+    }
+
+    private static Stream<Arguments> truncatedMagnitudes() {
+        String[] names = {"cursor overflow", "encoded length 2^31", "raw length 2^32"};
+        byte[][] lengths = {
+                {0x0D, 0x7F, 0x7F, 0x7F, (byte) 0xBF},
+                {0x0E, 0, 0, 0, (byte) 0x80},
+                {0x20, 0, 0, 0, (byte) 0x80}
+        };
+        return IntStream.range(0, lengths.length).boxed()
+                .flatMap(i -> IntStream.of(0, 5, 16, 512).boxed()
+                        .flatMap(bufferSize -> Stream.of(false, true)
+                                .map(decimal -> Arguments.of(names[i], bufferSize, decimal, lengths[i]))));
     }
 
     private static Stream<Arguments> binarySkips() {

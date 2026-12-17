@@ -70,6 +70,8 @@ final class SmileInputStreamParser extends JsonParserBase {
     private static final JsonString[] EMPTY = new JsonString[0];
     private static final LazyHash[] EMPTY_HASH = new LazyHash[0];
 
+    // Leave room for array overhead on JVMs that cannot allocate Integer.MAX_VALUE elements.
+    private static final int MAX_BUFFER_SIZE = Integer.MAX_VALUE - 8;
     private static final int SHARED_TABLE_SIZE_MAX = 1024;
     private static final int SHARED_TABLE_SIZE_INIT = 24;
     private static final int STRUCTURE_STACK_SIZE_INIT = 64;
@@ -1109,10 +1111,26 @@ final class SmileInputStreamParser extends JsonParserBase {
                 throw createException("Raw binary not enabled in Smile header");
             }
             int rawLen = readBinaryArrayLength();
-            ensureBytes(rawLen);
+            if (replayMarked || finished) {
+                ensureBytes(rawLen);
+            }
             byte[] bytes = new byte[rawLen];
-            System.arraycopy(buffer, currentIndex + 1, bytes, 0, rawLen);
-            currentIndex += rawLen;
+            int copied = Math.min(rawLen, bufferLength - currentIndex - 1);
+            System.arraycopy(buffer, currentIndex + 1, bytes, 0, copied);
+            currentIndex += copied;
+            // Only unmarked data can bypass the buffer. Stop at the next token even on short reads.
+            try {
+                while (copied < rawLen) {
+                    int read = inputStream.read(bytes, copied, rawLen - copied);
+                    if (read == -1) {
+                        finished = true;
+                        throw createException("Unexpected end of binary data");
+                    }
+                    copied += read;
+                }
+            } catch (IOException e) {
+                throw new JsonException("Failed to read Smile binary data from stream", e);
+            }
             checkNextAfterValue();
             return bytes;
         }
@@ -1309,19 +1327,12 @@ final class SmileInputStreamParser extends JsonParserBase {
             for (int i = 0; i < 10; i++) {
                 readNextByte();
             }
-        } else if (b == (SmileConstants.TOKEN_BIG_INT & 0xFF)) {
-            int rawLength = (int) readUnsignedVInt();
-            int encodedLen = encodedLength7Bit(rawLength);
-            for (int i = 0; i < encodedLen; i++) {
-                readNextByte();
+        } else if (b == SmileConstants.TOKEN_BIG_INT || b == SmileConstants.TOKEN_BIG_DEC) {
+            if (b == SmileConstants.TOKEN_BIG_DEC) {
+                readUnsignedVInt(); // Scale precedes the 7-bit binary magnitude.
             }
-        } else if (b == (SmileConstants.TOKEN_BIG_DEC & 0xFF)) {
-            readUnsignedVInt();                         // scale
-            int rawLength = (int) readUnsignedVInt();
-            int encodedLen = encodedLength7Bit(rawLength);
-            for (int i = 0; i < encodedLen; i++) {
-                readNextByte();
-            }
+            skipBinary();
+            return;
         }
         // Small-int tokens are single bytes — nothing extra to skip.
         checkNextAfterValue();
@@ -1597,46 +1608,21 @@ final class SmileInputStreamParser extends JsonParserBase {
      * @return number of string bytes (excluding the terminator)
      */
     private int findLongStringLength() {
-        int startIndex = this.currentIndex;   // token byte position
-        int i = startIndex + 1;      // first candidate content byte
-
+        int i = currentIndex + 1;
         while (true) {
-            // Scan the bytes currently in the buffer.
             while (i < bufferLength) {
-                if ((buffer[i] & 0xFF) == (SmileConstants.END_OF_STRING & 0xFF)) {
-                    return i - startIndex - 1;
+                if (buffer[i] == SmileConstants.END_OF_STRING) {
+                    return i - currentIndex - 1;
                 }
                 i++;
             }
             if (finished) {
                 throw createException("Could not find END_OF_STRING terminator: stream ended prematurely");
             }
-            // Compact the buffer, keeping everything from startIndex onward.
-            int shift = startIndex;
-            int kept = bufferLength - startIndex;
-            if (shift > 0 && kept > 0) {
-                System.arraycopy(buffer, startIndex, buffer, 0, kept);
-            }
-            this.currentIndex -= shift;
-            if (mark >= 0) {
-                mark = Math.max(0, mark - shift);
-            }
-            i -= shift;
-            startIndex = 0;
-
-            ensureBufferCapacity((long) kept + 1);
-
-            try {
-                int lastRead = inputStream.read(buffer, kept, buffer.length - kept);
-                if (lastRead == -1) {
-                    finished = true;
-                    bufferLength = kept;
-                } else {
-                    bufferLength = kept + lastRead;
-                }
-            } catch (IOException e) {
-                throw new UncheckedIOException(e);
-            }
+            // A refill may compact from an earlier mark. Resume relative to the string token.
+            int offset = i - currentIndex;
+            readMoreData();
+            i = currentIndex + offset;
         }
     }
 
@@ -2155,11 +2141,12 @@ final class SmileInputStreamParser extends JsonParserBase {
     }
 
     private void skipBinary() {
-        if (currentByte == (SmileConstants.TOKEN_BINARY_RAW & 0xFF) && !rawBinaryEnabled) {
+        boolean raw = currentByte == (SmileConstants.TOKEN_BINARY_RAW & 0xFF);
+        if (raw && !rawBinaryEnabled) {
             throw createException("Raw binary not enabled in Smile header");
         }
         long remaining = readBinaryLength();
-        if (currentByte == (SmileConstants.TOKEN_BINARY_7BIT & 0xFF)) {
+        if (!raw) {
             long extra = remaining / 7 + (remaining % 7 == 0 ? 0 : 1);
             if (remaining > Long.MAX_VALUE - extra) {
                 throw createException("Binary length is too large");
@@ -2167,32 +2154,37 @@ final class SmileInputStreamParser extends JsonParserBase {
             remaining += extra;
         }
         while (remaining > 0) {
-            int available = bufferLength - currentIndex - 1;
-            if (available == 0) {
-                readNextByte();
-                remaining--;
-            } else {
-                int consumed = (int) Math.min(remaining, available);
-                currentIndex += consumed;
-                remaining -= consumed;
+            if (!hasNext()) {
+                throw createException("Unexpected end of binary data");
             }
+            int consumed = (int) Math.min(remaining, bufferLength - currentIndex - 1);
+            int end = currentIndex + consumed;
+            if (!raw) {
+                for (int i = currentIndex + 1; i <= end; i++) {
+                    if (buffer[i] < 0) {
+                        throw createException("Invalid 7-bit binary data");
+                    }
+                }
+            }
+            currentIndex = end;
+            remaining -= consumed;
         }
         checkNextAfterValue();
     }
 
     private void ensureBufferCapacity(long required) {
         if (required > buffer.length) {
-            if (required > Integer.MAX_VALUE) {
+            if (required > MAX_BUFFER_SIZE) {
                 throw createException("Smile buffer is too large");
             }
-            int newSize = (int) Math.max(required, Math.min(Integer.MAX_VALUE, buffer.length * 2L));
+            int newSize = (int) Math.max(required, Math.min(MAX_BUFFER_SIZE, buffer.length * 2L));
             buffer = Arrays.copyOf(buffer, newSize);
         }
     }
 
     private int readBinaryArrayLength() {
         long length = readBinaryLength();
-        if (length > Integer.MAX_VALUE
+        if (length > MAX_BUFFER_SIZE
                 || (currentByte == (SmileConstants.TOKEN_BINARY_7BIT & 0xFF)
                 && (length * 8 + 6) / 7 > Integer.MAX_VALUE)) {
             throw createException("Binary length is too large");

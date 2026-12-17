@@ -444,8 +444,10 @@ public interface JsonParser {
      * <p>
      * This method advances the parser past the current value (object, array,
      * string, number, boolean, or null) without constructing Java objects.
-     * Useful for skipping unwanted parts of large JSON documents.
+     * Smile parsers also support skipping 7-bit encoded binary values and raw binary
+     * values. Skipping raw binary requires the Smile header to enable raw binary data.
      * </p>
+     *
      * @throws JsonException if parsing fails
      */
     void skip();

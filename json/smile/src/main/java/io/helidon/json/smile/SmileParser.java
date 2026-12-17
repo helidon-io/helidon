@@ -1715,13 +1715,12 @@ public final class SmileParser extends JsonParserBase {
             currentIndex += 5;
         } else if (b == SmileConstants.TOKEN_FLOAT64) {
             currentIndex += 10;
-        } else if (b == SmileConstants.TOKEN_BIG_INT) {
-            int rawLength = (int) readUnsignedVInt();
-            currentIndex += encodedLength7Bit(rawLength);
-        } else if (b == SmileConstants.TOKEN_BIG_DEC) {
-            readUnsignedVInt();
-            int rawLength = (int) readUnsignedVInt();
-            currentIndex += encodedLength7Bit(rawLength);
+        } else if (b == SmileConstants.TOKEN_BIG_INT || b == SmileConstants.TOKEN_BIG_DEC) {
+            if (b == SmileConstants.TOKEN_BIG_DEC) {
+                readUnsignedVInt(); // Scale precedes the 7-bit binary magnitude.
+            }
+            skipBinary();
+            return;
         }
         if (currentIndex >= bufferLength) {
             throw createException("Unexpected end of the number");
@@ -1847,11 +1846,12 @@ public final class SmileParser extends JsonParserBase {
     }
 
     private void skipBinary() {
-        if (currentByte == (SmileConstants.TOKEN_BINARY_RAW & 0xFF) && !rawBinaryEnabled) {
+        boolean raw = currentByte == (SmileConstants.TOKEN_BINARY_RAW & 0xFF);
+        if (raw && !rawBinaryEnabled) {
             throw createException("Raw binary not enabled in header");
         }
         long length = readBinaryLength();
-        if (currentByte == (SmileConstants.TOKEN_BINARY_7BIT & 0xFF)) {
+        if (!raw) {
             long extra = length / 7 + (length % 7 == 0 ? 0 : 1);
             if (length > Long.MAX_VALUE - extra) {
                 throw createException("Binary length is too large");
@@ -1861,7 +1861,15 @@ public final class SmileParser extends JsonParserBase {
         if (length > bufferLength - currentIndex - 1) {
             throw createException("Unexpected end of binary data");
         }
-        currentIndex += (int) length;
+        int end = currentIndex + (int) length;
+        if (!raw) {
+            for (int i = currentIndex + 1; i <= end; i++) {
+                if (buffer[i] < 0) {
+                    throw createException("Invalid 7-bit binary data");
+                }
+            }
+        }
+        currentIndex = end;
         checkNextAfterValue();
     }
 
