@@ -43,6 +43,7 @@ import io.helidon.common.socket.SocketContext;
 
 /**
  * HTTP/2 connection writer.
+ * The DATA buffer requirements of {@link Http2StreamWriter} apply to all DATA writes.
  */
 @Api.Internal
 public class Http2ConnectionWriter implements Http2StreamWriter {
