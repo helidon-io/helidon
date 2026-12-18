@@ -723,28 +723,17 @@ public class Http2Connection implements ServerConnection, InterruptableTask<Void
     }
 
     private void doContinuation() {
+        if (continuationExpectedStreamId == 0) {
+            throw new Http2Exception(Http2ErrorCode.PROTOCOL, "Received continuation without headers.");
+        }
         Http2Flag.ContinuationFlags flags = frameHeader.flags(Http2FrameTypes.CONTINUATION);
         int streamId = frameHeader.streamId();
-        boolean locallyReset = locallyResetStreams.contains(streamId);
-        Http2ServerStream resettingStream = locallyReset ? null : discardingStream(streamId);
-
-        if (locallyReset || resettingStream != null) {
+        if (locallyResetHeaders.pending()) {
             boolean endOfHeaders = flags.endOfHeaders();
             trackDroppedContinuation(endOfHeaders);
             locallyResetHeaders.add(frameHeader, inProgressFrame());
-            if (flags.endOfHeaders()) {
-                if (locallyReset) {
-                    completeDroppedInboundHeaders(streamId,
-                                                  locallyResetHeaders.endOfStream(),
-                                                  locallyResetHeaders.headerBlockLength(),
-                                                  locallyResetHeaders.frames());
-                } else {
-                    completeDroppedInboundHeaders(resettingStream,
-                                                  locallyResetHeaders.endOfStream(),
-                                                  locallyResetHeaders.headerBlockLength(),
-                                                  locallyResetHeaders.frames());
-                }
-                locallyResetHeaders.clear();
+            if (endOfHeaders) {
+                locallyResetHeaders.complete();
                 continuationExpectedStreamId = 0;
             }
             state = State.READ_FRAME;
@@ -969,45 +958,38 @@ public class Http2Connection implements ServerConnection, InterruptableTask<Void
     @SuppressWarnings("checkstyle:MethodLength")
     private void doHeaders(Limit limit) {
         int streamId = frameHeader.streamId();
-        if (locallyResetStreams.contains(streamId)) {
-            boolean endOfHeaders = frameHeader.flags(Http2FrameTypes.HEADERS).endOfHeaders();
-            if (!endOfHeaders) {
-                locallyResetHeaders.begin(frameHeader, inProgressFrame().copy());
-                this.continuationExpectedStreamId = streamId;
-                this.state = State.READ_FRAME;
-                return;
-            }
-
-            boolean endOfStream = frameHeader.flags(Http2FrameTypes.HEADERS).endOfStream();
-            completeDroppedInboundHeaders(streamId,
-                                          endOfStream,
-                                          frameHeader.length(),
-                                          new Http2FrameData(frameHeader, inProgressFrame()));
-            state = State.READ_FRAME;
+        var resetState = locallyResetStreams.discardState(streamId);
+        if (resetState != null) {
+            dropHeaders((endOfStream, length, frames) -> {
+                if (!resetState.discardHeaders(length)) {
+                    throw new Http2Exception(Http2ErrorCode.ENHANCE_YOUR_CALM,
+                                             "Too many headers after stream reset.");
+                }
+                decodeDroppedInboundHeaders(frames);
+                if (endOfStream) {
+                    locallyResetStreams.remoteComplete(streamId);
+                }
+            });
             return;
         }
 
         StreamContext streamContext = stream(streamId);
-        Http2ServerStream resettingStream = streamContext.stream();
-        if (resettingStream.discardsInboundAfterReset()) {
-            boolean endOfHeaders = frameHeader.flags(Http2FrameTypes.HEADERS).endOfHeaders();
-            if (!endOfHeaders) {
-                locallyResetHeaders.begin(frameHeader, inProgressFrame().copy());
-                this.continuationExpectedStreamId = streamId;
-                this.state = State.READ_FRAME;
-                return;
-            }
-
-            boolean endOfStream = frameHeader.flags(Http2FrameTypes.HEADERS).endOfStream();
-            completeDroppedInboundHeaders(resettingStream,
-                                          endOfStream,
-                                          frameHeader.length(),
-                                          new Http2FrameData(frameHeader, inProgressFrame()));
-            state = State.READ_FRAME;
+        Http2ServerStream stream = streamContext.stream();
+        var disposition = stream.headerDisposition();
+        if (disposition == Http2ServerStream.HeaderDisposition.DISCARD) {
+            dropHeaders((endOfStream, length, frames) -> {
+                stream.headersAfterReset(endOfStream, length);
+                decodeDroppedInboundHeaders(frames);
+            });
             return;
         }
 
-        boolean newStream = prepareStreamHeaders(streamContext.stream());
+        boolean newStream = disposition == Http2ServerStream.HeaderDisposition.INITIAL;
+        if (newStream && transportObservation != null) {
+            stream.observe(transportObservation,
+                           frameHeader.type() == Http2FrameType.HEADERS
+                                   && (frameHeader.flags() & Http2Flag.END_OF_STREAM) != 0);
+        }
 
         // first frame, expecting continuation
         if (frameHeader.type() == Http2FrameType.HEADERS && !frameHeader.flags(Http2FrameTypes.HEADERS).endOfHeaders()) {
@@ -1022,7 +1004,6 @@ public class Http2Connection implements ServerConnection, InterruptableTask<Void
         boolean endOfStream;
         Http2Headers headers;
         LongConsumer decodedHeaderSizeConsumer = decodedHeaderSizeConsumer();
-        Http2ServerStream stream = streamContext.stream();
         if (initConnectionHeaders) {
             ctx.remotePeer().tlsCertificates()
                     .flatMap(TlsUtils::parseCn)
@@ -1215,34 +1196,33 @@ public class Http2Connection implements ServerConnection, InterruptableTask<Void
         };
     }
 
-    private void completeDroppedInboundHeaders(int streamId,
-                                               boolean endOfStream,
-                                               long headerBlockLength,
-                                               Http2FrameData... headerFrames) {
-        if (!locallyResetStreams.discardHeaders(streamId, headerBlockLength)) {
-            throw new Http2Exception(Http2ErrorCode.ENHANCE_YOUR_CALM,
-                                     "Too many headers after stream reset.");
+    private void dropHeaders(DroppedHeadersHandler handler) {
+        if (frameHeader.type() == Http2FrameType.CONTINUATION) {
+            // The upload stopped after HEADERS. The stream context already holds the entire block.
+            StreamContext context = streams.get(frameHeader.streamId());
+            try {
+                var flags = context.contHeader().flags(Http2FrameTypes.HEADERS);
+                Http2FrameData[] frames = context.contData();
+                if (flags.padded()) {
+                    frames[0] = PendingDroppedHeaders.firstHeader(context.contHeader(), frames[0].data());
+                }
+                handler.complete(flags.endOfStream(), context.headerBlockSize, frames);
+            } finally {
+                context.clearContinuations();
+                continuationExpectedStreamId = 0;
+            }
+            state = State.READ_FRAME;
+            return;
         }
-        decodeDroppedInboundHeaders(headerFrames);
-        if (endOfStream) {
-            locallyResetStreams.remoteComplete(streamId);
+        var flags = frameHeader.flags(Http2FrameTypes.HEADERS);
+        if (flags.endOfHeaders()) {
+            handler.complete(flags.endOfStream(), frameHeader.length(), new Http2FrameData(frameHeader, inProgressFrame()));
+        } else {
+            // A stream worker can evict the reset history entry before the last CONTINUATION arrives.
+            locallyResetHeaders.begin(frameHeader, inProgressFrame().copy(), handler);
+            continuationExpectedStreamId = frameHeader.streamId();
         }
-    }
-
-    private void completeDroppedInboundHeaders(Http2ServerStream stream,
-                                               boolean endOfStream,
-                                               long headerBlockLength,
-                                               Http2FrameData... headerFrames) {
-        stream.headersAfterReset(endOfStream, headerBlockLength);
-        decodeDroppedInboundHeaders(headerFrames);
-    }
-
-    private Http2ServerStream discardingStream(int streamId) {
-        StreamContext streamContext = streams.get(streamId);
-        if (streamContext != null && streamContext.stream().discardsInboundAfterReset()) {
-            return streamContext.stream();
-        }
-        return null;
+        state = State.READ_FRAME;
     }
 
     private void trackDroppedContinuation(boolean endOfHeaders) {
@@ -1304,16 +1284,6 @@ public class Http2Connection implements ServerConnection, InterruptableTask<Void
             return false;
         }
         throw new IllegalArgumentException("Invalid HTTP/2 request-target form");
-    }
-
-    private boolean prepareStreamHeaders(Http2ServerStream stream) {
-        boolean newStream = !stream.checkHeadersReceivable();
-        if (newStream && transportObservation != null) {
-            stream.observe(transportObservation,
-                           frameHeader.type() == Http2FrameType.HEADERS
-                                   && (frameHeader.flags() & Http2Flag.END_OF_STREAM) != 0);
-        }
-        return newStream;
     }
 
     private void activateStream(int streamId) {
@@ -1635,28 +1605,34 @@ public class Http2Connection implements ServerConnection, InterruptableTask<Void
         }
     }
 
+    @FunctionalInterface
+    private interface DroppedHeadersHandler {
+        void complete(boolean endOfStream, long length, Http2FrameData... frames);
+    }
+
     private static final class PendingDroppedHeaders {
         private final List<Http2FrameData> headerFrames = new ArrayList<>();
         private final long maxHeaderBlockLength;
-        private Http2FrameHeader firstHeader;
+        private DroppedHeadersHandler handler;
+        private boolean endOfStream;
         private long headerBlockLength;
 
         private PendingDroppedHeaders(long maxHeaderBlockLength) {
             this.maxHeaderBlockLength = maxHeaderBlockLength;
         }
 
-        private void begin(Http2FrameHeader frameHeader, BufferData data) {
-            clear();
+        private boolean pending() {
+            return handler != null;
+        }
+
+        private void begin(Http2FrameHeader frameHeader, BufferData data, DroppedHeadersHandler handler) {
             addAndValidateHeaderBlockLength(frameHeader.length());
-            Http2FrameData headerFrame = firstHeader(frameHeader, data);
-            firstHeader = headerFrame.header();
-            headerFrames.add(headerFrame);
+            headerFrames.add(firstHeader(frameHeader, data));
+            endOfStream = frameHeader.flags(Http2FrameTypes.HEADERS).endOfStream();
+            this.handler = handler;
         }
 
         private void add(Http2FrameHeader frameHeader, BufferData data) {
-            if (headerFrames.isEmpty()) {
-                throw new Http2Exception(Http2ErrorCode.PROTOCOL, "Received continuation without headers.");
-            }
             if (frameHeader.length() > 0 && headerFrames.size() >= MAX_QUEUED_HEADER_FRAMES) {
                 throw new Http2Exception(Http2ErrorCode.ENHANCE_YOUR_CALM, "Too many header block fragments.");
             }
@@ -1666,25 +1642,14 @@ public class Http2Connection implements ServerConnection, InterruptableTask<Void
             }
         }
 
-        private Http2FrameData[] frames() {
-            return headerFrames.toArray(new Http2FrameData[0]);
-        }
-
-        private long headerBlockLength() {
-            return headerBlockLength;
-        }
-
-        private boolean endOfStream() {
-            if (firstHeader == null) {
-                throw new IllegalStateException("No inbound headers are pending.");
+        private void complete() {
+            try {
+                handler.complete(endOfStream, headerBlockLength, headerFrames.toArray(new Http2FrameData[0]));
+            } finally {
+                headerFrames.clear();
+                handler = null;
+                headerBlockLength = 0;
             }
-            return firstHeader.flags(Http2FrameTypes.HEADERS).endOfStream();
-        }
-
-        private void clear() {
-            headerFrames.clear();
-            firstHeader = null;
-            headerBlockLength = 0;
         }
 
         private void addAndValidateHeaderBlockLength(int headerSizeIncrement) {

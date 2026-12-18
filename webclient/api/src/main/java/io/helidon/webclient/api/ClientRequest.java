@@ -457,6 +457,12 @@ public interface ClientRequest<T extends ClientRequest<T>> {
      * An explicit content length of zero bypasses the handshake. A method-preserving redirect received after an upload
      * can invoke the handler again to replay the entity. Account for both bypass and replay when the handler has side
      * effects or consumes a one-shot source.
+     * <p>
+     * With HTTP/2, a write or close can throw {@link RequestBodyStoppedException} if the server completes its
+     * response and stops the upload. This can also happen if the client receives final response headers while
+     * waiting for {@code 100 Continue}. In that case, the response body and trailers may still be pending.
+     * Release any resources held by the handler and let the exception propagate so the client can continue
+     * processing the response.
      *
      * @param outputStreamConsumer handler that writes and closes the request output stream
      * @return response
@@ -552,6 +558,9 @@ public interface ClientRequest<T extends ClientRequest<T>> {
     interface OutputStreamHandler {
         /**
          * Handle the output stream.
+         * A write can end the upload early as described by {@link ClientRequest#outputStream(OutputStreamHandler)}.
+         * Use try-with-resources or a {@code finally} block for cleanup. Let unchecked exceptions from writes,
+         * including {@link RequestBodyStoppedException}, propagate out of the handler.
          *
          * @param out output stream to write data to
          * @throws java.io.IOException in case the write fails

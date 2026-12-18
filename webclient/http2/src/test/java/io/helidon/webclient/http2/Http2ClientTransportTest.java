@@ -48,6 +48,7 @@ import io.helidon.http.HttpTransportObserver.StreamOutcome;
 import io.helidon.http.Status;
 import io.helidon.http.WritableHeaders;
 import io.helidon.http.http2.Http2ErrorCode;
+import io.helidon.http.http2.Http2Exception;
 import io.helidon.http.http2.Http2Flag;
 import io.helidon.http.http2.Http2FrameData;
 import io.helidon.http.http2.Http2FrameHeader;
@@ -59,18 +60,25 @@ import io.helidon.http.http2.Http2Settings;
 import io.helidon.http.http2.Http2WindowUpdate;
 import io.helidon.webclient.api.ClientConnection;
 import io.helidon.webclient.api.HttpTransportObserverSupport.ConnectionObservationContext;
+import io.helidon.webclient.api.RequestBodyStoppedException;
 
 import org.junit.jupiter.api.RepeatedTest;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.CsvSource;
 
 import static org.hamcrest.MatcherAssert.assertThat;
 import static org.hamcrest.Matchers.is;
+import static org.hamcrest.Matchers.notNullValue;
 import static org.hamcrest.Matchers.sameInstance;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.Mockito.clearInvocations;
 import static org.mockito.Mockito.doAnswer;
 import static org.mockito.Mockito.doThrow;
 import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.never;
+import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 import static org.mockito.Mockito.withSettings;
 
@@ -120,6 +128,95 @@ class Http2ClientTransportTest {
         assertThat(fixture.outcomes, is(List.of(StreamOutcome.COMPLETED)));
         assertThat(stream.read().available(), is(1));
         stream.close();
+        assertThat(fixture.outcomes, is(List.of(StreamOutcome.COMPLETED)));
+    }
+
+    @Test
+    void noErrorResetPreservesCompletedBufferedResponse() {
+        var fixture = new Fixture();
+        var stream = fixture.stream();
+        stream.writeHeaders(requestHeaders(), false);
+        stream.inboundHeaders(responseHeaders(), false);
+        byte[] first = {0, 1, 2, 3};
+        byte[] last = {4, 5, 6, 7};
+        var firstFrame = dataFrame(stream.streamId(), first, false);
+        var lastFrame = dataFrame(stream.streamId(), last, true);
+        fixture.connection.handle(firstFrame.header(), firstFrame.data());
+        fixture.connection.handle(lastFrame.header(), lastFrame.data());
+
+        stream.rstStream(new Http2RstStream(Http2ErrorCode.NO_ERROR));
+
+        var stopped = assertThrows(RequestBodyStoppedException.class, () -> stream.writeData(BufferData.empty(), true));
+        assertThat(stopped.getCause(), notNullValue());
+        assertThat(stopped.getCause().getClass(), sameInstance(Http2UploadResetException.class));
+        assertThat(stream.readHeaders().status(), is(Status.OK_200));
+        assertThat(stream.read().readBytes(), is(first));
+        assertThat(stream.read().readBytes(), is(last));
+        assertThat("All buffered response bytes reach the application", stream.read().available(), is(0));
+        stream.close();
+        assertThat(fixture.outcomes, is(List.of(StreamOutcome.COMPLETED)));
+
+        var next = fixture.stream();
+        next.writeHeaders(requestHeaders(), true);
+        next.inboundHeaders(responseHeaders(), true);
+        assertThat("Another stream can use the connection", next.readHeaders().status(), is(Status.OK_200));
+        next.close();
+    }
+
+    @Test
+    void noErrorResetBeforeResponseEndStillFails() {
+        var fixture = new Fixture();
+        var stream = fixture.stream();
+        stream.writeHeaders(requestHeaders(), false);
+        stream.inboundHeaders(responseHeaders(), false);
+        var frame = dataFrame(stream.streamId(), false);
+        fixture.connection.handle(frame.header(), frame.data());
+
+        stream.rstStream(new Http2RstStream(Http2ErrorCode.NO_ERROR));
+
+        var failure = assertThrows(Http2Exception.class, () -> stream.readOne(Duration.ZERO));
+        assertThat(failure.code(), is(Http2ErrorCode.NO_ERROR));
+        assertThat(assertThrows(Http2Exception.class, stream::read).code(), is(Http2ErrorCode.NO_ERROR));
+        assertThat(fixture.outcomes, is(List.of(StreamOutcome.RESET)));
+    }
+
+    @ParameterizedTest(name = "status={0}, headersOnly={1}, outcome={2}")
+    @CsvSource({"403, true, COMPLETED", "503, true, COMPLETED", "200, true, RESET", "403, false, RESET"})
+    void cancelDuringUploadAfterFinalResponse(int status, boolean headersOnly, StreamOutcome expected) {
+        var fixture = new Fixture();
+        var stream = fixture.stream();
+        stream.writeHeaders(requestHeaders(), false);
+        stream.inboundHeaders(Http2Headers.create(WritableHeaders.create()).status(Status.create(status)), headersOnly);
+        if (!headersOnly) {
+            var data = dataFrame(stream.streamId(), true);
+            fixture.connection.handle(data.header(), data.data());
+        }
+        assertThat(fixture.outcomes, is(List.of()));
+
+        var cancel = new Http2RstStream(Http2ErrorCode.CANCEL)
+                .toFrameData(Http2Settings.create(), stream.streamId(), Http2Flag.NoFlags.create());
+        fixture.connection.handle(cancel.header(), cancel.data());
+
+        assertThat(fixture.outcomes, is(List.of(expected)));
+        stream.close();
+        assertThat(fixture.outcomes, is(List.of(expected)));
+    }
+
+    @Test
+    void closingUnreadCompletedResponseAfterNoErrorDoesNotSendReset() {
+        var fixture = new Fixture();
+        var stream = fixture.stream();
+        stream.writeHeaders(requestHeaders(), false);
+        stream.inboundHeaders(responseHeaders(), false);
+        var frame = dataFrame(stream.streamId(), true);
+        fixture.connection.handle(frame.header(), frame.data());
+        stream.rstStream(new Http2RstStream(Http2ErrorCode.NO_ERROR));
+        clearInvocations(fixture.writer);
+
+        stream.resetAndClose(Http2ErrorCode.CANCEL);
+        stream.close();
+
+        verify(fixture.writer, never()).writeNow(any(BufferData.class));
         assertThat(fixture.outcomes, is(List.of(StreamOutcome.COMPLETED)));
     }
 
@@ -450,11 +547,15 @@ class Http2ClientTransportTest {
     }
 
     private static Http2FrameData dataFrame(int streamId, boolean endOfStream) {
-        return new Http2FrameData(Http2FrameHeader.create(1,
+        return dataFrame(streamId, new byte[1], endOfStream);
+    }
+
+    private static Http2FrameData dataFrame(int streamId, byte[] bytes, boolean endOfStream) {
+        return new Http2FrameData(Http2FrameHeader.create(bytes.length,
                                                          Http2FrameTypes.DATA,
                                                          Http2Flag.DataFlags.create(endOfStream ? Http2Flag.END_OF_STREAM : 0),
                                                          streamId),
-                                  BufferData.create(new byte[1]));
+                                  BufferData.create(bytes));
     }
 
     private static final class Fixture {

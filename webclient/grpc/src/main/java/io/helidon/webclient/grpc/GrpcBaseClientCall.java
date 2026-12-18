@@ -26,6 +26,8 @@ import java.time.Duration;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
+import java.util.concurrent.CancellationException;
+import java.util.concurrent.CompletionException;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.Executor;
 import java.util.concurrent.ExecutorService;
@@ -45,8 +47,10 @@ import io.helidon.http.Header;
 import io.helidon.http.HeaderName;
 import io.helidon.http.HeaderNames;
 import io.helidon.http.HeaderValues;
+import io.helidon.http.Headers;
 import io.helidon.http.Method;
 import io.helidon.http.WritableHeaders;
+import io.helidon.http.http2.Http2Flag;
 import io.helidon.http.http2.Http2FrameData;
 import io.helidon.http.http2.Http2Headers;
 import io.helidon.http.http2.Http2Setting;
@@ -68,6 +72,7 @@ import io.helidon.webclient.api.DefaultDnsResolver;
 import io.helidon.webclient.api.DnsAddressLookup;
 import io.helidon.webclient.api.HttpClientRequest;
 import io.helidon.webclient.api.Proxy;
+import io.helidon.webclient.api.RequestBodyStoppedException;
 import io.helidon.webclient.api.SniConfig;
 import io.helidon.webclient.api.TcpClientConnection;
 import io.helidon.webclient.api.UnixDomainSocketClientConnection;
@@ -169,6 +174,7 @@ abstract class GrpcBaseClientCall<ReqT, ResT> extends ClientCall<ReqT, ResT> {
     private AtomicLong bytesSent;
     private AtomicLong bytesRcvd;
     private BufferData unreadData;
+    private boolean dataEndReceived;
 
     GrpcBaseClientCall(GrpcChannel grpcChannel, MethodDescriptor<ReqT, ResT> methodDescriptor, CallOptions callOptions) {
         this.grpcClient = (GrpcClientImpl) grpcChannel.grpcClient();
@@ -340,11 +346,38 @@ abstract class GrpcBaseClientCall<ReqT, ResT> extends ClientCall<ReqT, ResT> {
         closeResponse(status, EMPTY_METADATA);
     }
 
-    final void closeResponse(Status status, Metadata metadata) {
-        if (status.getCode() == Status.Code.CANCELLED && deadline != null && deadline.isExpired()) {
-            status = Status.DEADLINE_EXCEEDED.withCause(status.getCause());
+    final void closeResponse(Http2Headers responseHeaders) {
+        Headers trailers;
+        try {
+            trailers = clientStream().trailers().getNow(null);
+        } catch (CancellationException | CompletionException e) {
+            close(Status.fromThrowable(e));
+            return;
         }
-        close(status, metadata);
+
+        Metadata metadata;
+        try {
+            // A Trailers-Only response carries grpc-status in the initial HEADERS.
+            if (responseHeaders.httpHeaders().contains(STATUS_NAME) && (trailers == null || !trailers.contains(STATUS_NAME))) {
+                metadata = GrpcHeadersUtil.toMetadata(responseHeaders);
+                if (trailers != null) {
+                    metadata.merge(GrpcHeadersUtil.toMetadata(trailers));
+                }
+            } else {
+                metadata = trailers == null ? new Metadata() : GrpcHeadersUtil.toMetadata(trailers);
+            }
+        } catch (RuntimeException e) {
+            close(Status.INTERNAL.withDescription("Invalid gRPC response trailers").withCause(e));
+            return;
+        }
+        Status status = metadata.get(InternalStatus.CODE_KEY);
+        String description = metadata.get(InternalStatus.MESSAGE_KEY);
+        metadata.discardAll(InternalStatus.CODE_KEY);
+        metadata.discardAll(InternalStatus.MESSAGE_KEY);
+        if (status == null) {
+            status = missingStatus(responseHeaders.status().code());
+        }
+        closeResponse(description == null ? status : status.withDescription(description), metadata);
     }
 
     protected final void close(Status status, Metadata metadata) {
@@ -453,6 +486,7 @@ abstract class GrpcBaseClientCall<ReqT, ResT> extends ClientCall<ReqT, ResT> {
                     }
                     continue;
                 }
+                dataEndReceived = (frameData.header().flags() & Http2Flag.END_OF_STREAM) != 0;
                 data = frameData.data();
             }
 
@@ -463,8 +497,12 @@ abstract class GrpcBaseClientCall<ReqT, ResT> extends ClientCall<ReqT, ResT> {
                 }
                 return frame;
             }
-            if (deframer.hasPartialFrame() && responseEnded()) {
-                endOfStream();
+            // A stopped upload can close the stream while more response frames are queued.
+            if (dataEndReceived || clientStream().trailers().isDone()) {
+                if (deframer.hasPartialFrame()) {
+                    endOfStream();
+                }
+                return null;
             }
             data = null;
         }
@@ -554,8 +592,9 @@ abstract class GrpcBaseClientCall<ReqT, ResT> extends ClientCall<ReqT, ResT> {
         return registration == null ? connection.connect() : registration.connect(connection);
     }
 
-    boolean hasUnreadData() {
-        return unreadData != null && unreadData.available() > 0;
+    boolean hasResponseData() {
+        return (unreadData != null && unreadData.available() > 0)
+                || (!dataEndReceived && !clientStream().trailers().isDone() && clientStream().hasEntity());
     }
 
     boolean isRemoteOpen() {
@@ -604,6 +643,16 @@ abstract class GrpcBaseClientCall<ReqT, ResT> extends ClientCall<ReqT, ResT> {
 
     GrpcClientStream clientStream() {
         return clientStream;
+    }
+
+    boolean writeRequestData(BufferData data, boolean endOfStream) {
+        try {
+            clientStream().writeData(data, endOfStream);
+            return true;
+        } catch (RequestBodyStoppedException _) {
+            // The response reader still owns the gRPC status and trailers.
+            return false;
+        }
     }
 
     Listener<ResT> responseListener() {
@@ -660,6 +709,19 @@ abstract class GrpcBaseClientCall<ReqT, ResT> extends ClientCall<ReqT, ResT> {
 
             return new MethodMetrics(callStarted, new ConcurrentHashMap<>());
         });
+    }
+
+    private static Status missingStatus(int httpStatus) {
+        // https://grpc.github.io/grpc/core/md_doc_http-grpc-status-mapping.html
+        Status status = switch (httpStatus) {
+        case 400 -> Status.INTERNAL;
+        case 401 -> Status.UNAUTHENTICATED;
+        case 403 -> Status.PERMISSION_DENIED;
+        case 404 -> Status.UNIMPLEMENTED;
+        case 429, 502, 503, 504 -> Status.UNAVAILABLE;
+        default -> Status.UNKNOWN;
+        };
+        return status.withDescription("Missing grpc-status in HTTP " + httpStatus + " response");
     }
 
     private static ClientRequestHeaders authorityHeaders(String authority) {
@@ -972,6 +1034,13 @@ abstract class GrpcBaseClientCall<ReqT, ResT> extends ClientCall<ReqT, ResT> {
     private ClientUri nextClientUri() {
         return clientUriSupplier == null ? grpcClient.prototype().baseUri().orElseThrow()
                 : clientUriSupplier.next();
+    }
+
+    private void closeResponse(Status status, Metadata metadata) {
+        if (status.getCode() == Status.Code.CANCELLED && deadline != null && deadline.isExpired()) {
+            status = Status.DEADLINE_EXCEEDED.withCause(status.getCause());
+        }
+        close(status, metadata);
     }
 
     private boolean responseEnded() {

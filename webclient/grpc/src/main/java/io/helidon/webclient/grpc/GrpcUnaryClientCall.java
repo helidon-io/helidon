@@ -17,13 +17,10 @@
 package io.helidon.webclient.grpc;
 
 import io.helidon.common.buffers.BufferData;
-import io.helidon.grpc.core.GrpcHeadersUtil;
-import io.helidon.http.Headers;
 import io.helidon.http.http2.Http2Headers;
 import io.helidon.webclient.http2.StreamTimeoutException;
 
 import io.grpc.CallOptions;
-import io.grpc.InternalStatus;
 import io.grpc.Metadata;
 import io.grpc.MethodDescriptor;
 import io.grpc.Status;
@@ -43,7 +40,6 @@ class GrpcUnaryClientCall<ReqT, ResT> extends GrpcBaseClientCall<ReqT, ResT> {
     private static final System.Logger LOGGER = System.getLogger(GrpcUnaryClientCall.class.getName());
 
     private volatile boolean requestSent;
-    private volatile boolean responseReceived;
     private volatile Http2Headers responseHeaders;
 
     GrpcUnaryClientCall(GrpcChannel grpcChannel,
@@ -66,25 +62,11 @@ class GrpcUnaryClientCall<ReqT, ResT> extends GrpcBaseClientCall<ReqT, ResT> {
             return;
         }
         LOGGER.log(DEBUG, "halfClose called");
-        if (responseReceived) {
-            var trailers = clientStream().trailers();
-            if (trailers.isDone() && !trailers.isCompletedExceptionally()) {
-                Headers headers = trailers.join();
-                if (headers.contains(STATUS_NAME)) {
-                    closeResponse(headers);
-                    return;
-                }
-            }
-            if (responseHeaders != null) {
-                Headers headers = responseHeaders.httpHeaders();
-                if (headers.contains(STATUS_NAME)) {
-                    closeResponse(headers);
-                    return;
-                }
-            }
-            close(Status.OK);
-        } else {
+        Http2Headers headers = responseHeaders;
+        if (headers == null) {
             close(Status.UNKNOWN);
+        } else {
+            closeResponse(headers);
         }
     }
 
@@ -115,21 +97,6 @@ class GrpcUnaryClientCall<ReqT, ResT> extends GrpcBaseClientCall<ReqT, ResT> {
         // no-op
     }
 
-    private void closeResponse(Headers headers) {
-        Metadata metadata;
-        try {
-            metadata = GrpcHeadersUtil.toMetadata(headers);
-        } catch (RuntimeException e) {
-            close(Status.INTERNAL.withDescription("Invalid gRPC response trailers").withCause(e));
-            return;
-        }
-        Status status = metadata.get(InternalStatus.CODE_KEY);
-        String description = metadata.get(InternalStatus.MESSAGE_KEY);
-        metadata.discardAll(InternalStatus.CODE_KEY);
-        metadata.discardAll(InternalStatus.MESSAGE_KEY);
-        closeResponse(description == null ? status : status.withDescription(description), metadata);
-    }
-
     private void sendRequest(ReqT message) {
         // should only be called once
         if (requestSent) {
@@ -143,26 +110,18 @@ class GrpcUnaryClientCall<ReqT, ResT> extends GrpcBaseClientCall<ReqT, ResT> {
         BufferData headerData = BufferData.create(DATA_PREFIX_LENGTH);
         headerData.writeInt8(0);                                // no compression
         headerData.writeUnsignedInt32(messageData.available());         // length prefixed
-        clientStream().writeData(BufferData.create(headerData, messageData), true);
+        boolean written = writeRequestData(BufferData.create(headerData, messageData), true);
         requestSent = true;
 
         // update bytes sent
-        if (enableMetrics()) {
+        if (written && enableMetrics()) {
             bytesSent().addAndGet(serialized.length);
         }
 
         // read response headers, or trailers if an error occurred
         responseHeaders = clientStream().readHeaders();
-        responseReceived = true;
 
-        while (!isClosed() && (isRemoteOpen() || hasUnreadData())) {
-            // trailers or eos received?
-            if (clientStream().trailers().isDone() || !clientStream().hasEntity()) {
-                socket().log(LOGGER, DEBUG, "[Reading thread] trailers or eos received");
-                responseReceived = true;
-                break;
-            }
-
+        while (!isClosed() && hasResponseData()) {
             // read single gRPC frame
             BufferData bufferData;
             try {
@@ -184,7 +143,6 @@ class GrpcUnaryClientCall<ReqT, ResT> extends GrpcBaseClientCall<ReqT, ResT> {
                 }
 
                 onMessage(toResponse(bufferData));
-                responseReceived = true;
             }
         }
     }

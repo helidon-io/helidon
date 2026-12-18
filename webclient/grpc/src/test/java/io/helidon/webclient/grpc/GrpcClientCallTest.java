@@ -57,6 +57,8 @@ import io.grpc.MethodDescriptor;
 import io.grpc.Status;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.Timeout;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.CsvSource;
 
 import static org.hamcrest.CoreMatchers.hasItem;
 import static org.hamcrest.CoreMatchers.is;
@@ -66,6 +68,202 @@ import static org.junit.jupiter.api.Assertions.assertThrows;
 
 @Timeout(20)
 class GrpcClientCallTest {
+    @ParameterizedTest
+    @CsvSource({"UNARY,200,,UNKNOWN",
+                "BIDI_STREAMING,200,,UNKNOWN",
+                "UNARY,400,,INTERNAL",
+                "BIDI_STREAMING,401,,UNAUTHENTICATED",
+                "UNARY,403,,PERMISSION_DENIED",
+                "BIDI_STREAMING,404,,UNIMPLEMENTED",
+                "UNARY,429,,UNAVAILABLE",
+                "BIDI_STREAMING,500,,UNKNOWN",
+                "UNARY,502,,UNAVAILABLE",
+                "BIDI_STREAMING,503,,UNAVAILABLE",
+                "UNARY,504,,UNAVAILABLE",
+                "UNARY,401,x-marker,UNAUTHENTICATED",
+                "BIDI_STREAMING,401,x-marker,UNAUTHENTICATED",
+                "UNARY,503,grpc-status,PERMISSION_DENIED",
+                "BIDI_STREAMING,503,grpc-status,PERMISSION_DENIED"})
+    void responseStatusFallsBackToHttp(MethodDescriptor.MethodType type,
+                                       int httpStatus,
+                                       String trailerName,
+                                       Status.Code expected) throws Exception {
+        var status = new CompletableFuture<Status>();
+        var trailersReceived = new CompletableFuture<Metadata>();
+        var received = new CompletableFuture<String>();
+        try (var executor = Executors.newVirtualThreadPerTaskExecutor();
+             var listening = new ServerSocket(0, 1, InetAddress.getByName("127.0.0.1"))) {
+            listening.setSoTimeout(5000);
+            var peer = executor.submit(() -> {
+                try (Socket socket = listening.accept()) {
+                    socket.setSoTimeout(5000);
+                    int streamId = sendResponseHeaders(socket, false, httpStatus);
+                    readRequestEnd(socket, streamId);
+                    sendResponseMessage(socket, streamId, "response", trailerName == null);
+                    if (trailerName != null) {
+                        // HPACK literal without indexing with the value "7".
+                        byte[] name = trailerName.getBytes(StandardCharsets.US_ASCII);
+                        var output = socket.getOutputStream();
+                        Http2FrameHeader.create(name.length + 4, Http2FrameTypes.HEADERS,
+                                               Http2Flag.HeaderFlags.create(Http2Flag.END_OF_HEADERS | Http2Flag.END_OF_STREAM),
+                                               streamId).write().writeTo(output);
+                        output.write(new byte[] {0, (byte) name.length});
+                        output.write(name);
+                        output.write(new byte[] {1, '7'});
+                        output.flush();
+                    }
+                    return readUntilEof(socket);
+                }
+            });
+            var client = GrpcClient.builder()
+                    .baseUri("http://127.0.0.1:" + listening.getLocalPort())
+                    .tls(tls -> tls.enabled(false))
+                    .readTimeout(Duration.ofSeconds(5))
+                    .protocolConfig(GrpcClientProtocolConfig.builder().heartbeatPeriod(Duration.ZERO).build())
+                    .build();
+            var call = client.channel().newCall(descriptor().toBuilder().setType(type).build(), CallOptions.DEFAULT);
+            try {
+                call.start(new ClientCall.Listener<>() {
+                    @Override
+                    public void onMessage(String message) {
+                        received.complete(message);
+                    }
+
+                    @Override
+                    public void onClose(Status result, Metadata trailers) {
+                        trailersReceived.complete(trailers);
+                        status.complete(result);
+                    }
+                }, new Metadata());
+                call.request(1);
+                call.sendMessage("request");
+                call.halfClose();
+                Status result = status.get(5, TimeUnit.SECONDS);
+                peer.get(5, TimeUnit.SECONDS);
+                assertThat(received.getNow(null), is("response"));
+                assertThat(result.getCode(), is(expected));
+                if (!"grpc-status".equals(trailerName)) {
+                    assertThat(result.getDescription(), is("Missing grpc-status in HTTP " + httpStatus + " response"));
+                }
+                if ("x-marker".equals(trailerName)) {
+                    var marker = Metadata.Key.of("x-marker", Metadata.ASCII_STRING_MARSHALLER);
+                    assertThat(trailersReceived.join().get(marker), is("7"));
+                }
+            } finally {
+                call.cancel("test cleanup", null);
+            }
+        }
+    }
+
+    @ParameterizedTest
+    @CsvSource({"UNARY,false", "UNARY,true", "BIDI_STREAMING,true"})
+    void completedResponseStopsBlockedUploadAndPreservesGrpcStatus(MethodDescriptor.MethodType type,
+                                                                  boolean withMessage) throws Exception {
+        boolean unary = type == MethodDescriptor.MethodType.UNARY;
+        var accepted = new CompletableFuture<Socket>();
+        var resetSent = new CompletableFuture<Void>();
+        var status = new CompletableFuture<Status>();
+        var trailersReceived = new CompletableFuture<Metadata>();
+        var received = new CompletableFuture<String>();
+        var marker = Metadata.Key.of("x-upload-result", Metadata.ASCII_STRING_MARSHALLER);
+        try (var peerExecutor = Executors.newVirtualThreadPerTaskExecutor();
+             var writerExecutor = Executors.newSingleThreadExecutor();
+             var listening = new ServerSocket(0, 1, InetAddress.getByName("127.0.0.1"))) {
+            listening.setSoTimeout(5000);
+            var peer = peerExecutor.submit(() -> {
+                try (Socket socket = listening.accept()) {
+                    accepted.complete(socket);
+                    socket.setSoTimeout(10000);
+                    int streamId = sendResponseHeaders(socket, true);
+                    if (withMessage) {
+                        // The response can span multiple queued DATA frames when the writer wakes up.
+                        var out = socket.getOutputStream();
+                        Http2FrameHeader.create(5, Http2FrameTypes.DATA, Http2Flag.DataFlags.create(0), streamId)
+                                .write().writeTo(out);
+                        out.write(new byte[] {0, 0, 0, 0, 8});
+                        Http2FrameHeader.create(8, Http2FrameTypes.DATA, Http2Flag.DataFlags.create(0), streamId)
+                                .write().writeTo(out);
+                        out.write("response".getBytes(StandardCharsets.UTF_8));
+                        out.flush();
+                    }
+                    var input = socket.getInputStream();
+                    while (true) {
+                        byte[] bytes = input.readNBytes(Http2FrameHeader.LENGTH);
+                        assertThat("complete HTTP/2 frame header", bytes.length, is(Http2FrameHeader.LENGTH));
+                        Http2FrameHeader frame = Http2FrameHeader.create(BufferData.create(bytes));
+                        byte[] payload = input.readNBytes(frame.length());
+                        assertThat("complete HTTP/2 frame payload", payload.length, is(frame.length()));
+                        if (frame.streamId() == streamId && frame.type() == Http2FrameType.DATA) {
+                            assertThat("the upload exhausts its one-byte stream window", frame.length(), is(1));
+                            assertThat(frame.flags(Http2FrameTypes.DATA).endOfStream(), is(false));
+                            break;
+                        }
+                    }
+                    // HPACK literals without indexing: grpc-status: 7 and x-upload-result: stopped.
+                    byte[] trailers = {0, 11, 'g', 'r', 'p', 'c', '-', 's', 't', 'a', 't', 'u', 's', 1, '7',
+                            0, 15, 'x', '-', 'u', 'p', 'l', 'o', 'a', 'd', '-', 'r', 'e', 's', 'u', 'l', 't',
+                            7, 's', 't', 'o', 'p', 'p', 'e', 'd'};
+                    var output = socket.getOutputStream();
+                    Http2FrameHeader.create(trailers.length, Http2FrameTypes.HEADERS,
+                                           Http2Flag.HeaderFlags.create(Http2Flag.END_OF_HEADERS | Http2Flag.END_OF_STREAM),
+                                           streamId).write().writeTo(output);
+                    output.write(trailers);
+                    Http2FrameHeader.create(4, Http2FrameTypes.RST_STREAM, Http2Flag.NoFlags.create(), streamId)
+                            .write().writeTo(output);
+                    BufferData reset = BufferData.create(4);
+                    reset.writeInt32(Http2ErrorCode.NO_ERROR.code());
+                    reset.writeTo(output);
+                    output.flush();
+                    resetSent.complete(null);
+                    return readUntilEof(socket);
+                }
+            });
+            var client = GrpcClient.builder()
+                    .baseUri("http://127.0.0.1:" + listening.getLocalPort())
+                    .tls(tls -> tls.enabled(false))
+                    .executor(writerExecutor)
+                    .readTimeout(Duration.ofSeconds(10))
+                    .protocolConfig(GrpcClientProtocolConfig.builder().heartbeatPeriod(Duration.ZERO).build())
+                    .build();
+            var call = client.channel().newCall(descriptor().toBuilder().setType(type).build(), CallOptions.DEFAULT);
+            try {
+                call.start(new ClientCall.Listener<>() {
+                    @Override
+                    public void onMessage(String message) {
+                        received.complete(message);
+                    }
+
+                    @Override
+                    public void onClose(Status result, Metadata trailers) {
+                        trailersReceived.complete(trailers);
+                        status.complete(result);
+                    }
+                }, new Metadata());
+                call.sendMessage("request");
+                resetSent.get(5, TimeUnit.SECONDS);
+                if (unary) {
+                    call.halfClose();
+                } else {
+                    // This task can run only after the active upload writer returns.
+                    writerExecutor.submit(() -> { }).get(5, TimeUnit.SECONDS);
+                    assertThat("upload completion waits for response demand", status.isDone(), is(false));
+                    assertThat("the completed response stops producer readiness", call.isReady(), is(false));
+                    call.request(1);
+                }
+                assertThat(status.get(5, TimeUnit.SECONDS).getCode(), is(Status.Code.PERMISSION_DENIED));
+                assertThat(received.getNow(null), is(withMessage ? "response" : null));
+                assertThat(trailersReceived.get(5, TimeUnit.SECONDS).get(marker), is("stopped"));
+                assertThat("the reset prevents additional request DATA", peer.get(5, TimeUnit.SECONDS),
+                           not(hasItem(Http2FrameType.DATA)));
+            } finally {
+                if (accepted.isDone()) {
+                    accepted.join().close();
+                }
+                call.cancel("test cleanup", null);
+            }
+        }
+    }
+
     @Test
     void zeroDemandDoesNotCloseCallOrDeliverMessages() throws Exception {
         nonPositiveDemandDoesNotCloseCall(0);
@@ -99,18 +297,8 @@ class GrpcClientCallTest {
                     accepted.complete(socket);
                     socket.setSoTimeout(10000);
                     int streamId = sendStreamingResponse(socket);
-                    var input = socket.getInputStream();
-                    while (true) {
-                        byte[] bytes = input.readNBytes(Http2FrameHeader.LENGTH);
-                        assertThat("complete HTTP/2 frame header", bytes.length, is(Http2FrameHeader.LENGTH));
-                        Http2FrameHeader frame = Http2FrameHeader.create(BufferData.create(bytes));
-                        assertThat("complete HTTP/2 frame payload", input.readNBytes(frame.length()).length, is(frame.length()));
-                        if (frame.streamId() == streamId && frame.type() == Http2FrameType.DATA
-                                && frame.flags(Http2FrameTypes.DATA).endOfStream()) {
-                            requestEnded.complete(null);
-                            break;
-                        }
-                    }
+                    readRequestEnd(socket, streamId);
+                    requestEnded.complete(null);
                     sendTrailers.get(5, TimeUnit.SECONDS);
                     // HPACK literal without indexing: grpc-status: 0.
                     byte[] trailers = {0, 11, 'g', 'r', 'p', 'c', '-', 's', 't', 'a', 't', 'u', 's', 1, '0'};
@@ -377,6 +565,20 @@ class GrpcClientCallTest {
         }
     }
 
+    private static void readRequestEnd(Socket socket, int streamId) throws IOException {
+        var input = socket.getInputStream();
+        while (true) {
+            byte[] bytes = input.readNBytes(Http2FrameHeader.LENGTH);
+            assertThat("complete HTTP/2 frame header", bytes.length, is(Http2FrameHeader.LENGTH));
+            Http2FrameHeader frame = Http2FrameHeader.create(BufferData.create(bytes));
+            assertThat("complete HTTP/2 frame payload", input.readNBytes(frame.length()).length, is(frame.length()));
+            if (frame.streamId() == streamId && frame.type() == Http2FrameType.DATA
+                    && frame.flags(Http2FrameTypes.DATA).endOfStream()) {
+                return;
+            }
+        }
+    }
+
     private static List<Http2FrameType> readUntilEof(Socket socket) throws IOException {
         // Keep the peer open until the client closes its dedicated connection.
         List<Http2FrameType> frames = new ArrayList<>();
@@ -394,10 +596,24 @@ class GrpcClientCallTest {
     }
 
     private static int sendStreamingResponse(Socket socket) throws IOException {
+        int streamId = sendResponseHeaders(socket, false);
+        sendResponseMessage(socket, streamId, "response");
+        return streamId;
+    }
+
+    private static int sendResponseHeaders(Socket socket, boolean stopUpload) throws IOException {
+        return sendResponseHeaders(socket, stopUpload, 200);
+    }
+
+    private static int sendResponseHeaders(Socket socket, boolean stopUpload, int httpStatus) throws IOException {
         var input = socket.getInputStream();
         var output = socket.getOutputStream();
-        Http2FrameHeader.create(0, Http2FrameTypes.SETTINGS, Http2Flag.SettingsFlags.create(0), 0)
+        Http2FrameHeader.create(stopUpload ? 6 : 0, Http2FrameTypes.SETTINGS, Http2Flag.SettingsFlags.create(0), 0)
                 .write().writeTo(output);
+        if (stopUpload) {
+            // SETTINGS_INITIAL_WINDOW_SIZE = 1 permits only the first byte of the request message.
+            output.write(new byte[] {0, 4, 0, 0, 0, 1});
+        }
         assertThat(new String(input.readNBytes(24), StandardCharsets.US_ASCII),
                    is("PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n"));
         int streamId;
@@ -414,21 +630,29 @@ class GrpcClientCallTest {
                 break;
             }
         }
-        // HPACK static index 8 is :status 200; index 31 names the literal content-type field.
+        // HPACK literals without indexing using static name indices 8 (:status) and 31 (content-type).
+        byte[] status = Integer.toString(httpStatus).getBytes(StandardCharsets.US_ASCII);
         byte[] contentType = "application/grpc".getBytes(StandardCharsets.US_ASCII);
-        Http2FrameHeader.create(4 + contentType.length, Http2FrameTypes.HEADERS,
+        Http2FrameHeader.create(5 + status.length + contentType.length, Http2FrameTypes.HEADERS,
                                Http2Flag.HeaderFlags.create(Http2Flag.END_OF_HEADERS), streamId)
                 .write().writeTo(output);
-        output.write(new byte[] {(byte) 0x88, 0x0f, 0x10, (byte) contentType.length});
+        output.write(new byte[] {0x08, (byte) status.length});
+        output.write(status);
+        output.write(new byte[] {0x0f, 0x10, (byte) contentType.length});
         output.write(contentType);
-        sendResponseMessage(socket, streamId, "response");
+        output.flush();
         return streamId;
     }
 
     private static void sendResponseMessage(Socket socket, int streamId, String response) throws IOException {
+        sendResponseMessage(socket, streamId, response, false);
+    }
+
+    private static void sendResponseMessage(Socket socket, int streamId, String response, boolean endStream) throws IOException {
         var output = socket.getOutputStream();
         byte[] message = response.getBytes(StandardCharsets.UTF_8);
-        Http2FrameHeader.create(5 + message.length, Http2FrameTypes.DATA, Http2Flag.DataFlags.create(0), streamId)
+        var flags = Http2Flag.DataFlags.create(endStream ? Http2Flag.END_OF_STREAM : 0);
+        Http2FrameHeader.create(5 + message.length, Http2FrameTypes.DATA, flags, streamId)
                 .write().writeTo(output);
         BufferData prefix = BufferData.create(5);
         prefix.writeInt8(0);

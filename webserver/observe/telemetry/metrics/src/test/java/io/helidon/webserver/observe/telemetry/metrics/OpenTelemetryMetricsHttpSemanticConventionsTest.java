@@ -461,11 +461,44 @@ class OpenTelemetryMetricsHttpSemanticConventionsTest {
     }
 
     @Test
+    void recordsHandledServerErrorAfterBothResponseAndChainComplete() throws Exception {
+        var exceptionType = IllegalStateException.class.getName();
+        assertHandledError(Status.SERVICE_UNAVAILABLE_503, true, exceptionType);
+        assertHandledError(Status.SERVICE_UNAVAILABLE_503, false, exceptionType);
+        assertHandledError(Status.NOT_FOUND_404, false, "404");
+    }
+
+    private static void assertHandledError(Status status, boolean sentDuringChain, String expectedType) throws Exception {
+        var whenSent = new AtomicReference<Runnable>();
+        var recorded = new AtomicReference<Attributes>();
+        var request = request();
+        var response = response(whenSent);
+        when(response.status()).thenReturn(status);
+        FilterChain chain = () -> {
+            if (sentDuringChain) {
+                whenSent.get().run();
+            }
+            when(request.lastException()).thenReturn(Optional.of(new IllegalStateException("Handled failure")));
+        };
+
+        filter(recorded::set).filter(chain, request, response);
+        if (!sentDuringChain) {
+            whenSent.get().run();
+        }
+
+        assertThat("error.type for HTTP " + status.code() + ", sent during chain: " + sentDuringChain,
+                   recorded.get().get(AttributeKey.stringKey(OpenTelemetryMetricsHttpSemanticConventions.ERROR_TYPE)),
+                   is(expectedType));
+        var statusKey = AttributeKey.longKey(OpenTelemetryMetricsHttpSemanticConventions.STATUS_CODE);
+        assertThat("HTTP status", recorded.get().get(statusKey), is((long) status.code()));
+    }
+
+    @Test
     void recordsStatusAsErrorTypeOnlyForNonSuccessfulResponses() throws Exception {
         var errorTypeKey = AttributeKey.stringKey(OpenTelemetryMetricsHttpSemanticConventions.ERROR_TYPE);
 
         for (Status status : List.of(Status.OK_200, Status.CREATED_201, Status.NO_CONTENT_204,
-                                     Status.INTERNAL_SERVER_ERROR_500)) {
+                                     Status.INTERNAL_SERVER_ERROR_500, Status.SERVICE_UNAVAILABLE_503)) {
             AtomicReference<Attributes> recordedAttributes = new AtomicReference<>();
             AtomicReference<Runnable> whenSent = new AtomicReference<>();
             RoutingResponse response = response(whenSent);
@@ -474,7 +507,7 @@ class OpenTelemetryMetricsHttpSemanticConventionsTest {
             filter(recordedAttributes::set).filter(mock(FilterChain.class), request(), response);
             whenSent.get().run();
 
-            String expectedErrorType = status == Status.INTERNAL_SERVER_ERROR_500 ? "500" : null;
+            String expectedErrorType = status.family() == Status.Family.SUCCESSFUL ? null : status.codeText();
             assertThat("error.type for HTTP " + status.code(),
                        recordedAttributes.get().get(errorTypeKey),
                        is(expectedErrorType));

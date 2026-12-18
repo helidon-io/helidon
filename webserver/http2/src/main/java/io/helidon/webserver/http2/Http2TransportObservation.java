@@ -221,6 +221,15 @@ final class Http2TransportObservation {
             }
         }
 
+        void responseCompleted() {
+            lock.lock();
+            try {
+                close(outcome);
+            } finally {
+                lock.unlock();
+            }
+        }
+
         void localReset() {
             lock.lock();
             try {

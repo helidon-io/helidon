@@ -188,8 +188,9 @@ public class CorsValidatorTest {
         boolean success = validator.checkOptions(request(Method.OPTIONS, "/test", requestHeaders),
                                                  response);
 
-        assertThat("CORS should succeed, as this is a GET request and defaults are configured", success, is(true));
-        verify(response, never()).status(statusCaptor.capture());
+        assertThat("An allowed preflight completes before routing", success, is(false));
+        assertThat(statusCaptor.getValue(), is(Status.OK_200));
+        verify(response).send();
     }
 
     @Test
@@ -244,15 +245,17 @@ public class CorsValidatorTest {
         var statusCaptor = ArgumentCaptor.forClass(Status.class);
         var responseHeaders = ServerResponseHeaders.create();
         var response = response(responseHeaders);
+        when(response.status(statusCaptor.capture())).thenReturn(response);
 
         boolean success = validator.checkOptions(request(Method.OPTIONS, "/test", requestHeaders),
                                                  response);
 
-        assertThat("CORS should ignore disabled preflight paths and continue with the next match", success, is(true));
+        assertThat("The next matching policy completes the preflight", success, is(false));
         assertThat(responseHeaders, hasHeaderValue(ACCESS_CONTROL_ALLOW_ORIGIN, is(origin)));
         assertThat(responseHeaders, hasHeaderValue(ACCESS_CONTROL_ALLOW_CREDENTIALS, is("true")));
         assertThat(responseHeaders, hasHeaderValue(ACCESS_CONTROL_ALLOW_METHODS, is("PUT")));
-        verify(response, never()).status(statusCaptor.capture());
+        assertThat(statusCaptor.getValue(), is(Status.OK_200));
+        verify(response).send();
     }
 
     @Test

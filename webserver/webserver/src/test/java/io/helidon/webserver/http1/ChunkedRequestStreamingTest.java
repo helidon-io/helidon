@@ -80,8 +80,9 @@ class ChunkedRequestStreamingTest {
         }
     }
 
-    @Test
-    void decodesMultipleChunksAndTerminatingChunk() throws Exception {
+    @ParameterizedTest
+    @ValueSource(strings = {"", "X-Result: done\r\n"})
+    void decodesMultipleChunksAndTerminatingChunk(String trailers) throws Exception {
         var server = WebServer.builder()
                 .port(0)
                 .routing(rules -> rules.post("/", (req, res) -> res.send(req.content().as(String.class))))
@@ -89,7 +90,7 @@ class ChunkedRequestStreamingTest {
                 .start();
         try (var socket = new Socket("localhost", server.port())) {
             socket.setSoTimeout(5000);
-            socket.getOutputStream().write(bytes(requestHeaders() + "3\r\nabc\r\n2\r\nde\r\n0\r\n\r\n"));
+            socket.getOutputStream().write(bytes(requestHeaders() + "3\r\nabc\r\n2\r\nde\r\n0\r\n" + trailers + "\r\n"));
             socket.getOutputStream().flush();
             String response = new String(socket.getInputStream().readAllBytes(), StandardCharsets.US_ASCII);
             assertThat(response, containsString("HTTP/1.1 200 OK"));

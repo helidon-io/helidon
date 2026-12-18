@@ -79,7 +79,10 @@ Decision whether to invoke "Pre-Flight" or "Flight" check:
 If the request is not a CORS request, we ignore it and do not send any headers back.
 
 # "Pre Flight" Check
-Pre-flight check is done in `CorsHttpFilter`, and finalized in the `CorsFeature.CorsOptionsHttpFeature` where we ensure that a `200` is returned for any options method, even if such a routing does not exist in the application.
+When a configured policy permits a pre-flight request, `CorsHttpFilter` sends `200 OK` with the CORS response headers
+before application routing. If no policy matches, the request continues through routing, where the CORS feature provides
+a low-weight `OPTIONS` fallback. An ordinary `OPTIONS` request, including a cross-origin request with only an `Origin`
+header, reaches the application's `OPTIONS` handler when the applicable origin check passes.
 
 Pre flight validation sequence:
 
