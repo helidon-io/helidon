@@ -3,10 +3,10 @@ Benchmarks
 
 # JMH
 
-JMH tests are being executed with maven profile `mvn clean install -Pjmh`, baseline result is created if
-file `benchmarks/jmh/jmh-baseline.json` doesn't exist. Baseline is used for current result comparison, if regression larger than
-error margin(15% by default)
-is detected, build fails.
+Run the JMH suite with `mvn clean install -Pjmh`. The general runner creates its baseline automatically when
+`tests/benchmark/jmh/jmh-baseline.json` is missing. The suite also runs the HTTP/1 response-write checks. Before running the
+full suite, [create the separate HTTP/1 baseline](#http1-response-byte-accounting) on the reference revision.
+The build fails when the comparison detects a regression beyond the applicable error margin.
 
 The comparison treats higher throughput and lower average, sampled, or single-shot time as improvements. The error margin
 is a percentage of the current score. Histograms show the score unit reported by JMH; an existing baseline with a different
@@ -38,6 +38,38 @@ the repository root:
 ```shell
 mvn -ntp clean install -DskipTests
 ```
+
+## HTTP/1 response byte accounting
+
+`Http1ResponseWriteJmhRunnerTest` runs automatically with the `jmh` profile. It checks average time in `ns/op` and
+allocation in `B/op` for direct, buffered, and flushed/chunked responses with 32-byte and 16-KiB payloads. The workload
+uses the native HTTP/1 response and an in-memory consuming writer. Setup checks the response and the byte count against
+the captured wire output. The count includes the accepted status line, headers, payload, and data-chunk framing.
+It excludes the terminating chunk and separately written trailers.
+The buffered case commits after stream close and uses the server's normal framing choice for each payload size.
+
+Create a baseline explicitly on a trusted revision with this benchmark code:
+
+```shell
+mvn -ntp -Ptests,jmh -pl :helidon-tests-benchmark-jmh -am test \
+    -Dtest=Http1ResponseWriteJmhRunnerTest -Dsurefire.failIfNoSpecifiedTests=false \
+    -Dhttp1.response.write.jmh.baseline=/absolute/path/http1-response-write-jmh-baseline.json \
+    -Dhttp1.response.write.jmh.resetBaseline=true
+```
+
+On the candidate revision, run the same command without `-Dhttp1.response.write.jmh.resetBaseline=true`. Verification
+requires a complete, compatible baseline and leaves it untouched. If the property is omitted, the baseline lives in
+`tests/benchmark/jmh/http1-response-write-jmh-baseline.json`. Raw JMH output is written separately to
+`tests/benchmark/jmh/target/http1-response-write-jmh.json`. Keep the baseline outside `target` so it survives `clean`.
+
+The runner defaults to three forks, one thread, five one-second warmup iterations, eight one-second measurement
+iterations, a fixed 512 MiB heap, and the GC profiler. Use the same machine, JDK, benchmark code, and settings for both
+runs. The build fails if any case exceeds `webserver.jmh.errorMargin` (15% of current time) or
+`webserver.jmh.allocationMargin` (8 additional B/op). The `http1.response.write.jmh.forks`,
+`http1.response.write.jmh.warmupIterations`, `http1.response.write.jmh.measurementIterations`, and
+`http1.response.write.jmh.iterationMillis` properties allow a shorter wiring check with its own baseline.
+
+## Additional subsystem benchmarks
 
 The blocking TLS handshake benchmark measures a fresh TLS 1.3 connection and a small HTTP/1 response.
 It runs with `x25519` and `X25519MLKEM768`, each with the listener using its default TLS parameters

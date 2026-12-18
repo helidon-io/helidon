@@ -22,26 +22,15 @@ import java.nio.ByteBuffer;
 import java.nio.charset.StandardCharsets;
 import java.util.Arrays;
 import java.util.Locale;
-import java.util.concurrent.ExecutorService;
 import java.util.concurrent.TimeUnit;
 
 import io.helidon.common.buffers.BufferData;
-import io.helidon.common.buffers.DataReader;
 import io.helidon.common.buffers.DataWriter;
 import io.helidon.common.concurrency.limits.LimitAlgorithm;
-import io.helidon.common.context.Context;
-import io.helidon.common.socket.PeerInfo;
 import io.helidon.http.HttpPrologue;
 import io.helidon.http.Method;
 import io.helidon.http.WritableHeaders;
-import io.helidon.http.encoding.ContentEncodingContext;
-import io.helidon.http.media.MediaContext;
-import io.helidon.webserver.ConnectionContext;
-import io.helidon.webserver.ListenerConfig;
-import io.helidon.webserver.ListenerContext;
-import io.helidon.webserver.Router;
 import io.helidon.webserver.WebServer;
-import io.helidon.webserver.http.DirectHandlers;
 import io.helidon.webserver.http.HttpSecurity;
 
 import org.openjdk.jmh.annotations.Benchmark;
@@ -71,7 +60,7 @@ public class Http1ResponseBodyJmhBenchmark {
     @Param({"directNio", "queuedNio", "blocking"})
     public String transportConfig;
 
-    private BenchmarkContext ctx;
+    private Http1BenchmarkContext ctx;
     private Http1ServerRequest request;
     private ConsumingWriter writer;
     private byte[] payload;
@@ -84,7 +73,10 @@ public class Http1ResponseBodyJmhBenchmark {
             case "blocking" -> false;
             default -> throw new IllegalArgumentException("Unknown transport configuration: " + transportConfig);
         };
-        ctx = new BenchmarkContext(nio, transportConfig.equals("queuedNio") ? 16 : 0);
+        ctx = new Http1BenchmarkContext(WebServer.builder()
+                                                .useNio(nio)
+                                                .writeQueueLength(transportConfig.equals("queuedNio") ? 16 : 0)
+                                                .buildPrototype());
         payload = new byte[payloadSize];
         for (int i = 0; i < payload.length; i++) {
             payload[i] = (byte) ('a' + i % 26);
@@ -221,96 +213,6 @@ public class Http1ResponseBodyJmhBenchmark {
         @Override
         public void writeNow(BufferData buffer) {
             write(buffer);
-        }
-    }
-
-    private static final class BenchmarkContext implements ConnectionContext, ListenerContext {
-        private final Context context = Context.create();
-        private final ListenerConfig config;
-        private final MediaContext mediaContext = MediaContext.builder()
-                .mediaSupportsDiscoverServices(false)
-                .build();
-        private final ContentEncodingContext encodingContext = ContentEncodingContext.builder()
-                .contentEncodingsDiscoverServices(false)
-                .build();
-
-        private BenchmarkContext(boolean nio, int writeQueueLength) {
-            config = WebServer.builder().useNio(nio).writeQueueLength(writeQueueLength).buildPrototype();
-        }
-
-        @Override
-        public ListenerContext listenerContext() {
-            return this;
-        }
-
-        @Override
-        public Context context() {
-            return context;
-        }
-
-        @Override
-        public MediaContext mediaContext() {
-            return mediaContext;
-        }
-
-        @Override
-        public ContentEncodingContext contentEncodingContext() {
-            return encodingContext;
-        }
-
-        @Override
-        public ListenerConfig config() {
-            return config;
-        }
-
-        @Override
-        public String socketId() {
-            return "benchmark-listener";
-        }
-
-        @Override
-        public String childSocketId() {
-            return "benchmark-connection";
-        }
-
-        @Override
-        public boolean isSecure() {
-            return false;
-        }
-
-        @Override
-        public ExecutorService executor() {
-            throw new UnsupportedOperationException("Benchmark does not execute asynchronous tasks");
-        }
-
-        @Override
-        public DataWriter dataWriter() {
-            throw new UnsupportedOperationException("Benchmark supplies the response writer directly");
-        }
-
-        @Override
-        public DataReader dataReader() {
-            throw new UnsupportedOperationException("Benchmark does not read socket data");
-        }
-
-        @Override
-        public Router router() {
-            throw new UnsupportedOperationException("Benchmark does not route requests");
-        }
-
-        @Override
-        public DirectHandlers directHandlers() {
-            throw new UnsupportedOperationException("Benchmark does not handle connection failures");
-        }
-
-        @Override
-        public PeerInfo remotePeer() {
-            throw new UnsupportedOperationException("Benchmark does not access socket peers");
-        }
-
-        @Override
-        public PeerInfo localPeer() {
-            throw new UnsupportedOperationException("Benchmark does not access socket peers");
         }
     }
 }
