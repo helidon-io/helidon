@@ -892,7 +892,11 @@ class Http2HeadersTest {
             "https, api_1.example, api_1.example:443",
             "http, API_1.EXAMPLE:080, api_1.example",
             "https, api_1.example:, api_1.example:443",
-            "https, api%5F1.example, api_1.example:443"
+            "https, api%5F1.example, api_1.example:443",
+            "https, print%65r, printer:443",
+            "https, printer%2e, PRINTER.:443",
+            "https, printer., printer%2E:443",
+            "https, api%5F1.example:65535, api_1.example:65535"
     })
     void testRequestAcceptsNormalizedHostAuthority(String scheme, String authority, String host) {
         DynamicTable dynamicTable = DynamicTable.create(Http2Settings.create());
@@ -910,7 +914,14 @@ class Http2HeadersTest {
             "api_1.example:8443, api_1.example:443",
             "api_1.example, api_1.example:bad",
             "api_1.example, api_1.example::443",
-            "api+1.example, api%2B1.example"
+            "api+1.example, api%2B1.example",
+            "printer, printer.:443",
+            "printer., printer:443",
+            "print%65r, printer.:443",
+            "printer%2E, printer:443",
+            "printer, printer%2e:443",
+            "api%5F1.example:65536, api_1.example:65536",
+            "api_1.example:65536, api_1.example:65536"
     })
     void testRequestRejectsConflictingRegisteredName(String authority, String host) {
         DynamicTable dynamicTable = DynamicTable.create(Http2Settings.create());
