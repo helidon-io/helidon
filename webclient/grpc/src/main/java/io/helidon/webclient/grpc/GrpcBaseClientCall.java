@@ -47,6 +47,7 @@ import io.helidon.http.HeaderNames;
 import io.helidon.http.HeaderValues;
 import io.helidon.http.Method;
 import io.helidon.http.WritableHeaders;
+import io.helidon.http.http2.Http2Flag;
 import io.helidon.http.http2.Http2FrameData;
 import io.helidon.http.http2.Http2Headers;
 import io.helidon.http.http2.Http2Setting;
@@ -68,6 +69,7 @@ import io.helidon.webclient.api.DefaultDnsResolver;
 import io.helidon.webclient.api.DnsAddressLookup;
 import io.helidon.webclient.api.HttpClientRequest;
 import io.helidon.webclient.api.Proxy;
+import io.helidon.webclient.api.RequestBodyStoppedException;
 import io.helidon.webclient.api.SniConfig;
 import io.helidon.webclient.api.TcpClientConnection;
 import io.helidon.webclient.api.UnixDomainSocketClientConnection;
@@ -169,6 +171,7 @@ abstract class GrpcBaseClientCall<ReqT, ResT> extends ClientCall<ReqT, ResT> {
     private AtomicLong bytesSent;
     private AtomicLong bytesRcvd;
     private BufferData unreadData;
+    private boolean dataEndReceived;
 
     GrpcBaseClientCall(GrpcChannel grpcChannel, MethodDescriptor<ReqT, ResT> methodDescriptor, CallOptions callOptions) {
         this.grpcClient = (GrpcClientImpl) grpcChannel.grpcClient();
@@ -453,6 +456,7 @@ abstract class GrpcBaseClientCall<ReqT, ResT> extends ClientCall<ReqT, ResT> {
                     }
                     continue;
                 }
+                dataEndReceived = (frameData.header().flags() & Http2Flag.END_OF_STREAM) != 0;
                 data = frameData.data();
             }
 
@@ -463,8 +467,12 @@ abstract class GrpcBaseClientCall<ReqT, ResT> extends ClientCall<ReqT, ResT> {
                 }
                 return frame;
             }
-            if (deframer.hasPartialFrame() && responseEnded()) {
-                endOfStream();
+            // A stopped upload can close the stream while more response frames are queued.
+            if (dataEndReceived || clientStream().trailers().isDone()) {
+                if (deframer.hasPartialFrame()) {
+                    endOfStream();
+                }
+                return null;
             }
             data = null;
         }
@@ -554,8 +562,9 @@ abstract class GrpcBaseClientCall<ReqT, ResT> extends ClientCall<ReqT, ResT> {
         return registration == null ? connection.connect() : registration.connect(connection);
     }
 
-    boolean hasUnreadData() {
-        return unreadData != null && unreadData.available() > 0;
+    boolean hasResponseData() {
+        return (unreadData != null && unreadData.available() > 0)
+                || (!dataEndReceived && !clientStream().trailers().isDone() && clientStream().hasEntity());
     }
 
     boolean isRemoteOpen() {
@@ -604,6 +613,16 @@ abstract class GrpcBaseClientCall<ReqT, ResT> extends ClientCall<ReqT, ResT> {
 
     GrpcClientStream clientStream() {
         return clientStream;
+    }
+
+    boolean writeRequestData(BufferData data, boolean endOfStream) {
+        try {
+            clientStream().writeData(data, endOfStream);
+            return true;
+        } catch (RequestBodyStoppedException _) {
+            // The response reader still owns the gRPC status and trailers.
+            return false;
+        }
     }
 
     Listener<ResT> responseListener() {

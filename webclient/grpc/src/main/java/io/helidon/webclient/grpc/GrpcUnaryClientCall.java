@@ -143,11 +143,11 @@ class GrpcUnaryClientCall<ReqT, ResT> extends GrpcBaseClientCall<ReqT, ResT> {
         BufferData headerData = BufferData.create(DATA_PREFIX_LENGTH);
         headerData.writeInt8(0);                                // no compression
         headerData.writeUnsignedInt32(messageData.available());         // length prefixed
-        clientStream().writeData(BufferData.create(headerData, messageData), true);
+        boolean written = writeRequestData(BufferData.create(headerData, messageData), true);
         requestSent = true;
 
         // update bytes sent
-        if (enableMetrics()) {
+        if (written && enableMetrics()) {
             bytesSent().addAndGet(serialized.length);
         }
 
@@ -155,14 +155,7 @@ class GrpcUnaryClientCall<ReqT, ResT> extends GrpcBaseClientCall<ReqT, ResT> {
         responseHeaders = clientStream().readHeaders();
         responseReceived = true;
 
-        while (!isClosed() && (isRemoteOpen() || hasUnreadData())) {
-            // trailers or eos received?
-            if (clientStream().trailers().isDone() || !clientStream().hasEntity()) {
-                socket().log(LOGGER, DEBUG, "[Reading thread] trailers or eos received");
-                responseReceived = true;
-                break;
-            }
-
+        while (!isClosed() && hasResponseData()) {
             // read single gRPC frame
             BufferData bufferData;
             try {

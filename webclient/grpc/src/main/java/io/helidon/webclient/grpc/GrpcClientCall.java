@@ -206,7 +206,7 @@ class GrpcClientCall<ReqT, ResT> extends GrpcBaseClientCall<ReqT, ResT> {
                     if (resetFailure != null) {
                         throw resetFailure;
                     }
-                    if (!hasUnreadData() && (clientStream().trailers().isDone() || !clientStream().hasEntity())) {
+                    if (!hasResponseData()) {
                         socket().log(LOGGER, DEBUG, "[Reading thread] trailers or eos received");
                         break;
                     }
@@ -403,8 +403,7 @@ class GrpcClientCall<ReqT, ResT> extends GrpcBaseClientCall<ReqT, ResT> {
                 }
                 if (bufferData == EMPTY_BUFFER_DATA) {
                     if (!endOfStream) {
-                        clientStream().writeData(EMPTY_BUFFER_DATA, true);
-                        requestWritesComplete = true;
+                        requestWritesComplete = writeRequestData(EMPTY_BUFFER_DATA, true);
                     }
                     return;
                 }
@@ -413,11 +412,13 @@ class GrpcClientCall<ReqT, ResT> extends GrpcBaseClientCall<ReqT, ResT> {
                 socket().log(LOGGER, DEBUG, "[Writing task] writing bufferData %b", endOfStream);
                 boolean written = false;
                 try {
-                    clientStream().writeData(bufferData, endOfStream);
+                    written = writeRequestData(bufferData, endOfStream);
+                    if (!written) {
+                        return;
+                    }
                     if (endOfStream) {
                         requestWritesComplete = true;
                     }
-                    written = true;
                     if (enableMetrics()) {
                         bytesSent().addAndGet(writeLength);
                     }
