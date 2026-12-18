@@ -18,6 +18,7 @@ package io.helidon.http.http2;
 
 import java.nio.charset.StandardCharsets;
 import java.util.HexFormat;
+import java.util.Optional;
 import java.util.Set;
 import java.util.function.LongConsumer;
 
@@ -143,6 +144,42 @@ class Http2HeadersTest {
 
         assertThat(request.authority(), is("example.com"));
         assertThat(request.httpHeaders().contains(HeaderNames.HOST), is(false));
+    }
+
+    @Test
+    void requestPreservesHostWithExplicitAuthority() {
+        WritableHeaders<?> input = WritableHeaders.create()
+                .add(Http2Headers.METHOD_NAME, "GET")
+                .add(Http2Headers.AUTHORITY_NAME, "example.com")
+                .add(HeaderNames.HOST, "other.example");
+        Http2Headers request = Http2Headers.create(input).scheme("https").path("/");
+
+        Http2Exception failure = assertThrows(Http2Exception.class, request::validateRequest);
+        assertThat(failure.code(), is(Http2ErrorCode.PROTOCOL));
+        assertThat(request.httpHeaders().first(HeaderNames.HOST), is(Optional.of("other.example")));
+    }
+
+    @ParameterizedTest
+    @CsvSource({"true, example.com", "false, example.com", "true, other.example", "false, other.example"})
+    void requestChecksHostAddedBeforeOrAfterMethod(boolean hostFirst, String host) {
+        WritableHeaders<?> input = WritableHeaders.create();
+        Http2Headers request = Http2Headers.create(input).authority("example.com").scheme("https").path("/");
+        if (hostFirst) {
+            input.add(HeaderNames.HOST, host);
+            request.method(Method.GET);
+        } else {
+            request.method(Method.GET);
+            input.add(HeaderNames.HOST, host);
+        }
+
+        assertThat(request.authority(), is("example.com"));
+        assertThat(request.httpHeaders().first(HeaderNames.HOST), is(Optional.of(host)));
+        if (host.equals("example.com")) {
+            request.validateRequest();
+        } else {
+            Http2Exception failure = assertThrows(Http2Exception.class, request::validateRequest);
+            assertThat(failure.code(), is(Http2ErrorCode.PROTOCOL));
+        }
     }
 
     @Test

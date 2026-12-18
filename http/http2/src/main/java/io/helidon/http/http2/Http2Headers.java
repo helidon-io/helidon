@@ -364,8 +364,9 @@ public class Http2Headers {
     }
 
     /**
-     * HTTP method to be used. Setting the method promotes a regular {@code Host} header
-     * to {@code :authority} unless an explicit authority is already present.
+     * HTTP method to be used. If {@code :authority} is absent, setting the method moves
+     * {@code Host} from the writable headers to {@code :authority}. Otherwise, both
+     * fields are preserved for request validation.
      *
      * @param method HTTP method of the request
      * @return updated headers
@@ -977,11 +978,9 @@ public class Http2Headers {
     }
 
     private static void promoteHost(WritableHeaders<?> headers, PseudoHeaders pseudoHeaders) {
-        headers.remove(HeaderNames.HOST, it -> {
-            if (!pseudoHeaders.hasAuthority()) {
-                pseudoHeaders.authority(it.get());
-            }
-        });
+        if (!pseudoHeaders.hasAuthority()) {
+            headers.remove(HeaderNames.HOST, host -> pseudoHeaders.authority(host.get()));
+        }
     }
 
     /*
