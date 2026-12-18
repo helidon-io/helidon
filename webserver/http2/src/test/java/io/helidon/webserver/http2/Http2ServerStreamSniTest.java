@@ -1839,7 +1839,9 @@ class Http2ServerStreamSniTest {
 
     private static final class NoOpResetTracker implements Http2ServerStream.LocallyResetStreamTracker {
         @Override
-        public void add(int streamId, Http2ServerStream.LocallyResetStreamState streamState) {
+        public void add(int streamId,
+                        Http2ServerStream.LocallyResetStreamState streamState,
+                        Http2ServerStream.ResetReason reason) {
         }
 
         @Override
@@ -1858,7 +1860,9 @@ class Http2ServerStreamSniTest {
         private Http2ServerStream.LocallyResetStreamState streamState;
 
         @Override
-        public void add(int streamId, Http2ServerStream.LocallyResetStreamState streamState) {
+        public void add(int streamId,
+                        Http2ServerStream.LocallyResetStreamState streamState,
+                        Http2ServerStream.ResetReason reason) {
             adds++;
             this.streamState = streamState;
         }
@@ -1882,7 +1886,9 @@ class Http2ServerStreamSniTest {
         }
 
         @Override
-        public void add(int streamId, Http2ServerStream.LocallyResetStreamState streamState) {
+        public void add(int streamId,
+                        Http2ServerStream.LocallyResetStreamState streamState,
+                        Http2ServerStream.ResetReason reason) {
             consumer.accept(streamId);
         }
 

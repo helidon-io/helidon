@@ -1192,7 +1192,7 @@ class Http2ServerStream extends Http2SubProtocolWriter implements Runnable, Http
             sendReset = !resetStreamSent;
             if (sendReset) {
                 resetStreamSent = true;
-                locallyResetStreamTracker.add(this.streamId, locallyResetStreamState());
+                locallyResetStreamTracker.add(this.streamId, locallyResetStreamState(), ResetReason.DEFENSIVE);
             }
             if (endOfStream) {
                 locallyResetStreamTracker.remoteComplete(this.streamId);
@@ -1342,7 +1342,7 @@ class Http2ServerStream extends Http2SubProtocolWriter implements Runnable, Http
             windowUpdatesClosed = true;
             ignoreInboundDataAfterReset = true;
             resetStreamSent = true;
-            locallyResetStreamTracker.add(streamId, locallyResetStreamState());
+            locallyResetStreamTracker.add(streamId, locallyResetStreamState(), ResetReason.DEFENSIVE);
             if (remoteCompleteAfterReset || remoteAlreadyComplete()) {
                 locallyResetStreamTracker.remoteComplete(streamId);
             }
@@ -1429,7 +1429,7 @@ class Http2ServerStream extends Http2SubProtocolWriter implements Runnable, Http
                     sendReset = true;
                     resetStreamSent = true;
                     if (!remoteEndOfStream) {
-                        locallyResetStreamTracker.add(this.streamId, locallyResetStreamState());
+                        locallyResetStreamTracker.add(this.streamId, locallyResetStreamState(), ResetReason.DEFENSIVE);
                         if (remoteCompleteAfterReset || remoteAlreadyComplete) {
                             locallyResetStreamTracker.remoteComplete(this.streamId);
                         }
@@ -1471,7 +1471,7 @@ class Http2ServerStream extends Http2SubProtocolWriter implements Runnable, Http
             resetStreamSent = true;
             if (!remoteAlreadyComplete()) {
                 ignoreInboundDataAfterReset = true;
-                locallyResetStreamTracker.add(streamId, locallyResetStreamState());
+                locallyResetStreamTracker.add(streamId, locallyResetStreamState(), ResetReason.DEFENSIVE);
                 if (remoteCompleteAfterReset) {
                     locallyResetStreamTracker.remoteComplete(streamId);
                 }
@@ -1992,6 +1992,11 @@ class Http2ServerStream extends Http2SubProtocolWriter implements Runnable, Http
         }
     }
 
+    enum ResetReason {
+        APPLICATION_RESPONSE,
+        DEFENSIVE
+    }
+
     private enum ControlEvent implements StreamEvent {
         PENDING
     }
@@ -2000,7 +2005,7 @@ class Http2ServerStream extends Http2SubProtocolWriter implements Runnable, Http
     }
 
     interface LocallyResetStreamTracker {
-        void add(int streamId, LocallyResetStreamState streamState);
+        void add(int streamId, LocallyResetStreamState streamState, ResetReason reason);
 
         void localComplete(int streamId);
 
@@ -2014,7 +2019,7 @@ class Http2ServerStream extends Http2SubProtocolWriter implements Runnable, Http
         private final AtomicInteger discardedHeaderBlocks = new AtomicInteger();
         private final AtomicLong discardedHeaderBytes = new AtomicLong();
 
-        private LocallyResetStreamState(long maxData, long maxHeaderBytes) {
+        LocallyResetStreamState(long maxData, long maxHeaderBytes) {
             this.maxData = maxData;
             this.maxHeaderBytes = maxHeaderBytes;
         }

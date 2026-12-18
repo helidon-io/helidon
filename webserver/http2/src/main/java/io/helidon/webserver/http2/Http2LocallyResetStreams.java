@@ -26,13 +26,14 @@ import io.helidon.http.http2.Http2ErrorCode;
 import io.helidon.http.http2.Http2Exception;
 
 /**
- * Bounds post-reset stream retention until local and remote completion.
+ * Bounds outstanding resets and recent upload stops after complete application responses.
  */
 final class Http2LocallyResetStreams implements Http2ServerStream.LocallyResetStreamTracker {
     private static final SecureRandom RESET_PING_RANDOM = new SecureRandom();
 
     private final ReentrantLock lock = new ReentrantLock();
     private final Map<Integer, StreamState> streams = new HashMap<>();
+    private final LinkedHashMap<Integer, Http2ServerStream.LocallyResetStreamState> recentUploadStops = new LinkedHashMap<>();
     private final Map<Integer, Boolean> completedStreams = new LinkedHashMap<>();
     private final Map<Long, Integer> pingStreamIds = new HashMap<>();
     private final Map<Integer, Long> streamPingIds = new HashMap<>();
@@ -45,10 +46,12 @@ final class Http2LocallyResetStreams implements Http2ServerStream.LocallyResetSt
     }
 
     @Override
-    public void add(int streamId, Http2ServerStream.LocallyResetStreamState streamState) {
+    public void add(int streamId,
+                    Http2ServerStream.LocallyResetStreamState streamState,
+                    Http2ServerStream.ResetReason reason) {
         lock.lock();
         try {
-            if (streams.containsKey(streamId)) {
+            if (streams.containsKey(streamId) || recentUploadStops.containsKey(streamId)) {
                 return;
             }
             if (streams.size() >= maxTracked) {
@@ -56,7 +59,7 @@ final class Http2LocallyResetStreams implements Http2ServerStream.LocallyResetSt
                 return;
             }
             completedStreams.remove(streamId);
-            streams.put(streamId, new StreamState(streamId, false, false, streamState));
+            streams.put(streamId, new StreamState(reason, false, false, streamState));
             empty = false;
             trim();
         } finally {
@@ -67,7 +70,8 @@ final class Http2LocallyResetStreams implements Http2ServerStream.LocallyResetSt
     long registerPing(int streamId) {
         lock.lock();
         try {
-            if (!streams.containsKey(streamId) || streamPingIds.containsKey(streamId)) {
+            if ((!streams.containsKey(streamId) && !recentUploadStops.containsKey(streamId))
+                    || streamPingIds.containsKey(streamId)) {
                 return 0;
             }
             long pingId;
@@ -102,7 +106,7 @@ final class Http2LocallyResetStreams implements Http2ServerStream.LocallyResetSt
         }
         lock.lock();
         try {
-            return streams.containsKey(streamId);
+            return streams.containsKey(streamId) || recentUploadStops.containsKey(streamId);
         } finally {
             lock.unlock();
         }
@@ -128,11 +132,7 @@ final class Http2LocallyResetStreams implements Http2ServerStream.LocallyResetSt
     boolean remoteReset(int streamId) {
         lock.lock();
         try {
-            if (streams.containsKey(streamId)) {
-                completeLocked(streamId, false);
-                return true;
-            }
-            return completedStreams.containsKey(streamId);
+            return completeLocked(streamId, false) || completedStreams.containsKey(streamId);
         } finally {
             lock.unlock();
         }
@@ -141,11 +141,8 @@ final class Http2LocallyResetStreams implements Http2ServerStream.LocallyResetSt
     boolean discardData(int streamId, int length) {
         lock.lock();
         try {
-            StreamState current = streams.get(streamId);
-            if (current == null) {
-                return true;
-            }
-            return current.discardState.discardData(length);
+            var state = discardState(streamId);
+            return state == null || state.discardData(length);
         } finally {
             lock.unlock();
         }
@@ -154,11 +151,8 @@ final class Http2LocallyResetStreams implements Http2ServerStream.LocallyResetSt
     boolean discardHeaders(int streamId, long length) {
         lock.lock();
         try {
-            StreamState current = streams.get(streamId);
-            if (current == null) {
-                return true;
-            }
-            return current.discardState.discardHeaders(length);
+            var state = discardState(streamId);
+            return state == null || state.discardHeaders(length);
         } finally {
             lock.unlock();
         }
@@ -176,19 +170,26 @@ final class Http2LocallyResetStreams implements Http2ServerStream.LocallyResetSt
     private boolean completeLocked(int streamId, boolean local) {
         StreamState current = streams.get(streamId);
         if (current == null) {
+            if (!local && recentUploadStops.remove(streamId) != null) {
+                removePing(streamId);
+                rememberCompleted(streamId);
+                trim();
+                return true;
+            }
             return false;
         }
         StreamState updated = local ? current.withLocalComplete() : current.withRemoteComplete();
         if (updated.complete()) {
             streams.remove(streamId);
-            Long pingId = streamPingIds.remove(streamId);
-            if (pingId != null) {
-                pingStreamIds.remove(pingId);
-            }
-            completedStreams.put(streamId, Boolean.TRUE);
-            while (completedStreams.size() > maxTracked) {
-                Integer oldest = completedStreams.keySet().iterator().next();
-                completedStreams.remove(oldest);
+            removePing(streamId);
+            rememberCompleted(streamId);
+        } else if (local && current.reason == Http2ServerStream.ResetReason.APPLICATION_RESPONSE) {
+            // A peer that stops uploading need not send another frame. Preserve recent late-frame budgets.
+            streams.remove(streamId);
+            recentUploadStops.put(streamId, current.discardState);
+            if (recentUploadStops.size() > maxTracked) {
+                int evicted = recentUploadStops.pollFirstEntry().getKey();
+                removePing(evicted);
             }
         } else {
             streams.put(streamId, updated);
@@ -201,19 +202,38 @@ final class Http2LocallyResetStreams implements Http2ServerStream.LocallyResetSt
         if (streams.size() > maxTracked) {
             overflow = true;
         }
-        empty = streams.isEmpty();
+        empty = streams.isEmpty() && recentUploadStops.isEmpty();
     }
 
-    private record StreamState(int streamId,
+    private void removePing(int streamId) {
+        Long pingId = streamPingIds.remove(streamId);
+        if (pingId != null) {
+            pingStreamIds.remove(pingId);
+        }
+    }
+
+    private void rememberCompleted(int streamId) {
+        completedStreams.put(streamId, Boolean.TRUE);
+        if (completedStreams.size() > maxTracked) {
+            completedStreams.remove(completedStreams.keySet().iterator().next());
+        }
+    }
+
+    private Http2ServerStream.LocallyResetStreamState discardState(int streamId) {
+        StreamState current = streams.get(streamId);
+        return current == null ? recentUploadStops.get(streamId) : current.discardState;
+    }
+
+    private record StreamState(Http2ServerStream.ResetReason reason,
                                boolean localComplete,
                                boolean remoteComplete,
                                Http2ServerStream.LocallyResetStreamState discardState) {
         private StreamState withLocalComplete() {
-            return new StreamState(streamId, true, remoteComplete, discardState);
+            return new StreamState(reason, true, remoteComplete, discardState);
         }
 
         private StreamState withRemoteComplete() {
-            return new StreamState(streamId, localComplete, true, discardState);
+            return new StreamState(reason, localComplete, true, discardState);
         }
 
         private boolean complete() {
