@@ -32,15 +32,12 @@ import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.locks.ReentrantLock;
 
 import io.helidon.common.buffers.BufferData;
-import io.helidon.grpc.core.GrpcHeadersUtil;
-import io.helidon.http.Headers;
 import io.helidon.http.http2.Http2ErrorCode;
 import io.helidon.http.http2.Http2Exception;
 import io.helidon.http.http2.Http2Headers;
 import io.helidon.webclient.http2.StreamTimeoutException;
 
 import io.grpc.CallOptions;
-import io.grpc.InternalStatus;
 import io.grpc.Metadata;
 import io.grpc.MethodDescriptor;
 import io.grpc.Status;
@@ -181,15 +178,10 @@ class GrpcClientCall<ReqT, ResT> extends GrpcBaseClientCall<ReqT, ResT> {
             try {
                 startReadBarrier.await();
                 socket().log(LOGGER, DEBUG, "[Reading thread] started");
-                Status status = Status.OK;
-                Metadata trailingMetadata = EMPTY_METADATA;
+                Http2Headers responseHeaders = null;
                 while (!isClosed()) {
                     try {
-                        Http2Headers headers = clientStream().readHeaders();
-                        if (headers.httpHeaders().contains(STATUS_NAME)) {
-                            trailingMetadata = GrpcHeadersUtil.toMetadata(headers);
-                            status = status(status, trailingMetadata);
-                        }
+                        responseHeaders = clientStream().readHeaders();
                         break;
                     } catch (StreamTimeoutException e) {
                         handleStreamTimeout(e);
@@ -227,15 +219,8 @@ class GrpcClientCall<ReqT, ResT> extends GrpcBaseClientCall<ReqT, ResT> {
                     }
                     onMessage(toResponse(bufferData));
                 }
-                if (clientStream().trailers().isDone()) {
-                    Headers trailers = clientStream().trailers().get();
-                    trailingMetadata = GrpcHeadersUtil.toMetadata(trailers);
-                    status = status(status, trailingMetadata);
-                }
-                if (status.getCode() == Status.Code.CANCELLED) {
-                    closeResponse(status, trailingMetadata);
-                } else {
-                    close(status, trailingMetadata);
+                if (responseHeaders != null && !isClosed()) {
+                    closeResponse(responseHeaders);
                 }
             } catch (StreamTimeoutException e) {
                 close(Status.DEADLINE_EXCEEDED);
@@ -451,15 +436,6 @@ class GrpcClientCall<ReqT, ResT> extends GrpcBaseClientCall<ReqT, ResT> {
             }
             socket().log(LOGGER, DEBUG, "[Writing task] exiting");
         }
-    }
-
-    private static Status status(Status fallback, Metadata metadata) {
-        Status status = metadata.get(InternalStatus.CODE_KEY);
-        String description = metadata.get(InternalStatus.MESSAGE_KEY);
-        metadata.discardAll(InternalStatus.CODE_KEY);
-        metadata.discardAll(InternalStatus.MESSAGE_KEY);
-        status = status == null ? fallback : status;
-        return description == null ? status : status.withDescription(description);
     }
 
     static Status resetStatus(Http2ErrorCode errorCode) {

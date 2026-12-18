@@ -26,6 +26,8 @@ import java.time.Duration;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
+import java.util.concurrent.CancellationException;
+import java.util.concurrent.CompletionException;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.Executor;
 import java.util.concurrent.ExecutorService;
@@ -45,6 +47,7 @@ import io.helidon.http.Header;
 import io.helidon.http.HeaderName;
 import io.helidon.http.HeaderNames;
 import io.helidon.http.HeaderValues;
+import io.helidon.http.Headers;
 import io.helidon.http.Method;
 import io.helidon.http.WritableHeaders;
 import io.helidon.http.http2.Http2Flag;
@@ -343,11 +346,38 @@ abstract class GrpcBaseClientCall<ReqT, ResT> extends ClientCall<ReqT, ResT> {
         closeResponse(status, EMPTY_METADATA);
     }
 
-    final void closeResponse(Status status, Metadata metadata) {
-        if (status.getCode() == Status.Code.CANCELLED && deadline != null && deadline.isExpired()) {
-            status = Status.DEADLINE_EXCEEDED.withCause(status.getCause());
+    final void closeResponse(Http2Headers responseHeaders) {
+        Headers trailers;
+        try {
+            trailers = clientStream().trailers().getNow(null);
+        } catch (CancellationException | CompletionException e) {
+            close(Status.fromThrowable(e));
+            return;
         }
-        close(status, metadata);
+
+        Metadata metadata;
+        try {
+            // A Trailers-Only response carries grpc-status in the initial HEADERS.
+            if (responseHeaders.httpHeaders().contains(STATUS_NAME) && (trailers == null || !trailers.contains(STATUS_NAME))) {
+                metadata = GrpcHeadersUtil.toMetadata(responseHeaders);
+                if (trailers != null) {
+                    metadata.merge(GrpcHeadersUtil.toMetadata(trailers));
+                }
+            } else {
+                metadata = trailers == null ? new Metadata() : GrpcHeadersUtil.toMetadata(trailers);
+            }
+        } catch (RuntimeException e) {
+            close(Status.INTERNAL.withDescription("Invalid gRPC response trailers").withCause(e));
+            return;
+        }
+        Status status = metadata.get(InternalStatus.CODE_KEY);
+        String description = metadata.get(InternalStatus.MESSAGE_KEY);
+        metadata.discardAll(InternalStatus.CODE_KEY);
+        metadata.discardAll(InternalStatus.MESSAGE_KEY);
+        if (status == null) {
+            status = missingStatus(responseHeaders.status().code());
+        }
+        closeResponse(description == null ? status : status.withDescription(description), metadata);
     }
 
     protected final void close(Status status, Metadata metadata) {
@@ -681,6 +711,19 @@ abstract class GrpcBaseClientCall<ReqT, ResT> extends ClientCall<ReqT, ResT> {
         });
     }
 
+    private static Status missingStatus(int httpStatus) {
+        // https://grpc.github.io/grpc/core/md_doc_http-grpc-status-mapping.html
+        Status status = switch (httpStatus) {
+        case 400 -> Status.INTERNAL;
+        case 401 -> Status.UNAUTHENTICATED;
+        case 403 -> Status.PERMISSION_DENIED;
+        case 404 -> Status.UNIMPLEMENTED;
+        case 429, 502, 503, 504 -> Status.UNAVAILABLE;
+        default -> Status.UNKNOWN;
+        };
+        return status.withDescription("Missing grpc-status in HTTP " + httpStatus + " response");
+    }
+
     private static ClientRequestHeaders authorityHeaders(String authority) {
         WritableHeaders<?> headers = WritableHeaders.create();
         headers.set(HeaderValues.create(HeaderNames.HOST, authority));
@@ -991,6 +1034,13 @@ abstract class GrpcBaseClientCall<ReqT, ResT> extends ClientCall<ReqT, ResT> {
     private ClientUri nextClientUri() {
         return clientUriSupplier == null ? grpcClient.prototype().baseUri().orElseThrow()
                 : clientUriSupplier.next();
+    }
+
+    private void closeResponse(Status status, Metadata metadata) {
+        if (status.getCode() == Status.Code.CANCELLED && deadline != null && deadline.isExpired()) {
+            status = Status.DEADLINE_EXCEEDED.withCause(status.getCause());
+        }
+        close(status, metadata);
     }
 
     private boolean responseEnded() {
