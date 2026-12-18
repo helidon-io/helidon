@@ -73,7 +73,6 @@ public final class ErrorHandlers {
      * @param response HTTP server response
      * @param task     task to execute
      */
-    @SuppressWarnings({"unchecked", "rawtypes"})
     public void runWithErrorHandling(ConnectionContext ctx,
                                      RoutingRequest request,
                                      RoutingResponse response,
@@ -83,12 +82,21 @@ public final class ErrorHandlers {
             if (response.hasEntity()) {
                 response.commit();
             }
-        } catch (CloseConnectionException e) {
-            // these errors must "bubble up"
-            throw e;
-        } catch (RequestException e) {
-            handleRequestException(ctx, request, response, e);
-        } catch (InternalServerException e) {
+        } catch (Throwable e) {
+            handleFailure(ctx, request, response, e);
+        }
+    }
+
+    @SuppressWarnings({"unchecked", "rawtypes"})
+    void handleFailure(ConnectionContext ctx,
+                       RoutingRequest request,
+                       RoutingResponse response,
+                       Throwable e) {
+        if (e instanceof CloseConnectionException terminal) {
+            throw terminal;
+        } else if (e instanceof RequestException requestException) {
+            handleRequestException(ctx, request, response, requestException);
+        } else if (e instanceof InternalServerException) {
             // this is the place error handling must be done
             // check if error handler exists for cause - if so, use it
             ErrorHandler errorHandler = null;
@@ -112,15 +120,9 @@ public final class ErrorHandlers {
             } else {
                 handleError(ctx, request, response, exception, errorHandler);
             }
-        } catch (RuntimeException e) {
-            // this handles also all HttpException instances, including BadRequestException, as this was thrown
-            // from routing, where we already have a full request and response, so we can handle it in user's error handler
-            // it only re-throws the BadRequestException if there is no user handler for it
-            handleError(ctx, request, response, e);
-        } catch (Throwable e) {
-            if (e.getCause() instanceof SocketException se) {
-                throw new ServerConnectionException("SocketException during routing", se);
-            }
+        } else if (!(e instanceof RuntimeException) && e.getCause() instanceof SocketException se) {
+            throw new ServerConnectionException("SocketException during routing", se);
+        } else {
             handleError(ctx, request, response, e);
         }
     }
@@ -146,7 +148,7 @@ public final class ErrorHandlers {
     }
 
     private void handleRequestException(ConnectionContext ctx,
-                                        ServerRequest request,
+                                        RoutingRequest request,
                                         RoutingResponse response,
                                         RequestException e) {
         if (!response.resetEntity()) {
@@ -200,29 +202,21 @@ public final class ErrorHandlers {
     }
 
     @SuppressWarnings("unchecked")
-    private void handleError(ConnectionContext ctx, RoutingRequest request, RoutingResponse response, Throwable e) {
+    private void handleError(ConnectionContext ctx,
+                             RoutingRequest request,
+                             RoutingResponse response,
+                             Throwable e) {
         errorHandler(e.getClass())
                 .ifPresentOrElse(it -> handleError(ctx, request, response, e, (ErrorHandler<Throwable>) it),
                                  () -> unhandledError(ctx, request, response, e));
     }
 
-    private void unhandledError(ConnectionContext ctx, ServerRequest request, RoutingResponse response, Throwable e) {
-        if (e instanceof BadRequestException bre) {
-            // maybe there is a direct handler for this exception, falling back to original behavior
-            throw bre;
-        }
+    private void unhandledError(ConnectionContext ctx,
+                                RoutingRequest request,
+                                RoutingResponse response,
+                                Throwable e) {
         if (e instanceof HttpException httpException) {
-            handleRequestException(ctx, request, response, RequestException.builder()
-                    .cause(e)
-                    .type(httpException.status().code() == Status.BAD_REQUEST_400.code()
-                                  ? DirectHandler.EventType.BAD_REQUEST
-                                  : DirectHandler.EventType.OTHER)
-                    .message(e.getMessage())
-                    .status(httpException.status())
-                    .setKeepAlive(httpException.keepAlive())
-                    .request(DirectTransportRequest.create(request.prologue(), request.headers()))
-                    .update(it -> httpException.headers().forEach(it::header))
-                    .build());
+            handleHttpException(ctx, request, response, httpException, false);
         } else {
             // to be handled by error handler
             handleRequestException(ctx, request, response, RequestException.builder()
@@ -235,6 +229,29 @@ public final class ErrorHandlers {
                     .request(DirectTransportRequest.create(request.prologue(), request.headers()))
                     .build());
         }
+    }
+
+    private void handleHttpException(ConnectionContext ctx,
+                                     RoutingRequest request,
+                                     RoutingResponse response,
+                                     HttpException exception,
+                                     boolean mappedException) {
+        if (exception instanceof BadRequestException badRequest) {
+            // The transport dispatches bad requests to its direct handler.
+            throw badRequest;
+        }
+        boolean includeMessage = !mappedException || ctx.listenerContext().config().errorHandling().includeEntity();
+        handleRequestException(ctx, request, response, RequestException.builder()
+                .cause(exception)
+                .type(exception.status().code() == Status.BAD_REQUEST_400.code()
+                              ? DirectHandler.EventType.BAD_REQUEST
+                              : DirectHandler.EventType.OTHER)
+                .message(includeMessage ? exception.getMessage() : "")
+                .status(exception.status())
+                .setKeepAlive(exception.keepAlive())
+                .request(DirectTransportRequest.create(request.prologue(), request.headers()))
+                .update(it -> exception.headers().forEach(it::header))
+                .build());
     }
 
     private void handleError(ConnectionContext ctx,
@@ -267,13 +284,10 @@ public final class ErrorHandlers {
                 ctx.log(LOGGER, System.Logger.Level.TRACE, "Exception not handled.", e);
                 unhandledError(ctx, request, response, e);
             }
+        } catch (CloseConnectionException terminal) {
+            throw terminal;
         } catch (HttpException ex) {
-            if (ex.getClass().equals(e.getClass())) {
-                ctx.log(LOGGER, System.Logger.Level.TRACE, "Failed to handle exception.", ex);
-                unhandledError(ctx, request, response, e);
-            } else {
-                throw ex;
-            }
+            handleHttpException(ctx, request, response, ex, ex != e);
         } catch (Exception ex) {
             ctx.log(LOGGER, System.Logger.Level.TRACE, "Failed to handle exception.", ex);
             unhandledError(ctx, request, response, e);

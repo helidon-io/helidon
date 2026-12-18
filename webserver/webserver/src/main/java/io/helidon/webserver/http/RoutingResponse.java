@@ -173,4 +173,32 @@ public interface RoutingResponse extends ServerResponse {
     default void entityBeforeSend(Runnable listener) {
         beforeSend(Objects.requireNonNull(listener));
     }
+
+    /**
+     * Notify the transport when the responding route, filter or error handler returns,
+     * before enclosing filters resume. The transport can use this notification to release
+     * unread request data once the response has been sent.
+     * <p>
+     * The default implementation does nothing.
+     *
+     * @param outcome how the response was handled
+     */
+    @Api.Internal
+    default void handlerReturned(HandlerOutcome outcome) {
+    }
+
+    /**
+     * How routing produced the response, independent of its HTTP status.
+     */
+    @Api.Internal
+    enum HandlerOutcome {
+        /**
+         * A route or filter produced the response, including errors handled within routing.
+         */
+        RESPONSE_HANDLED,
+        /**
+         * An error handler handled an HTTP exception thrown by a filter.
+         */
+        FILTER_ERROR_HANDLED
+    }
 }
