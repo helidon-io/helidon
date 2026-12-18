@@ -359,10 +359,10 @@ interface ListenerConfigBlueprint {
     Optional<Limit> concurrencyLimit();
 
     /**
-     * How long should we wait before closing a connection that has no traffic on it.
-     * Defaults to {@code PT5M} (5 minutes). Note that the timestamp is refreshed max. once per second, so this setting
-     * would be useless if configured for shorter periods of time (also not a very good support for connection keep alive,
-     * if the connections are killed so soon anyway).
+     * How long a connection must remain idle after its last outstanding request finishes
+     * before the listener may close it during an idle check.
+     * Reading a partial TLS record between requests still counts as idle time.
+     * A new connection waiting for its first request uses the socket read timeout. Defaults to {@code PT5M} (5 minutes).
      *
      * @return timeout of idle connections
      */

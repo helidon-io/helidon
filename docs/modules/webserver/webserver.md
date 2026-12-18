@@ -64,6 +64,31 @@ WebServer.builder()
 2. Server expects the configuration tree located on the node of `server`
 <!--@mdc :: -->
 
+### Read and Idle Timeouts
+
+The built-in TCP and Unix-domain socket listeners use these defaults.
+
+```yaml [application.yaml]
+server:
+  connection-options:
+    read-timeout: PT30S
+  idle-connection-timeout: PT5M
+```
+
+`read-timeout` limits how long WebServer waits for data on each socket read,
+starting with the first read on a new connection. An upload can take longer
+than 30 seconds if each read makes progress within 30 seconds. Set `PT0S` to
+disable the read timeout. WebServer rejects negative durations before binding
+the listener.
+
+On a quiet keep-alive connection, `idle-connection-timeout` governs the wait
+for the next request. The idle interval starts when the last outstanding
+request finishes. An idle check cannot close a connection while WebServer
+is processing a request.
+
+For TLS virtual hosts, WebServer uses a single `read-timeout` interval to
+receive the ClientHello preface used to select the host.
+
 ### Configuring Listener Transport Bindings
 
 Listener transport binding configuration is incubating. `server.bindings` is

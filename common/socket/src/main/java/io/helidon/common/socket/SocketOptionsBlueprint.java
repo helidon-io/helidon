@@ -57,7 +57,14 @@ interface SocketOptionsBlueprint {
     Duration connectTimeout();
 
     /**
-     * Socket read timeout. Default is 30 seconds.
+     * Maximum wait for a socket read, including WebServer's first read on an accepted connection
+     * (zero disables the timeout and WebServer rejects negative durations).
+     * Defaults to 30 seconds.
+     * <p>
+     * WebServer applies the timeout to each read needed to complete a request.
+     * A request can take longer if individual reads keep making progress.
+     * The idle connection timeout governs quiet keep-alive connections between requests.
+     * When selecting a TLS virtual host, WebServer applies a single timeout to the entire ClientHello preface.
      *
      * @return read timeout duration
      */
