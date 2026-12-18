@@ -367,6 +367,26 @@ public abstract class ReadableEntityBase implements ReadableEntity {
         return readerContext().read(reader, type, inputStream(), requestHeaders, responseHeaders);
     }
 
+    /**
+     * Reader context that applies this entity's materialization limit to top-level and nested reads.
+     *
+     * @return this entity's reader context
+     */
+    protected final EntityReaderContext readerContext() {
+        if (readerContext == null) {
+            readerContext = new ReaderContext();
+        }
+        return readerContext;
+    }
+
+    /**
+     * Receive notice that a streaming reader reached its expected end before closing the input.
+     *
+     * @param stream input supplied to the reader
+     */
+    protected void streamCompleted(InputStream stream) {
+    }
+
     private static void consumeStream(InputStream stream) {
         try (stream) {
             if (stream.read() == -1) {
@@ -409,13 +429,6 @@ public abstract class ReadableEntityBase implements ReadableEntity {
             throw limited.limitExceeded;
         }
         return result;
-    }
-
-    private EntityReaderContext readerContext() {
-        if (readerContext == null) {
-            readerContext = new ReaderContext();
-        }
-        return readerContext;
     }
 
     private InputStream materializedInputStream() {
@@ -626,6 +639,11 @@ public abstract class ReadableEntityBase implements ReadableEntity {
                           Headers requestHeaders,
                           Headers responseHeaders) {
             return readEntity(reader, type, stream, requestHeaders, responseHeaders, true);
+        }
+
+        @Override
+        public void streamCompleted(InputStream stream) {
+            ReadableEntityBase.this.streamCompleted(stream);
         }
     }
 }

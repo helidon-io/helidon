@@ -186,7 +186,8 @@ class Http2CallOutputStreamChain extends Http2CallChainBase {
                                      outputStream.stream,
                                      whenComplete(),
                                      responseHeaders.status(),
-                                     clientResponseHeaders);
+                                     clientResponseHeaders,
+                                     true);
     }
 
     @Override
@@ -473,7 +474,8 @@ class Http2CallOutputStreamChain extends Http2CallChainBase {
                                                                      stream,
                                                                      whenComplete,
                                                                      responseHeaders.status(),
-                                                                     clientResponseHeaders);
+                                                                     clientResponseHeaders,
+                                                                     true);
                         //we are not sending anything by this OS, we need to interrupt it.
                         throw new OutputStreamInterruptedException();
                     }
