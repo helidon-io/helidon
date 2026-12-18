@@ -36,7 +36,9 @@ class StreamBuffer {
     private final Http2ClientStream stream;
     private final int streamId;
     private final AtomicInteger unprocessedDataLength = new AtomicInteger();
-    private volatile RuntimeException failure;
+    // The first close publishes its failure (if any) to readers outside the lock.
+    private RuntimeException failure;
+    private volatile boolean closed;
 
     StreamBuffer(Http2ClientStream stream, int streamId) {
         this.stream = stream;
@@ -64,9 +66,11 @@ class StreamBuffer {
     }
 
     void checkFailure() {
-        RuntimeException failure = this.failure;
-        if (failure != null) {
-            throw failure;
+        if (closed) {
+            if (failure != null) {
+                throw failure;
+            }
+            throw new IllegalStateException("Response closed");
         }
     }
 
@@ -79,31 +83,33 @@ class StreamBuffer {
     }
 
     void fail(RuntimeException failure) {
-        try {
-            streamLock.lock();
-            if (this.failure == null) {
-                this.failure = failure;
-            }
-        } finally {
-            streamLock.unlock();
-            dequeSemaphore.release();
-        }
+        close(failure, false);
     }
 
     int failAndDiscard(RuntimeException failure) {
-        int discardedDataLength;
+        return close(failure, true);
+    }
+
+    int closeAndDiscard() {
+        return close(null, true);
+    }
+
+    private int close(RuntimeException failure, boolean discard) {
+        streamLock.lock();
         try {
-            streamLock.lock();
-            if (this.failure == null) {
+            if (!closed) {
                 this.failure = failure;
+                closed = true;
             }
-            discardedDataLength = unprocessedDataLength.getAndSet(0);
+            if (!discard) {
+                return 0;
+            }
             buffer.clear();
+            return unprocessedDataLength.getAndSet(0);
         } finally {
             streamLock.unlock();
             dequeSemaphore.release();
         }
-        return discardedDataLength;
     }
 
     void dataProcessed(int dataLength) {
@@ -113,7 +119,7 @@ class StreamBuffer {
     private boolean push(InboundItem item) {
         try {
             streamLock.lock();
-            if (failure != null) {
+            if (closed) {
                 return false;
             }
             buffer.add(item);
@@ -126,6 +132,10 @@ class StreamBuffer {
         // Release deque threads only after accepting the item.
         dequeSemaphore.release();
         return true;
+    }
+
+    boolean hasUnprocessedData() {
+        return unprocessedDataLength.get() != 0;
     }
 
     sealed interface InboundItem permits InboundData, InboundTrailers {

@@ -325,6 +325,8 @@ public class Http2ClientStream implements Http2Stream, ReleasableResource {
         inboundStateLock.lock();
         try {
             throwIfInboundFailed();
+            // Response close can discard this frame after dequeue and before processing.
+            buffer.checkFailure();
             if ((!preserveQueuedInbound || state != Http2StreamState.CLOSED) && !completedResponseReset) {
                 updateState(Http2StreamState.checkAndGetState(this.state, header.type(), false, endOfStream, false));
             }
@@ -332,8 +334,11 @@ public class Http2ClientStream implements Http2Stream, ReleasableResource {
             if (endOfStream) {
                 remoteEnd();
             }
-            buffer.dataProcessed(header.length());
-            incrementInboundWindowSizeLocked(header.length());
+            int length = header.length();
+            incrementInboundStreamWindowSizeLocked(length);
+            // The connection window increments before its WINDOW_UPDATE writer can throw.
+            buffer.dataProcessed(length);
+            connection.flowControl().incrementInboundConnectionWindowSize(length);
         } finally {
             inboundStateLock.unlock();
         }
@@ -493,10 +498,13 @@ public class Http2ClientStream implements Http2Stream, ReleasableResource {
     }
 
     private void incrementInboundWindowSizeLocked(int increment) {
-        if (state == Http2StreamState.CLOSED || closed) {
-            connection.flowControl().incrementInboundConnectionWindowSize(increment);
-        } else {
-            flowControl.inbound().incrementWindowSize(increment);
+        incrementInboundStreamWindowSizeLocked(increment);
+        connection.flowControl().incrementInboundConnectionWindowSize(increment);
+    }
+
+    private void incrementInboundStreamWindowSizeLocked(int increment) {
+        if (state != Http2StreamState.CLOSED && !closed && !requestStopped) {
+            flowControl.inbound().incrementStreamWindowSize(increment);
         }
     }
 
@@ -507,6 +515,25 @@ public class Http2ClientStream implements Http2Stream, ReleasableResource {
      */
     public void close() {
         close(true);
+    }
+
+    void closeResponse() {
+        try {
+            cancel();
+        } finally {
+            close();
+            inboundStateLock.lock();
+            try {
+                if (buffer != null && (readState != ReadState.END || buffer.hasUnprocessedData())) {
+                    int discarded = buffer.closeAndDiscard();
+                    if (discarded > 0) {
+                        connection.flowControl().incrementInboundConnectionWindowSize(discarded);
+                    }
+                }
+            } finally {
+                inboundStateLock.unlock();
+            }
+        }
     }
 
     /**

@@ -457,11 +457,7 @@ abstract class Http2CallChainBase implements WebClientService.TransportChain {
             response.close();
         }
         if (stream != null) {
-            try {
-                stream.cancel();
-            } finally {
-                stream.close();
-            }
+            stream.closeResponse();
         }
     }
 
