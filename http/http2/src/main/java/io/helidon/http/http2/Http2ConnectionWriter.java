@@ -42,6 +42,7 @@ import io.helidon.common.socket.SocketContext;
 
 /**
  * HTTP/2 connection writer.
+ * The DATA buffer requirements of {@link Http2StreamWriter} apply to all DATA writes.
  */
 public class Http2ConnectionWriter implements Http2StreamWriter {
     // Do not let a peer-raised maximum frame size enlarge either payload in a response batch.
