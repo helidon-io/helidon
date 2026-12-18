@@ -30,11 +30,17 @@ final class JdbcBatchBindings implements JdbcClient.BatchBindings {
     private final JdbcOperation.Bind[] binds;
     private final JdbcConfiguredStatement configured;
     private BinarySnapshots binarySnapshots;
+    private CaptureSnapshots captureSnapshots;
     private boolean open = true;
 
     JdbcBatchBindings(int parameterCount, JdbcConfiguredStatement configured) {
+        this(parameterCount, configured, null);
+    }
+
+    JdbcBatchBindings(int parameterCount, JdbcConfiguredStatement configured, CaptureSnapshots captureSnapshots) {
         binds = new JdbcOperation.Bind[parameterCount];
         this.configured = configured;
+        this.captureSnapshots = captureSnapshots;
     }
 
     @Override
@@ -44,7 +50,7 @@ final class JdbcBatchBindings implements JdbcClient.BatchBindings {
         if (!JdbcScalarAccess.supported(value.getClass())) {
             throw new IllegalArgumentException("The batch value must be a supported scalar.");
         }
-        binds[index - 1] = snapshot(value, 1);
+        binds[index - 1] = snapshot(value, 1, index - 1);
         return this;
     }
 
@@ -65,7 +71,7 @@ final class JdbcBatchBindings implements JdbcClient.BatchBindings {
         if (!JdbcScalarAccess.supported(value.getClass())) {
             throw new IllegalArgumentException("The batch value must be a supported scalar.");
         }
-        JdbcOperation.Bind bind = snapshot(value, positions.size());
+        JdbcOperation.Bind bind = snapshot(value, positions.size(), positions.getFirst() - 1);
         for (int index : positions) {
             binds[index - 1] = bind;
         }
@@ -88,6 +94,7 @@ final class JdbcBatchBindings implements JdbcClient.BatchBindings {
     void close() {
         open = false;
         binarySnapshots = null;
+        captureSnapshots = null;
     }
 
     JdbcOperation.Bind[] complete() {
@@ -114,12 +121,13 @@ final class JdbcBatchBindings implements JdbcClient.BatchBindings {
         }
     }
 
-    private JdbcOperation.Bind snapshot(Object value, int positions) {
+    private JdbcOperation.Bind snapshot(Object value, int positions, int position) {
         if (!(value instanceof byte[] bytes)) {
             return new JdbcOperation.Bind(value, null);
         }
         if (binarySnapshots == null) {
-            JdbcOperation.Bind captured = new JdbcOperation.Bind(bytes, null);
+            JdbcOperation.Bind captured = captureSnapshots == null
+                    ? new JdbcOperation.Bind(bytes, null) : captureSnapshots.snapshot(bytes, position);
             int unassigned = 0;
             // Keep the snapshot for reuse only if another assignment can follow this one.
             for (JdbcOperation.Bind bind : binds) {
@@ -139,7 +147,8 @@ final class JdbcBatchBindings implements JdbcClient.BatchBindings {
         if (previous != null && Arrays.equals((byte[]) previous.value(), bytes)) {
             return previous;
         }
-        JdbcOperation.Bind captured = new JdbcOperation.Bind(bytes, null);
+        JdbcOperation.Bind captured = captureSnapshots == null
+                ? new JdbcOperation.Bind(bytes, null) : captureSnapshots.snapshot(bytes, position);
         if (first) {
             binarySnapshots.firstSnapshot = captured;
         } else {
@@ -181,6 +190,44 @@ final class JdbcBatchBindings implements JdbcClient.BatchBindings {
         private BinarySnapshots(byte[] firstValue, JdbcOperation.Bind firstSnapshot) {
             this.firstValue = firstValue;
             this.firstSnapshot = firstSnapshot;
+        }
+    }
+
+    /**
+     * Remembers one detached binary value per position for the lifetime of a complete capture.
+     */
+    static final class CaptureSnapshots {
+        private final int parameterCount;
+        private byte[][] sources;
+        private JdbcOperation.Bind[] snapshots;
+        private boolean[] disabled;
+
+        CaptureSnapshots(int parameterCount) {
+            this.parameterCount = parameterCount;
+        }
+
+        JdbcOperation.Bind snapshot(byte[] bytes, int position) {
+            if (sources == null) {
+                sources = new byte[parameterCount][];
+                snapshots = new JdbcOperation.Bind[parameterCount];
+                disabled = new boolean[parameterCount];
+            }
+            if (disabled[position]) {
+                return new JdbcOperation.Bind(bytes, null);
+            }
+            // Stop comparing a changing position while other binary columns can continue sharing their snapshots.
+            if (sources[position] == bytes) {
+                if (Arrays.equals(bytes, (byte[]) snapshots[position].value())) {
+                    return snapshots[position];
+                }
+                disabled[position] = true;
+                sources[position] = null;
+                snapshots[position] = null;
+                return new JdbcOperation.Bind(bytes, null);
+            }
+            snapshots[position] = new JdbcOperation.Bind(bytes, null);
+            sources[position] = bytes;
+            return snapshots[position];
         }
     }
 }

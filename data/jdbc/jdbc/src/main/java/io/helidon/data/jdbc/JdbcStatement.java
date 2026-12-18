@@ -261,9 +261,11 @@ final class JdbcStatement implements JdbcClient.Statement {
         }
         terminalState = true;
         List<JdbcOperation.Bind[]> captured = new ArrayList<>();
+        // These snapshots belong to this capture. Expired binding views release their reference to the shared state.
+        var snapshots = new JdbcBatchBindings.CaptureSnapshots(binds.length);
         for (T item : items) {
             Objects.requireNonNull(item, "The batch item must not be null.");
-            JdbcBatchBindings bindings = new JdbcBatchBindings(binds.length, configured);
+            JdbcBatchBindings bindings = new JdbcBatchBindings(binds.length, configured, snapshots);
             try {
                 binder.bind(bindings, item);
                 captured.add(bindings.complete());

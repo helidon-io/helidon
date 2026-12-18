@@ -220,7 +220,9 @@ public interface JdbcClient extends RuntimeType.Api<JdbcClientConfig> {
     interface BatchBindings {
         /**
          * Binds a supported scalar at one physical JDBC parameter position.
-         * Binding copies byte arrays and SQL date, time, and timestamp values, preserving timestamp nanoseconds.
+         * Binding captures the current contents of byte arrays and SQL date, time, and timestamp values
+         * in detached values, preserving timestamp nanoseconds. Later changes to the supplied value do not
+         * affect an earlier binding.
          *
          * @param index The position starts at one.
          * @param value The scalar value must not be null.
@@ -237,7 +239,7 @@ public interface JdbcClient extends RuntimeType.Api<JdbcClientConfig> {
          * {@link JdbcClient#prepare(String, List)} can also name positional inputs.
          * All destination positions are validated before any assignment. A position assigned through both
          * a name and an index is a duplicate assignment.
-         * Mutable values are copied as described by {@link #bind(int, Object)}.
+         * Mutable values are captured as described by {@link #bind(int, Object)}.
          *
          * @param name The name identifies a logical input without a colon prefix.
          * @param value The scalar value must not be null.

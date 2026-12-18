@@ -242,16 +242,17 @@ public abstract class AbstractJdbcBatchContract {
             for (int length : new int[] {1, 128}) {
                 String scenario = "Verify the " + variant + " batch with binary values of " + length + " bytes.";
                 byte[] value = new byte[length];
+                int[] versions = {1, 1, 2, 1};
                 AtomicBoolean traversed = new AtomicBoolean();
                 Iterable<byte[]> values = () -> {
-                    assertThat("The binary source must supply only one iterator.",
+                    assertThat(scenario + " The binary source must supply only one iterator.",
                                traversed.compareAndSet(false, true), is(true));
                     return new Iterator<>() {
                         private int position;
 
                         @Override
                         public boolean hasNext() {
-                            if (position == 2) {
+                            if (position == versions.length) {
                                 value[0] = 9;
                                 return false;
                             }
@@ -263,7 +264,7 @@ public abstract class AbstractJdbcBatchContract {
                             if (!hasNext()) {
                                 throw new NoSuchElementException();
                             }
-                            value[0] = (byte) ++position;
+                            value[0] = (byte) versions[position++];
                             return value;
                         }
                     };
@@ -271,15 +272,17 @@ public abstract class AbstractJdbcBatchContract {
                 try {
                     client.create("INSERT INTO SCALAR_VALUE (ID) VALUES (2)").execute();
                     client.create("INSERT INTO SCALAR_VALUE (ID) VALUES (3)").execute();
-                    assertThat(scenario, storeRepeatedBinary(values, new long[] {2, 3}, configured, sized)
-                                       .totalUpdateCount().orElseThrow(), is(2L));
-                    byte[] first = new byte[length];
-                    byte[] second = new byte[length];
-                    first[0] = 1;
-                    second[0] = 2;
+                    client.create("INSERT INTO SCALAR_VALUE (ID) VALUES (4)").execute();
+                    client.create("INSERT INTO SCALAR_VALUE (ID) VALUES (5)").execute();
+                    assertThat(scenario, storeRepeatedBinary(values, new long[] {2, 3, 4, 5}, configured, sized)
+                                       .totalUpdateCount().orElseThrow(), is(4L));
                     List<byte[]> stored = committedBinaryValues();
-                    assertThat(scenario, stored.get(0), is(first));
-                    assertThat(scenario, stored.get(1), is(second));
+                    assertThat(scenario + " Every row must be committed.", stored.size(), is(versions.length));
+                    for (int row = 0; row < versions.length; row++) {
+                        byte[] expected = new byte[length];
+                        expected[0] = (byte) versions[row];
+                        assertThat(scenario + " Verify committed row " + row + ".", stored.get(row), is(expected));
+                    }
 
                     // Snapshot sharing must not change who completes the caller transaction.
                     assertThrows(TxException.class, () -> transactions.transaction(Tx.Type.REQUIRED, () -> {
@@ -288,13 +291,16 @@ public abstract class AbstractJdbcBatchContract {
                         throw new IllegalStateException("The application rejected the binary batch.");
                     }), scenario);
                     List<byte[]> afterRollback = committedBinaryValues();
-                    assertThat(scenario, afterRollback.get(0), is(first));
-                    assertThat(scenario, afterRollback.get(1), is(second));
+                    assertThat(scenario + " Rollback must retain every row.", afterRollback.size(), is(stored.size()));
+                    for (int row = 0; row < stored.size(); row++) {
+                        assertThat(scenario + " Verify row " + row + " after rollback.",
+                                   afterRollback.get(row), is(stored.get(row)));
+                    }
                     assertThat(scenario, storeRepeatedBinary(oneShot(List.of(new byte[] {3})), new long[] {2}, configured, sized)
                                        .totalUpdateCount().orElseThrow(), is(1L));
                     assertThat(scenario, committedBinaryValues().getFirst(), is(new byte[] {3}));
                 } finally {
-                    client.create("DELETE FROM SCALAR_VALUE WHERE ID IN (2, 3)").execute();
+                    client.create("DELETE FROM SCALAR_VALUE WHERE ID IN (2, 3, 4, 5)").execute();
                 }
             }
         }
@@ -722,7 +728,8 @@ public abstract class AbstractJdbcBatchContract {
         Config connection = service(Config.class).get("data.clients.jdbc").asNodeList().get().getFirst().get("connection");
         try (var observer = DriverManager.getConnection(connection.get("url").asString().get(),
                 connection.get("username").asString().get(), connection.get("password").asString().get());
-             var statement = observer.prepareStatement("SELECT BYTES_VALUE FROM SCALAR_VALUE WHERE ID IN (2, 3) ORDER BY ID");
+             var statement = observer.prepareStatement(
+                     "SELECT BYTES_VALUE FROM SCALAR_VALUE WHERE ID IN (2, 3, 4, 5) ORDER BY ID");
              var results = statement.executeQuery()) {
             List<byte[]> values = new ArrayList<>();
             while (results.next()) {
