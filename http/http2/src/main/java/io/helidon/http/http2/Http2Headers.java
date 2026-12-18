@@ -335,8 +335,9 @@ public class Http2Headers {
     }
 
     /**
-     * HTTP method to be used. Setting the method promotes a regular {@code Host} header
-     * to {@code :authority} unless an explicit authority is already present.
+     * HTTP method to be used. If {@code :authority} is absent, setting the method moves
+     * {@code Host} from the writable headers to {@code :authority}. Otherwise, both
+     * fields are preserved for request validation.
      *
      * @param method HTTP method of the request
      * @return updated headers
@@ -574,6 +575,10 @@ public class Http2Headers {
     }
 
     private static boolean authoritiesMatch(String scheme, String authority, String host) {
+        // The authority is already valid. An identical Host need not be parsed as a DNS name.
+        if (authority.equals(host)) {
+            return true;
+        }
         try {
             validateAuthority(scheme, host);
             // An empty URI port is unspecified, including when comparing :authority with Host.
@@ -957,11 +962,9 @@ public class Http2Headers {
     }
 
     private static void promoteHost(WritableHeaders<?> headers, PseudoHeaders pseudoHeaders) {
-        headers.remove(HeaderNames.HOST, it -> {
-            if (!pseudoHeaders.hasAuthority()) {
-                pseudoHeaders.authority(it.get());
-            }
-        });
+        if (!pseudoHeaders.hasAuthority()) {
+            headers.remove(HeaderNames.HOST, host -> pseudoHeaders.authority(host.get()));
+        }
     }
 
     /*
