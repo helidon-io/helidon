@@ -507,21 +507,22 @@ public class Http2Headers {
             throw new Http2Exception(Http2ErrorCode.PROTOCOL, "Missing :method pseudo header");
         }
         pseudoHeaders.method();
-        List<String> hostValues = headers.all(HeaderNames.HOST, List::of);
-        if (hostValues.size() > 1) {
+        Header hostHeader = headers.find(HeaderNames.HOST).orElse(null);
+        int hostCount = hostHeader == null ? 0 : hostHeader.valueCount();
+        if (hostCount > 1) {
             throw new Http2Exception(Http2ErrorCode.PROTOCOL, "Repeated Host header");
         }
-        boolean hasHost = hostValues.size() == 1 && !hostValues.get(0).isEmpty();
+        String host = hostCount == 1 ? hostHeader.get() : null;
+        boolean hasHost = host != null && !host.isEmpty();
         boolean hasAuthority = pseudoHeaders.hasAuthority() && !pseudoHeaders.authority().isEmpty();
         if (!hasAuthority && !hasHost) {
             throw new Http2Exception(Http2ErrorCode.PROTOCOL, "Missing :authority pseudo header or Host header");
         }
-        if (!hostValues.isEmpty() && hostValues.get(0).indexOf('@') >= 0) {
+        if (host != null && host.indexOf('@') >= 0) {
             throw new Http2Exception(Http2ErrorCode.PROTOCOL, "Host header must not contain userinfo");
         }
-        validateAuthority(scheme, hasAuthority ? pseudoHeaders.authority() : hostValues.get(0));
-        if (pseudoHeaders.hasAuthority() && !hostValues.isEmpty()
-                && !authoritiesMatch(pseudoHeaders.scheme(), pseudoHeaders.authority(), hostValues.get(0))) {
+        validateAuthority(scheme, hasAuthority ? pseudoHeaders.authority() : host);
+        if (pseudoHeaders.hasAuthority() && host != null && !authoritiesMatch(scheme, pseudoHeaders.authority(), host)) {
             throw new Http2Exception(Http2ErrorCode.PROTOCOL, "Host header does not match :authority pseudo header");
         }
     }
@@ -672,7 +673,7 @@ public class Http2Headers {
     }
 
     private static boolean authoritiesMatch(String scheme, String authority, String host) {
-        return normalizeAuthority(scheme, authority).equals(normalizeAuthority(scheme, host));
+        return authority.equals(host) || normalizeAuthority(scheme, authority).equals(normalizeAuthority(scheme, host));
     }
 
     private static void validateAuthority(String scheme, String authority) {
