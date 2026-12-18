@@ -18,10 +18,12 @@ package io.helidon.webserver.websocket;
 
 import java.io.UncheckedIOException;
 import java.lang.System.Logger.Level;
+import java.net.SocketTimeoutException;
 import java.nio.charset.StandardCharsets;
 import java.time.Duration;
 import java.time.ZonedDateTime;
 import java.util.Optional;
+import java.util.concurrent.Callable;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.locks.Lock;
 import java.util.concurrent.locks.ReentrantLock;
@@ -29,7 +31,10 @@ import java.util.concurrent.locks.ReentrantLock;
 import io.helidon.common.Api;
 import io.helidon.common.buffers.BufferData;
 import io.helidon.common.buffers.DataReader;
+import io.helidon.common.concurrency.limits.IgnoreTaskException;
 import io.helidon.common.concurrency.limits.Limit;
+import io.helidon.common.concurrency.limits.LimitAlgorithm;
+import io.helidon.common.concurrency.limits.LimitCancellation;
 import io.helidon.common.concurrency.limits.LimitException;
 import io.helidon.common.socket.SocketContext;
 import io.helidon.common.socket.SocketWriterException;
@@ -63,6 +68,7 @@ public class WsConnection implements ServerConnection, WsSession {
     private final String wsKey;
     private final WsListener listener;
     private final WsConfig wsConfig;
+    private final LimitCancellation permitCancellation;
 
     private final BufferData sendBuffer = BufferData.growing(1024);
     private final DataReader dataReader;
@@ -113,6 +119,7 @@ public class WsConnection implements ServerConnection, WsSession {
         this.dataReader = ctx.dataReader();
         this.lastRequestTimestamp = DateTime.timestamp();
         this.wsConfig = wsConfig;
+        this.permitCancellation = ctx.listenerContext().config().writeTimeout().isPresent() ? LimitCancellation.create() : null;
     }
 
     /**
@@ -165,8 +172,18 @@ public class WsConnection implements ServerConnection, WsSession {
         myThread = Thread.currentThread();
 
         try {
-            limit.run(() -> listener.onOpen(this));
+            if (permitCancellation == null) {
+                limit.run(() -> listener.onOpen(this));
+            } else {
+                checkWriteTimeout();
+                callWithinLimit(limit, () -> {
+                    checkWriteTimeoutBeforeDispatch();
+                    listener.onOpen(this);
+                    return null;
+                });
+            }
         } catch (LimitException e) {
+            checkWriteTimeout();
             close(WsCloseCodes.TRY_AGAIN_LATER, "Too Many Concurrent Requests");
             return;
         } catch (CloseConnectionException e) {
@@ -178,12 +195,14 @@ public class WsConnection implements ServerConnection, WsSession {
         }
 
         while (canRun) {
+            checkWriteTimeout();
             readingNetwork = true;
             ClientWsFrame frame = readFrame();
             readingNetwork = false;
             lastRequestTimestamp = DateTime.timestamp();
             try {
-                boolean result = limit.call(() -> {
+                boolean result = callWithinLimit(limit, () -> {
+                    checkWriteTimeoutBeforeDispatch();
                     try {
                         return processFrame(frame);
                     } catch (WsCloseException e) {
@@ -195,7 +214,7 @@ public class WsConnection implements ServerConnection, WsSession {
                         listener.onClose(this, e.closeCode(), e.getMessage());
                         return false;
                     }
-                }).result();
+                });
                 if (!result) {
                     lastRequestTimestamp = DateTime.timestamp();
                     return;
@@ -205,6 +224,7 @@ public class WsConnection implements ServerConnection, WsSession {
                 if (pendingClose != null) {
                     throw e;
                 }
+                checkWriteTimeout();
                 listener.onClose(this, WsCloseCodes.TRY_AGAIN_LATER, "Too Many Concurrent Requests");
                 close(WsCloseCodes.TRY_AGAIN_LATER, "Too Many Concurrent Requests");
                 return;
@@ -283,20 +303,6 @@ public class WsConnection implements ServerConnection, WsSession {
         return sendClose(code, reason);
     }
 
-    private WsSession sendClose(int code, String reason) {
-        sendLock.lock();
-        try {
-            byte[] reasonBytes = reason.getBytes(StandardCharsets.UTF_8);
-            BufferData bufferData = BufferData.create(2 + reasonBytes.length);
-            bufferData.writeInt16(code);
-            bufferData.write(reasonBytes);
-
-            return sendLocked(ServerWsFrame.control(WsOpCode.CLOSE, bufferData));
-        } finally {
-            sendLock.unlock();
-        }
-    }
-
     @Override
     public WsSession terminate() {
         close(WsCloseCodes.NORMAL_CLOSE, "Terminate");
@@ -324,6 +330,13 @@ public class WsConnection implements ServerConnection, WsSession {
     }
 
     @Override
+    public void onWriteTimeout() {
+        if (permitCancellation != null) {
+            permitCancellation.cancel();
+        }
+    }
+
+    @Override
     public void close(boolean interrupt) {
         // either way, finish
         this.canRun = false;
@@ -343,6 +356,65 @@ public class WsConnection implements ServerConnection, WsSession {
     @Override
     public HttpPrologue prologue() {
         return prologue;
+    }
+
+    private static CloseConnectionException writeTimeoutException() {
+        return new CloseConnectionException("WebSocket connection closed", new SocketTimeoutException("Socket write timed out"));
+    }
+
+    private WsSession sendClose(int code, String reason) {
+        return sendClose(code, reason, false);
+    }
+
+    private WsSession sendClose(int code, String reason, boolean skipIfTimedOut) {
+        sendLock.lock();
+        try {
+            if (skipIfTimedOut && ctx.writeTimedOut()) {
+                return this;
+            }
+            byte[] reasonBytes = reason.getBytes(StandardCharsets.UTF_8);
+            BufferData bufferData = BufferData.create(2 + reasonBytes.length);
+            bufferData.writeInt16(code);
+            bufferData.write(reasonBytes);
+
+            return sendLocked(ServerWsFrame.control(WsOpCode.CLOSE, bufferData));
+        } finally {
+            sendLock.unlock();
+        }
+    }
+
+    private void checkWriteTimeout() {
+        if (ctx.writeTimedOut()) {
+            throw writeTimeoutException();
+        }
+    }
+
+    private void checkWriteTimeoutBeforeDispatch() {
+        if (ctx.writeTimedOut()) {
+            throw new IgnoreTaskException(writeTimeoutException());
+        }
+    }
+
+    private <T> T callWithinLimit(Limit limit, Callable<T> task) throws Exception {
+        if (permitCancellation == null) {
+            return limit.call(task).result();
+        }
+        LimitAlgorithm.Outcome outcome = limit.tryAcquireOutcome(permitCancellation);
+        if (!(outcome instanceof LimitAlgorithm.Outcome.Accepted accepted)) {
+            throw new LimitException("Too many concurrent WebSocket requests", outcome);
+        }
+        LimitAlgorithm.Token token = accepted.token();
+        try {
+            T result = task.call();
+            token.success();
+            return result;
+        } catch (IgnoreTaskException e) {
+            token.ignore();
+            return e.handle();
+        } catch (Throwable e) {
+            token.dropped();
+            throw e;
+        }
     }
 
     private boolean processFrame(ClientWsFrame frame) {
@@ -415,7 +487,7 @@ public class WsConnection implements ServerConnection, WsSession {
                 }
             } finally {
                 if (sendClose) {
-                    sendClose(e.closeCode(), e.getMessage());
+                    sendClose(e.closeCode(), e.getMessage(), true);
                 }
             }
             throw new CloseConnectionException("WebSocket failed to read client frame", e);

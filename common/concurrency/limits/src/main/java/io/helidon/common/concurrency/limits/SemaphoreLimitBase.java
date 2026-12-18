@@ -16,6 +16,7 @@
 
 package io.helidon.common.concurrency.limits;
 
+import java.util.Objects;
 import java.util.Optional;
 import java.util.concurrent.Callable;
 import java.util.concurrent.atomic.AtomicInteger;
@@ -61,7 +62,12 @@ abstract class SemaphoreLimitBase extends LimitBase implements Limit {
 
     @Override
     public Outcome tryAcquireOutcome(boolean wait) {
-        return doTryAcquireOutcome(wait);
+        return doTryAcquireOutcome(wait, null);
+    }
+
+    @Override
+    public Outcome tryAcquireOutcome(LimitCancellation cancellation) {
+        return doTryAcquireOutcome(true, Objects.requireNonNull(cancellation));
     }
 
     @Override
@@ -125,28 +131,17 @@ abstract class SemaphoreLimitBase extends LimitBase implements Limit {
     }
 
     @Override
-    protected Outcome doTryAcquireOutcome(boolean wait) {
-
-        Optional<LimitAlgorithm.Token> token = handler.tryAcquireToken(false);
+    protected Outcome doTryAcquireOutcome(boolean wait, LimitCancellation cancellation) {
+        Optional<LimitAlgorithm.Token> token = handler.tryAcquireToken();
 
         if (token.isPresent()) {
             return Outcome.immediateAcceptance(originName, type(), token.get());
 
         }
         if (wait && queueLength > 0) {
-            long startWait = clock.get();
-            token = handler.tryAcquireToken(true);
-            long endWait = clock.get();
-            if (token.isPresent()) {
-                metrics.updateWaitTime(startWait, endWait);
-                return Outcome.deferredAcceptance(originName,
-                                                  type(),
-                                                  token.get(),
-                                                  startWait,
-                                                  endWait);
-            }
-            rejectedRequests.getAndIncrement();
-            return Outcome.deferredRejection(originName, type(), startWait, endWait);
+            Outcome outcome = handler.awaitOutcome(originName, type(), clock, cancellation);
+            metrics.recordQueuedOutcome(outcome);
+            return outcome;
         }
         rejectedRequests.getAndIncrement();
         return Outcome.immediateRejection(originName, type());

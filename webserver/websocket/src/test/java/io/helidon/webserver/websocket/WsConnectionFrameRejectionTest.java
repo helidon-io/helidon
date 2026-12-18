@@ -38,6 +38,8 @@ import io.helidon.http.Headers;
 import io.helidon.http.HttpPrologue;
 import io.helidon.webserver.CloseConnectionException;
 import io.helidon.webserver.ConnectionContext;
+import io.helidon.webserver.ListenerConfig;
+import io.helidon.webserver.ListenerContext;
 import io.helidon.webserver.ServerConnectionException;
 import io.helidon.websocket.WsCloseCodes;
 import io.helidon.websocket.WsCloseException;
@@ -91,6 +93,23 @@ class WsConnectionFrameRejectionTest {
                 });
             }
         }
+    }
+
+    @Test
+    void writeTimeoutDuringHeaderReadPreservesRejectionWithoutSendingClose() {
+        var reads = new AtomicInteger();
+        RecordingListener listener = new RecordingListener();
+        List<byte[]> outbound = new CopyOnWriteArrayList<>();
+        WsConnection connection = connection(reader(1, MAX_FRAME_LENGTH + 1, reads), capturingWriter(outbound), listener);
+        ConnectionContext ctx = (ConnectionContext) connection.socketContext();
+        when(ctx.writeTimedOut()).thenAnswer(_ -> reads.get() != 0);
+
+        CloseConnectionException failure = assertThrows(CloseConnectionException.class,
+                                                        () -> connection.handle(FixedLimit.create()));
+
+        assertThat(failure.getCause(), instanceOf(WsCloseException.class));
+        listener.assertRejected();
+        assertThat("No close frame after the transport timed out", outbound.size(), is(0));
     }
 
     @Test
@@ -283,6 +302,9 @@ class WsConnectionFrameRejectionTest {
 
     private static WsConnection connection(DataReader reader, DataWriter writer, WsListener listener) {
         ConnectionContext ctx = mock(ConnectionContext.class);
+        ListenerContext listenerContext = mock(ListenerContext.class);
+        when(listenerContext.config()).thenReturn(mock(ListenerConfig.class));
+        when(ctx.listenerContext()).thenReturn(listenerContext);
         when(ctx.dataReader()).thenReturn(reader);
         when(ctx.dataWriter()).thenReturn(writer);
         return WsConnection.create(ctx,

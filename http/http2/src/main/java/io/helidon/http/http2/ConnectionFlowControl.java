@@ -166,7 +166,11 @@ public class ConnectionFlowControl {
         return outboundConnectionWindowSize;
     }
 
-    void connectionClosed() {
+    /**
+     * Close the outbound connection window and wake its waiters.
+     * On a server with a bound watchdog, also cancel pending writes and wake stream window waiters.
+     */
+    public void connectionClosed() {
         if (watchdog != null) {
             watchdog.connectionClosed();
         }
