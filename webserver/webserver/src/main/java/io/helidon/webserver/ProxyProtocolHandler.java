@@ -29,6 +29,7 @@ import java.net.UnknownHostException;
 import java.nio.channels.Channels;
 import java.nio.channels.SocketChannel;
 import java.nio.charset.StandardCharsets;
+import java.time.Duration;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
@@ -37,6 +38,7 @@ import java.util.zip.CRC32C;
 import java.util.zip.CheckedInputStream;
 import java.util.zip.Checksum;
 
+import io.helidon.common.socket.NioSocket;
 import io.helidon.http.DirectHandler;
 import io.helidon.http.RequestException;
 import io.helidon.webserver.ProxyProtocolData.Family;
@@ -107,10 +109,10 @@ class ProxyProtocolHandler {
         this.channelId = channelId;
     }
 
-    public ProxyProtocolData get() {
+    ProxyProtocolData read(Duration timeout) {
         LOGGER.log(Level.DEBUG, "Reading proxy protocol data for channel %s", channelId);
-        try {
-            return handleAnyProtocol(Channels.newInputStream(socketChannel));
+        try (var channel = NioSocket.readableChannel(socketChannel, timeout)) {
+            return handleAnyProtocol(Channels.newInputStream(channel));
         } catch (IOException e) {
             throw new UncheckedIOException(e);
         }

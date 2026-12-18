@@ -19,7 +19,6 @@ package io.helidon.webserver.http1;
 import java.io.UncheckedIOException;
 import java.nio.charset.StandardCharsets;
 import java.time.Duration;
-import java.time.ZonedDateTime;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Locale;
@@ -42,7 +41,6 @@ import io.helidon.common.task.InterruptableTask;
 import io.helidon.common.tls.TlsUtils;
 import io.helidon.common.uri.UriValidator;
 import io.helidon.http.BadRequestException;
-import io.helidon.http.DateTime;
 import io.helidon.http.DirectHandler;
 import io.helidon.http.DirectHandler.EventType;
 import io.helidon.http.Header;
@@ -65,6 +63,7 @@ import io.helidon.http.WritableHeaders;
 import io.helidon.http.encoding.ContentDecoder;
 import io.helidon.http.encoding.ContentEncodingContext;
 import io.helidon.webserver.CloseConnectionException;
+import io.helidon.webserver.ConnectionActivity;
 import io.helidon.webserver.ConnectionContext;
 import io.helidon.webserver.ErrorHandling;
 import io.helidon.webserver.HttpTransportObserverSupport;
@@ -122,6 +121,7 @@ public class Http1Connection implements ServerConnection, InterruptableTask<Void
     private final Header altSvcHeader;
     private final ConnectionObservation transportObservation;
     private final boolean transportObserved;
+    private final ConnectionActivity activity = ConnectionActivity.create();
 
     // overall connection
     private int requestId;
@@ -139,7 +139,6 @@ public class Http1Connection implements ServerConnection, InterruptableTask<Void
     private volatile Thread myThread;
     private volatile boolean canRun = true;
     private volatile boolean currentlyReadingPrologue;
-    private volatile ZonedDateTime lastRequestTimestamp;
     private volatile ServerConnection upgradeConnection;
 
     /**
@@ -181,7 +180,7 @@ public class Http1Connection implements ServerConnection, InterruptableTask<Void
         this.readerListener = new DataListener<>() {
             @Override
             public void data(ConnectionContext context, byte[] data, int position, int length) {
-                if (upgradeConnection == null) {
+                if (upgradeConnection == null && activity.resumeReader()) {
                     recvListener.data(context, data, position, length);
                 }
             }
@@ -193,7 +192,6 @@ public class Http1Connection implements ServerConnection, InterruptableTask<Void
         this.routing = ctx.router().routing(HttpRouting.class, HttpRouting.empty());
         this.maxPayloadSize = ctx.listenerContext().config().maxPayloadSize();
         this.altSvcHeader = altSvcHeader;
-        this.lastRequestTimestamp = DateTime.timestamp();
     }
 
     static void validateHostHeader(HttpPrologue prologue, WritableHeaders<?> headers, boolean fullValidation) {
@@ -229,12 +227,15 @@ public class Http1Connection implements ServerConnection, InterruptableTask<Void
         try {
             ProxyProtocolData proxyProtocolData = ctx.proxyProtocolData().orElse(null);
             while (canRun) {
+                boolean previousRequestCompleted = currentPrologue != null;
                 clearCurrentRequest();
                 currentlyReadingPrologue = true;
+                if (previousRequestCompleted && !activity.awaitInput(ctx, true)) {
+                    return;
+                }
                 HttpPrologue prologue = http1prologue.readPrologue();
                 currentPrologue = prologue;
                 currentlyReadingPrologue = false;
-                lastRequestTimestamp = DateTime.timestamp();
                 recvListener.prologue(ctx, prologue);
                 currentEntitySize = 0;
                 currentEntitySizeRead = 0;
@@ -295,7 +296,6 @@ public class Http1Connection implements ServerConnection, InterruptableTask<Void
                                     boolean keepConnectionOpen = true;
                                     boolean permitCompleted = false;
                                     try {
-                                        this.lastRequestTimestamp = DateTime.timestamp();
                                         Http1ServerRequest request = createNoEntityRequest(prologue, headers, accepted);
                                         Http1ServerResponse response = createResponse(request, !headers.containsToken(
                                                 HeaderValues.CONNECTION_CLOSE));
@@ -309,13 +309,11 @@ public class Http1Connection implements ServerConnection, InterruptableTask<Void
                                                             "Routed upgrade result must include an upgraded connection"));
                                             permit.success();
                                             permitCompleted = true;
-                                            this.lastRequestTimestamp = DateTime.timestamp();
                                             break;
                                         case RESPONDED:
                                             keepConnectionOpen = response.keepConnectionOpen();
                                             permit.success();
                                             permitCompleted = true;
-                                            this.lastRequestTimestamp = DateTime.timestamp();
                                             if (!keepConnectionOpen) {
                                                 flushBeforeClose();
                                             }
@@ -378,9 +376,17 @@ public class Http1Connection implements ServerConnection, InterruptableTask<Void
     @Override
     public Duration idleTime() {
         if (upgradeConnection == null) {
-            return Duration.between(lastRequestTimestamp, DateTime.timestamp());
+            return activity.idleTime();
         }
         return upgradeConnection.idleTime();
+    }
+
+    @Override
+    public boolean tryClaimIdleTimeout(Duration timeout, IdleTimeoutListener listener) {
+        ServerConnection upgraded = upgradeConnection;
+        return upgraded == null
+                ? activity.tryClaimIdleTimeout(timeout, listener)
+                : upgraded.tryClaimIdleTimeout(timeout, listener);
     }
 
     @Override
@@ -699,11 +705,9 @@ public class Http1Connection implements ServerConnection, InterruptableTask<Void
         LimitAlgorithm.Token permit = accepted.token();
         boolean permitCompleted = false;
         try {
-            this.lastRequestTimestamp = DateTime.timestamp();
             boolean keepConnectionOpen = route(prologue, headers, accepted);
             permit.success();
             permitCompleted = true;
-            this.lastRequestTimestamp = DateTime.timestamp();
             if (!keepConnectionOpen) {
                 flushBeforeClose();
                 recordCloseInitiator(headers);

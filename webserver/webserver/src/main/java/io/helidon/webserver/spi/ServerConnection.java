@@ -39,11 +39,23 @@ public interface ServerConnection {
     void handle(Limit limit) throws InterruptedException;
 
     /**
-     * How long is this connection idle. This is a duration from the last request to now.
+     * Elapsed time since the last request completed. A connection processing a request reports zero.
      *
      * @return idle duration
      */
     Duration idleTime();
+
+    /**
+     * Claim an expired idle interval for graceful close. Protocols admitting requests concurrently with the sweep
+     * must invoke the close request while admission is excluded and stop admitting work if it succeeds.
+     *
+     * @param timeout configured idle timeout
+     * @param listener receives the close request only if the idle timeout has expired
+     * @return whether the listener should close the connection
+     */
+    default boolean tryClaimIdleTimeout(Duration timeout, IdleTimeoutListener listener) {
+        return idleTime().compareTo(timeout) > 0 && listener.closeRequest();
+    }
 
     /**
      * Close a connection. This may be called during shutdown of the server, or when idle timeout is reached.
@@ -52,4 +64,19 @@ public interface ServerConnection {
      *                  initial request data)
      */
     void close(boolean interrupt);
+
+    /**
+     * Handles a request to close an idle connection.
+     */
+    @Api.Internal
+    @FunctionalInterface
+    interface IdleTimeoutListener {
+        /**
+         * Request closure after the idle timeout expires.
+         * The connection handler closes the connection after a successful claim.
+         *
+         * @return {@code true} if accepted, {@code false} if closure was already requested
+         */
+        boolean closeRequest();
+    }
 }
