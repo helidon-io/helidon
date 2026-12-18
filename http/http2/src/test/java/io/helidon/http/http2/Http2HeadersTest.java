@@ -884,13 +884,40 @@ class Http2HeadersTest {
         assertThat(http2Headers.httpHeaders().get(HeaderNames.HOST).get(), is(authority));
     }
 
-    @Test
-    void testRequestAcceptsNormalizedHostAuthority() {
-        String hexEncoded = requestHeaders("Signed.Example:80", "signed.example");
+    @ParameterizedTest
+    @CsvSource({
+            "http, Signed.Example:80, signed.example",
+            "https, api_1.example, api_1.example",
+            "https, api_1.example:8443, API_1.EXAMPLE:8443",
+            "https, api_1.example, api_1.example:443",
+            "http, API_1.EXAMPLE:080, api_1.example",
+            "https, api_1.example:, api_1.example:443",
+            "https, api%5F1.example, api_1.example:443"
+    })
+    void testRequestAcceptsNormalizedHostAuthority(String scheme, String authority, String host) {
         DynamicTable dynamicTable = DynamicTable.create(Http2Settings.create());
-        Http2Headers http2Headers = headers(hexEncoded, dynamicTable);
+        Http2Headers http2Headers = headers(requestHeaders(authority, host), dynamicTable).scheme(scheme);
 
         http2Headers.validateRequest();
+        assertThat(http2Headers.authority(), is(authority));
+        assertThat(http2Headers.httpHeaders().get(HeaderNames.HOST).get(), is(host));
+    }
+
+    @ParameterizedTest
+    @CsvSource({
+            "api_1.example, api_2.example",
+            "api_1.example, api_1.example:80",
+            "api_1.example:8443, api_1.example:443",
+            "api_1.example, api_1.example:bad",
+            "api_1.example, api_1.example::443",
+            "api+1.example, api%2B1.example"
+    })
+    void testRequestRejectsConflictingRegisteredName(String authority, String host) {
+        DynamicTable dynamicTable = DynamicTable.create(Http2Settings.create());
+        Http2Headers request = headers(requestHeaders(authority, host), dynamicTable).scheme("https");
+
+        Http2Exception exception = assertThrows(Http2Exception.class, request::validateRequest);
+        assertThat(exception.code(), is(Http2ErrorCode.PROTOCOL));
     }
 
     @ParameterizedTest

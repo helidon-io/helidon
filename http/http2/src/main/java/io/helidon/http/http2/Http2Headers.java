@@ -593,8 +593,8 @@ public class Http2Headers {
                 }
             }
             int defaultPort = scheme == null ? UriAuthority.UNDEFINED_PORT : defaultPort(scheme);
-            UriAuthority authorityValue = UriAuthority.create(authority);
-            UriAuthority hostValue = UriAuthority.create(host);
+            UriAuthority authorityValue = UriAuthority.createForUri(authority);
+            UriAuthority hostValue = UriAuthority.createForUri(host);
             return authorityValue.host().equals(hostValue.host())
                     && authorityValue.portOrDefault(defaultPort) == hostValue.portOrDefault(defaultPort);
         } catch (IllegalArgumentException e) {
