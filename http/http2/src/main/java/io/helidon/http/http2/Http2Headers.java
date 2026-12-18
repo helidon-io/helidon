@@ -95,6 +95,7 @@ public class Http2Headers {
     private static final String HTTPS = "https";
     private static final String PATH_SLASH = "/";
     private static final String PATH_INDEX = "/index.html";
+    private static final int MAX_PORT = 65535;
     private static final int SHOULD_INDEX = 1;
     private static final int NEVER_INDEX = 1 << 1;
     private static final int VALIDATE_NAME = 1 << 2;
@@ -503,8 +504,11 @@ public class Http2Headers {
         if (host != null && host.indexOf('@') >= 0) {
             throw new Http2Exception(Http2ErrorCode.PROTOCOL, "Host header must not contain userinfo");
         }
-        validateAuthority(scheme, hasAuthority ? pseudoHeaders.authority() : host);
-        if (pseudoHeaders.hasAuthority() && host != null && !authoritiesMatch(scheme, pseudoHeaders.authority(), host)) {
+        boolean compareAuthorities = pseudoHeaders.hasAuthority() && host != null;
+        // Keep the existing syntax check for a single field. Comparing two fields requires valid port numbers.
+        validateAuthority(scheme, hasAuthority ? pseudoHeaders.authority() : host,
+                          compareAuthorities ? MAX_PORT : Integer.MAX_VALUE);
+        if (compareAuthorities && !authoritiesMatch(scheme, pseudoHeaders.authority(), host)) {
             throw new Http2Exception(Http2ErrorCode.PROTOCOL, "Host header does not match :authority pseudo header");
         }
     }
@@ -581,7 +585,11 @@ public class Http2Headers {
             return true;
         }
         try {
-            validateAuthority(scheme, host);
+            validateAuthority(scheme, host, MAX_PORT);
+            // URI host normalization strips a trailing DNS dot, which can distinguish an absolute name.
+            if (hasTerminalDot(authority) != hasTerminalDot(host)) {
+                return false;
+            }
             // An empty URI port is unspecified, including when comparing :authority with Host.
             if (authority.endsWith(":")) {
                 authority = authority.substring(0, authority.length() - 1);
@@ -607,7 +615,13 @@ public class Http2Headers {
         }
     }
 
-    private static void validateAuthority(String scheme, String authority) {
+    private static boolean hasTerminalDot(String authority) {
+        int port = authorityPortDelimiter(authority);
+        int end = port < 0 ? authority.length() : port;
+        return authority.startsWith(".", end - 1) || authority.regionMatches(true, end - 3, "%2E", 0, 3);
+    }
+
+    private static void validateAuthority(String scheme, String authority, int maxPort) {
         try {
             String hostAndPort = authority;
             int userInfoDelimiter = authority.lastIndexOf('@');
@@ -637,7 +651,7 @@ public class Http2Headers {
                         throw new IllegalArgumentException("Port is not numeric");
                     }
                     int digit = c - '0';
-                    if (port > (Integer.MAX_VALUE - digit) / 10) {
+                    if (port > (maxPort - digit) / 10) {
                         throw new IllegalArgumentException("Port is out of range");
                     }
                     port = port * 10 + digit;
@@ -725,7 +739,7 @@ public class Http2Headers {
                 throw new IllegalArgumentException("Authority port must contain only digits");
             }
             result = result * 10 + c - '0';
-            if (result > 65535) {
+            if (result > MAX_PORT) {
                 throw new IllegalArgumentException("Authority port must be between 0 and 65535");
             }
         }
