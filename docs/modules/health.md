@@ -289,11 +289,10 @@ executed after receiving the request. With details disabled, HTTP `GET`
 responses have no payload. HTTP `HEAD` requests always return only the status
 with no payload.
 
-If you add the Helidon health dependency to your `pom.xml` file, Helidon
-automatically registers the `HelidonObserver` service and responds to the
-default `/observe/health` endpoint. Further, if you add the built-in health
-checks dependency, Helidon automatically finds them and adds those checks to the
-`HealthObserver`.
+By default, `HealthObserver` exposes health checks at `/observe/health`.
+With the `helidon-health-checks` dependency, the observer also includes the
+built-in checks when the service registry discovers their provider through
+Java’s `ServiceLoader`.
 
 Below are parts of health responses which include the custom health check added
 in the earlier example code. This first response shows the health output within
@@ -397,15 +396,13 @@ statuses:
 </tbody>
 </table>
 
-Simply adding the built-in health check dependency is sufficient to register all
-the built-in health checks automatically. If you want to use only some of the
-built-in checks in your application, you can disable automatic discovery of the
-built-in health checks and register only the ones you want.
+When you build a `HealthObserver` directly, it uses the application service
+registry. To register the built-in checks automatically, add the
+`helidon-health-checks` dependency and keep Java `ServiceLoader` discovery
+enabled in that registry. Discovery is enabled by default.
 
-The following code adds only selected built-in health checks to your
-application:
-
-Adding selected built-in health checks:
+To select individual checks, call `useSystemServices(false)` and add the
+checks you want explicitly.
 
 <!--@mdc ::code-callout -->
 ```java
@@ -421,7 +418,7 @@ WebServer server = WebServer.builder()
     .build()
     .start();
 ```
-1. Disables automatic registration of the built-in health checks.
+1. Disables discovery of health check providers and individual checks for this observer.
 2. Adds the specific built-in check(s) you want.
 3. Adds a custom check (in a previously-prepared variable `hc`).
 <!--@mdc :: -->
