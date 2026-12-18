@@ -175,20 +175,19 @@ public final class ErrorHandlers {
                     "Cannot send response of an error handler, status and headers already written");
         }
         boolean keepAlive = e.keepAlive();
-        if (keepAlive && !request.content().consumed()) {
-            // there is a chance, that the 100-Continue was already sent! In such a case, we MUST consume entity
-            if (request.headers().containsToken(HeaderValues.EXPECT_100) && !request.continueSent()) {
-                // No content is coming, reset connection
-                request.reset();
-            } else {
-                try {
-                    // attempt to consume the request entity (only when keeping the connection alive)
-                    request.content().consume();
-                } catch (Exception _) {
-                    keepAlive = request.content().consumed();
-                }
-            }
+        // HTTP/1.1 connection reuse depends on consuming the request body.
+        // HTTP/2 handles unread input on the individual stream.
+        if (keepAlive && request.prologue().protocolVersion().equals("1.1")) {
+            keepAlive = request.discardEntity();
         }
+        sendRequestException(ctx, request, response, e, keepAlive);
+    }
+
+    private void sendRequestException(ConnectionContext ctx,
+                                      ServerRequest request,
+                                      RoutingResponse response,
+                                      RequestException e,
+                                      boolean keepAlive) {
         prepareContentEncoding(ctx, request, response);
         ctx.listenerContext()
                 .directHandlers()
@@ -279,6 +278,9 @@ public final class ErrorHandlers {
         prepareContentEncoding(ctx, request, response);
         try {
             it.handle(request, response, e);
+            if (request.prologue().protocolVersion().equals("1.1") && !request.discardEntity() && !response.isSent()) {
+                response.header(HeaderValues.CONNECTION_CLOSE);
+            }
             response.commit();
             if (!response.isSent()) {
                 ctx.log(LOGGER, System.Logger.Level.TRACE, "Exception not handled.", e);

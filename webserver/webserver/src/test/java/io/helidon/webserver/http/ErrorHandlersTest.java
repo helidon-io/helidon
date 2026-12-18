@@ -372,6 +372,8 @@ class ErrorHandlersTest {
     private void testHandler(ErrorHandlers handlers, Exception e, String message) {
         ConnectionContext ctx = mock(ConnectionContext.class);
         RoutingRequest req = mock(RoutingRequest.class);
+        when(req.prologue()).thenReturn(HttpPrologue.create("HTTP/1.1", "HTTP", "1.1", Method.GET, "/", true));
+        when(req.discardEntity()).thenReturn(true);
         RoutingResponse res = mock(RoutingResponse.class);
         ListenerContext listenerContext = mock(ListenerContext.class);
         when(res.isSent()).thenReturn(true);

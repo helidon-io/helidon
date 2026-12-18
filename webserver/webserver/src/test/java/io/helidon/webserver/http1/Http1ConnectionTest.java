@@ -16,6 +16,8 @@
 
 package io.helidon.webserver.http1;
 
+import java.io.ByteArrayOutputStream;
+import java.io.IOException;
 import java.io.UncheckedIOException;
 import java.net.SocketException;
 import java.net.SocketTimeoutException;
@@ -43,6 +45,7 @@ import io.helidon.common.socket.SocketWriter;
 import io.helidon.common.socket.SocketWriterException;
 import io.helidon.http.BadRequestException;
 import io.helidon.http.DirectHandler;
+import io.helidon.http.ForbiddenException;
 import io.helidon.http.HeaderNames;
 import io.helidon.http.HeaderValues;
 import io.helidon.http.HttpTransportObserver.ConnectionObservation;
@@ -50,9 +53,11 @@ import io.helidon.http.HttpTransportObserver.ConnectionOutcome;
 import io.helidon.http.HttpTransportObserver.StreamObservation;
 import io.helidon.http.HttpTransportObserver.StreamOutcome;
 import io.helidon.http.Method;
+import io.helidon.http.NotFoundException;
 import io.helidon.http.RequestException;
 import io.helidon.http.Status;
 import io.helidon.http.encoding.ContentEncodingContext;
+import io.helidon.http.media.MediaContext;
 import io.helidon.webserver.CloseConnectionException;
 import io.helidon.webserver.ConnectionContext;
 import io.helidon.webserver.HttpTransportObserverSupport.ConnectionObservationContext;
@@ -63,6 +68,7 @@ import io.helidon.webserver.WebServer;
 import io.helidon.webserver.http.DirectHandlers;
 import io.helidon.webserver.http.HttpRouting;
 import io.helidon.webserver.http.HttpSecurity;
+import io.helidon.webserver.http.ServerRequest;
 import io.helidon.webserver.http1.spi.Http1RoutedUpgrader;
 import io.helidon.webserver.http1.spi.Http1Upgrader;
 
@@ -106,6 +112,237 @@ class Http1ConnectionTest {
             Connection: close\r
             \r
             """).getBytes(StandardCharsets.UTF_8);
+
+    @Test
+    void bufferedRejectedChunkedBodyWithUnsupportedTrailersCloses() throws InterruptedException {
+        assertRejectedBodyCleanup("Transfer-Encoding: chunked\r\n",
+                                  "4\r\ndata\r\n0\r\nX-Result: done\r\n\r\n",
+                                  false);
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"X", "X-Result: done\r\n\r\n"})
+    void rejectedUploadCleanupLeavesBufferedTrailersUntouched(String trailers) throws InterruptedException {
+        String remaining = "\r\n0\r\n" + trailers;
+        String request = "POST / HTTP/1.1\r\nHost: localhost\r\nTransfer-Encoding: chunked\r\n\r\n4\r\ndata" + remaining;
+        var pulls = new AtomicInteger();
+        DataReader reader = DataReader.create(() -> pulls.incrementAndGet() == 1
+                ? request.getBytes(StandardCharsets.US_ASCII)
+                : null);
+        var payload = new AtomicReference<byte[]>();
+        var routing = HttpRouting.builder().addFilter((_, req, _) -> {
+            try {
+                // Leave the chunk terminator and the trailer section for automatic cleanup.
+                payload.set(req.content().inputStream().readNBytes(4));
+            } catch (IOException e) {
+                throw new UncheckedIOException(e);
+            }
+            throw new ForbiddenException("Rejected after reading the payload");
+        });
+        var writer = new RecordingDataWriter();
+        Router router = Router.builder().addRouting(routing).build();
+        ConnectionContext context = connectionContext(reader, writer, DirectHandlers.create(), router,
+                                                      ConnectionObservation.noop());
+        new Http1Connection(context, Http1Config.create(), Map.of()).handle(FixedLimit.create());
+
+        String response = writer.output.toString(StandardCharsets.US_ASCII);
+        assertAll(
+                () -> assertThat(payload.get(), is("data".getBytes(StandardCharsets.US_ASCII))),
+                () -> assertThat("No additional transport read", pulls.get(), is(1)),
+                () -> assertThat("Cleanup left the live reader untouched", reader.available(), is(remaining.length())),
+                () -> assertThat(response, containsString("HTTP/1.1 403 ")),
+                () -> assertThat(response, containsString("Connection: close\r\n"))
+        );
+    }
+
+    @ParameterizedTest(name = "declaredBytes={0}, bufferedBytes={1}, reusable={2}")
+    @CsvSource({"0, 0, true", "4, 4, true", "8192, 8192, true", "8193, 8193, false", "4, 2, false"})
+    void bufferedRejectedFixedLengthBodyHasFiniteCleanup(int declaredBytes,
+                                                         int bufferedBytes,
+                                                         boolean reusable) throws InterruptedException {
+        assertRejectedBodyCleanup("Content-Length: " + declaredBytes + "\r\n", "a".repeat(bufferedBytes), reusable);
+    }
+
+    @ParameterizedTest(name = "framing={0}, reusable={1}")
+    @CsvSource({"complete, true", "budget, true", "over-budget, false", "incomplete, false", "malformed, false"})
+    void bufferedRejectedChunkedBodyHasFiniteCleanup(String framing, boolean reusable) throws InterruptedException {
+        String body = switch (framing) {
+        case "complete" -> "4\r\ndata\r\n0\r\n\r\n";
+        case "budget" -> "1ff3\r\n" + "a".repeat(8179) + "\r\n0\r\n\r\n";
+        case "over-budget" -> "1ff4\r\n" + "a".repeat(8180) + "\r\n0\r\n\r\n";
+        case "incomplete" -> "4\r\nab";
+        case "malformed" -> "q\r\n";
+        default -> throw new IllegalArgumentException(framing);
+        };
+        assertRejectedBodyCleanup("Transfer-Encoding: chunked\r\n", body, reusable);
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void rejectedContinueRequestPreservesFinalStatusWithoutAnotherInterimResponse(boolean continueImmediately)
+            throws InterruptedException {
+        String response = assertRejectedBodyCleanup("Content-Length: 4\r\nExpect: 100-continue\r\n",
+                                                    "data",
+                                                    continueImmediately,
+                                                    continueImmediately,
+                                                    "default");
+        assertThat("Only the configured immediate continue response is emitted",
+                   response.split("HTTP/1.1 100 Continue", -1).length - 1,
+                   is(continueImmediately ? 1 : 0));
+    }
+
+    @ParameterizedTest
+    @CsvSource({"4, 4, send, true", "512, 2, send, false", "4, 4, read, true", "8193, 8193, read, true"})
+    void applicationWrittenRejectionUsesBufferedCleanupAfterRouting(int declaredBytes,
+                                                                   int bufferedBytes,
+                                                                   String outcome,
+                                                                   boolean reusable) throws InterruptedException {
+        assertRejectedBodyCleanup("Content-Length: " + declaredBytes + "\r\n",
+                                  "a".repeat(bufferedBytes), reusable, true, "application-" + outcome);
+    }
+
+    @ParameterizedTest(name = "handler={0}, trailers={1}")
+    @CsvSource({"application-read, false", "application-read, true", "read, false", "read, true"})
+    void fullyReadChunkedRejectionPreservesPipelinedRequest(String handler, boolean trailers) throws InterruptedException {
+        String body = "2\r\nda\r\n2\r\nta\r\n0\r\n" + (trailers ? "X-Result: done\r\n" : "") + "\r\n";
+        String response = assertRejectedBodyCleanup("Transfer-Encoding: chunked\r\n", body, true, true, handler, "data");
+        assertThat(response, containsString("HTTP/1.1 200 OK"));
+        assertThat(response, endsWith("\r\n\r\nnext"));
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"send", "decline", "rethrow", "mapped"})
+    void customRejectedRequestHandlerRetainsItsOutcome(String outcome) throws InterruptedException {
+        assertRejectedBodyCleanup("Content-Length: 4\r\n", "data", true, true, outcome);
+    }
+
+    @Test
+    void customRejectedRequestHandlerCanExplicitlyReadBeyondAutomaticCleanupBudget() throws InterruptedException {
+        assertRejectedBodyCleanup("Content-Length: 8193\r\n", "a".repeat(8193), true, true, "read");
+    }
+
+    @Test
+    void customRejectedRequestHandlerCanExplicitlyContinueAndReadAvailableBody() throws InterruptedException {
+        String response = assertRejectedBodyCleanup("Content-Length: 4\r\nExpect: 100-continue\r\n",
+                                                    "data", true, false, "read");
+        assertThat("The explicit body read emits one continue response",
+                   response.split("HTTP/1.1 100 Continue", -1).length - 1, is(1));
+    }
+
+    private static String assertRejectedBodyCleanup(String framing, String body, boolean reusable) throws InterruptedException {
+        return assertRejectedBodyCleanup(framing, body, reusable, true, "default");
+    }
+
+    private static String assertRejectedBodyCleanup(String framing,
+                                                    String body,
+                                                    boolean reusable,
+                                                    boolean continueImmediately,
+                                                    String handlerOutcome) throws InterruptedException {
+        return assertRejectedBodyCleanup(framing, body, reusable, continueImmediately, handlerOutcome, body);
+    }
+
+    private static String assertRejectedBodyCleanup(String framing,
+                                                    String body,
+                                                    boolean reusable,
+                                                    boolean continueImmediately,
+                                                    String handlerOutcome,
+                                                    String expectedBody) throws InterruptedException {
+        String nextRequest = "GET /next HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n";
+        boolean applicationResponse = handlerOutcome.startsWith("application-");
+        byte[] bytes = ("POST /reject HTTP/1.1\r\nHost: localhost\r\n" + framing + "\r\n" + body
+                + (reusable || applicationResponse ? nextRequest : "")).getBytes(StandardCharsets.US_ASCII);
+        var source = new AtomicReference<>(bytes);
+        var pulls = new AtomicInteger();
+        DataReader reader = DataReader.create(() -> {
+            pulls.incrementAndGet();
+            return source.getAndSet(null);
+        });
+        var nextRequests = new AtomicInteger();
+        var handlerInvocations = new AtomicInteger();
+        var routing = HttpRouting.builder();
+        if (handlerOutcome.equals("default") && (framing.contains("chunked") || framing.contains("Expect:"))) {
+            routing.addFilter((chain, request, _) -> {
+                chain.proceed();
+                if (request.prologue().method() == Method.POST) {
+                    assertThat("A post-cleanup body read leaves pipelined bytes untouched",
+                               readRequestBody(request), is(new byte[0]));
+                }
+            });
+        }
+        if (applicationResponse) {
+            routing.post("/reject", (request, response) -> {
+                if (handlerOutcome.equals("application-read")) {
+                    assertThat(readRequestBody(request), is(expectedBody.getBytes(StandardCharsets.US_ASCII)));
+                }
+                response.status(Status.FORBIDDEN_403)
+                        .send("Application rejected request".getBytes(StandardCharsets.US_ASCII));
+            });
+        } else {
+            routing.addFilter((chain, request, _) -> {
+                if (request.prologue().method() == Method.POST) {
+                    throw new ForbiddenException("Rejected by filter");
+                }
+                chain.proceed();
+            });
+        }
+        routing.get("/next", (_, response) -> {
+            nextRequests.incrementAndGet();
+            response.send("next".getBytes(StandardCharsets.US_ASCII));
+        });
+        boolean customErrorHandler = !applicationResponse && !handlerOutcome.equals("default");
+        if (customErrorHandler) {
+            routing.error(ForbiddenException.class, (request, response, failure) -> {
+                handlerInvocations.incrementAndGet();
+                switch (handlerOutcome) {
+                case "read" -> {
+                    assertThat(readRequestBody(request), is(expectedBody.getBytes(StandardCharsets.US_ASCII)));
+                    response.status(Status.I_AM_A_TEAPOT_418).send("custom".getBytes(StandardCharsets.US_ASCII));
+                }
+                case "send" -> response.status(Status.I_AM_A_TEAPOT_418).send("custom".getBytes(StandardCharsets.US_ASCII));
+                case "rethrow" -> throw failure;
+                case "mapped" -> throw new NotFoundException("Mapped by handler");
+                case "decline" -> {
+                }
+                default -> throw new IllegalArgumentException(handlerOutcome);
+                }
+            });
+        }
+        Router router = Router.builder().addRouting(routing).build();
+        var writer = new RecordingDataWriter();
+
+        ConnectionContext context = connectionContext(reader, writer, DirectHandlers.create(), router,
+                                                      ConnectionObservation.noop());
+        new Http1Connection(context, Http1Config.builder().continueImmediately(continueImmediately).build(), Map.of())
+                .handle(FixedLimit.create());
+
+        String response = writer.output.toString(StandardCharsets.US_ASCII);
+        int expectedStatus = switch (handlerOutcome) {
+        case "send", "read" -> 418;
+        case "mapped" -> 404;
+        default -> 403;
+        };
+        assertAll(
+                () -> assertThat("Rejected request retains its selected status", response,
+                                 containsString("HTTP/1.1 " + expectedStatus + " ")),
+                () -> assertThat("Cleanup uses only the input already pulled for this request", pulls.get(), is(1)),
+                () -> assertThat("The registered handler is invoked once",
+                                 handlerInvocations.get(), is(customErrorHandler ? 1 : 0)),
+                () -> assertThat("The next request is routed only after complete bounded cleanup",
+                                 nextRequests.get(), is(reusable ? 1 : 0))
+        );
+        if (!reusable && !applicationResponse) {
+            assertThat(response, containsString("Connection: close\r\n"));
+        }
+        return response;
+    }
+
+    private static byte[] readRequestBody(ServerRequest request) {
+        try {
+            return request.content().inputStream().readAllBytes();
+        } catch (IOException e) {
+            throw new UncheckedIOException(e);
+        }
+    }
 
     @Test
     void rejectedHeadUsesParsedRequestMethod() throws InterruptedException {
@@ -746,6 +983,7 @@ class Http1ConnectionTest {
                                                        ConnectionObservation connectionObservation) {
         ListenerContext listenerContext = mock(ListenerContext.class);
         when(listenerContext.contentEncodingContext()).thenReturn(ContentEncodingContext.create());
+        when(listenerContext.mediaContext()).thenReturn(MediaContext.create());
         when(listenerContext.config()).thenReturn(WebServer.builder().buildPrototype());
         when(listenerContext.directHandlers()).thenReturn(directHandlers);
 
@@ -798,6 +1036,32 @@ class Http1ConnectionTest {
                                       ConnectionObservationContext context,
                                       ConnectionObservation connectionObservation,
                                       StreamObservation streamObservation) {
+    }
+
+    private static final class RecordingDataWriter implements DataWriter {
+        private final ByteArrayOutputStream output = new ByteArrayOutputStream();
+
+        @Override
+        public void write(BufferData... buffers) {
+            for (BufferData buffer : buffers) {
+                write(buffer);
+            }
+        }
+
+        @Override
+        public void write(BufferData buffer) {
+            output.writeBytes(buffer.readBytes());
+        }
+
+        @Override
+        public void writeNow(BufferData... buffers) {
+            write(buffers);
+        }
+
+        @Override
+        public void writeNow(BufferData buffer) {
+            write(buffer);
+        }
     }
 
     private static final class BlockingDataWriter implements DataWriter {

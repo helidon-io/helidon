@@ -47,6 +47,7 @@ final class Http1ServerRequestWithEntity extends Http1ServerRequest {
     private final boolean expectContinue;
     private final boolean continueImmediately;
     private boolean continueSent;
+    private boolean entityDiscarded;
     private boolean streamFilterRegistered;
     private UnaryOperator<InputStream> streamFilter = UnaryOperator.identity();
 
@@ -92,6 +93,16 @@ final class Http1ServerRequestWithEntity extends Http1ServerRequest {
     }
 
     @Override
+    public boolean discardEntity() {
+        entityDiscarded = true;
+        if (!continueSent) {
+            connection.reset();
+            return connection.discardEntity(false);
+        }
+        return connection.discardEntity(true);
+    }
+
+    @Override
     public void reset() {
         if (!continueSent) {
             connection.reset();
@@ -117,7 +128,7 @@ final class Http1ServerRequestWithEntity extends Http1ServerRequest {
     }
 
     private void trySend100(boolean drain) {
-        if (!continueImmediately && expectContinue && !drain) {
+        if (!entityDiscarded && !continueImmediately && expectContinue && !drain) {
             BufferData buffer = BufferData.create(Http1Connection.CONTINUE_100);
             ctx.log(LOGGER, System.Logger.Level.DEBUG, "send: status %s", Status.CONTINUE_100.codeText());
             try {

@@ -30,6 +30,17 @@ import io.helidon.http.RoutedPath;
 @Api.Stable
 public interface RoutingRequest extends ServerRequest {
     /**
+     * Discard unused request content within the transport's cleanup budget.
+     * This operation must not wait for additional request data.
+     *
+     * @return whether the connection can be reused after discarding content
+     */
+    @Api.Internal
+    default boolean discardEntity() {
+        return content().consumed();
+    }
+
+    /**
      * Update path of this request. For internal use only to Helidon.
      *
      * @param routedPath routed path, that provides matched path parameters from path pattern

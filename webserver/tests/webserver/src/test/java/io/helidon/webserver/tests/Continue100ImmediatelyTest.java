@@ -271,14 +271,13 @@ class Continue100ImmediatelyTest {
                             Content-Type: application/x-www-form-urlencoded
                                                              
                             """, defaultPort, content.length())
-                    .awaitResponse("HTTP/1.1 100 Continue", "\n\n")
-                    .continuePayload(content);
+                    .awaitResponse("HTTP/1.1 100 Continue", "\n\n");
 
             String received = socketHttpClient.receive();
             assertThat(received, startsWith("HTTP/1.1 500"));
             assertThat(received, endsWith("BOOM!!!"));
 
-            checkKeepAlive(socketHttpClient);
+            socketHttpClient.assertConnectionIsClosed();
         }
     }
 
@@ -297,13 +296,13 @@ class Continue100ImmediatelyTest {
                             Content-Type: application/x-www-form-urlencoded
                                                              
                             """, defaultPort, content.length())
-                    .awaitResponse("HTTP/1.1 100 Continue\n", "\n\n")
-                    .continuePayload(content);
+                    .awaitResponse("HTTP/1.1 100 Continue\n", "\n\n");
 
             String received = socketHttpClient.receive();
             assertThat(received, startsWith("HTTP/1.1 417"));
 
-            checkKeepAlive(socketHttpClient);
+            // The application already sent its final response before transport cleanup decides to close.
+            socketHttpClient.assertConnectionIsClosed();
         }
     }
 
@@ -347,13 +346,12 @@ class Continue100ImmediatelyTest {
                             Content-Type: application/x-www-form-urlencoded
                                                              
                             """, defaultPort, content.length())
-                    .awaitResponse("HTTP/1.1 100 Continue\n", "\n\n")
-                    .continuePayload(content);
+                    .awaitResponse("HTTP/1.1 100 Continue\n", "\n\n");
 
             String received = socketHttpClient.receive();
             assertThat(received, startsWith("HTTP/1.1 404"));
 
-            checkKeepAlive(socketHttpClient);
+            socketHttpClient.assertConnectionIsClosed();
         }
     }
 

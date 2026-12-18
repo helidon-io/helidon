@@ -99,6 +99,7 @@ import static java.lang.System.Logger.Level.WARNING;
 @Api.Internal
 public class Http1Connection implements ServerConnection, InterruptableTask<Void> {
     static final byte[] CONTINUE_100 = "HTTP/1.1 100 Continue\r\n\r\n".getBytes(StandardCharsets.UTF_8);
+    private static final int ENTITY_CLEANUP_LIMIT = 8192;
     private static final System.Logger LOGGER = System.getLogger(Http1Connection.class.getName());
     private static final Supplier<RequestException> INVALID_SIZE_EXCEPTION_SUPPLIER =
             () -> RequestException.builder()
@@ -129,6 +130,8 @@ public class Http1Connection implements ServerConnection, InterruptableTask<Void
     private long currentEntitySizeRead;
     private int currentChunkRemaining;
     private boolean chunkTerminatorPending;
+    private boolean entityCleanupDecided;
+    private boolean entityCleanupComplete;
     private boolean protocolSelected;
     private boolean applicationProcessing;
     private StreamObservation currentStream = StreamObservation.noop();
@@ -410,6 +413,60 @@ public class Http1Connection implements ServerConnection, InterruptableTask<Void
         currentEntitySizeRead = 0;
         currentChunkRemaining = 0;
         chunkTerminatorPending = false;
+    }
+
+    boolean discardEntity(boolean reuseConnection) {
+        if (entityCleanupDecided) {
+            return entityCleanupComplete;
+        }
+        entityCleanupDecided = true;
+        if (!reuseConnection) {
+            return false;
+        }
+        if (currentEntitySize != -1) {
+            long remaining = currentEntitySize - currentEntitySizeRead;
+            if (remaining <= ENTITY_CLEANUP_LIMIT && remaining <= reader.available()) {
+                reader.skip((int) remaining);
+                currentEntitySizeRead = currentEntitySize;
+                entityCleanupComplete = true;
+            }
+            return entityCleanupComplete;
+        }
+        int available = Math.min(ENTITY_CLEANUP_LIMIT, reader.available());
+        if (available == 0) {
+            return false;
+        }
+        BufferData buffered = reader.getBuffer(available);
+        // The finite snapshot keeps the framing parser from requesting transport data.
+        byte[] bytes = new byte[available];
+        buffered.read(bytes);
+        DataReader snapshot = DataReader.create(new Supplier<>() {
+            private boolean supplied;
+
+            @Override
+            public byte[] get() {
+                if (supplied) {
+                    return null;
+                }
+                supplied = true;
+                return bytes;
+            }
+        });
+        try {
+            while (readChunkData(snapshot, currentPrologue, currentHeaders) != null) {
+                // Discard only the bounded wire representation, without invoking entity decoders.
+            }
+            // Only an empty trailer section can be discarded without invoking the live header parser.
+            if (!snapshot.startsWithNewLine()) {
+                return false;
+            }
+            snapshot.skip(2);
+            reader.skip(available - snapshot.available());
+            entityCleanupComplete = true;
+        } catch (RuntimeException _) {
+            // Incomplete or invalid framing prevents connection reuse.
+        }
+        return entityCleanupComplete;
     }
 
     // Package-private for deterministic tests of immediate 100-Continue writer failures.
@@ -729,6 +786,10 @@ public class Http1Connection implements ServerConnection, InterruptableTask<Void
     }
 
     private BufferData readEntityFromPipeline(HttpPrologue prologue, WritableHeaders<?> headers) {
+        if (entityCleanupDecided) {
+            // Cleanup owns the remaining content, including partial framing on a connection that will close.
+            return null;
+        }
         if (currentEntitySize == -1) {
             // chunked
             return readNextChunk(prologue, headers);
@@ -739,6 +800,22 @@ public class Http1Connection implements ServerConnection, InterruptableTask<Void
     }
 
     private BufferData readNextChunk(HttpPrologue prologue, WritableHeaders<?> headers) {
+        BufferData data = readChunkData(reader, prologue, headers);
+        if (data == null) {
+            if (reader.startsWithNewLine()) {
+                reader.skip(2);
+            } else {
+                // Consume trailer fields separately from the request headers.
+                http1headers.readHeaders(prologue);
+            }
+            // The body length is now known. Cleanup must leave the next request untouched.
+            currentEntitySize = currentEntitySizeRead;
+        }
+        return data;
+    }
+
+    // The zero chunk leaves the reader at the start of the trailer section.
+    private BufferData readChunkData(DataReader reader, HttpPrologue prologue, WritableHeaders<?> headers) {
         if (currentChunkRemaining == 0) {
             if (chunkTerminatorPending) {
                 if (!reader.startsWithNewLine()) {
@@ -760,12 +837,6 @@ public class Http1Connection implements ServerConnection, InterruptableTask<Void
                         .build();
             }
             if (chunkLength == 0) {
-                if (reader.startsWithNewLine()) {
-                    reader.skip(2);
-                } else {
-                    // Consume trailer fields separately from the request headers.
-                    http1headers.readHeaders(prologue);
-                }
                 return null;
             }
             currentChunkRemaining = chunkLength;
@@ -795,6 +866,8 @@ public class Http1Connection implements ServerConnection, InterruptableTask<Void
     private boolean route(HttpPrologue prologue,
                           WritableHeaders<?> headers,
                           LimitAlgorithm.Outcome limitOutcome) {
+        entityCleanupDecided = false;
+        entityCleanupComplete = false;
         EntityStyle entity = EntityStyle.NONE;
 
         if (headers.contains(HeaderNames.TRANSFER_ENCODING)) {
@@ -890,6 +963,9 @@ public class Http1Connection implements ServerConnection, InterruptableTask<Void
         applicationProcessing(true);
         routing.route(ctx, request, response);
 
+        if (response.status().code() >= Status.BAD_REQUEST_400.code() && response.keepConnectionOpen()) {
+            request.discardEntity();
+        }
         consumeEntity(request, response, entityReadLatch);
         try {
             entityReadLatch.await();
@@ -897,7 +973,7 @@ public class Http1Connection implements ServerConnection, InterruptableTask<Void
             Thread.currentThread().interrupt();
             throw new CloseConnectionException("Interrupted while waiting for request entity", e);
         }
-        return response.keepConnectionOpen();
+        return response.keepConnectionOpen() && (!entityCleanupDecided || entityCleanupComplete);
     }
 
     private Http1ServerRequest createNoEntityRequest(HttpPrologue prologue,
@@ -931,7 +1007,7 @@ public class Http1Connection implements ServerConnection, InterruptableTask<Void
     }
 
     private void consumeEntity(Http1ServerRequest request, Http1ServerResponse response, CountDownLatch entityReadLatch) {
-        if (!response.keepConnectionOpen() || request.content().consumed()) {
+        if (entityCleanupDecided || !response.keepConnectionOpen() || request.content().consumed()) {
             // we do not care about request entity if connection is getting closed
             entityReadLatch.countDown();
             return;
