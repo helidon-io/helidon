@@ -287,7 +287,9 @@ class TestResourceConfig {
             "metrics: {readers: [{exporter: missing}]} | must reference a configured exporter",
             "logging: {processors: [{type: simple, exporters: [missing]}]} | must reference a configured exporter",
             "metrics: {views: [{instrument-selector: {invalid-key: value}, aggregation: {type: default}}]}"
-                    + " | signals.metrics.views[0].instrument-selector must specify at least one selection criterion"
+                    + " | signals.metrics.views[0].instrument-selector must specify at least one selection criterion",
+            "metrics: {exporters: [{timeout: -PT1S}]} | signals.metrics.exporters[0].timeout must be non-negative",
+            "logging: {exporters: [{connect-timeout: -PT1S}]} | signals.logging.exporters[0].connect-timeout must be non-negative"
     })
     void testLaterSignalConfigurationFailureDoesNotStartBatchWorkers(String invalidSignal, String message) {
         var config = Config.just(ConfigSources.create(
@@ -310,6 +312,73 @@ class TestResourceConfig {
         newWorkers.removeAll(existingWorkers);
         assertAll(
                 () -> assertThat(failure.getMessage(), containsString(message)),
+                () -> assertThat("Batch workers started by failed configuration", newWorkers, empty()));
+    }
+
+    @Test
+    void testAllowsZeroOtlpTimeouts() {
+        var config = Config.just(ConfigSources.create(
+                """
+                        exporters:
+                          - name: collector
+                            timeout: PT0S
+                            connect-timeout: PT0S
+                        """,
+                MediaTypes.APPLICATION_YAML));
+
+        try (var exporter = OpenTelemetryMetricsConfig.create(config).exporters().get("collector")) {
+            assertThat(exporter, is(notNullValue()));
+        }
+    }
+
+    @Test
+    void testReportsInvalidActiveCertificateProxyPortsAcrossSignals() {
+        var config = Config.just(ConfigSources.create(
+                """
+                        service: test-otel
+                        global: false
+                        signals:
+                          tracing:
+                            exporters:
+                              - type: console
+                            processors:
+                              - type: batch
+                          metrics:
+                            exporters:
+                              - certificate:
+                                  content-plain: placeholder
+                                  proxy-host: 127.0.0.1
+                                  proxy-port: 65536
+                              - certificate:
+                                  content-plain: placeholder
+                                  proxy-host: 127.0.0.1
+                                  proxy-port: 65536
+                                  use-proxy: false
+                          logging:
+                            exporters:
+                              - certificate:
+                                  content-plain: placeholder
+                                  proxy-host: 127.0.0.1
+                                  proxy-port: -1
+                                  use-proxy: true
+                              - certificate:
+                                  content-plain: placeholder
+                                  proxy-port: -1
+                        """,
+                MediaTypes.APPLICATION_YAML));
+
+        var existingWorkers = batchWorkers();
+        var failure = assertThrows(Errors.ErrorMessagesException.class, () -> OpenTelemetryConfig.create(config));
+        var newWorkers = batchWorkers();
+        newWorkers.removeAll(existingWorkers);
+        assertAll(
+                () -> assertThat(failure.getMessages(), hasSize(2)),
+                () -> assertThat(failure.getMessage(),
+                                 containsString("signals.metrics.exporters[0].certificate.proxy-port"
+                                                        + " must be between 0 and 65535")),
+                () -> assertThat(failure.getMessage(),
+                                 containsString("signals.logging.exporters[0].certificate.proxy-port"
+                                                        + " must be between 0 and 65535")),
                 () -> assertThat("Batch workers started by failed configuration", newWorkers, empty()));
     }
 

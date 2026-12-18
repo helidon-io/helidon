@@ -185,10 +185,14 @@ final class TelemetryConfigValidation {
         read(() -> config.get("internal-telemetry-version").as(InternalTelemetryVersion.class),
              field + ".internal-telemetry-version", "must be a supported internal telemetry version", errors);
         for (var key : List.of("timeout", "connect-timeout")) {
+            String timeoutField = field + "." + key;
             if (usesOtlp) {
-                validateDuration(config.get(key), field + "." + key, errors);
+                var timeout = validateDuration(config.get(key), timeoutField, errors);
+                if (timeout.filter(Duration::isNegative).isPresent()) {
+                    errors.fatal(timeoutField + " must be non-negative");
+                }
             } else {
-                read(() -> config.get(key).as(Duration.class), field + "." + key, "must be a duration", errors);
+                read(() -> config.get(key).as(Duration.class), timeoutField, "must be a duration", errors);
             }
         }
         validateRetryPolicy(config.get("retry-policy"), field + ".retry-policy", errors);
@@ -245,15 +249,22 @@ final class TelemetryConfigValidation {
         }
         read(() -> config.get("path").as(Path.class), field + ".path", "must be a file path", errors);
         read(() -> config.get("uri").as(URI.class), field + ".uri", "must be a URI", errors);
-        for (var key : List.of("resource-path", "content-plain", "proxy-host", "description")) {
+        for (var key : List.of("resource-path", "content-plain", "description")) {
             read(config.get(key)::asString, field + "." + key, "must be a string", errors);
         }
         var content = read(config.get("content")::asString, field + ".content", "must be a string", errors);
         if (selected.filter("content"::equals).isPresent()) {
             content.ifPresent(value -> validateCertificateContent(value, field + ".content", errors));
         }
-        read(config.get("proxy-port")::asInt, field + ".proxy-port", "must be an integer", errors);
-        read(config.get("use-proxy")::asBoolean, field + ".use-proxy", "must be a boolean", errors);
+        var proxyHost = read(config.get("proxy-host")::asString, field + ".proxy-host", "must be a string", errors);
+        var proxyPort = read(config.get("proxy-port")::asInt, field + ".proxy-port", "must be an integer", errors);
+        var useProxyNode = config.get("use-proxy");
+        var useProxy = read(useProxyNode::asBoolean, field + ".use-proxy", "must be a boolean", errors);
+        // ResourceConfig enables proxying by default and creates a proxy address when a host is set.
+        boolean proxyEnabled = useProxy.orElse(!useProxyNode.hasValue());
+        if (proxyEnabled && proxyHost.isPresent() && proxyPort.filter(value -> value < 0 || value > 65535).isPresent()) {
+            errors.fatal(field + ".proxy-port must be between 0 and 65535 inclusive when proxying is enabled with a proxy host");
+        }
     }
 
     private static void validateCertificateContent(String content, String field, Errors.Collector errors) {
