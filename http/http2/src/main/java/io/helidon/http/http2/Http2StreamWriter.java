@@ -20,6 +20,12 @@ import io.helidon.common.Api;
 
 /**
  * Writer for a single stream.
+ * <p>
+ * The writer may consume a DATA payload in parts as flow-control credit becomes available.
+ * Until the write returns or throws, the caller must not modify or reuse the payload buffer, its components,
+ * or their backing storage. The writer may advance the buffers' read positions.
+ * Buffer implementations, including delegates, must use destination arrays only to complete the current
+ * {@code read} call and must not retain them.
  */
 @Api.Internal
 public interface Http2StreamWriter {

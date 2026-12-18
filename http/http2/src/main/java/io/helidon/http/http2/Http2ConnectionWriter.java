@@ -43,6 +43,7 @@ import io.helidon.common.socket.SocketContext;
 
 /**
  * HTTP/2 connection writer.
+ * The DATA buffer requirements of {@link Http2StreamWriter} apply to all DATA writes.
  */
 @Api.Internal
 public class Http2ConnectionWriter implements Http2StreamWriter {
@@ -349,7 +350,7 @@ public class Http2ConnectionWriter implements Http2StreamWriter {
         Objects.requireNonNull(onEndStreamFrameWritten);
         throwIfTerminalFailure();
         int written = 0;
-        for (Http2FrameData f : frame.split(dataFragmentSize(flowControl))) {
+        for (Http2FrameData f : splitData(frame, dataFragmentSize(flowControl))) {
             written += splitAndWrite(f, flowControl, onEndStreamFrameWritten);
         }
         return written;
@@ -402,7 +403,7 @@ public class Http2ConnectionWriter implements Http2StreamWriter {
         Objects.requireNonNull(beforeFinalFrame);
         Objects.requireNonNull(onEndStreamFrameWritten);
         throwIfTerminalFailure();
-        for (Http2FrameData f : frame.split(dataFragmentSize(flowControl))) {
+        for (Http2FrameData f : splitData(frame, dataFragmentSize(flowControl))) {
             splitAndWrite(f, flowControl, onEndStreamFrameWritten, false, context, beforeCut, beforeFinalFrame);
         }
     }
@@ -642,6 +643,28 @@ public class Http2ConnectionWriter implements Http2StreamWriter {
         }
     }
 
+    private static Http2FrameData[] splitData(Http2FrameData frame, int size) {
+        int length = frame.header().length();
+        if (length <= size || length == 0 || size <= 0 || frame.header().type() != Http2FrameType.DATA) {
+            return frame.split(size);
+        }
+        boolean endOfStream = frame.header().flags(Http2FrameTypes.DATA).endOfStream();
+        int count = length / size + (length % size == 0 ? 0 : 1);
+        Http2FrameData[] fragments = new Http2FrameData[count];
+        // Capture every mutable source range before any DATA listener or transport callback can reenter the writer.
+        for (int i = 0; i < count; i++) {
+            int fragmentLength = Math.min(size, length - i * size);
+            BufferData data = new Http2DataSlice(BufferData.readOnlySlice(frame.data(), fragmentLength));
+            int flags = endOfStream && i == count - 1 ? Http2Flag.END_OF_STREAM : 0;
+            Http2FrameHeader header = Http2FrameHeader.create(fragmentLength,
+                                                              Http2FrameTypes.DATA,
+                                                              Http2Flag.DataFlags.create(flags),
+                                                              frame.header().streamId());
+            fragments[i] = new Http2FrameData(header, data);
+        }
+        return fragments;
+    }
+
     private static Http2FrameData[] cutData(Http2FrameData frame, FlowControl.Outbound flowControl) {
         // Native writes own the remainder until publication; custom controllers retain their cut contract.
         return flowControl instanceof FlowControlImpl.Outbound
@@ -712,7 +735,7 @@ public class Http2ConnectionWriter implements Http2StreamWriter {
                                       FlowControl.Outbound flowControl,
                                       Runnable onEndStreamFrameWritten) {
         int written = 0;
-        for (Http2FrameData f : frame.split(dataFragmentSize(flowControl))) {
+        for (Http2FrameData f : splitData(frame, dataFragmentSize(flowControl))) {
             written += splitAndWrite(f, flowControl, NO_OP, true);
         }
         runEndStreamCallback(frame, onEndStreamFrameWritten);
@@ -1079,9 +1102,15 @@ public class Http2ConnectionWriter implements Http2StreamWriter {
     private BufferData noLockFrameData(Http2FrameData frame) {
         // writeNow consumes the frame before returning, while streamLock still protects the batch.
         // Read-only DATA can share its backing bytes; other sources retain the defensive-copy fallback.
-        BufferData data = frame.header().type() == Http2FrameType.DATA
-                ? BufferData.readOnlySlice(frame.data(), frame.data().available())
-                : frame.data().copy();
+        BufferData data;
+        if (frame.header().type() == Http2FrameType.DATA) {
+            BufferData source = frame.data();
+            data = source instanceof Http2DataSlice slice
+                    ? slice.readOnlySlice(slice.available())
+                    : BufferData.readOnlySlice(source, source.available());
+        } else {
+            data = frame.data().copy();
+        }
         listener.frame(ctx, frame.header().streamId(), data);
         return data;
     }
@@ -1509,7 +1538,7 @@ public class Http2ConnectionWriter implements Http2StreamWriter {
             try {
                 int written = 0;
                 throwIfTerminalFailure();
-                for (Http2FrameData part : frame.split(dataFragmentSize(outbound))) {
+                for (Http2FrameData part : splitData(frame, dataFragmentSize(outbound))) {
                     written += splitAndWrite(part, outbound, NO_OP, false, this,
                                              BoundStream::checkWritable, BoundStream::beginEnd);
                 }
