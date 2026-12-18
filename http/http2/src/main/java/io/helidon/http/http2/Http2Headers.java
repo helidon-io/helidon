@@ -93,6 +93,7 @@ public class Http2Headers {
     private static final String HTTPS = "https";
     private static final String PATH_SLASH = "/";
     private static final String PATH_INDEX = "/index.html";
+    private static final int MAX_PORT = 65535;
 
     private final Headers headers;
     private final PseudoHeaders pseudoHeaders;
@@ -520,8 +521,11 @@ public class Http2Headers {
         if (host != null && host.indexOf('@') >= 0) {
             throw new Http2Exception(Http2ErrorCode.PROTOCOL, "Host header must not contain userinfo");
         }
-        validateAuthority(scheme, hasAuthority ? pseudoHeaders.authority() : host);
-        if (pseudoHeaders.hasAuthority() && host != null && !authoritiesMatch(scheme, pseudoHeaders.authority(), host)) {
+        boolean compareAuthorities = pseudoHeaders.hasAuthority() && host != null;
+        // Keep the existing syntax check for a single field. Comparing two fields requires valid port numbers.
+        validateAuthority(scheme, hasAuthority ? pseudoHeaders.authority() : host,
+                          compareAuthorities ? MAX_PORT : Integer.MAX_VALUE);
+        if (compareAuthorities && !authoritiesMatch(scheme, pseudoHeaders.authority(), host)) {
             throw new Http2Exception(Http2ErrorCode.PROTOCOL, "Host header does not match :authority pseudo header");
         }
     }
@@ -675,7 +679,7 @@ public class Http2Headers {
         if (authority.equals(host)) {
             return true;
         }
-        validateAuthority(scheme, host);
+        validateAuthority(scheme, host, MAX_PORT);
         if (authority.indexOf('@') >= 0) {
             return false;
         }
@@ -686,7 +690,7 @@ public class Http2Headers {
         return authorityValue.host().equalsIgnoreCase(hostValue.host()) && authorityValue.port() == hostValue.port();
     }
 
-    private static void validateAuthority(String scheme, String authority) {
+    private static void validateAuthority(String scheme, String authority, int maxPort) {
         try {
             String hostAndPort = authority;
             int userInfoDelimiter = authority.lastIndexOf('@');
@@ -717,7 +721,7 @@ public class Http2Headers {
                         throw new IllegalArgumentException("Port is not numeric");
                     }
                     int digit = c - '0';
-                    if (port > (Integer.MAX_VALUE - digit) / 10) {
+                    if (port > (maxPort - digit) / 10) {
                         throw new IllegalArgumentException("Port is out of range");
                     }
                     port = port * 10 + digit;
