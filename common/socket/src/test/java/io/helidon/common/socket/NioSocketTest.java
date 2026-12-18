@@ -42,6 +42,19 @@ import static org.junit.jupiter.api.Assertions.assertEquals;
 public class NioSocketTest {
 
     @Test
+    void serverConnectionCheckPreservesPendingRequest() {
+        CapturingSocketChannel channel = new CapturingSocketChannel(8);
+        NioSocket socket = NioSocket.server(channel, "connection", "listener");
+        byte[] request = "Request".getBytes(StandardCharsets.US_ASCII);
+        channel.input = ByteBuffer.wrap(request);
+
+        socket.idle();
+        assertThat(socket.isConnected(), is(true));
+        assertThat(channel.readCalls, is(0));
+        assertThat(socket.get(), is(request));
+    }
+
+    @Test
     void activeConnectionCheckPreservesPendingInput() {
         CapturingSocketChannel channel = new CapturingSocketChannel(8);
         NioSocket socket = NioSocket.client(channel, "client");
