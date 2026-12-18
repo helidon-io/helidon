@@ -194,11 +194,12 @@ class OpenTelemetryMetricsHttpSemanticConventions implements AutoHttpMetricsProv
                 return;
             }
             AttributesBuilder attrBuilder = Attributes.builder();
+            Status status = resp.status();
 
             attrBuilder.put(AttributeKey.stringKey(HTTP_METHOD), httpMethod(prologue.method()))
                     .put(AttributeKey.stringKey(URL_SCHEME), req.requestedUri().scheme())
-                    .put(AttributeKey.stringKey(ERROR_TYPE), errorType(resp, exception))
-                    .put(AttributeKey.longKey(STATUS_CODE), resp.status().code())
+                    .put(AttributeKey.stringKey(ERROR_TYPE), errorType(req, status, exception))
+                    .put(AttributeKey.longKey(STATUS_CODE), status.code())
                     .put(AttributeKey.stringKey(SOCKET_NAME), req.listenerContext().config().name());
 
             req.matchingPattern().filter(route -> !route.isBlank())
@@ -220,11 +221,13 @@ class OpenTelemetryMetricsHttpSemanticConventions implements AutoHttpMetricsProv
             httpRequestDuration.record((endTime - startTime) / 1_000_000_000.0, attrBuilder.build());
         }
 
-        private String errorType(RoutingResponse resp, Exception exception) {
+        private String errorType(RoutingRequest request, Status status, Exception exception) {
             if (exception != null) {
                 return exception.getClass().getName();
             }
-            Status status = resp.status();
+            if (status.family() == Status.Family.SERVER_ERROR) {
+                return request.lastException().map(e -> e.getClass().getName()).orElse(status.codeText());
+            }
             return status.family() == Status.Family.SUCCESSFUL ? null : status.codeText();
         }
 

@@ -18,6 +18,7 @@ package io.helidon.observe.telemetry.tracing;
 
 import io.helidon.common.uri.UriInfo;
 import io.helidon.http.HeaderNames;
+import io.helidon.http.Status;
 import io.helidon.service.registry.Service;
 import io.helidon.tracing.Span;
 import io.helidon.tracing.config.SpanTracingConfig;
@@ -125,7 +126,11 @@ class OpenTelemetryTracingSemanticConventionsProvider implements TracingSemantic
         @Override
         public void beforeEnd(Span span) {
             commonBeforeEnd(span);
-            span.tag(HTTP_RESPONSE_STATUS_CODE, response.status().code());
+            Status status = response.status();
+            span.tag(HTTP_RESPONSE_STATUS_CODE, status.code());
+            if (status.family() == Status.Family.SERVER_ERROR) {
+                request.lastException().ifPresent(e -> span.tag(ERROR_TYPE, e.getClass().getName()));
+            }
         }
 
         @Override
