@@ -74,6 +74,7 @@ class Http2ServerResponse extends ServerResponseBase<Http2ServerResponse> {
     @Override
     public void handlerReturned(HandlerOutcome outcome) {
         filterErrorHandled |= outcome == HandlerOutcome.FILTER_ERROR_HANDLED;
+        stream.handlerReturned();
     }
 
     boolean filterErrorHandled() {

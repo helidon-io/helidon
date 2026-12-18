@@ -26,6 +26,7 @@ import java.util.List;
 import java.util.Optional;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.FutureTask;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
@@ -295,6 +296,81 @@ class Http2ServerStreamSniTest {
         assertThat("The same connection serves another stream", fixture.writer.headers.status(),
                    is(responseMode == ResponseMode.DIRECT_ERROR ? Status.NOT_FOUND_404 : Status.OK_200));
         assertThat("The completed next request needs no reset", fixture.writer.rstStreamCount, is(expectedResets.size()));
+    }
+
+    @ParameterizedTest
+    @CsvSource({"ROUTE, HANDLER_RETURN", "FILTER, HANDLER_RETURN", "FILTER_ERROR, HANDLER_RETURN",
+                "ROUTE, EMPTY_DATA", "ROUTE, DATA", "ROUTE, RESPONSE_END", "FILTER_ERROR, RESPONSE_END"})
+    void closedStreamReleasesDataBeforeEnclosingFilterReturns(ResponseSource source, LastEvent last) throws Exception {
+        var resumed = new CountDownLatch(1);
+        var release = new CompletableFuture<Void>();
+        var routing = HttpRouting.builder()
+                .addFilter((chain, _, _) -> {
+                    chain.proceed();
+                    resumed.countDown();
+                    release.join();
+                })
+                .addFilter((chain, _, response) -> {
+                    switch (source) {
+                    case FILTER_ERROR -> throw new ForbiddenException("Rejected request");
+                    case FILTER -> response.send();
+                    case ROUTE -> chain.proceed();
+                    }
+                })
+                .get("/", (_, response) -> response.send())
+                .build();
+        var fixture = new MappedErrorFixture(routing, new RecordingConnectionWriter(), new InboundDataBudget(1, 1));
+        fixture.writer.completeTerminalWrites = last != LastEvent.RESPONSE_END;
+        var first = fixture.stream(STREAM_ID);
+        first.prologue(PROLOGUE);
+        first.headers(headersWithAuthority("api.example.com", "1"), false);
+        if (last != LastEvent.DATA) {
+            queueOneByte(first, last != LastEvent.EMPTY_DATA);
+        }
+        var runner = new FutureTask<Void>(first, null);
+        Thread.ofVirtual().start(runner);
+        try {
+            assertThat("The enclosing filter resumed", resumed.await(5, TimeUnit.SECONDS), is(true));
+            if (last == LastEvent.DATA) {
+                queueOneByte(first, true);
+            } else if (last != LastEvent.HANDLER_RETURN) {
+                assertThat("Input remains queued until both sides close", fixture.budget.availableBytes(), is(0L));
+                if (last == LastEvent.EMPTY_DATA) {
+                    first.closeFromRemote();
+                } else {
+                    fixture.writer.completeTerminalWrite();
+                }
+            }
+            assertThat(first.streamState(), is(Http2StreamState.CLOSED));
+            var next = fixture.stream(3);
+            next.prologue(PROLOGUE);
+            next.headers(headersWithAuthority("api.example.com", "1"), false);
+            queueOneByte(next, true);
+            assertThat("The next upload fits the shared queue", fixture.writer.rstStreamCodes, is(List.of()));
+            assertThat(next.streamState(), is(Http2StreamState.HALF_CLOSED_REMOTE));
+            next.abortConnection();
+        } finally {
+            release.complete(null);
+            runner.get(5, TimeUnit.SECONDS);
+        }
+        assertThat(fixture.budget.availableFrames(), is(1));
+        assertThat(fixture.budget.availableBytes(), is(1L));
+    }
+
+    private enum ResponseSource {
+        ROUTE, FILTER, FILTER_ERROR
+    }
+
+    private enum LastEvent {
+        HANDLER_RETURN, EMPTY_DATA, DATA, RESPONSE_END
+    }
+
+    private static void queueOneByte(Http2ServerStream stream, boolean endStream) {
+        stream.flowControl().inbound().decrementWindowSize(1);
+        stream.data(Http2FrameHeader.create(1, Http2FrameTypes.DATA,
+                                            Http2Flag.DataFlags.create(endStream ? Http2Flag.END_OF_STREAM : 0),
+                                            stream.streamId()),
+                    BufferData.create(new byte[] {1}), endStream);
     }
 
     private enum ResponseMode {
@@ -2307,7 +2383,7 @@ class Http2ServerStreamSniTest {
         private final ConnectionContext context = connectionContext();
         private final Http2ConnectionStreams streams = new Http2ConnectionStreams();
         private final Http2StreamAdmissionGate gate = new Http2StreamAdmissionGate();
-        private final InboundDataBudget budget = new InboundDataBudget(16, 65536);
+        private final InboundDataBudget budget;
         private final Http2LocallyResetStreams resetTracker = new Http2LocallyResetStreams(2);
         private final Http2ConnectionChecks checks = mock(Http2ConnectionChecks.class);
         private final RecordingConnectionWriter writer;
@@ -2319,8 +2395,13 @@ class Http2ServerStreamSniTest {
         }
 
         private MappedErrorFixture(HttpRouting routing, RecordingConnectionWriter writer) {
+            this(routing, writer, new InboundDataBudget(16, 65536));
+        }
+
+        private MappedErrorFixture(HttpRouting routing, RecordingConnectionWriter writer, InboundDataBudget budget) {
             this.routing = routing;
             this.writer = writer;
+            this.budget = budget;
             writer.completeTerminalWrites = true;
             when(context.listenerContext().contentEncodingContext()).thenReturn(ContentEncodingContext.create());
             flowControl = ConnectionFlowControl.serverBuilder((_, _) -> { })

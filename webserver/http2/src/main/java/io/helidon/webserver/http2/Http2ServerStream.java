@@ -162,6 +162,7 @@ class Http2ServerStream extends Http2SubProtocolWriter implements Runnable, Http
     // must be volatile, as it is accessed both from connection thread and from stream thread
     private volatile Limit requestLimit;
     private volatile boolean routingInProgress;
+    private boolean handlerReturned;
     private boolean stopUploadAfterResponse;
     private boolean responsePublished;
     private volatile boolean routingInputReleased;
@@ -649,6 +650,7 @@ class Http2ServerStream extends Http2SubProtocolWriter implements Runnable, Http
                     } else {
                         if (state == Http2StreamState.HALF_CLOSED_LOCAL) {
                             state = Http2StreamState.CLOSED;
+                            releaseClosedInput();
                         } else {
                             state = Http2StreamState.HALF_CLOSED_REMOTE;
                         }
@@ -1026,6 +1028,7 @@ class Http2ServerStream extends Http2SubProtocolWriter implements Runnable, Http
             }
             // we need to notify that there is no data coming
             inboundData.finish();
+            releaseClosedInput();
         } finally {
             resetCompletionLock.unlock();
         }
@@ -1314,12 +1317,35 @@ class Http2ServerStream extends Http2SubProtocolWriter implements Runnable, Http
                 transportObservation.localEnd();
             }
             responsePublished |= successfullyPublished;
+            releaseClosedInput();
             releaseInput = claimRoutingInputRelease();
         } finally {
             resetCompletionLock.unlock();
         }
         if (releaseInput) {
             releaseRoutingInput();
+        }
+    }
+
+    void handlerReturned() {
+        if (!hasEntity) {
+            return;
+        }
+        resetCompletionLock.lock();
+        try {
+            handlerReturned = true;
+            releaseClosedInput();
+        } finally {
+            resetCompletionLock.unlock();
+        }
+    }
+
+    // Called under resetCompletionLock. The handler may read after sending its response.
+    // Once it returns and both sides have ended, enclosing filters must not pin the shared DATA budget.
+    private void releaseClosedInput() {
+        if (handlerReturned && responsePublished && state == Http2StreamState.CLOSED && !routingInputReleased) {
+            routingInputReleased = true;
+            abortInboundData();
         }
     }
 
