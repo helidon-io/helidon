@@ -16,8 +16,6 @@
 
 package io.helidon.http.http2;
 
-import java.net.URI;
-import java.net.URISyntaxException;
 import java.nio.charset.Charset;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
@@ -33,6 +31,7 @@ import java.util.function.Supplier;
 
 import io.helidon.common.Api;
 import io.helidon.common.buffers.BufferData;
+import io.helidon.common.uri.UriInfo;
 import io.helidon.common.uri.UriValidator;
 import io.helidon.http.Header;
 import io.helidon.http.HeaderName;
@@ -673,7 +672,18 @@ public class Http2Headers {
     }
 
     private static boolean authoritiesMatch(String scheme, String authority, String host) {
-        return authority.equals(host) || normalizeAuthority(scheme, authority).equals(normalizeAuthority(scheme, host));
+        if (authority.equals(host)) {
+            return true;
+        }
+        validateAuthority(scheme, host);
+        if (authority.indexOf('@') >= 0) {
+            return false;
+        }
+        // A registered name need not be a DNS name. An explicit port overrides the scheme default.
+        int defaultPort = defaultPort(scheme);
+        var authorityValue = UriInfo.builder().port(defaultPort).authority(authority);
+        var hostValue = UriInfo.builder().port(defaultPort).authority(host);
+        return authorityValue.host().equalsIgnoreCase(hostValue.host()) && authorityValue.port() == hostValue.port();
     }
 
     private static void validateAuthority(String scheme, String authority) {
@@ -734,35 +744,6 @@ public class Http2Headers {
             return closingBracket + 1;
         }
         throw new IllegalArgumentException("Invalid :authority pseudo header");
-    }
-
-    private static String normalizeAuthority(String scheme, String authority) {
-        try {
-            URI uri = new URI(scheme, authority, null, null, null);
-            String host = uri.getHost();
-            if (host == null) {
-                return authority.toLowerCase(Locale.ROOT);
-            }
-
-            int port = uri.getPort();
-            int defaultPort = defaultPort(scheme);
-            StringBuilder result = new StringBuilder();
-            String userInfo = uri.getUserInfo();
-            if (userInfo != null) {
-                result.append(userInfo).append('@');
-            }
-            if (host.indexOf(':') >= 0 && !host.startsWith("[")) {
-                result.append('[').append(host.toLowerCase(Locale.ROOT)).append(']');
-            } else {
-                result.append(host.toLowerCase(Locale.ROOT));
-            }
-            if (port != -1 && port != defaultPort) {
-                result.append(':').append(port);
-            }
-            return result.toString();
-        } catch (URISyntaxException e) {
-            return authority.toLowerCase(Locale.ROOT);
-        }
     }
 
     private static int defaultPort(String scheme) {
