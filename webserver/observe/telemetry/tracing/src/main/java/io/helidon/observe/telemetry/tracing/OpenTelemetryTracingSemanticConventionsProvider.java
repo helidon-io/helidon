@@ -129,7 +129,10 @@ class OpenTelemetryTracingSemanticConventionsProvider implements TracingSemantic
             Status status = response.status();
             span.tag(HTTP_RESPONSE_STATUS_CODE, status.code());
             if (status.family() == Status.Family.SERVER_ERROR) {
-                request.lastException().ifPresent(e -> span.tag(ERROR_TYPE, e.getClass().getName()));
+                request.lastException().ifPresent(e -> {
+                    span.tag(ERROR_TYPE, e.getClass().getName());
+                    span.status(Span.Status.ERROR);
+                });
             }
         }
 

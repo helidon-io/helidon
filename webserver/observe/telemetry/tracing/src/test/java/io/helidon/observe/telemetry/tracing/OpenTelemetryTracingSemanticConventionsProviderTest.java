@@ -89,6 +89,7 @@ class OpenTelemetryTracingSemanticConventionsProviderTest {
                                  is(503L)),
                 () -> assertThat("Error type", span.getAttributes().get(AttributeKey.stringKey("error.type")),
                                  is(IllegalStateException.class.getName())),
+                () -> assertThat("Span status", span.getStatus().getStatusCode(), is(StatusCode.ERROR)),
                 () -> assertThat("Exception events", span.getEvents(), hasSize(0)));
     }
 
