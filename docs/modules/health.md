@@ -549,6 +549,18 @@ item `server.features.observe.observers.health.exclude` to a comma-separated
 list of the health check names you want to exclude. The same table lists the
 name names for the built-in health checks.
 
+### Checks with the same path
+
+If several checks return the same `HealthCheck.path()`, the individual check
+endpoint uses the first matching check. The aggregate endpoint still runs all
+the checks.
+
+A directly built `HealthObserver` orders Java `ServiceLoader` providers by
+runtime weight, highest first. Providers with equal weights follow the service
+registry’s order, which can differ from Java’s discovery order. If two such
+providers supply checks for the same path, give the preferred provider a
+higher weight using `Weighted.weight()` or `@Weight`.
+
 ## Examples
 
 ### JSON Response Example
