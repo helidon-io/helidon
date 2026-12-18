@@ -767,6 +767,11 @@ public class Http2ClientStream implements Http2Stream, ReleasableResource {
             boolean trailerBlock = readState == ReadState.DATA || readState == ReadState.TRAILERS;
             try {
                 if (readState == ReadState.CONTINUE_100_HEADERS || readState == ReadState.HEADERS) {
+                    // RFC 9110 section 15 recommends treating out-of-range status codes as 5xx on receipt.
+                    Status status = headers.status();
+                    if (status != null && status.family() == Status.Family.OTHER) {
+                        headers.status(Status.INTERNAL_SERVER_ERROR_500);
+                    }
                     headers.validateResponse();
                     if (protocolConfig().validateResponseHeaders()) {
                         validateRegularHeaders(headers.httpHeaders());

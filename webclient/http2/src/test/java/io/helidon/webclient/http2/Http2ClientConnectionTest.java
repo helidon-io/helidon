@@ -310,6 +310,32 @@ class Http2ClientConnectionTest {
     }
 
     @ParameterizedTest
+    @CsvSource({"099, false", "099, true", "600, false", "600, true"})
+    void outOfRangeStatusReturnsInternalServerErrorWithBody(String value, boolean literalName) {
+        try (MockedConnectionTestContext test = new MockedConnectionTestContext()) {
+            test.offerInbound(settingsFrame(10));
+            Http2ClientConnection connection = test.createConnection(false);
+            Http2ClientStream stream = connection.createStream(STREAM_CONFIG);
+            try {
+                stream.writeHeaders(requestHeaders(), true);
+                BufferData block = BufferData.create(16);
+                writePseudoHeader(block, "status", value, literalName);
+                block.rewind();
+                byte[] body = "error".getBytes(StandardCharsets.UTF_8);
+                test.offerInbound(rawHeaderFrame(stream.streamId(), block, Http2Flag.END_OF_HEADERS),
+                                  dataFrame(stream.streamId(), body, true));
+
+                assertThat(stream.readHeaders(TEST_WAIT_TIMEOUT).status(), is(Status.INTERNAL_SERVER_ERROR_500));
+                assertThat(stream.read().readBytes(), is(body));
+                assertThat(stream.read().available(), is(0));
+            } finally {
+                stream.close();
+                connection.close();
+            }
+        }
+    }
+
+    @ParameterizedTest
     @CsvSource({"authority, example.com, false", "authority, example.com, true",
             "status, 0200, false", "status, 0200, true", "status, abc, false", "status, abc, true"})
     void invalidResponsePseudoHeaderResetsStreamAndPreservesHpackTable(String name,
@@ -328,13 +354,7 @@ class Http2ClientConnectionTest {
                 if (name.equals("authority")) {
                     block.write(0x88); // Indexed :status: 200.
                 }
-                block.write(literalName ? 0 : name.equals("authority") ? 1 : 8);
-                if (literalName) {
-                    block.write(name.length() + 1);
-                    block.writeAscii(":" + name);
-                }
-                block.write(value.length());
-                block.writeAscii(value);
+                writePseudoHeader(block, name, value, literalName);
                 block.write(0x40); // Literal with incremental indexing and a literal name.
                 block.write(6);
                 block.writeAscii("x-sync");
@@ -2554,6 +2574,18 @@ class Http2ClientConnectionTest {
                                                                                                | Http2Flag.END_OF_STREAM),
                                                           streamId);
         return new Http2FrameData(header, data);
+    }
+
+    private static void writePseudoHeader(BufferData block, String name, String value, boolean literalName) {
+        if (literalName) {
+            block.write(0);
+            block.write(name.length() + 1);
+            block.writeAscii(":" + name);
+        } else {
+            block.write(name.equals("authority") ? 1 : 8);
+        }
+        block.write(value.length());
+        block.writeAscii(value);
     }
 
     private static Http2FrameData rawHeaderFrame(int streamId, BufferData data) {
