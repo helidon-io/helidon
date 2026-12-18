@@ -23,6 +23,7 @@ import io.helidon.config.Config;
 import io.helidon.config.ConfigSources;
 import io.helidon.health.HealthCheck;
 import io.helidon.health.HealthCheckResponse;
+import io.helidon.health.checks.HeapMemoryHealthCheck;
 import io.helidon.health.spi.HealthCheckProvider;
 import io.helidon.service.registry.ServiceRegistryConfig;
 import io.helidon.service.registry.ServiceRegistryManager;
@@ -34,6 +35,7 @@ import org.junit.jupiter.api.parallel.Execution;
 import org.junit.jupiter.api.parallel.ExecutionMode;
 
 import static org.hamcrest.CoreMatchers.hasItem;
+import static org.hamcrest.CoreMatchers.is;
 import static org.hamcrest.MatcherAssert.assertThat;
 import static org.hamcrest.Matchers.contains;
 import static org.hamcrest.Matchers.empty;
@@ -75,6 +77,38 @@ class HealthObserveProviderRegistryTest {
 
         var configured = HealthObserver.builder().config(Config.empty()).build();
         assertThat(configured.all().stream().map(HealthCheck::name).toList(), contains("application-provider"));
+    }
+
+    @Test
+    void directObserverPreservesExplicitConfigForBuiltInChecks() {
+        String threshold = HeapMemoryHealthCheck.CONFIG_KEY_THRESHOLD_PERCENT;
+        Config supplied = Config.just(ConfigSources.create(Map.of(threshold, "100")));
+        Services.set(Config.class, Config.just(ConfigSources.create(Map.of(threshold, "0"))));
+
+        assertThat(heapStatus(HealthObserver.builder().config(supplied).build()), is(HealthCheckResponse.Status.UP));
+        assertThat(heapStatus(HealthObserver.builder().build()), is(HealthCheckResponse.Status.DOWN));
+    }
+
+    @Test
+    void directObserverUsesSeparateConfigForJavaAndRegistryProviders() {
+        String threshold = HeapMemoryHealthCheck.CONFIG_KEY_THRESHOLD_PERCENT;
+        Config root = Config.just(ConfigSources.create(Map.of("check-name", "registry-check", threshold, "100")));
+        Config supplied = Config.just(ConfigSources.create(Map.of(threshold, "100", "health." + threshold, "0")));
+        HealthCheckProvider provider = config -> List.of(healthCheck(config.get("check-name").asString().orElseThrow()));
+        var manager = ServiceRegistryManager.create(ServiceRegistryConfig.builder()
+                .discoverServices(false)
+                .putContractInstance(Config.class, root)
+                .putContractInstance(HealthCheckProvider.class, provider)
+                .build());
+        try {
+            Services.registry(manager.registry());
+            var observer = HealthObserver.builder().config(supplied.get("health")).build();
+            assertThat(observer.all().stream().map(HealthCheck::name).toList(), hasItem("registry-check"));
+            assertThat(heapStatus(observer), is(HealthCheckResponse.Status.DOWN));
+            assertThat(heapStatus(HealthObserver.builder().build()), is(HealthCheckResponse.Status.UP));
+        } finally {
+            manager.shutdown();
+        }
     }
 
     @Test
@@ -208,6 +242,15 @@ class HealthObserveProviderRegistryTest {
         } finally {
             manager.shutdown();
         }
+    }
+
+    private static HealthCheckResponse.Status heapStatus(HealthObserver observer) {
+        return observer.all().stream()
+                .filter(HeapMemoryHealthCheck.class::isInstance)
+                .findFirst()
+                .orElseThrow()
+                .call()
+                .status();
     }
 
     private static HealthCheck healthCheck(String name) {

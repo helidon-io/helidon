@@ -55,7 +55,7 @@ public class HealthObserver implements Observer, RuntimeType.Api<HealthObserverC
     private HealthObserver(HealthObserverConfig config) {
         this(config,
              () -> Services.first(Config.class).or(config::config).map(Config::root).orElseGet(Config::empty),
-             HealthObserver::loadHealthCheckProviders,
+             () -> loadHealthCheckProviders(config),
              () -> Services.all(HealthCheck.class));
     }
 
@@ -159,7 +159,7 @@ public class HealthObserver implements Observer, RuntimeType.Api<HealthObserverC
         return Collections.unmodifiableList(all);
     }
 
-    private static List<HealthCheckProvider> loadHealthCheckProviders() {
+    private static List<HealthCheckProvider> loadHealthCheckProviders(HealthObserverConfig config) {
         var registry = GlobalServiceRegistry.registry();
         var providers = registry.all(HealthCheckProvider.class);
         if (providers.isEmpty()) {
@@ -181,19 +181,36 @@ public class HealthObserver implements Observer, RuntimeType.Api<HealthObserverC
                 .useSystemServiceLoader(false);
         bridged.forEach(loader::addService);
         var ordered = loader.build().asList();
-        return bridged.size() == providers.size() ? ordered : mergeProviders(providers, bridged, ordered);
+        if (bridged.size() == providers.size()) {
+            return withObserverConfig(ordered, config);
+        }
+        return mergeProviders(providers, bridged, ordered, config);
+    }
+
+    private static List<HealthCheckProvider> withObserverConfig(List<HealthCheckProvider> providers,
+                                                                HealthObserverConfig config) {
+        // Java providers historically received the exact node supplied to the observer builder.
+        // Adapt them only after exclusions and ordering have used the original instances.
+        if (config.config().isEmpty()) {
+            return providers;
+        }
+        Config supplied = config.config().get();
+        return providers.stream()
+                .<HealthCheckProvider>map(provider -> _ -> provider.healthChecks(supplied))
+                .toList();
     }
 
     private static List<HealthCheckProvider> mergeProviders(List<HealthCheckProvider> providers,
                                                             List<HealthCheckProvider> bridged,
-                                                            List<HealthCheckProvider> ordered) {
+                                                            List<HealthCheckProvider> ordered,
+                                                            HealthObserverConfig config) {
         // Count registrations by identity. A native provider can have the same class as a bridged one,
         // and several factories can return the same instance.
         var remaining = new IdentityHashMap<HealthCheckProvider, Integer>();
         bridged.forEach(provider -> remaining.merge(provider, 1, Integer::sum));
         Set<HealthCheckProvider> enabled = Collections.newSetFromMap(new IdentityHashMap<>());
         enabled.addAll(ordered);
-        var orderedProviders = ordered.iterator();
+        var orderedProviders = withObserverConfig(ordered, config).iterator();
         List<HealthCheckProvider> result = new ArrayList<>(providers.size());
         for (var provider : providers) {
             int count = remaining.getOrDefault(provider, 0);

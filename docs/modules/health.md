@@ -363,7 +363,7 @@ statuses:
 <th>Built-in health check</th>
 <th>Health check name</th>
 <th>Javadoc</th>
-<th>Config properties (within <code>server.features.observe.observers.health</code>)</th>
+<th>Configuration key</th>
 <th>Default config value</th>
 </tr>
 </thead>
@@ -533,8 +533,16 @@ kubectl get event --field-selector involvedObject.name=${POD_NAME} # <2>
 
 ## Configuration
 
-Built-in health checks can be configured using the config property keys
-described in this [table](#built-in-health-checks).
+When you call `HealthObserver.builder().config(config)`, providers discovered
+through Java’s `ServiceLoader`, including the built-in provider, read settings
+from the exact node you pass. Set the [built-in check keys](#built-in-health-checks)
+relative to that node. If you omit `config`, these providers use the application
+registry’s root configuration.
+
+Providers registered only in the application registry use its root configuration
+even when you pass a node to the observer builder. If the registry has no
+`Config` service, they use the root of the supplied configuration, or an empty
+configuration if you supplied none.
 
 Further, you can suppress one or more health checks by setting the configuration
 item `server.features.observe.observers.health.exclude` to a comma-separated
