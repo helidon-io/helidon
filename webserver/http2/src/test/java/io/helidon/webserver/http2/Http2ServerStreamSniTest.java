@@ -104,6 +104,7 @@ import static org.mockito.Mockito.doAnswer;
 import static org.mockito.Mockito.doThrow;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.never;
+import static org.mockito.Mockito.spy;
 import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.verifyNoInteractions;
@@ -515,6 +516,38 @@ class Http2ServerStreamSniTest {
                         BufferData.create(new byte[2]), false);
         }
         }
+    }
+
+    @Test
+    void uploadStopsDuringTrailerClassification() {
+        var fixture = new MappedErrorFixture(rejectingFilterRouting());
+        var stream = spy(fixture.stream(STREAM_ID));
+        stream.prologue(PROLOGUE);
+        stream.headers(headersWithAuthority("api.example.com"), false);
+        doAnswer(invocation -> {
+            boolean discard = (boolean) invocation.callRealMethod();
+            // Complete the filter rejection just after the reader samples the discard flag.
+            stream.run();
+            return discard;
+        }).doCallRealMethod().when(stream).discardsInboundAfterReset();
+
+        assertThat(stream.headerDisposition(), is(Http2ServerStream.HeaderDisposition.TRAILERS));
+        assertThat(fixture.writer.rstStreamCodes, is(List.of(Http2ErrorCode.NO_ERROR)));
+        assertThat(fixture.resetTracker.contains(STREAM_ID), is(true));
+        assertThat(stream.headerDisposition(), is(Http2ServerStream.HeaderDisposition.DISCARD));
+        stream.closeFromRemote();
+        assertThat(fixture.resetTracker.contains(STREAM_ID), is(false));
+    }
+
+    @Test
+    void peerResetStillRejectsHeaders() {
+        var fixture = new MappedErrorFixture(HttpRouting.empty());
+        var stream = fixture.stream(STREAM_ID);
+        stream.headers(headersWithAuthority("api.example.com"), false);
+        stream.rstStream(new Http2RstStream(Http2ErrorCode.CANCEL));
+
+        Http2Exception failure = assertThrows(Http2Exception.class, stream::headerDisposition);
+        assertThat(failure.code(), is(Http2ErrorCode.STREAM_CLOSED));
     }
 
     @Test

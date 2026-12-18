@@ -282,21 +282,20 @@ class Http2ServerStream extends Http2SubProtocolWriter implements Runnable, Http
         }
     }
 
-    /**
-     * Check if headers can be received on this stream.
-     * This method is called from connection thread.
-     *
-     * @return true if headers are receivable as trailers
-     * @throws Http2Exception in case headers cannot be received.
-     */
-    public boolean checkHeadersReceivable() throws Http2Exception {
-        return switch (state) {
-        case IDLE -> false;
-        case OPEN, HALF_CLOSED_LOCAL -> true;
+    HeaderDisposition headerDisposition() {
+        // A local reset publishes the discard flag before closing the stream. Read the volatile fields
+        // in reverse order so a concurrent reset cannot pair an earlier false flag with CLOSED.
+        Http2StreamState currentState = state;
+        if (discardsInboundAfterReset()) {
+            return HeaderDisposition.DISCARD;
+        }
+        return switch (currentState) {
+        case IDLE -> HeaderDisposition.INITIAL;
+        case OPEN, HALF_CLOSED_LOCAL -> HeaderDisposition.TRAILERS;
         case HALF_CLOSED_REMOTE, CLOSED -> throw new Http2Exception(Http2ErrorCode.STREAM_CLOSED,
-                "Stream " + streamId + " received headers when stream is " + state);
+                "Stream " + streamId + " received headers when stream is " + currentState);
         case RESERVED_LOCAL, RESERVED_REMOTE -> throw new Http2Exception(Http2ErrorCode.INTERNAL,
-                "Unknown stream state, streamId: " + streamId + ", state: " + state);
+                "Unknown stream state, streamId: " + streamId + ", state: " + currentState);
         };
     }
 
@@ -2125,6 +2124,12 @@ class Http2ServerStream extends Http2SubProtocolWriter implements Runnable, Http
         if (transportObservation != null) {
             transportObservation.requestFailed();
         }
+    }
+
+    enum HeaderDisposition {
+        INITIAL,
+        TRAILERS,
+        DISCARD
     }
 
     enum ResetReason {

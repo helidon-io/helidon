@@ -23,6 +23,7 @@ import java.time.Duration;
 import java.time.ZonedDateTime;
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.Collections;
 import java.util.List;
 import java.util.Optional;
 import java.util.Queue;
@@ -52,6 +53,7 @@ import io.helidon.http.HeaderNames;
 import io.helidon.http.HeaderValues;
 import io.helidon.http.HttpPrologue;
 import io.helidon.http.Method;
+import io.helidon.http.NotFoundException;
 import io.helidon.http.Status;
 import io.helidon.http.WritableHeaders;
 import io.helidon.http.encoding.ContentEncodingContext;
@@ -83,11 +85,14 @@ import io.helidon.webserver.ProxyProtocolData;
 import io.helidon.webserver.Router;
 import io.helidon.webserver.ServerConnectionException;
 import io.helidon.webserver.WebServer;
+import io.helidon.webserver.http.DirectHandlers;
 import io.helidon.webserver.http.HttpRouting;
 import io.helidon.webserver.http2.spi.Http2SubProtocolSelector;
 import io.helidon.webserver.http2.spi.SubProtocolResult;
 
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 
 import static java.nio.charset.StandardCharsets.US_ASCII;
 import static org.hamcrest.CoreMatchers.instanceOf;
@@ -659,6 +664,105 @@ class Http2ConnectionTest {
         Http2GoAway goAway = Http2GoAway.create(BufferData.create(payloadBytes));
         assertThat(goAway.errorCode(), is(Http2ErrorCode.REFUSED_STREAM));
         assertThat(goAway.lastStreamId(), is(1));
+    }
+
+    @Test
+    void droppedTrailersSurviveResetHistoryEviction() throws InterruptedException {
+        // Fill the history so the last rejection evicts stream 1 between the fragments.
+        assertTrailersAcrossUploadStop(64, false);
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void uploadStopsDuringRequestTrailers(boolean padded) throws InterruptedException {
+        // Stream 1 is still active when its trailer HEADERS arrive.
+        assertTrailersAcrossUploadStop(0, padded);
+    }
+
+    private static void assertTrailersAcrossUploadStop(int priorResets, boolean padded) throws InterruptedException {
+        Http2Config config = Http2Config.builder()
+                .maxConcurrentStreams(64)
+                .maxRapidResets(64)
+                .sendErrorDetails(true)
+                .build();
+        Queue<byte[]> input = new ConcurrentLinkedQueue<>();
+        for (int i = 0; i <= priorResets; i++) {
+            input.add(uploadHeadersFrame(2 * i + 1, false));
+        }
+
+        // Literal with incremental indexing, indexed name 17 (accept-language), value "en".
+        byte[] fragment = padded ? new byte[] {1, 0x51, 2, 0} : new byte[] {0x51, 2};
+        int flags = Http2Flag.END_OF_STREAM | (padded ? Http2Flag.PADDED : 0);
+        byte[] trailers = frameBytes(new Http2FrameData(
+                Http2FrameHeader.create(fragment.length, Http2FrameTypes.HEADERS, Http2Flag.HeaderFlags.create(flags), 1),
+                BufferData.create(fragment)));
+        byte[] continuation = frameBytes(new Http2FrameData(
+                Http2FrameHeader.create(2, Http2FrameTypes.CONTINUATION,
+                                        Http2Flag.ContinuationFlags.create(Http2Flag.END_OF_HEADERS), 1),
+                BufferData.create("en")));
+        input.add(trailers);
+        input.add(continuation);
+        input.add(uploadHeadersFrame(2 * priorResets + 3, true));
+        input.add(frameBytes(new Http2GoAway(0, Http2ErrorCode.NO_ERROR, "")
+                                     .toFrameData(Http2Settings.builder().build(), 0, Http2Flag.NoFlags.create())));
+
+        // Complete the last rejection between the fragments without interleaving frames.
+        List<Http2ErrorCode> resets = new ArrayList<>();
+        ConnectionContext ctx = runnableConnectionContext(input);
+        AtomicReference<Runnable> deferred = new AtomicReference<>();
+        ExecutorService executor = ctx.executor();
+        doAnswer(invocation -> {
+            Runnable task = invocation.getArgument(0);
+            if (input.peek() == trailers) {
+                deferred.set(task);
+            } else {
+                task.run();
+            }
+            return null;
+        }).when(executor).submit(any(Runnable.class));
+        when(ctx.dataReader()).thenReturn(DataReader.create(() -> {
+            byte[] frame = input.poll();
+            if (frame == continuation) {
+                assertThat("Resets before the last rejection", resets.size(), is(priorResets));
+                deferred.get().run();
+                assertThat(resets, is(Collections.nCopies(priorResets + 1, Http2ErrorCode.NO_ERROR)));
+            }
+            return frame;
+        }));
+        ListenerContext listener = ctx.listenerContext();
+        when(listener.mediaContext()).thenReturn(MediaContext.create());
+        when(listener.directHandlers()).thenReturn(DirectHandlers.create());
+        when(listener.contentEncodingContext()).thenReturn(ContentEncodingContext.create());
+        List<String> languages = new ArrayList<>();
+        HttpRouting.Builder routing = HttpRouting.builder()
+                .addFilter((chain, req, res) -> {
+                    if (!req.headers().contains(HeaderNames.ACCEPT_LANGUAGE)) {
+                        throw new NotFoundException("Rejected by filter");
+                    }
+                    chain.proceed();
+                })
+                .post("/", (req, res) -> {
+                    req.headers().first(HeaderNames.ACCEPT_LANGUAGE).ifPresent(languages::add);
+                    res.send();
+                });
+        when(ctx.router()).thenReturn(Router.builder().addRouting(routing).build());
+
+        List<Http2GoAway> errors = new ArrayList<>();
+        DataWriter writer = ctx.dataWriter();
+        doAnswer(invocation -> {
+            BufferData data = invocation.<BufferData>getArgument(0).copy();
+            Http2FrameHeader sent = Http2FrameHeader.create(data);
+            if (sent.type() == Http2FrameType.RST_STREAM) {
+                resets.add(Http2RstStream.create(data).errorCode());
+            } else if (sent.type() == Http2FrameType.GO_AWAY) {
+                errors.add(Http2GoAway.create(data));
+            }
+            return null;
+        }).when(writer).writeNow(any(BufferData.class));
+        Http2Connection connection = new Http2Connection(ctx, config, List.of());
+        connection.handle(FixedLimit.create());
+        assertThat(errors, is(List.of()));
+        assertThat(languages, contains("en"));
     }
 
     @Test
@@ -1444,6 +1548,24 @@ class Http2ConnectionTest {
         Limit limit = mock(Limit.class);
         doThrow(new IllegalStateException("connection limit used")).when(limit).tryAcquireOutcome(true);
         return limit;
+    }
+
+    private static byte[] uploadHeadersFrame(int streamId, boolean followUp) {
+        BufferData data = BufferData.growing(32);
+        data.write(0x83); // :method POST
+        data.write(0x86); // :scheme http
+        data.write(0x84); // :path /
+        data.write(0x01); // :authority without indexing
+        data.write(9);
+        data.write("localhost".getBytes(US_ASCII));
+        int flags = Http2Flag.END_OF_HEADERS;
+        if (followUp) {
+            data.write(0xbe); // Dynamic index 62, inserted by the discarded trailers
+            flags |= Http2Flag.END_OF_STREAM;
+        }
+        return frameBytes(new Http2FrameData(
+                Http2FrameHeader.create(data.available(), Http2FrameTypes.HEADERS, Http2Flag.HeaderFlags.create(flags), streamId),
+                data));
     }
 
     private static byte[] requestHeadersFrame() {

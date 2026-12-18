@@ -101,12 +101,17 @@ final class Http2LocallyResetStreams implements Http2ServerStream.LocallyResetSt
     }
 
     boolean contains(int streamId) {
+        return discardState(streamId) != null;
+    }
+
+    Http2ServerStream.LocallyResetStreamState discardState(int streamId) {
         if (empty) {
-            return false;
+            return null;
         }
         lock.lock();
         try {
-            return streams.containsKey(streamId) || recentUploadStops.containsKey(streamId);
+            StreamState current = streams.get(streamId);
+            return current == null ? recentUploadStops.get(streamId) : current.discardState;
         } finally {
             lock.unlock();
         }
@@ -139,23 +144,8 @@ final class Http2LocallyResetStreams implements Http2ServerStream.LocallyResetSt
     }
 
     boolean discardData(int streamId, int length) {
-        lock.lock();
-        try {
-            var state = discardState(streamId);
-            return state == null || state.discardData(length);
-        } finally {
-            lock.unlock();
-        }
-    }
-
-    boolean discardHeaders(int streamId, long length) {
-        lock.lock();
-        try {
-            var state = discardState(streamId);
-            return state == null || state.discardHeaders(length);
-        } finally {
-            lock.unlock();
-        }
+        var state = discardState(streamId);
+        return state == null || state.discardData(length);
     }
 
     private boolean complete(int streamId, boolean local) {
@@ -217,11 +207,6 @@ final class Http2LocallyResetStreams implements Http2ServerStream.LocallyResetSt
         if (completedStreams.size() > maxTracked) {
             completedStreams.remove(completedStreams.keySet().iterator().next());
         }
-    }
-
-    private Http2ServerStream.LocallyResetStreamState discardState(int streamId) {
-        StreamState current = streams.get(streamId);
-        return current == null ? recentUploadStops.get(streamId) : current.discardState;
     }
 
     private record StreamState(Http2ServerStream.ResetReason reason,

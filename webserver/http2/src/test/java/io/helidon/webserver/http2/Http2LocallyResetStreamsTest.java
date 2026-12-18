@@ -160,12 +160,12 @@ class Http2LocallyResetStreamsTest {
     void retainedApplicationHistoryPreservesLateHeaderBudget() {
         var streams = new Http2LocallyResetStreams(2);
         streams.add(1, new Http2ServerStream.LocallyResetStreamState(8, 8), APPLICATION_RESPONSE);
-        assertThat(streams.discardHeaders(1, 4), is(true));
+        assertThat(streams.discardState(1).discardHeaders(4), is(true));
 
         streams.localComplete(1);
 
-        assertThat(streams.discardHeaders(1, 4), is(true));
-        assertThat(streams.discardHeaders(1, 1), is(false));
+        assertThat(streams.discardState(1).discardHeaders(4), is(true));
+        assertThat(streams.discardState(1).discardHeaders(1), is(false));
     }
 
     @Test
