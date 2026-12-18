@@ -48,7 +48,7 @@ public class HealthObserver implements Observer, RuntimeType.Api<HealthObserverC
 
     private HealthObserver(HealthObserverConfig config) {
         this(config,
-             () -> config.config().orElseGet(Config::empty),
+             () -> Services.first(Config.class).or(config::config).map(Config::root).orElseGet(Config::empty),
              () -> Services.all(HealthCheckProvider.class),
              () -> Services.all(HealthCheck.class));
     }

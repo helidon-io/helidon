@@ -64,6 +64,38 @@ class HealthObserveProviderRegistryTest {
     }
 
     @Test
+    void directObserverPassesApplicationConfigToProviders() {
+        Config root = Config.just(ConfigSources.create(Map.of("check-name", "application-provider")));
+        Services.set(Config.class, root);
+        HealthCheckProvider provider = config -> List.of(healthCheck(config.get("check-name").asString().orElseThrow()));
+        Services.set(HealthCheckProvider.class, provider);
+
+        var observer = HealthObserver.builder().build();
+        assertThat(observer.all().stream().map(HealthCheck::name).toList(), contains("application-provider"));
+
+        var configured = HealthObserver.builder().config(Config.empty()).build();
+        assertThat(configured.all().stream().map(HealthCheck::name).toList(), contains("application-provider"));
+    }
+
+    @Test
+    void directObserverUsesBuilderConfigRootWhenRegistryHasNoConfig() {
+        Config root = Config.just(ConfigSources.create(Map.of("check-name", "root-check", "health.details", "true")));
+        HealthCheckProvider provider = config -> List.of(healthCheck(config.get("check-name").asString().orElseThrow()));
+        var manager = ServiceRegistryManager.create(ServiceRegistryConfig.builder()
+                .discoverServices(false)
+                .discoverServicesFromServiceLoader(false)
+                .putContractInstance(HealthCheckProvider.class, provider)
+                .build());
+        try {
+            Services.registry(manager.registry());
+            var observer = HealthObserver.builder().config(root.get("health")).build();
+            assertThat(observer.all().stream().map(HealthCheck::name).toList(), contains("root-check"));
+        } finally {
+            manager.shutdown();
+        }
+    }
+
+    @Test
     void directObserverFindsLegacyChecksOnce() {
         var names = HealthObserver.builder().build().all().stream().map(HealthCheck::name).toList();
         assertThat(names.stream().filter("heapMemory"::equals).toList(), contains("heapMemory"));
