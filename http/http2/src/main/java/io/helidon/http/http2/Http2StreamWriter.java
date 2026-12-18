@@ -1,5 +1,5 @@
 /*
- * Copyright (c) 2022, 2023 Oracle and/or its affiliates.
+ * Copyright (c) 2022, 2026 Oracle and/or its affiliates.
  *
  * Licensed under the Apache License, Version 2.0 (the "License");
  * you may not use this file except in compliance with the License.
@@ -18,6 +18,12 @@ package io.helidon.http.http2;
 
 /**
  * Writer for a single stream.
+ * <p>
+ * The writer may consume a DATA payload in parts as flow-control credit becomes available.
+ * Until the write returns or throws, the caller must not modify or reuse the payload buffer, its components,
+ * or their backing storage. The writer may advance the buffers' read positions.
+ * Buffer implementations, including delegates, must use destination arrays only to complete the current
+ * {@code read} call and must not retain them.
  */
 public interface Http2StreamWriter {
     /**

@@ -43,14 +43,13 @@ import io.helidon.common.socket.SocketContext;
 
 /**
  * HTTP/2 connection writer.
+ * The DATA buffer requirements of {@link Http2StreamWriter} apply to all DATA writes.
  */
 public class Http2ConnectionWriter implements Http2StreamWriter {
     private static final int DEFAULT_HEADER_TABLE_SIZE = Http2Setting.HEADER_TABLE_SIZE.defaultValue().intValue();
     private static final int NO_PENDING_HEADER_TABLE_SIZE = -1;
     private static final Runnable NO_OP = () -> { };
     private static final int NO_RESET_STREAM = -1;
-    // Only the built-in fixed buffer is trusted here to fill a fragment without retaining the read destination.
-    private static final Class<? extends BufferData> FIXED_BUFFER_TYPE = BufferData.create(0).getClass();
     private static final VarHandle STREAMS;
 
     static {
@@ -972,10 +971,9 @@ public class Http2ConnectionWriter implements Http2StreamWriter {
                                   Consumer<? super T> beforeCut,
                                   Consumer<? super T> beforeFinalFrame) {
         int written = 0;
-        // split returns the original frame when it fits, otherwise it copies every fragment before publication.
+        // Only a split creates new payload arrays. The source must not retain the read destinations.
         for (Http2FrameData part : frame.split(dataFragmentSize(flowControl))) {
-            boolean ownedFragment = part != frame && frame.data().getClass() == FIXED_BUFFER_TYPE;
-            written += writeFragment(part, ownedFragment, flowControl, observer, context, beforeCut, beforeFinalFrame);
+            written += writeFragment(part, part != frame, flowControl, observer, context, beforeCut, beforeFinalFrame);
         }
         return written;
     }
@@ -1065,9 +1063,8 @@ public class Http2ConnectionWriter implements Http2StreamWriter {
                         completed = true;
                         break;
                     } else if (splitFrames.length == 2) {
-                        // The native cut reads the prefix from the current buffer, including after a credit retry.
-                        boolean ownedPrefix = nativeFlowControl != null && currFrame.data().getClass() == FIXED_BUFFER_TYPE;
-                        noLockWriteData(splitFrames[0], flowControl, ownedPrefix);
+                        // The native cut copies the prefix into a fresh array owned by the writer.
+                        noLockWriteData(splitFrames[0], flowControl, nativeFlowControl != null);
                         written += Http2FrameHeader.LENGTH + splitFrames[0].header().length();
                         connectionWakeupPending = false;
                     }

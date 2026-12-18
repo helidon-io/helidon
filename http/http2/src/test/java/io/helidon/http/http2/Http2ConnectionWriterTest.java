@@ -686,9 +686,8 @@ class Http2ConnectionWriterTest {
         AtomicInteger completed = new AtomicInteger();
         BufferData received = BufferData.create(expected.length);
         doAnswer(invocation -> {
-            // All fragments must already be isolated from the caller when the first write starts.
+            // Splitting consumes the source before publishing the first fragment.
             assertThat(source.available(), is(0));
-            Arrays.fill(bytes, (byte) 99);
             BufferData wire = invocation.getArgument(0);
             Http2FrameHeader sent = Http2FrameHeader.create(wire);
             assertThat(sent.streamId(), is(1));
@@ -720,16 +719,10 @@ class Http2ConnectionWriterTest {
     @ParameterizedTest
     @CsvSource({"2, 4", "4, 2"})
     @Timeout(10)
-    void customSourceCannotChangePublishedFragments(int frameSize, int credit) {
+    void customSourceSuppliesCompleteFragmentsAndPrefixes(int frameSize, int credit) {
         byte[] payload = {1, 2, 3, 4};
         BufferData input = BufferData.create(payload);
         BufferData source = mock(BufferData.class, delegatesTo(input));
-        AtomicReference<byte[]> firstDestination = new AtomicReference<>();
-        doAnswer(invocation -> {
-            byte[] destination = invocation.getArgument(0);
-            firstDestination.compareAndSet(null, destination);
-            return input.read(destination);
-        }).when(source).read(any(byte[].class));
 
         ConnectionFlowControl connection = ConnectionFlowControl.serverBuilder((id, update) -> { })
                 .blockTimeout(Duration.ofDays(1))
@@ -740,10 +733,10 @@ class Http2ConnectionWriterTest {
         DataWriter transport = mock(DataWriter.class);
         BufferData received = BufferData.create(payload.length);
         doAnswer(invocation -> {
-            // Both a frame split and a partial-credit cut pass a destination array to the source.
-            firstDestination.get()[0] = 99;
             BufferData wire = invocation.getArgument(0);
-            wire.skip(Http2FrameHeader.LENGTH);
+            Http2FrameHeader sent = Http2FrameHeader.create(wire);
+            assertThat(sent.length(), is(2));
+            assertThat(wire.available(), is(sent.length()));
             received.write(wire.readBytes());
             outbound.incrementStreamWindowSize(payload.length);
             return null;
@@ -752,6 +745,7 @@ class Http2ConnectionWriterTest {
         Http2FrameHeader header = Http2FrameHeader.create(payload.length, Http2FrameTypes.DATA,
                                                           Http2Flag.DataFlags.create(Http2Flag.END_OF_STREAM), 1);
         writer.writeData(new Http2FrameData(header, source), outbound);
+        assertThat(input.available(), is(0));
         assertThat(received.readBytes(), is(payload));
     }
 
