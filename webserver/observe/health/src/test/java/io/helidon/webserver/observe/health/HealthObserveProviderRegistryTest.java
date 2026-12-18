@@ -66,6 +66,29 @@ class HealthObserveProviderRegistryTest {
     }
 
     @Test
+    void managedObserverUsesProviderReplacedAfterInjection() {
+        var manager = ServiceRegistryManager.create(ServiceRegistryConfig.builder()
+                .discoverServices(false)
+                .addServiceDescriptor(HealthObserveProvider__ServiceDescriptor.INSTANCE)
+                .putContractInstance(Config.class, Config.empty())
+                .build());
+        try {
+            var registry = manager.registry();
+            Services.registry(registry);
+            var provider = registry.get(HealthObserveProvider.class);
+            HealthCheck replacement = healthCheck("replacement");
+            Services.set(HealthCheckProvider.class, _ -> List.of(replacement));
+
+            var explicit = (HealthObserver) provider.create(Config.empty(), "explicit", registry);
+            var owned = (HealthObserver) provider.create(Config.empty(), "owned");
+            assertThat(explicit.all(), contains(replacement));
+            assertThat(owned.all(), contains(replacement));
+        } finally {
+            manager.shutdown();
+        }
+    }
+
+    @Test
     void directObserverPassesApplicationConfigToProviders() {
         Config root = Config.just(ConfigSources.create(Map.of("check-name", "application-provider")));
         Services.set(Config.class, root);

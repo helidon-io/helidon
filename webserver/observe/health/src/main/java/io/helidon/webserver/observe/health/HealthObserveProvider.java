@@ -16,10 +16,7 @@
 
 package io.helidon.webserver.observe.health;
 
-import java.util.List;
 import java.util.Objects;
-import java.util.function.Function;
-import java.util.function.Supplier;
 
 import io.helidon.common.Api;
 import io.helidon.config.Config;
@@ -38,7 +35,6 @@ import io.helidon.webserver.observe.spi.Observer;
 @Api.Internal
 public class HealthObserveProvider implements ObserveProvider {
     private final ServiceRegistry owner;
-    private final Function<HealthObserverConfig, HealthObserver> observerFactory;
 
     /**
      * Required public constructor for {@link java.util.ServiceLoader}.
@@ -46,16 +42,11 @@ public class HealthObserveProvider implements ObserveProvider {
     @Api.Internal
     public HealthObserveProvider() {
         this.owner = null;
-        this.observerFactory = HealthObserver::create;
     }
 
     @Service.Inject
-    HealthObserveProvider(ServiceRegistry owner,
-                          Supplier<Config> rootConfig,
-                          Supplier<List<HealthCheckProvider>> providers,
-                          Supplier<List<HealthCheck>> checks) {
+    HealthObserveProvider(ServiceRegistry owner) {
         this.owner = owner;
-        this.observerFactory = config -> new HealthObserver(config, rootConfig, providers, checks);
     }
 
     @Override
@@ -65,19 +56,20 @@ public class HealthObserveProvider implements ObserveProvider {
 
     @Override
     public Observer create(Config config, String name) {
-        return observerFactory.apply(observerConfig(config, name));
+        if (owner == null) {
+            return HealthObserver.create(observerConfig(config, name));
+        }
+        return create(config, name, owner);
     }
 
     @Override
     public Observer create(Config config, String name, ServiceRegistry serviceRegistry) {
         Objects.requireNonNull(serviceRegistry);
-        if (serviceRegistry == owner) {
-            return create(config, name);
-        }
+        // Services can be replaced after this provider is injected and before the observer is created.
         return new HealthObserver(observerConfig(config, name),
-                                  serviceRegistry.supply(Config.class),
-                                  serviceRegistry.supplyAll(HealthCheckProvider.class),
-                                  serviceRegistry.supplyAll(HealthCheck.class));
+                                  () -> serviceRegistry.get(Config.class),
+                                  () -> serviceRegistry.all(HealthCheckProvider.class),
+                                  () -> serviceRegistry.all(HealthCheck.class));
     }
 
     private static HealthObserverConfig observerConfig(Config config, String name) {
