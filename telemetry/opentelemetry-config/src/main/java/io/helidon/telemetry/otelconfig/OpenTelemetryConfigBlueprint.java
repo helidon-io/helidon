@@ -36,6 +36,17 @@ import io.opentelemetry.sdk.OpenTelemetrySdk;
 @Prototype.IncludeDefaultMethods("resource")
 interface OpenTelemetryConfigBlueprint extends Prototype.Factory<HelidonOpenTelemetry> {
 
+    // Keep this option first so validation runs before the generated builder maps the other settings.
+    /**
+     * Share the prepared OpenTelemetry SDK.
+     *
+     * @hidden internal use only
+     * @return the SDK
+     */
+    @Option.Configured(merge = true, metadata = false)
+    @Option.Access("")
+    OpenTelemetrySdk openTelemetrySdk();
+
     /**
      * Service name used in sending telemetry data to the collector.
      *
@@ -132,16 +143,5 @@ interface OpenTelemetryConfigBlueprint extends Prototype.Factory<HelidonOpenTele
      * @return the OpenTelemetry instance
      */
     io.opentelemetry.api.OpenTelemetry openTelemetry();
-
-    /**
-     * Share the prepared OpenTelemetry SDK.
-      * <p>
-     * The {@link io.opentelemetry.sdk.OpenTelemetrySdk} to use (restricted visibility).
-     *
-     * @hidden internal use only
-     * @return the SDK
-     */
-    @Option.Access("")
-    OpenTelemetrySdk openTelemetrySdk();
 
 }

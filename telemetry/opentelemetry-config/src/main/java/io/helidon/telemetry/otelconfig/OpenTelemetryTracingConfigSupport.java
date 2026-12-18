@@ -17,7 +17,6 @@
 package io.helidon.telemetry.otelconfig;
 
 import io.helidon.builder.api.Prototype;
-import io.helidon.common.Errors;
 import io.helidon.config.Config;
 
 import io.opentelemetry.api.common.Attributes;
@@ -29,7 +28,20 @@ import io.opentelemetry.sdk.trace.samplers.Sampler;
 
 class OpenTelemetryTracingConfigSupport {
 
-    private static final System.Logger LOGGER = System.getLogger(OpenTelemetryTracingConfigSupport.class.getName());
+    private OpenTelemetryTracingConfigSupport() {
+    }
+
+    static class ConfigValidator
+            implements Prototype.OptionDecorator<OpenTelemetryTracingConfig.BuilderBase<?, ?>, TracingBuilderInfo> {
+
+        @Override
+        public void decorate(OpenTelemetryTracingConfig.BuilderBase<?, ?> target, TracingBuilderInfo info) {
+            if (info instanceof TracingBuilderInfo.BeforeMapping beforeMapping) {
+                beforeMapping.pending().validate(config -> TelemetryConfigValidation.validateTracing(
+                        config, target.exporterConfigs().keySet()));
+            }
+        }
+    }
 
     static class BuilderDecorator implements Prototype.BuilderDecorator<OpenTelemetryTracingConfig.BuilderBase<?, ?>> {
 
@@ -38,7 +50,7 @@ class OpenTelemetryTracingConfigSupport {
 
             // Associate each processor with either its named exporter(s) or all exporters.
 
-            Errors.Collector errorsCollector = Errors.collector();
+            OtelConfigSupport.validateProcessorExporters(target.processorConfigs(), target.exporterConfigs().keySet());
 
             var sdkTracerProviderBuilder = SdkTracerProvider.builder();
 
@@ -48,17 +60,15 @@ class OpenTelemetryTracingConfigSupport {
             // Add configured processors to any the app added programmatically.
             target.addProcessors(target.processorConfigs().stream()
                                          .map(processorConfig -> OtelConfigSupport.createSpanProcessor(processorConfig,
-                                                                                                       target.exporterConfigs(),
-                                                                                                       errorsCollector))
+                                                                                                       target.exporterConfigs()))
                                          .toList());
 
             target.processors().forEach(sdkTracerProviderBuilder::addSpanProcessor);
 
             // Exporters are not set on the SDK builder directly; they are used to prepare the processors (above).
 
-            errorsCollector.collect().log(LOGGER);
-            target.tracingBuilderInfo(new TracingBuilderInfo(sdkTracerProviderBuilder,
-                                                             target.attributes().orElseGet(Attributes::builder)));
+            var attributes = target.attributes().orElseGet(Attributes::builder);
+            target.tracingBuilderInfo(new TracingBuilderInfo.Prepared(sdkTracerProviderBuilder, attributes));
         }
 
     }
@@ -66,6 +76,11 @@ class OpenTelemetryTracingConfigSupport {
     static class CustomMethods {
 
         private CustomMethods() {
+        }
+
+        @Prototype.ConfigFactoryMethod("tracingBuilderInfo")
+        static TracingBuilderInfo prepareValidation(Config config) {
+            return new TracingBuilderInfo.BeforeMapping(new TelemetryConfigValidation.Pending(config));
         }
 
         @Prototype.ConfigFactoryMethod("processorConfigs")

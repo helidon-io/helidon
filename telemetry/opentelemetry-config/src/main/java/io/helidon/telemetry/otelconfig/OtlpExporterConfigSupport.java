@@ -25,6 +25,7 @@ import javax.net.ssl.SSLContext;
 import javax.net.ssl.X509TrustManager;
 
 import io.helidon.builder.api.Prototype;
+import io.helidon.common.Errors;
 import io.helidon.config.Config;
 
 import io.opentelemetry.api.metrics.MeterProvider;
@@ -71,9 +72,8 @@ class OtlpExporterConfigSupport {
 
         @Prototype.ConfigFactoryMethod
         static LogRecordExporter createLogRecordExporter(Config config) {
-            LogRecordExporterConfig exporterConfig = LogRecordExporterConfig.create(config);
-
-            return switch (exporterConfig.type()) {
+            var type = config.get("type").as(LogExporterType.class).orElse(LogExporterType.DEFAULT);
+            return switch (type) {
                 case CONSOLE -> SystemOutLogRecordExporter.create();
                 case LOGGING_OTLP -> OtlpJsonLoggingLogRecordExporter.create();
                 case OTLP -> createOtlpLogRecordExporter(config);
@@ -96,21 +96,37 @@ class OtlpExporterConfigSupport {
         }
 
         static SpanExporter createOtlpSpanExporter(Config config) {
+            validateClientTls(config);
             OtlpExporterConfig exporterConfig = OtlpExporterConfig.create(config);
             OtlpExporterProtocolType protocolType = exporterConfig.protocol().orElse(OtlpExporterProtocolType.DEFAULT);
             return switch (protocolType) {
-                case HTTP_PROTO -> createHttpProtobufSpanExporter(OtlpHttpExporterConfig.create(config));
+                case HTTP_PROTO -> createHttpProtobufSpanExporter(httpExporterConfig(exporterConfig));
                 case GRPC -> createGrpcSpanExporter(exporterConfig);
             };
         }
 
         static LogRecordExporter createOtlpLogRecordExporter(Config config) {
+            validateClientTls(config);
             OtlpExporterConfig exporterConfig = OtlpExporterConfig.create(config);
             OtlpExporterProtocolType protocolType = exporterConfig.protocol().orElse(OtlpExporterProtocolType.DEFAULT);
             return switch (protocolType) {
-                case HTTP_PROTO -> createHttpProtobufLogRecordExporter(OtlpHttpExporterConfig.create(config));
+                case HTTP_PROTO -> createHttpProtobufLogRecordExporter(httpExporterConfig(exporterConfig));
                 case GRPC -> createGrpcLogRecordExporter(exporterConfig);
             };
+        }
+
+        static OtlpHttpExporterConfig httpExporterConfig(OtlpExporterConfig config) {
+            return OtlpHttpExporterConfig.builder().from(config).build();
+        }
+
+        static void validateClientTls(Config config) {
+            var errors = Errors.collector();
+            validateClientTls(config, "client", errors);
+            errors.collect().checkValid();
+        }
+
+        static void validateClientTls(Config config, String field, Errors.Collector errors) {
+            validateClientTls(config.get("client.key").exists(), config.get("client.certificate").exists(), field, errors);
         }
 
         @SuppressWarnings("checkstyle:ParameterNumber") // we need all of them
@@ -217,6 +233,11 @@ class OtlpExporterConfigSupport {
                           Consumer<MemoryMode> doMemoryMode,
                           Consumer<InternalTelemetryVersion> doInternalTelemetryVersion,
                           Consumer<MeterProvider> doMeterProvider) {
+            var privateKey = target.clientTlsPrivateKeyPem();
+            var certificate = target.clientTlsCertificatePem();
+            var errors = Errors.collector();
+            validateClientTls(privateKey.isPresent(), certificate.isPresent(), "client", errors);
+            errors.collect().checkValid();
 
             target.compression()
                     .map(CompressionType::lowerCase)
@@ -229,10 +250,9 @@ class OtlpExporterConfigSupport {
             target.connectTimeout().ifPresent(doConnectTimeout);
             target.retryPolicy().ifPresent(doRetryPolicy);
 
-            target.clientTlsPrivateKeyPem()
-                    .ifPresent(privateKey -> target.clientTlsCertificatePem()
-                            .ifPresent(certificatePem -> doClientTls.accept(certificatePem.bytes(),
-                                                                            privateKey.bytes())));
+            if (privateKey.isPresent()) {
+                doClientTls.accept(privateKey.get().bytes(), certificate.orElseThrow().bytes());
+            }
 
             target.trustedCertificatesPem()
                     .ifPresent(certs -> doTrustedCertificates.accept(certs.bytes()));
@@ -244,6 +264,15 @@ class OtlpExporterConfigSupport {
             target.memoryMode().ifPresent(doMemoryMode);
             target.internalTelemetryVersion().ifPresent(doInternalTelemetryVersion);
             target.meterProvider().ifPresent(doMeterProvider);
+        }
+
+        private static void validateClientTls(boolean privateKey, boolean certificate, String field, Errors.Collector errors) {
+            if (privateKey && !certificate) {
+                errors.fatal(field + ".certificate is required when " + field + ".key is set");
+            }
+            if (certificate && !privateKey) {
+                errors.fatal(field + ".key is required when " + field + ".certificate is set");
+            }
         }
     }
 

@@ -16,7 +16,11 @@
 
 package io.helidon.telemetry.otelconfig;
 
+import java.util.Collection;
+import java.util.List;
 import java.util.Map;
+import java.util.Optional;
+import java.util.Set;
 
 import io.helidon.builder.api.Prototype;
 import io.helidon.common.Errors;
@@ -28,9 +32,17 @@ import io.opentelemetry.exporter.logging.LoggingMetricExporter;
 import io.opentelemetry.exporter.logging.otlp.OtlpJsonLoggingMetricExporter;
 import io.opentelemetry.exporter.otlp.http.metrics.OtlpHttpMetricExporter;
 import io.opentelemetry.exporter.otlp.metrics.OtlpGrpcMetricExporter;
+import io.opentelemetry.sdk.common.CompletableResultCode;
+import io.opentelemetry.sdk.common.export.MemoryMode;
+import io.opentelemetry.sdk.metrics.Aggregation;
 import io.opentelemetry.sdk.metrics.InstrumentSelector;
+import io.opentelemetry.sdk.metrics.InstrumentType;
 import io.opentelemetry.sdk.metrics.SdkMeterProvider;
 import io.opentelemetry.sdk.metrics.View;
+import io.opentelemetry.sdk.metrics.data.AggregationTemporality;
+import io.opentelemetry.sdk.metrics.data.MetricData;
+import io.opentelemetry.sdk.metrics.export.AggregationTemporalitySelector;
+import io.opentelemetry.sdk.metrics.export.DefaultAggregationSelector;
 import io.opentelemetry.sdk.metrics.export.MetricExporter;
 import io.opentelemetry.sdk.metrics.export.MetricReader;
 import io.opentelemetry.sdk.metrics.export.PeriodicMetricReader;
@@ -40,29 +52,27 @@ class OpenTelemetryMetricsConfigSupport {
     private OpenTelemetryMetricsConfigSupport() {
     }
 
-    /**
-     * Creates a {@link io.opentelemetry.sdk.metrics.export.MetricReader} based on the reader config and
-     * the named exporter referenced from the config.
-     *
-     * @param metricReaderConfig config for the {@code MetricReader}
-     * @param exporters the named exporters in the configuration
-     * @param errorCollector error collector to report problems detected in the configuration
-     * @return {@code MetricReader}
-     */
-    static MetricReader createMetricReader(MetricReaderConfig metricReaderConfig,
-                                           Map<String, MetricExporter> exporters,
-                                           Errors.Collector errorCollector) {
-        var exporterToUse = chooseExporter(metricReaderConfig, exporters, errorCollector);
-        if (errorCollector.hasFatal()) {
-            return null;
+    static void validateReaderExporter(Optional<String> reference, Set<String> exporters, String field, Errors.Collector errors) {
+        if (reference.isPresent() && !exporters.contains(reference.get())) {
+            errors.fatal(field + " must reference a configured exporter");
         }
-        return switch (metricReaderConfig.type()) {
+        if (reference.isEmpty() && exporters.size() > 1) {
+            errors.fatal(field + " is required when multiple exporters are configured");
+        }
+    }
+
+    private static MetricReader createMetricReader(MetricReaderConfig config, Map<String, MetricExporter> exporters) {
+        var exporter = config.exporter().map(exporters::get)
+                .orElseGet(() -> exporters.isEmpty()
+                        ? OtlpHttpMetricExporter.getDefault()
+                        : exporters.values().iterator().next());
+        return switch (config.type()) {
             /*
             New reader types appear in later releases of OpenTelemetry.
              */
             case PERIODIC -> {
-                var periodicReaderConfig = (PeriodicMetricReaderConfig) metricReaderConfig;
-                var builder = PeriodicMetricReader.builder(exporterToUse);
+                var periodicReaderConfig = (PeriodicMetricReaderConfig) config;
+                var builder = PeriodicMetricReader.builder(exporter);
                 periodicReaderConfig.executor().ifPresent(builder::setExecutor);
                 periodicReaderConfig.interval().ifPresent(builder::setInterval);
                 yield builder.build();
@@ -70,63 +80,24 @@ class OpenTelemetryMetricsConfigSupport {
         };
     }
 
-    /**
-     * Returns the exporter to use for the provided metric reader config, looking up an explicitly-referenced
-     * exporter if the config has one, otherwise using the single exporter configured, otherwise (no exporters
-     * configured) letting OpenTelemetry use its default.
-     *
-     * @param metricReaderConfig metric reader config settings
-     * @param exporters named exporters from the config
-     * @param errorCollector error collector for reporting any new config errors detected
-     * @return {@code MetricExporter}
-     */
-    static MetricExporter chooseExporter(MetricReaderConfig metricReaderConfig,
-                                         Map<String, MetricExporter> exporters,
-                                         Errors.Collector errorCollector) {
-
-        if (metricReaderConfig.exporter().isEmpty()) {
-            // Config did not specify which exporter, so make sure there is exactly one and use it.
-            if (exporters.size() == 1) {
-                return exporters.values().iterator().next();
-            }
-            if (exporters.size() > 1) {
-                errorCollector.fatal(String.format(
-                        "Metric reader config must specify the name of one of the configured exporters %s but does not",
-                        exporters.keySet()));
-                return null;
-            }
-            /*
-            The config contained no exporters, so return null so the caller knows to let OpenTelemetry use
-            its default.
-             */
-            return null;
-        } else {
-            var exporterName = metricReaderConfig.exporter().get();
-            if (exporters.containsKey(exporterName)) {
-                return exporters.get(exporterName);
-            } else {
-                errorCollector.fatal(String.format("Metric exporter %s is not configured", exporterName));
-                return null;
-            }
+    private static void validateReaderExporters(List<MetricReaderConfig> readers, Set<String> exporters) {
+        var errors = Errors.collector();
+        for (int i = 0; i < readers.size(); i++) {
+            validateReaderExporter(readers.get(i).exporter(), exporters, "readers[" + i + "].exporter", errors);
         }
+        errors.collect().checkValid();
     }
 
-    private static MetricExporter createOtlpMetricExporter(MetricExporterConfig metricExporterConfig, Config config) {
-        var otlpExporterConfig = OtlpExporterConfig.create(config);
-        var protocolType = otlpExporterConfig.protocol().orElse(OtlpExporterProtocolType.DEFAULT);
+    private static MetricExporter createOtlpMetricExporter(MetricExporterConfig config) {
+        var protocolType = config.protocol().orElse(OtlpExporterProtocolType.DEFAULT);
         return switch (protocolType) {
-            case HTTP_PROTO -> createHttpProtobufMetricExporter(metricExporterConfig, OtlpHttpExporterConfig.create(config));
-            case GRPC -> createGrpcMetricExporter(metricExporterConfig, otlpExporterConfig);
+            case HTTP_PROTO -> createHttpProtobufMetricExporter(config);
+            case GRPC -> createGrpcMetricExporter(config);
         };
     }
 
-    private static MetricExporter createHttpProtobufMetricExporter(MetricExporterConfig metricExporterConfig,
-                                                                   OtlpHttpExporterConfig exporterConfig) {
-
-
+    private static MetricExporter createHttpProtobufMetricExporter(MetricExporterConfig exporterConfig) {
         var builder = OtlpHttpMetricExporter.builder();
-
-        OtlpExporterConfigSupport.CustomMethods.apply(exporterConfig, builder::setProxyOptions);
 
         OtlpExporterConfigSupport.CustomMethods.apply(exporterConfig,
                                                       builder::setEndpoint,
@@ -141,14 +112,13 @@ class OpenTelemetryMetricsConfigSupport {
                                                       builder::setMemoryMode,
                                                       builder::setInternalTelemetryVersion,
                                                       builder::setMeterProvider);
-        metricExporterConfig.temporalityPreference().ifPresent(builder::setAggregationTemporalitySelector);
-        metricExporterConfig.defaultHistogramAggregation().ifPresent(builder::setDefaultAggregationSelector);
+        exporterConfig.temporalityPreference().ifPresent(builder::setAggregationTemporalitySelector);
+        exporterConfig.defaultHistogramAggregation().ifPresent(builder::setDefaultAggregationSelector);
 
         return builder.build();
     }
 
-    private static MetricExporter createGrpcMetricExporter(MetricExporterConfig metricExporterConfig,
-                                                           OtlpExporterConfig exporterConfig) {
+    private static MetricExporter createGrpcMetricExporter(MetricExporterConfig exporterConfig) {
         var builder = OtlpGrpcMetricExporter.builder();
         OtlpExporterConfigSupport.CustomMethods.apply(exporterConfig,
                                                       builder::setEndpoint,
@@ -163,18 +133,29 @@ class OpenTelemetryMetricsConfigSupport {
                                                       builder::setMemoryMode,
                                                       builder::setInternalTelemetryVersion,
                                                       builder::setMeterProvider);
-        metricExporterConfig.temporalityPreference().ifPresent(builder::setAggregationTemporalitySelector);
-        metricExporterConfig.defaultHistogramAggregation().ifPresent(builder::setDefaultAggregationSelector);
+        exporterConfig.temporalityPreference().ifPresent(builder::setAggregationTemporalitySelector);
+        exporterConfig.defaultHistogramAggregation().ifPresent(builder::setDefaultAggregationSelector);
 
         return builder.build();
+    }
+
+    static class ConfigValidator
+            implements Prototype.OptionDecorator<OpenTelemetryMetricsConfig.BuilderBase<?, ?>, MetricsBuilderInfo> {
+
+        @Override
+        public void decorate(OpenTelemetryMetricsConfig.BuilderBase<?, ?> target, MetricsBuilderInfo info) {
+            if (info instanceof MetricsBuilderInfo.BeforeMapping beforeMapping) {
+                beforeMapping.pending().validate(config -> TelemetryConfigValidation.validateMetrics(
+                        config, target.exporters().keySet()));
+            }
+        }
     }
 
     static class BuilderDecorator implements Prototype.BuilderDecorator<OpenTelemetryMetricsConfig.BuilderBase<?, ?>> {
 
         @Override
         public void decorate(OpenTelemetryMetricsConfig.BuilderBase<?, ?> target) {
-
-            var errorsCollector = Errors.collector();
+            validateReaderExporters(target.readerConfigs(), target.exporters().keySet());
 
             var sdkMetricsProviderBuilder = SdkMeterProvider.builder();
 
@@ -184,10 +165,8 @@ class OpenTelemetryMetricsConfigSupport {
             the case in a config factory method for metric readers.
              */
             target.readerConfigs().stream()
-                    .map(readerConfig -> createMetricReader(readerConfig,
-                                                            target.exporters(),
-                                                            errorsCollector))
-                            .forEach(reader -> target.readers().add(reader));
+                    .map(readerConfig -> createMetricReader(readerConfig, target.exporters()))
+                    .forEach(target::addReader);
             /*
             Register configured and programmatically-added readers.
              */
@@ -197,14 +176,19 @@ class OpenTelemetryMetricsConfigSupport {
                     .forEach(viewRegistration -> sdkMetricsProviderBuilder.registerView(viewRegistration.instrumentSelector,
                                                                                         viewRegistration.view));
 
-            target.metricsBuilderInfo(new MetricsBuilderInfo(sdkMetricsProviderBuilder,
-                                                             target.attributes().orElseGet(Attributes::builder)));
+            var attributes = target.attributes().orElseGet(Attributes::builder);
+            target.metricsBuilderInfo(new MetricsBuilderInfo.Prepared(sdkMetricsProviderBuilder, attributes));
         }
     }
 
     static class CustomMethods {
 
         private CustomMethods() {
+        }
+
+        @Prototype.ConfigFactoryMethod("metricsBuilderInfo")
+        static MetricsBuilderInfo prepareValidation(Config config) {
+            return new MetricsBuilderInfo.BeforeMapping(new TelemetryConfigValidation.Pending(config));
         }
 
         /**
@@ -238,12 +222,16 @@ class OpenTelemetryMetricsConfigSupport {
 
         @Prototype.ConfigFactoryMethod
         public static MetricExporter createExporter(Config config) {
+            var type = config.get("type").as(MetricExporterType.class).orElse(MetricExporterType.OTLP);
+            if (type == MetricExporterType.OTLP) {
+                OtlpExporterConfigSupport.CustomMethods.validateClientTls(config);
+            }
             var exporterConfig = MetricExporterConfig.create(config);
 
             return switch (exporterConfig.type()) {
-                case OTLP -> createOtlpMetricExporter(exporterConfig, config);
-                case CONSOLE -> LoggingMetricExporter.create();
-                case LOGGING_OTLP -> OtlpJsonLoggingMetricExporter.create();
+                case OTLP -> createOtlpMetricExporter(exporterConfig);
+                case CONSOLE -> withMetricPreferences(LoggingMetricExporter.create(), exporterConfig);
+                case LOGGING_OTLP -> withMetricPreferences(OtlpJsonLoggingMetricExporter.create(), exporterConfig);
             };
         }
 
@@ -259,19 +247,21 @@ class OpenTelemetryMetricsConfigSupport {
         @Prototype.ConfigFactoryMethod
         static ViewRegistration createViewRegistration(Config config) {
             var viewRegistrationConfig = ViewRegistrationConfig.create(config);
-            var viewBuilder = View.builder();
-
-            viewRegistrationConfig.name().ifPresent(viewBuilder::setName);
-            viewRegistrationConfig.description().ifPresent(viewBuilder::setDescription);
-            viewRegistrationConfig.attributeFilter().ifPresent(viewBuilder::setAttributeFilter);
-            viewBuilder.setAggregation(viewRegistrationConfig.aggregation());
-
-            return new ViewRegistration(viewRegistrationConfig.instrumentSelector(), viewBuilder.build());
+            return new ViewRegistration(viewRegistrationConfig.instrumentSelector(), viewRegistrationConfig.view());
         }
 
         @Prototype.ConfigFactoryMethod("attributes")
         static AttributesBuilder createAttributesBuilder(Config config) {
             return OtelConfigSupport.createAttributesBuilder(config);
+        }
+
+        private static MetricExporter withMetricPreferences(MetricExporter exporter, MetricExporterConfig config) {
+            if (config.temporalityPreference().isEmpty() && config.defaultHistogramAggregation().isEmpty()) {
+                return exporter;
+            }
+            return new MetricExporterWithPreferences(exporter,
+                                                     config.temporalityPreference().orElse(exporter),
+                                                     config.defaultHistogramAggregation().orElse(exporter));
         }
     }
 
@@ -282,4 +272,38 @@ class OpenTelemetryMetricsConfigSupport {
      * @param view               view
      */
     record ViewRegistration(InstrumentSelector instrumentSelector, View view) { }
+
+    private record MetricExporterWithPreferences(MetricExporter delegate,
+                                                 AggregationTemporalitySelector temporalitySelector,
+                                                 DefaultAggregationSelector aggregationSelector) implements MetricExporter {
+        @Override
+        public AggregationTemporality getAggregationTemporality(InstrumentType instrumentType) {
+            return temporalitySelector.getAggregationTemporality(instrumentType);
+        }
+
+        @Override
+        public Aggregation getDefaultAggregation(InstrumentType instrumentType) {
+            return aggregationSelector.getDefaultAggregation(instrumentType);
+        }
+
+        @Override
+        public MemoryMode getMemoryMode() {
+            return delegate.getMemoryMode();
+        }
+
+        @Override
+        public CompletableResultCode export(Collection<MetricData> metrics) {
+            return delegate.export(metrics);
+        }
+
+        @Override
+        public CompletableResultCode flush() {
+            return delegate.flush();
+        }
+
+        @Override
+        public CompletableResultCode shutdown() {
+            return delegate.shutdown();
+        }
+    }
 }

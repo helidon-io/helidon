@@ -22,7 +22,7 @@ import io.helidon.builder.api.Prototype;
 import io.helidon.config.Config;
 import io.helidon.config.EnumMapperProvider;
 
-import io.opentelemetry.sdk.metrics.Aggregation;
+import io.opentelemetry.sdk.metrics.InstrumentType;
 import io.opentelemetry.sdk.metrics.export.AggregationTemporalitySelector;
 import io.opentelemetry.sdk.metrics.export.DefaultAggregationSelector;
 
@@ -48,25 +48,12 @@ class MetricExporterConfigSupport {
         @Prototype.ConfigFactoryMethod
         static DefaultAggregationSelector createDefaultHistogramAggregation(Config config) {
             var aggregationType = MetricDefaultHistogramAggregationConfig.create(config).type();
-            return switch (aggregationType) {
-                case EXPLICIT_BUCKET_HISTOGRAM -> {
-                    var explicitBucketConfig = ExplicitBucketHistogramAggregationConfig.create(config);
-                    yield (explicitBucketConfig.bucketBoundaries().isEmpty())
-                            ? instrumentType -> Aggregation.explicitBucketHistogram()
-                            : instrumentType -> Aggregation.explicitBucketHistogram(explicitBucketConfig.bucketBoundaries());
-                }
-                case BASE2_EXPONENTIAL_BUCKET_HISTOGRAM -> {
-                    var base2Config = Base2ExponentialHistogramAggregationConfig.create(config);
-                    /*
-                    The base2 config makes sure that maxBuckets and maxScale are either both present or both absent
-                    so here we can check only one.
-                     */
-                    yield instrumentType -> base2Config.maxBuckets().isPresent()
-                            ? Aggregation.base2ExponentialBucketHistogram(base2Config.maxBuckets().get(),
-                                                                          base2Config.maxScale().get())
-                            : Aggregation.base2ExponentialBucketHistogram();
-                }
+            var aggregation = switch (aggregationType) {
+                case EXPLICIT_BUCKET_HISTOGRAM -> ExplicitBucketHistogramAggregationConfig.create(config).aggregation();
+                case BASE2_EXPONENTIAL_BUCKET_HISTOGRAM ->
+                        Base2ExponentialHistogramAggregationConfig.create(config).aggregation();
             };
+            return DefaultAggregationSelector.getDefault().with(InstrumentType.HISTOGRAM, aggregation);
         }
 
     }

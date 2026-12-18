@@ -451,12 +451,12 @@ Common Configuration for OTLP exporters:
 <tr>
 <td><code>protocol</code></td>
 <td></td>
-<td><code>grpc</code></td>
+<td><code>http/<wbr>proto</code></td>
 </tr>
 <tr>
 <td><code>retry-policy</code></td>
 <td></td>
-<td>none</td>
+<td>OpenTelemetry's default retry policy</td>
 </tr>
 <tr>
 <td><code>timeout</code></td>
@@ -465,6 +465,8 @@ Common Configuration for OTLP exporters:
 </tr>
 </tbody>
 </table>
+
+For OTLP mutual TLS, configure both `client.key` and `client.certificate`.
 
 ### Exporting to Oracle APM
 
@@ -482,8 +484,6 @@ telemetry:
     tracing:
       exporters:
         - name: oracle-apm
-          type: otlp
-          protocol: http/proto
           endpoint: "${APM_TRACES_ENDPOINT:https://<dataUploadEndpoint>/20200101/opentelemetry/private/v1/traces}"
           headers:
             Authorization: "dataKey ${APM_DATA_KEY:replace-with-your-data-key}"
@@ -620,59 +620,56 @@ See also the [OpenTelemetry exporter documentation](https://opentelemetry.io/doc
 In configuration, you link processors and readers with the exporters you want
 each to use as follows:
 
-- For clarity, name each exporter if you have more than one.
-- Optionally specify for each processor or reader the names of the exporters it
-  should use.
-
-  If you omit the exporter names for a processor or reader, Helidon associates
-  it with all configured exporters. If you configure no exporters explicitly,
-  Helidon associates the OpenTelemetry default exporter with the processor or
-  reader.
+- Exporter names must be unique within each signal.
+- A tracing or logging processor uses all configured exporters for its signal
+  when you omit its `exporters` list.
+- A metric reader uses the sole metric exporter when you omit its `exporter`
+  setting. When you configure multiple metric exporters, name them and set
+  `exporter` on each configured reader.
+- A configured processor or reader uses the default OTLP HTTP/protobuf exporter
+  when its signal has no exporter configuration and it names no exporter.
+- To export a signal using declarative configuration, configure a processor or
+  reader for it. Entries under `exporters` define destinations for those
+  components.
 
 The following examples show increasingly-complicated scenarios using tracing as
 the signal:
 
-- Default
-- Minimal configuration
+- Default exporter
+- Minimal configuration with an explicit exporter
 - Maximum flexibility
-
-For many applications the default and minimal scenarios work well.
 
 #### Default
 
-This scenario includes no configuration at all for either processors or
-exporters.
+Helidon builds the tracing SDK directly. You can omit `processors` when the
+Helidon configuration should send no spans. Defining an exporter alone does
+not create a processor.
 
-OpenTelemetry uses its default processor (`batch`) with its default exporter
-(`otlp` using `grpc`). \|
+To export spans with the default OTLP HTTP/protobuf exporter, configure a
+processor and omit `exporters` from both the processor and the tracing signal.
 
 ```yaml
 telemetry:
   service: "inventory"
-  tracing:
-    sampler: "always_off"
+  signals:
+    tracing:
+      processors:
+        - type: batch
 ```
 
 #### Minimal configuration
 
-The user configures at most one processor and at most one exporter.
-
-The single processor uses the single exporter.
-
-No exporter name is declared or referenced.
+The batch processor uses the sole configured exporter.
 
 ```yaml
 telemetry:
   service: "inventory"
-  tracing:
-    sampler: "always_off"
-    exporters:
-      - type: otlp
-        protocol: http/proto
-        compression: gzip
-    processors:
-      - type: batch
-        max-queue-size: 50
+  signals:
+    tracing:
+      exporters:
+        - compression: gzip
+      processors:
+        - type: batch
 ```
 
 #### Maximum flexibility
@@ -683,23 +680,24 @@ should use; no names means all exporters.
 
 The first processor (type `batch`) uses both exporters because it does not
 specify any exporter names. The second processor uses only the `alternate-otlp`
-exporter.\|
+exporter.
 
 ```yaml
 telemetry:
   service: "inventory"
-  tracing:
-    sampler: "always_off"
-    exporters:
-      - type: console
-        name: "console"
-      - endpoint: "http://collect.com:4317"
-        name: "alternate-otlp"
-    processors:
-      - type: batch
-        max-queue-size: 50
-      - type: simple
-        exporters: ["alternate-otlp"]
+  signals:
+    tracing:
+      exporters:
+        - type: console
+          name: "console"
+        - protocol: grpc
+          endpoint: "http://collect.com:4317"
+          name: "alternate-otlp"
+      processors:
+        - type: batch
+          max-queue-size: 50
+        - type: simple
+          exporters: ["alternate-otlp"]
 ```
 
 ## Tracing Configuration
@@ -717,14 +715,14 @@ See [Configuration options][io-helidon-telem-7].
 <!--/include-->
 
 
-OpenTelemetry applies the defaults described in the next table.
+These defaults apply when Helidon configures tracing.
 
-| Setting       | OpenTelemetry default (and OpenTelemetry doc link)                                                             |
-|---------------|----------------------------------------------------------------------------------------------------------------|
-| `exporters`   | [`otlp` with `grpc` protocol][opentelemetry-do] - see "Properties: exporters, `otel.traces.exporter` property" |
-| `processors`  | [`batch` with defaults][batch-with-defau] - see "Properties for batch span processor(s)"                       |
-| `sampler`     | [`parentbased_always_on`][batch-with-defau] - see "Properties for sampler"                                     |
-| `span-limits` | See [tracing][batch-with-defau] "Properties for span limits"                                                   |
+| Setting       | Default                                                                                               |
+|---------------|-------------------------------------------------------------------------------------------------------|
+| `exporters`   | OTLP HTTP/protobuf when the signal defines no exporters and the configured processor names none       |
+| `processors`  | None. A configured [`batch` processor][batch-with-defau] uses the SDK defaults for omitted settings.  |
+| `sampler`     | [`parentbased_always_on`][batch-with-defau] - see "Properties for sampler"                             |
+| `span-limits` | See [tracing][batch-with-defau] "Properties for span limits"                                           |
 
 ### Span Sampler
 
@@ -772,6 +770,7 @@ OpenTelemetry defaults for span limits:
 | `max-attribute-value-length` | no limit              |
 | `max-attributes`             | 128                   |
 | `max-attributes-per-event`   | 128                   |
+| `max-attributes-per-link`    | 128                   |
 | `max-events`                 | 128                   |
 | `max-links`                  | 128                   |
 
@@ -797,8 +796,8 @@ OpenTelemetry applies the defaults described in the next table.
 
 | Setting     | OpenTelemetry default (and OpenTelemetry doc link)                                                                                         |
 |-------------|--------------------------------------------------------------------------------------------------------------------------------------------|
-| `exporters` | [`otlp` with `grpc` protocol][opentelemetry-do] - see that web page’s "Properties: exporters, `otel.metrics.exporter` property"\] section. |
-| `readers`   | [`PeriodicMetricReader`][periodicmetricre] with an interval of one minute                                                                  |
+| `exporters` | OTLP HTTP/protobuf when a configured reader needs an exporter                                          |
+| `readers`   | None. A configured [`PeriodicMetricReader`][periodicmetricre] collects every minute by default. |
 
 The following example illustrates some of the ways you can configure
 OpenTelemetry metrics behavior. It is neither complete nor typical.
@@ -811,26 +810,23 @@ telemetry:
     metrics:                                          # <1>
       exporters:
         - name: exp-1                                 # <2>
-          type: otlp
           endpoint: "http://host:1234"
-          temporality-preference: cumulative          # <3>
-          default-histogram-aggregation:              # <4>
+          default-histogram-aggregation:              # <3>
             type: base2-exponential-bucket-histogram
             max-buckets: 152
             max-scale: 19
-        - name: exp-2                                 # <5>
-          type: otlp
+        - name: exp-2                                 # <4>
           protocol: grpc
-          temporality-preference: delta               # <6>
-          default-histogram-aggregation:              # <7>
+          temporality-preference: delta               # <5>
+          default-histogram-aggregation:              # <6>
             type: explicit-bucket-histogram
             bucket-boundaries: [3,5,7]
-      readers:
-        - type: periodic                              # <8>
-          exporter: exp-1
+      readers:                                        # <7>
+        - exporter: exp-1
           interval: PT6S
+        - exporter: exp-2
       views:
-        - name: sum-view                              # <9>
+        - name: sum-view                              # <8>
           aggregation:
             type: sum
           description: "Sum view"
@@ -841,17 +837,16 @@ telemetry:
 ```
 1. Introduces the metrics configuration.
 2. Introduces the first metric exporter (with name `exp-1`).
-3. Indicates to accumulate measurement values since the previous transmission.
-4. Prescribes to aggregate histograms for transmission using the OpenTelemetry
+3. Prescribes to aggregate histograms for transmission using the OpenTelemetry
    `BASE2_EXPONENTIAL_BUCKET_HISTOGRAM` technique with the specified maximum
    number of buckets and maximum scale.
-5. Introduces the second metric exporter (with name `exp-2`).
-6. Indicates to transmit deltas since the last transmission.
-7. Prescribes to aggregate histograms using a histogram with the given explicit
+4. Introduces the second metric exporter (with name `exp-2`).
+5. Indicates to transmit deltas since the last transmission.
+6. Prescribes to aggregate histograms using a histogram with the given explicit
    bucket boundary values.
-8. Declares a single metric reader of the OpenTelemetry `PERIODIC` types
-   gathering data each 6 seconds.
-9. Declares a single view to influence the transmission of the `my-counter`
+7. Declares a periodic reader for each exporter. The first collects data every
+   six seconds. The second uses the default interval.
+8. Declares a single view to influence the transmission of the `my-counter`
    counter data.
 <!--@mdc :: -->
 
@@ -870,6 +865,12 @@ See [Configuration options][io-helidon-telem-11].
 
 OpenTelemetry allows control over how each exporter aggregates histogram data
 prior to transmission to a backend.
+
+Set `record-min-max: false` to omit the minimum and maximum from histogram
+points in a metric view or in an exporter's default histogram aggregation. For a
+base-2 exponential histogram, configure `max-buckets`, `max-scale`, and
+`record-min-max` independently. OpenTelemetry supplies the defaults for omitted
+histogram options.
 
 #### Configuration options
 
@@ -944,9 +945,9 @@ OpenTelemetry uses the following defaults:
 
 | Setting            | OpenTelemetry default     |
 |--------------------|---------------------------|
-| `exporters`        | none                      |
+| `exporters`        | OTLP HTTP/protobuf when a configured processor needs an exporter |
 | `minimum-severity` | undefined severity number |
-| `processors`       | no-op processor           |
+| `processors`       | none                      |
 | `trace-based`      | `false`                   |
 
 ### Log Limits
@@ -966,9 +967,6 @@ OpenTelemetry applies the following defaults:
 |------------------------------|-----------------------------------------------------------------------------------------------------------------------------------------|
 | `max-attribute-value-length` | `Integer.MAX_VALUE`                                                                                                                     |
 | `max-number-of-attributes`   | 128                                                                                                                                     |
-| `exporters`                  | [`otlp` with `grpc` protocol][opentelemetry-do] - see that web page’s "Properties: exporters, `otel.logger.exporter` property" section. |
-| `log-limits`                 | `max-`                                                                                                                                  |
-| `processors`                 | [`otlp`][otlp] - see that web page’s "Properties: logs" section.                                                                        |
 
 The following example illustrates some of the ways you can configure
 OpenTelemetry logger behavior. It is neither complete nor typical.

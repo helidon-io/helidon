@@ -17,7 +17,6 @@
 package io.helidon.telemetry.otelconfig;
 
 import io.helidon.builder.api.Prototype;
-import io.helidon.common.Errors;
 import io.helidon.config.Config;
 
 import io.opentelemetry.api.common.Attributes;
@@ -30,9 +29,19 @@ import io.opentelemetry.sdk.logs.internal.SdkLoggerProviderUtil;
 
 class OpenTelemetryLoggingConfigSupport {
 
-    private static final System.Logger LOGGER = System.getLogger(OpenTelemetryLoggingConfigSupport.class.getName());
-
     private OpenTelemetryLoggingConfigSupport() {
+    }
+
+    static class ConfigValidator
+            implements Prototype.OptionDecorator<OpenTelemetryLoggingConfig.BuilderBase<?, ?>, LoggingBuilderInfo> {
+
+        @Override
+        public void decorate(OpenTelemetryLoggingConfig.BuilderBase<?, ?> target, LoggingBuilderInfo info) {
+            if (info instanceof LoggingBuilderInfo.BeforeMapping beforeMapping) {
+                beforeMapping.pending().validate(config -> TelemetryConfigValidation.validateLogging(
+                        config, target.exporterConfigs().keySet()));
+            }
+        }
     }
 
     static class BuilderDecorator implements Prototype.BuilderDecorator<OpenTelemetryLoggingConfig.BuilderBase<?, ?>> {
@@ -42,33 +51,33 @@ class OpenTelemetryLoggingConfigSupport {
 
             // Associate each processor with either its named exporter(s) or all exporters.
 
-            Errors.Collector errorsCollector = Errors.collector();
-
-            var loggerConfigBuilder = LoggerConfig.builder();
-            target.enabled().ifPresent(loggerConfigBuilder::setEnabled);
-            target.minimumSeverity().ifPresent(loggerConfigBuilder::setMinimumSeverity);
-            target.traceBased().ifPresent(loggerConfigBuilder::setTraceBased);
+            OtelConfigSupport.validateProcessorExporters(target.processorConfigs(), target.exporterConfigs().keySet());
 
             var sdkLoggerProviderBuilder = SdkLoggerProvider.builder();
-            var loggerConfig = loggerConfigBuilder.build();
-            SdkLoggerProviderUtil.setLoggerConfigurator(sdkLoggerProviderBuilder, _ -> loggerConfig);
+            if (target.enabled().isPresent() || target.minimumSeverity().isPresent() || target.traceBased().isPresent()) {
+                var loggerConfigBuilder = LoggerConfig.builder();
+                target.enabled().ifPresent(loggerConfigBuilder::setEnabled);
+                target.minimumSeverity().ifPresent(loggerConfigBuilder::setMinimumSeverity);
+                target.traceBased().ifPresent(loggerConfigBuilder::setTraceBased);
+                var loggerConfig = loggerConfigBuilder.build();
+                SdkLoggerProviderUtil.setLoggerConfigurator(sdkLoggerProviderBuilder, _ -> loggerConfig);
+            }
 
             target.logLimits().ifPresent(limits -> sdkLoggerProviderBuilder.setLogLimits(() -> limits));
 
             // Add configured processors to any the app added programmatically.
-            target.addProcessors(target.processorConfigs().stream()
-                                         .map(processorConfig -> OtelConfigSupport.createLogRecordProcessor(processorConfig,
-                                                                                                       target.exporterConfigs(),
-                                                                                                       errorsCollector))
+            target.addProcessors(target.processorConfigs()
+                                         .stream()
+                                         .map(config -> OtelConfigSupport.createLogRecordProcessor(config,
+                                                                                                  target.exporterConfigs()))
                                          .toList());
 
             target.processors().forEach(sdkLoggerProviderBuilder::addLogRecordProcessor);
 
             // Exporters are not set on the SDK builder directly; they are used to prepare the processors (above).
 
-            errorsCollector.collect().log(LOGGER);
-            target.loggingBuilderInfo(new LoggingBuilderInfo(sdkLoggerProviderBuilder,
-                                                             target.attributes().orElseGet(Attributes::builder)));
+            var attributes = target.attributes().orElseGet(Attributes::builder);
+            target.loggingBuilderInfo(new LoggingBuilderInfo.Prepared(sdkLoggerProviderBuilder, attributes));
 
         }
     }
@@ -76,6 +85,11 @@ class OpenTelemetryLoggingConfigSupport {
     static class CustomMethods {
 
         private CustomMethods() {
+        }
+
+        @Prototype.ConfigFactoryMethod("loggingBuilderInfo")
+        static LoggingBuilderInfo prepareValidation(Config config) {
+            return new LoggingBuilderInfo.BeforeMapping(new TelemetryConfigValidation.Pending(config));
         }
 
         @Prototype.ConfigFactoryMethod

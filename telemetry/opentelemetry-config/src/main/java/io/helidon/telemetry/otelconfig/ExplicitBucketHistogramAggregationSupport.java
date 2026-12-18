@@ -19,17 +19,16 @@ package io.helidon.telemetry.otelconfig;
 import io.helidon.builder.api.Prototype;
 
 import io.opentelemetry.sdk.metrics.Aggregation;
-import io.opentelemetry.sdk.metrics.internal.view.ExplicitBucketHistogramAggregation;
+import io.opentelemetry.sdk.metrics.ExplicitBucketHistogramOptions;
 
 class ExplicitBucketHistogramAggregationSupport {
 
     private ExplicitBucketHistogramAggregationSupport() {
     }
 
-    /**
-     * Helidon-supplied default value for {@code recordMinMax} for backward compatibility.
-     */
-    static final boolean DEFAULT_RECORD_MIN_MAX = true;
+    static boolean defaultRecordMinMax() {
+        return ExplicitBucketHistogramOptions.getDefault().getRecordMinMax();
+    }
 
     static class CustomMethods {
 
@@ -41,10 +40,14 @@ class ExplicitBucketHistogramAggregationSupport {
          */
         @Prototype.PrototypeMethod
         static Aggregation aggregation(ExplicitBucketHistogramAggregationConfig config) {
-            return config.bucketBoundaries().isEmpty()
-                    ? ExplicitBucketHistogramAggregation.getDefault()
-                    : ExplicitBucketHistogramAggregation.create(config.bucketBoundaries(),
-                                                                config.recordMinMax());
+            var options = ExplicitBucketHistogramOptions.builder();
+            if (!config.bucketBoundaries().isEmpty()) {
+                options.setBucketBoundaries(config.bucketBoundaries());
+            }
+            if (config.recordMinMax() != defaultRecordMinMax()) {
+                options.setRecordMinMax(config.recordMinMax());
+            }
+            return Aggregation.explicitBucketHistogram(options.build());
         }
     }
 }

@@ -16,7 +16,6 @@
 
 package io.helidon.telemetry.otelconfig;
 
-import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
@@ -44,32 +43,42 @@ class OtelConfigSupport {
     private OtelConfigSupport() {
     }
 
+    static void validateProcessorExporters(List<ProcessorConfig> processors, Set<String> exporters) {
+        var errors = Errors.collector();
+        for (int i = 0; i < processors.size(); i++) {
+            validateProcessorExporterReferences(processors.get(i).exporters(),
+                                                exporters,
+                                                "processors[" + i + "].exporters",
+                                                errors);
+        }
+        errors.collect().checkValid();
+    }
+
+    static void validateProcessorExporterReferences(List<String> references,
+                                                    Set<String> exporters,
+                                                    String field,
+                                                    Errors.Collector errors) {
+        for (int i = 0; i < references.size(); i++) {
+            if (!exporters.contains(references.get(i))) {
+                errors.fatal(field + "[" + i + "] must reference a configured exporter");
+            }
+        }
+    }
+
     /**
-     * Creates an {@link io.opentelemetry.sdk.trace.SpanProcessor}, using either the named exporters of (if no names are
-     * specified) all exporters.
+     * Creates an {@link io.opentelemetry.sdk.trace.SpanProcessor}, using either the named exporters or, if no names are
+     * specified, all exporters.
      *
      * @param spanProcessorConfig span processor config
      * @param spanExporters       available span exporters
-     * @param errorsCollector     error note collector to report exporter names specified to ber used but not present
      * @return new {@code Processor}
      */
     static SpanProcessor createSpanProcessor(ProcessorConfig spanProcessorConfig,
-                                             Map<String, SpanExporter> spanExporters,
-                                             Errors.Collector errorsCollector) {
+                                             Map<String, SpanExporter> spanExporters) {
 
-        List<SpanExporter> exportersToUse = (
-                spanProcessorConfig.exporters().isEmpty()
-                        ? spanExporters.values().stream()
-                        : spanProcessorConfig.exporters().stream()
-                                .filter(spanExporters::containsKey)
-                                .map(spanExporters::get))
-                .toList();
-
-        Set<String> missingExporterNames = new HashSet<>(spanProcessorConfig.exporters());
-        missingExporterNames.removeAll(spanExporters.keySet());
-        if (!missingExporterNames.isEmpty()) {
-            errorsCollector.fatal(spanProcessorConfig, "Missing exporter(s): " + missingExporterNames);
-        }
+        List<SpanExporter> exportersToUse = spanProcessorConfig.exporters().isEmpty()
+                ? List.copyOf(spanExporters.values())
+                : spanProcessorConfig.exporters().stream().map(spanExporters::get).toList();
 
         SpanExporter exporterToUse = exportersToUse.isEmpty()
                 ? OtlpHttpSpanExporter.getDefault() // The factory method below requires an exporter so use OTel's default.
@@ -124,7 +133,8 @@ class OtelConfigSupport {
         var builder = SpanLimits.builder();
 
         config.maxAttributes().ifPresent(builder::setMaxNumberOfAttributes);
-        config.maxAttributeValueLength().ifPresent(builder::setMaxAttributeValueLength);
+        config.maxAttributesPerEvent().ifPresent(builder::setMaxNumberOfAttributesPerEvent);
+        config.maxAttributesPerLink().ifPresent(builder::setMaxNumberOfAttributesPerLink);
         config.maxEvents().ifPresent(builder::setMaxNumberOfEvents);
         config.maxLinks().ifPresent(builder::setMaxNumberOfLinks);
         config.maxAttributeValueLength().ifPresent(builder::setMaxAttributeValueLength);
@@ -142,21 +152,10 @@ class OtelConfigSupport {
     }
 
     static LogRecordProcessor createLogRecordProcessor(ProcessorConfig processorConfig,
-                                                       Map<String, LogRecordExporter> logRecordExporters,
-                                                       Errors.Collector errorsCollector) {
-        List<LogRecordExporter> exportersToUse = (
-                processorConfig.exporters().isEmpty()
-                        ? logRecordExporters.values().stream()
-                        : processorConfig.exporters().stream()
-                                .filter(logRecordExporters::containsKey)
-                                .map(logRecordExporters::get))
-                .toList();
-
-        Set<String> missingExporterNames = new HashSet<>(processorConfig.exporters());
-        missingExporterNames.removeAll(logRecordExporters.keySet());
-        if (!missingExporterNames.isEmpty()) {
-            errorsCollector.fatal(processorConfig, "Missing exporter(s): " + missingExporterNames);
-        }
+                                                       Map<String, LogRecordExporter> logRecordExporters) {
+        List<LogRecordExporter> exportersToUse = processorConfig.exporters().isEmpty()
+                ? List.copyOf(logRecordExporters.values())
+                : processorConfig.exporters().stream().map(logRecordExporters::get).toList();
 
         LogRecordExporter exporterToUse = exportersToUse.isEmpty()
                 ? OtlpHttpLogRecordExporter.getDefault() // The factory method below requires an exporter so use OTel's default.

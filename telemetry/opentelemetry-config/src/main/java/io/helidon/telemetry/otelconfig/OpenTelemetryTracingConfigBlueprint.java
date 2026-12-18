@@ -39,6 +39,18 @@ import io.opentelemetry.sdk.trace.samplers.Sampler;
 @Prototype.CustomMethods(OpenTelemetryTracingConfigSupport.CustomMethods.class)
 interface OpenTelemetryTracingConfigBlueprint {
 
+    // Keep this option first so validation runs before the generated builder maps the other settings.
+    /**
+     * Information shared with the parent prototype.
+     *
+     * @hidden internal use only
+     * @return shared tracer builder information
+     */
+    @Option.Configured(merge = true, metadata = false)
+    @Option.Decorator(OpenTelemetryTracingConfigSupport.ConfigValidator.class)
+    @Option.Access("")
+    TracingBuilderInfo tracingBuilderInfo();
+
     /**
      * Tracing sampler.
      *
@@ -95,14 +107,5 @@ interface OpenTelemetryTracingConfigBlueprint {
     @Option.Configured("exporters")
     @Option.Singular
     Map<String, SpanExporter> exporterConfigs();
-
-    /**
-     * Information shared with the parent prototype.
-     *
-     * @hidden internal use only
-     * @return shared tracer builder information
-     */
-    @Option.Access("")
-    TracingBuilderInfo tracingBuilderInfo();
 
 }

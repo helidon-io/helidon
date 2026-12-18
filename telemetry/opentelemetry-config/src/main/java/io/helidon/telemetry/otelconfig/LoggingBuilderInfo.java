@@ -19,6 +19,11 @@ package io.helidon.telemetry.otelconfig;
 import io.opentelemetry.api.common.AttributesBuilder;
 import io.opentelemetry.sdk.logs.SdkLoggerProviderBuilder;
 
-record LoggingBuilderInfo(SdkLoggerProviderBuilder sdkLoggerProviderBuilder,
-                          AttributesBuilder attributesBuilder) {
+sealed interface LoggingBuilderInfo {
+    record Prepared(SdkLoggerProviderBuilder sdkLoggerProviderBuilder,
+                    AttributesBuilder attributesBuilder) implements LoggingBuilderInfo {
+    }
+
+    record BeforeMapping(TelemetryConfigValidation.Pending pending) implements LoggingBuilderInfo {
+    }
 }
