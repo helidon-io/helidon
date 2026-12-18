@@ -243,7 +243,7 @@ class Http2ServerStream extends Http2SubProtocolWriter implements Runnable, Http
         this.connectionAttackVectorMetrics = connectionAttackVectorMetrics;
         this.locallyResetStreamTracker = Objects.requireNonNull(locallyResetStreamTracker);
         this.connectionFlowControl = connectionFlowControl;
-        this.inboundData = new InboundDataQueue(inboundDataBudget);
+        this.inboundData = new InboundDataQueue(inboundDataBudget, ctx);
         this.flowControl = connectionFlowControl.createStreamFlowControl(
                 streamId,
                 http2Config.initialWindowSize(),
@@ -1789,7 +1789,8 @@ class Http2ServerStream extends Http2SubProtocolWriter implements Runnable, Http
         try {
             if (state == Http2StreamState.HALF_CLOSED_LOCAL) {
                 discardRequestData = true;
-                long drained = inboundData.abortAndDrain();
+                // Discarding the request body still leaves the stream waiting for the peer's END_STREAM.
+                long drained = inboundData.abortAndDrain(!remoteResetReceived && !connectionAborted);
                 if (drained > 0) {
                     incrementInboundStreamWindowSize(Math.toIntExact(drained));
                 }
@@ -2041,14 +2042,18 @@ class Http2ServerStream extends Http2SubProtocolWriter implements Runnable, Http
         private final Condition dataAvailable = lock.newCondition();
         private final ArrayDeque<DataFrame> queue = new ArrayDeque<>();
         private final InboundDataBudget budget;
+        private final ConnectionContext ctx;
         private DataFrame inFlight;
         private boolean finished;
         private boolean terminalDelivered;
         private boolean aborted;
         private boolean eventPending;
+        private boolean waitingForInput;
+        private boolean waitingForPeerEnd;
 
-        InboundDataQueue(InboundDataBudget budget) {
+        InboundDataQueue(InboundDataBudget budget, ConnectionContext ctx) {
             this.budget = budget;
+            this.ctx = ctx;
         }
 
         OfferResult offer(Http2FrameHeader header, BufferData data) {
@@ -2061,6 +2066,7 @@ class Http2ServerStream extends Http2SubProtocolWriter implements Runnable, Http
                     return OfferResult.BUDGET_EXHAUSTED;
                 }
                 queue.add(new DataFrame(header, data));
+                releaseReadDemand();
                 dataAvailable.signal();
                 return OfferResult.ACCEPTED;
             } finally {
@@ -2081,6 +2087,7 @@ class Http2ServerStream extends Http2SubProtocolWriter implements Runnable, Http
             try {
                 if (!aborted) {
                     eventPending = true;
+                    releaseReadDemand();
                     dataAvailable.signal();
                 }
             } finally {
@@ -2109,6 +2116,8 @@ class Http2ServerStream extends Http2SubProtocolWriter implements Runnable, Http
             lock.lock();
             try {
                 finished = true;
+                releasePeerEndDemand();
+                releaseReadDemand();
                 dataAvailable.signalAll();
             } finally {
                 lock.unlock();
@@ -2116,12 +2125,24 @@ class Http2ServerStream extends Http2SubProtocolWriter implements Runnable, Http
         }
 
         long abortAndDrain() {
+            return abortAndDrain(false);
+        }
+
+        private long abortAndDrain(boolean awaitPeerEnd) {
             lock.lock();
             try {
+                if (!awaitPeerEnd) {
+                    releasePeerEndDemand();
+                }
                 if (aborted) {
                     return 0;
                 }
                 aborted = true;
+                if (awaitPeerEnd && !finished) {
+                    ctx.readDemand(true);
+                    waitingForPeerEnd = true;
+                }
+                releaseReadDemand();
                 eventPending = false;
                 long discarded = 0;
                 int permits = 0;
@@ -2165,10 +2186,29 @@ class Http2ServerStream extends Http2SubProtocolWriter implements Runnable, Http
                         terminalDelivered = true;
                         return TERMINATING_FRAME;
                     }
+                    if (!finished && !waitingForInput) {
+                        ctx.readDemand(true);
+                        waitingForInput = true;
+                    }
                     dataAvailable.await();
                 }
             } finally {
+                releaseReadDemand();
                 lock.unlock();
+            }
+        }
+
+        private void releasePeerEndDemand() {
+            if (waitingForPeerEnd) {
+                ctx.readDemand(false);
+                waitingForPeerEnd = false;
+            }
+        }
+
+        private void releaseReadDemand() {
+            if (waitingForInput) {
+                ctx.readDemand(false);
+                waitingForInput = false;
             }
         }
 

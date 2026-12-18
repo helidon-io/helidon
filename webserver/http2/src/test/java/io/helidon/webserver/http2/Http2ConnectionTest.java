@@ -20,7 +20,7 @@ import java.io.IOException;
 import java.io.UncheckedIOException;
 import java.net.SocketException;
 import java.time.Duration;
-import java.time.ZonedDateTime;
+import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.List;
@@ -33,7 +33,9 @@ import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
+import java.util.concurrent.locks.LockSupport;
 import java.util.logging.Handler;
 import java.util.logging.Level;
 import java.util.logging.LogRecord;
@@ -94,14 +96,16 @@ import static org.hamcrest.CoreMatchers.instanceOf;
 import static org.hamcrest.MatcherAssert.assertThat;
 import static org.hamcrest.Matchers.contains;
 import static org.hamcrest.Matchers.containsString;
+import static org.hamcrest.Matchers.greaterThan;
 import static org.hamcrest.Matchers.is;
-import static org.hamcrest.Matchers.lessThan;
+import static org.hamcrest.Matchers.lessThanOrEqualTo;
 import static org.hamcrest.Matchers.notNullValue;
 import static org.hamcrest.Matchers.nullValue;
 import static org.hamcrest.Matchers.sameInstance;
 import static org.junit.jupiter.api.Assertions.assertAll;
 import static org.junit.jupiter.api.Assertions.assertDoesNotThrow;
 import static org.junit.jupiter.api.Assertions.assertThrows;
+import static org.junit.jupiter.api.Assertions.fail;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.CALLS_REAL_METHODS;
@@ -662,9 +666,37 @@ class Http2ConnectionTest {
     }
 
     @Test
+    void readsNextStreamHeadersDuringIdleWait() {
+        var input = new ArrayDeque<byte[]>();
+        input.add(requestHeadersFrame(1));
+        var handled = new AtomicInteger();
+        var router = Router.builder()
+                .addRouting(HttpRouting.builder().get("/", (_, res) -> {
+                    res.status(Status.NO_CONTENT_204).send();
+                    handled.incrementAndGet();
+                }))
+                .build();
+        ConnectionContext ctx = runnableConnectionContext(input);
+        when(ctx.router()).thenReturn(router);
+        when(ctx.listenerContext().config()).thenReturn(WebServer.builder().buildPrototype());
+        doAnswer(invocation -> {
+            assertThat("first stream completed before the idle wait", handled.get(), is(1));
+            input.add(requestHeadersFrame(3));
+            invocation.callRealMethod();
+            assertThat("idle read consumed the next HEADERS frame", input.isEmpty(), is(true));
+            return null;
+        }).doCallRealMethod().when(ctx).awaitNextMessage();
+
+        var connection = new Http2Connection(ctx, Http2Config.create(), List.of());
+        assertThrows(CloseConnectionException.class, () -> connection.handle(FixedLimit.create()));
+
+        assertThat("streams handled on the connection", handled.get(), is(2));
+    }
+
+    @Test
     void requestUsesConnectionLimitWithoutRenamingHandlerThread() {
         Queue<byte[]> input = new ConcurrentLinkedQueue<>();
-        input.add(requestHeadersFrame());
+        input.add(requestHeadersFrame(1));
         ConnectionContext ctx = runnableConnectionContext(input);
         Limit limit = throwingLimit();
         String originalThreadName = Thread.currentThread().getName();
@@ -909,48 +941,70 @@ class Http2ConnectionTest {
     }
 
     @Test
-    void windowUpdateForActiveStreamRefreshesIdleTime() throws InterruptedException {
-        Queue<byte[]> input = new ConcurrentLinkedQueue<>();
-        Http2Headers h2Headers = Http2Headers.create(WritableHeaders.create());
-        h2Headers.method(Method.POST);
-        h2Headers.path("/data");
-        h2Headers.scheme("http");
-        h2Headers.authority("localhost");
-
-        BufferData headersData = BufferData.growing(512);
-        h2Headers.write(Http2Headers.DynamicTable.create(Http2Setting.HEADER_TABLE_SIZE.defaultValue()),
-                        Http2HuffmanEncoder.create(),
-                        headersData);
-        input.add(frameBytes(new Http2FrameData(Http2FrameHeader.create(headersData.available(),
-                                                                        Http2FrameTypes.HEADERS,
-                                                                        Http2Flag.HeaderFlags.create(
-                                                                                Http2Flag.END_OF_HEADERS
-                                                                                        | Http2Flag.END_OF_STREAM),
-                                                                        1),
-                                                headersData)));
+    void connectionBecomesIdleAfterBothResetStreamTasksFinish() throws InterruptedException {
+        Queue<byte[]> frames = new ConcurrentLinkedQueue<>();
+        Queue<Runnable> tasks = new ConcurrentLinkedQueue<>();
+        var noFlags = Http2Flag.NoFlags.create();
+        for (int id : List.of(1, 3)) {
+            frames.add(requestHeadersFrame(id));
+            frames.add(frameBytes(new Http2WindowUpdate(1).toFrameData(null, id, noFlags)));
+        }
+        for (int id : List.of(1, 3)) {
+            frames.add(frameBytes(new Http2RstStream(Http2ErrorCode.CANCEL).toFrameData(null, id, noFlags)));
+        }
 
         AtomicReference<Http2Connection> connectionRef = new AtomicReference<>();
-        DataReader reader = DataReader.create(() -> {
-            if (input.size() == 1) {
-                connectionRef.get().lastRequestTimestamp(ZonedDateTime.now().minusHours(1));
+        var reader = DataReader.create(() -> {
+            byte[] frame = frames.poll();
+            if (frame != null) {
+                return frame;
             }
-            return input.poll();
+            Http2Connection connection = connectionRef.get();
+            assertThat("both streams were reset", connection.canInterrupt(), is(true));
+            assertThat(tasks.size(), is(2));
+            tasks.remove().run();
+            Duration timeout = Duration.ofMillis(10);
+            long outstandingSince = System.nanoTime();
+            while (System.nanoTime() - outstandingSince <= timeout.toNanos()) {
+                LockSupport.parkNanos(timeout.toNanos());
+            }
+            assertThat("second task is outstanding", connection.idleTime(), is(Duration.ZERO));
+            assertThat(connection.tryClaimIdleTimeout(timeout, () -> true), is(false));
+
+            long beforeCompletion = System.nanoTime();
+            tasks.remove().run();
+            long afterCompletion = System.nanoTime();
+            assertIdleSinceLastCompletion(connection, outstandingSince, beforeCompletion);
+            // A delayed test thread may already have used up the new idle interval.
+            connection.tryClaimIdleTimeout(timeout, () -> {
+                assertThat("the sweep allowed the full interval after completion", System.nanoTime() - beforeCompletion,
+                           greaterThan(timeout.toNanos()));
+                return false;
+            });
+            while (System.nanoTime() - afterCompletion <= timeout.toNanos()) {
+                LockSupport.parkNanos(timeout.toNanos());
+            }
+            assertThat("declined close leaves the protocol open",
+                       connection.tryClaimIdleTimeout(timeout, () -> false), is(false));
+            assertThat("last task completed and idle interval expired", connection.tryClaimIdleTimeout(timeout, () -> true),
+                       is(true));
+            // Return a new request to a reader that has just lost the race against the sweep.
+            return requestHeadersFrame(5);
         });
         ConnectionContext ctx = http2Context(mock(DataWriter.class), reader);
-        when(ctx.executor()).thenReturn(mock(ExecutorService.class));
-        PeerInfo peerInfo = mock(PeerInfo.class);
-        when(peerInfo.tlsCertificates()).thenReturn(Optional.empty());
-        when(ctx.remotePeer()).thenReturn(peerInfo);
-        when(ctx.proxyProtocolData()).thenReturn(Optional.empty());
-        Http2Connection connection = new Http2Connection(ctx, Http2Config.create(), List.of());
+        var executor = mock(ExecutorService.class);
+        doAnswer(invocation -> {
+            tasks.add(invocation.getArgument(0));
+            return null;
+        }).when(executor).submit(any(Runnable.class));
+        when(ctx.executor()).thenReturn(executor);
+        when(ctx.remotePeer()).thenReturn(mock(PeerInfo.class));
+        var connection = new Http2Connection(ctx, Http2Config.create(), List.of());
         connectionRef.set(connection);
-        input.add(frameBytes(new Http2WindowUpdate(1)
-                                     .toFrameData(null, 1, Http2Flag.NoFlags.create())));
 
-        assertThrows(CloseConnectionException.class,
-                     () -> connection.handle(mock(io.helidon.common.concurrency.limits.Limit.class)));
+        connection.handle(FixedLimit.create());
 
-        assertThat(connection.idleTime(), lessThan(Duration.ofSeconds(5)));
+        verify(executor, times(2)).submit(any(Runnable.class));
     }
 
     @Test
@@ -1379,6 +1433,26 @@ class Http2ConnectionTest {
         closeBeforeHandleDoesNotRequireHandlerThread(true);
     }
 
+    private static void assertIdleSinceLastCompletion(Http2Connection connection,
+                                                      long outstandingSince,
+                                                      long beforeCompletion) {
+        long completionGap = beforeCompletion - outstandingSince;
+        long started = System.nanoTime();
+        long sampleEnd;
+        do {
+            long sampleStart = System.nanoTime();
+            Duration idle = connection.idleTime();
+            sampleEnd = System.nanoTime();
+            // A longer observation could make time since the first completion look like time since the last.
+            if (sampleEnd - sampleStart < completionGap) {
+                assertThat("idle time excludes time spent handling the request", idle,
+                           lessThanOrEqualTo(Duration.ofNanos(sampleEnd - beforeCompletion)));
+                return;
+            }
+        } while (sampleEnd - started < TimeUnit.SECONDS.toNanos(5));
+        fail("Could not sample idle time within the " + completionGap + " ns separating the two completions");
+    }
+
     private static void closeBeforeHandleDoesNotRequireHandlerThread(boolean interrupt) {
         ConnectionContext ctx = http2Context(mock(DataWriter.class));
 
@@ -1418,6 +1492,7 @@ class Http2ConnectionTest {
         when(ctx.listenerContext()).thenReturn(listenerContext);
         when(ctx.dataWriter()).thenReturn(writer);
         when(ctx.dataReader()).thenReturn(reader);
+        doCallRealMethod().when(ctx).awaitNextMessage();
         return ctx;
     }
 
@@ -1446,7 +1521,7 @@ class Http2ConnectionTest {
         return limit;
     }
 
-    private static byte[] requestHeadersFrame() {
+    private static byte[] requestHeadersFrame(int streamId) {
         Http2Headers headers = Http2Headers.create(WritableHeaders.create());
         headers.method(Method.GET);
         headers.path("/");
@@ -1460,7 +1535,7 @@ class Http2ConnectionTest {
                                                                      Http2FrameTypes.HEADERS,
                                                                      Http2Flag.HeaderFlags.create(Http2Flag.END_OF_HEADERS
                                                                                                            | Http2Flag.END_OF_STREAM),
-                                                                     1),
+                                                                     streamId),
                                              headersData));
     }
 

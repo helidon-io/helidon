@@ -19,7 +19,6 @@ package io.helidon.webserver.http2;
 import java.io.UncheckedIOException;
 import java.net.SocketException;
 import java.time.Duration;
-import java.time.ZonedDateTime;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.OptionalLong;
@@ -40,7 +39,6 @@ import io.helidon.common.uri.UriPath;
 import io.helidon.common.uri.UriPathSegment;
 import io.helidon.common.uri.UriQuery;
 import io.helidon.common.uri.UriValidator;
-import io.helidon.http.DateTime;
 import io.helidon.http.Header;
 import io.helidon.http.HeaderName;
 import io.helidon.http.HeaderNames;
@@ -156,7 +154,6 @@ public class Http2Connection implements ServerConnection, InterruptableTask<Void
     private int continuationExpectedStreamId;
     private volatile int lastStreamId;
     private boolean initConnectionHeaders;
-    private volatile ZonedDateTime lastRequestTimestamp;
     private volatile Thread myThread;
     private volatile boolean canRun = true;
     private volatile boolean closing;
@@ -210,7 +207,6 @@ public class Http2Connection implements ServerConnection, InterruptableTask<Void
 
         long maxQueuedDataBytes = 2L * Math.max(WindowSize.DEFAULT_WIN_SIZE, http2Config.initialWindowSize());
         this.inboundDataBudget = new InboundDataBudget(MAX_QUEUED_DATA_FRAMES, maxQueuedDataBytes);
-        this.lastRequestTimestamp = DateTime.timestamp();
         this.connectionHeaders = WritableHeaders.create();
         this.initConnectionHeaders = true;
         this.locallyResetHeaders = new PendingDroppedHeaders(Math.max(http2Config.maxFrameSize(),
@@ -344,11 +340,6 @@ public class Http2Connection implements ServerConnection, InterruptableTask<Void
         return upgradePrologue;
     }
 
-    // Test seam for timestamp-sensitive connection-idle behavior.
-    void lastRequestTimestamp(ZonedDateTime timestamp) {
-        this.lastRequestTimestamp = timestamp;
-    }
-
     /**
      * Expect connection preface (prior knowledge).
      */
@@ -368,7 +359,12 @@ public class Http2Connection implements ServerConnection, InterruptableTask<Void
 
     @Override
     public Duration idleTime() {
-        return Duration.between(lastRequestTimestamp, DateTime.timestamp());
+        return streams.activity().idleTime();
+    }
+
+    @Override
+    public boolean tryClaimIdleTimeout(Duration timeout, IdleTimeoutListener listener) {
+        return streams.activity().tryClaimIdleTimeout(timeout, listener);
     }
 
     @Override
@@ -616,6 +612,9 @@ public class Http2Connection implements ServerConnection, InterruptableTask<Void
             // usually we read frame and then process it
             if (state == State.READ_FRAME) {
                 try {
+                    if (lastStreamId != 0 && continuationExpectedStreamId == 0 && !streams.activity().awaitInput(ctx, false)) {
+                        break;
+                    }
                     readFrame();
                 } catch (DataReader.InsufficientDataAvailableException e) {
                     // no data to read -> connection is closed
@@ -807,7 +806,6 @@ public class Http2Connection implements ServerConnection, InterruptableTask<Void
                 return;
             }
             try {
-                this.lastRequestTimestamp = DateTime.timestamp();
                 stream.stream().windowUpdate(windowUpdate);
             } catch (Http2Exception ignored) {
                 // stream closed
@@ -857,8 +855,7 @@ public class Http2Connection implements ServerConnection, InterruptableTask<Void
             stream.requestLimit(limit);
             stream.headers(upgradeHeaders, !hasEntity);
             upgradeHeaders = null;
-            ctx.executor()
-                    .submit(new StreamRunnable(streams, stream, Thread.currentThread()));
+            submitStream(stream);
         }
     }
 
@@ -1130,10 +1127,12 @@ public class Http2Connection implements ServerConnection, InterruptableTask<Void
         }
         state = State.READ_FRAME;
 
-        this.lastRequestTimestamp = DateTime.timestamp();
         // we now have all information needed to execute
-        ctx.executor()
-                .submit(new StreamRunnable(streams, stream, Thread.currentThread()));
+        submitStream(stream);
+    }
+
+    private void submitStream(Http2ServerStream stream) {
+        streams.submit(ctx.executor(), new StreamRunnable(streams, stream, Thread.currentThread()));
     }
 
     private boolean validateRequestTrailers(Http2Headers headers,
@@ -1438,7 +1437,6 @@ public class Http2Connection implements ServerConnection, InterruptableTask<Void
         }
 
         try {
-            lastRequestTimestamp = DateTime.timestamp();
             boolean rapidReset = streamContext.stream().rstStream(rstStream);
             connectionChecks.rapidResetCheck(rapidReset);
             state = State.READ_FRAME;
@@ -1464,7 +1462,6 @@ public class Http2Connection implements ServerConnection, InterruptableTask<Void
         }
         StreamContext streamContext = streams.get(streamId);
         if (streamContext != null) {
-            this.lastRequestTimestamp = DateTime.timestamp();
             return streamContext;
         }
 
@@ -1510,9 +1507,6 @@ public class Http2Connection implements ServerConnection, InterruptableTask<Void
                                                                     altSvcHeader));
             streams.put(streamContext);
             streams.doMaintenance();
-            // any request for a specific stream is now considered a valid update of connection (ignoring management messages
-            // on stream 0)
-            this.lastRequestTimestamp = DateTime.timestamp();
             return streamContext;
         } finally {
             streamAdmissionLock.unlock();

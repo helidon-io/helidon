@@ -16,15 +16,22 @@
 
 package io.helidon.webserver.http2;
 
+import java.time.Duration;
 import java.util.List;
 import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.ExecutorService;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
 
+import io.helidon.common.buffers.BufferData;
+import io.helidon.common.concurrency.limits.FixedLimit;
+import io.helidon.http.HeaderNames;
 import io.helidon.http.HttpPrologue;
 import io.helidon.http.Method;
+import io.helidon.http.Status;
 import io.helidon.http.WritableHeaders;
+import io.helidon.http.encoding.ContentEncodingContext;
 import io.helidon.http.http2.ConnectionFlowControl;
 import io.helidon.http.http2.FlowControl;
 import io.helidon.http.http2.Http2ErrorCode;
@@ -48,8 +55,12 @@ import io.helidon.webserver.http2.spi.Http2SubProtocolSelector;
 import io.helidon.webserver.http2.spi.SubProtocolResult;
 
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.EnumSource;
+import org.junit.jupiter.params.provider.ValueSource;
 
 import static org.hamcrest.CoreMatchers.is;
+import static org.hamcrest.CoreMatchers.notNullValue;
 import static org.hamcrest.CoreMatchers.nullValue;
 import static org.hamcrest.CoreMatchers.sameInstance;
 import static org.hamcrest.MatcherAssert.assertThat;
@@ -65,6 +76,151 @@ import static org.mockito.Mockito.when;
 
 class Http2ServerStreamCloseTest {
     private static final int STREAM_ID = 1;
+
+    @ParameterizedTest
+    @EnumSource(PeerEnd.class)
+    void completedRequestWaitsForPeerEnd(PeerEnd end) {
+        var routing = mock(HttpRouting.class);
+        var stream = emptyRequest(routing, new Http2ConnectionStreams());
+        var ctx = stream.connectionContext();
+        doAnswer(invocation -> {
+            invocation.<Http2ServerResponse>getArgument(2).status(Status.NO_CONTENT_204).send(BufferData.EMPTY_BYTES);
+            verify(ctx, never()).readDemand(true);
+            return null;
+        }).when(routing).route(any(), any(), any());
+
+        stream.run();
+        assertThat(stream.streamState(), is(Http2StreamState.HALF_CLOSED_LOCAL));
+        verify(ctx).readDemand(true);
+        stream.data(dataHeader(false), BufferData.empty(), false);
+        verify(ctx, never()).readDemand(false);
+
+        end.apply(stream);
+        assertThat(stream.streamState(), is(Http2StreamState.CLOSED));
+        verify(ctx).readDemand(false);
+        stream.abortConnection();
+        verify(ctx).readDemand(false);
+    }
+
+    @Test
+    void peerEndDuringHandlerNeedsNoFurtherRead() {
+        var routing = mock(HttpRouting.class);
+        var stream = emptyRequest(routing, new Http2ConnectionStreams());
+        doAnswer(invocation -> {
+            invocation.<Http2ServerResponse>getArgument(2).status(Status.NO_CONTENT_204).send(BufferData.EMPTY_BYTES);
+            stream.data(dataHeader(true), BufferData.empty(), true);
+            return null;
+        }).when(routing).route(any(), any(), any());
+
+        stream.run();
+        assertThat(stream.streamState(), is(Http2StreamState.CLOSED));
+        verify(stream.connectionContext(), never()).readDemand(true);
+        verify(stream.connectionContext(), never()).readDemand(false);
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {true, false})
+    void streamIsRemovedAfterHandlerAndTrailersComplete(boolean trailersFirst) {
+        var routing = mock(HttpRouting.class);
+        var streams = new Http2ConnectionStreams();
+        var stream = emptyRequest(routing, streams);
+        streams.put(new Http2Connection.StreamContext(STREAM_ID, 8192, stream));
+        streams.activate(STREAM_ID);
+        doAnswer(invocation -> {
+            invocation.<Http2ServerResponse>getArgument(2).status(Status.NO_CONTENT_204).send(BufferData.EMPTY_BYTES);
+            return null;
+        }).when(routing).route(any(), any(), any());
+
+        assertThat("stream admits trailers", stream.checkHeadersReceivable(), is(true));
+        if (trailersFirst) {
+            stream.closeFromRemote();
+            assertThat("handler still owns the stream", streams.isActive(STREAM_ID), is(true));
+        }
+        new Http2Connection.StreamRunnable(streams, stream, Thread.currentThread()).run();
+        if (!trailersFirst) {
+            assertThat(stream.streamState(), is(Http2StreamState.HALF_CLOSED_LOCAL));
+            assertThat("waiting for admitted trailers", streams.isActive(STREAM_ID), is(true));
+            stream.closeFromRemote();
+        }
+
+        assertThat(stream.streamState(), is(Http2StreamState.CLOSED));
+        assertThat("completed stream releases connection activity", streams.isActive(STREAM_ID), is(false));
+        streams.doMaintenance();
+        assertThat(streams.get(STREAM_ID), nullValue());
+    }
+
+    @ParameterizedTest
+    @EnumSource(value = PeerEnd.class, names = {"DATA", "TRAILERS"})
+    void peerEndAfterResponseReleasesStreamWhileRouteRemainsActive(PeerEnd end) {
+        record RouteState(int streamCount, boolean registered, boolean idleClaimed, boolean interrupted) {
+        }
+
+        var routing = mock(HttpRouting.class);
+        var streams = new Http2ConnectionStreams();
+        var stream = emptyRequest(routing, streams);
+        streams.put(new Http2Connection.StreamContext(STREAM_ID, 8192, stream));
+        streams.activate(STREAM_ID);
+
+        var duringRoute = new AtomicReference<RouteState>();
+        doAnswer(invocation -> {
+            invocation.<Http2ServerResponse>getArgument(2).status(Status.NO_CONTENT_204).send(BufferData.EMPTY_BYTES);
+            end.apply(stream);
+            streams.doMaintenance();
+            int count = streams.size();
+            boolean registered = streams.get(STREAM_ID) != null;
+            boolean idleClaimed = claimIdleAfterClockTick(streams);
+            streams.abortAll();
+            duringRoute.set(new RouteState(count, registered, idleClaimed, Thread.interrupted()));
+            return null;
+        }).when(routing).route(any(), any(), any());
+
+        // Run the submitted task inline with the connection reader waiting for more input.
+        var executor = mock(ExecutorService.class);
+        doAnswer(invocation -> {
+            invocation.<Runnable>getArgument(0).run();
+            return null;
+        }).when(executor).submit(any(Runnable.class));
+        streams.activity().finish();
+        streams.submit(executor, new Http2Connection.StreamRunnable(streams, stream, Thread.currentThread()));
+
+        RouteState state = duringRoute.get();
+        assertThat("route reached connection teardown", state, notNullValue());
+        assertThat("closed stream no longer counts towards the protocol limit", state.streamCount(), is(0));
+        assertThat("running route prevents idle expiry", state.idleClaimed(), is(false));
+        assertThat("teardown after maintenance leaves the route uninterrupted", state.interrupted(), is(false));
+        assertThat("maintenance removes the closed stream", state.registered(), is(false));
+        assertThat(stream.streamState(), is(Http2StreamState.CLOSED));
+        assertThat("returning from the route releases the last activity", claimIdleAfterClockTick(streams), is(true));
+    }
+
+    private static boolean claimIdleAfterClockTick(Http2ConnectionStreams streams) {
+        // A zero timeout still requires positive elapsed time, even on a coarse clock.
+        long start = System.nanoTime();
+        while (System.nanoTime() - start == 0) {
+            Thread.onSpinWait();
+        }
+        return streams.activity().tryClaimIdleTimeout(Duration.ZERO, () -> true);
+    }
+
+    private static Http2ServerStream emptyRequest(HttpRouting routing, Http2ConnectionStreams streams) {
+        var stream = stream(List.of(), noOpWriter(), routing, streams);
+        var listener = stream.connectionContext().listenerContext();
+        when(listener.contentEncodingContext()).thenReturn(mock(ContentEncodingContext.class));
+        stream.requestLimit(FixedLimit.create());
+        stream.prologue(HttpPrologue.create("HTTP/2.0", "HTTP", "2.0", Method.GET, "/", false));
+        var headers = Http2Headers.create(WritableHeaders.create().add(HeaderNames.CONTENT_LENGTH, "0"));
+        headers.method(Method.GET);
+        headers.path("/");
+        headers.scheme("http");
+        headers.authority("localhost");
+        stream.headers(headers, false);
+        return stream;
+    }
+
+    private static Http2FrameHeader dataHeader(boolean end) {
+        var flags = Http2Flag.DataFlags.create(end ? Http2Flag.END_OF_STREAM : 0);
+        return Http2FrameHeader.create(0, Http2FrameTypes.DATA, flags, STREAM_ID);
+    }
 
     @Test
     void testStreamEventAfterRemoteEndRunsOnExistingStreamThread() throws Exception {
@@ -573,6 +729,11 @@ class Http2ServerStreamCloseTest {
     }
 
     private static Http2ServerStream stream(Http2SubProtocolSelector selector, Http2StreamWriter writer) {
+        return stream(List.of(selector), writer, mock(HttpRouting.class), new Http2ConnectionStreams());
+    }
+
+    private static Http2ServerStream stream(List<Http2SubProtocolSelector> selectors, Http2StreamWriter writer,
+                                            HttpRouting routing, Http2ConnectionStreams streams) {
         ConnectionContext ctx = mock(ConnectionContext.class);
         ListenerContext listenerContext = mock(ListenerContext.class);
         when(listenerContext.config()).thenReturn(ListenerConfig.create());
@@ -583,12 +744,12 @@ class Http2ServerStreamCloseTest {
         when(ctx.childSocketId()).thenReturn("child");
         ConnectionFlowControl flowControl = ConnectionFlowControl.serverBuilder((_, _) -> { }).build();
         return new Http2ServerStream(ctx,
-                                     new Http2ConnectionStreams(),
+                                     streams,
                                      new Http2StreamAdmissionGate(),
                                      mock(Http2ServerStream.LocallyResetStreamTracker.class),
-                                     mock(HttpRouting.class),
+                                     routing,
                                      Http2Config.create(),
-                                     List.of(selector),
+                                     selectors,
                                      STREAM_ID,
                                      Http2Settings.create(),
                                      Http2Settings.create(),
@@ -621,6 +782,19 @@ class Http2ServerStreamCloseTest {
         } finally {
             if (interrupted) {
                 Thread.currentThread().interrupt();
+            }
+        }
+    }
+
+    private enum PeerEnd {
+        DATA, TRAILERS, RESET, CONNECTION_CLOSE;
+
+        void apply(Http2ServerStream stream) {
+            switch (this) {
+            case DATA -> stream.data(dataHeader(true), BufferData.empty(), true);
+            case TRAILERS -> stream.closeFromRemote();
+            case RESET -> stream.rstStream(new Http2RstStream(Http2ErrorCode.CANCEL));
+            case CONNECTION_CLOSE -> stream.abortConnection();
             }
         }
     }

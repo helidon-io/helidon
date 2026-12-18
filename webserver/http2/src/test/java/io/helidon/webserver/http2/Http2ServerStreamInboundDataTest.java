@@ -17,6 +17,7 @@
 package io.helidon.webserver.http2;
 
 import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicReference;
@@ -25,6 +26,7 @@ import io.helidon.common.buffers.BufferData;
 import io.helidon.http.http2.Http2Flag;
 import io.helidon.http.http2.Http2FrameHeader;
 import io.helidon.http.http2.Http2FrameTypes;
+import io.helidon.webserver.ConnectionContext;
 
 import org.junit.jupiter.api.Test;
 
@@ -34,13 +36,43 @@ import static org.hamcrest.Matchers.instanceOf;
 import static org.hamcrest.Matchers.not;
 import static org.hamcrest.Matchers.nullValue;
 import static org.hamcrest.Matchers.sameInstance;
+import static org.mockito.Mockito.doAnswer;
+import static org.mockito.Mockito.inOrder;
+import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.verifyNoMoreInteractions;
 
 class Http2ServerStreamInboundDataTest {
+    private final ConnectionContext context = mock(ConnectionContext.class);
+
+    @Test
+    void waitingForEntityDataRegistersDemandUntilFrameArrives() throws Exception {
+        var waiting = new CountDownLatch(1);
+        doAnswer(_ -> {
+            waiting.countDown();
+            return null;
+        }).when(context).readDemand(true);
+        var queue = new Http2ServerStream.InboundDataQueue(new InboundDataBudget(1, 1), context);
+        try (var executor = Executors.newVirtualThreadPerTaskExecutor()) {
+            var frame = executor.submit(() -> queue.take());
+            try {
+                assertThat("stream is waiting for input", waiting.await(5, TimeUnit.SECONDS), is(true));
+                assertThat(queue.offer(header(1), BufferData.create(new byte[] {1})),
+                           is(Http2ServerStream.InboundDataQueue.OfferResult.ACCEPTED));
+                assertThat(frame.get(5, TimeUnit.SECONDS).flowControlLength(), is(1));
+            } finally {
+                queue.abortAndDrain();
+            }
+        }
+        var order = inOrder(context);
+        order.verify(context).readDemand(true);
+        order.verify(context).readDemand(false);
+        order.verifyNoMoreInteractions();
+    }
 
     @Test
     void controlEventsDoNotConsumeDataBudgetOrRestoreCredit() throws InterruptedException {
         var budget = new InboundDataBudget(1, 8);
-        var queue = new Http2ServerStream.InboundDataQueue(budget);
+        var queue = new Http2ServerStream.InboundDataQueue(budget, context);
         assertThat(queue.offer(header(8), BufferData.create(new byte[8])),
                    is(Http2ServerStream.InboundDataQueue.OfferResult.ACCEPTED));
         for (int i = 0; i < 10_000; i++) {
@@ -66,8 +98,8 @@ class Http2ServerStreamInboundDataTest {
     @Test
     void frameBudgetIsConnectionWideNonBlockingAndPreservesFrames() throws InterruptedException {
         var budget = new InboundDataBudget(2, 100);
-        var queue = new Http2ServerStream.InboundDataQueue(budget);
-        var peerQueue = new Http2ServerStream.InboundDataQueue(budget);
+        var queue = new Http2ServerStream.InboundDataQueue(budget, context);
+        var peerQueue = new Http2ServerStream.InboundDataQueue(budget, context);
         Http2FrameHeader firstHeader = header(8);
         BufferData firstData = BufferData.create(new byte[8]);
         Http2FrameHeader secondHeader = header(12);
@@ -104,8 +136,8 @@ class Http2ServerStreamInboundDataTest {
     @Test
     void byteBudgetIsWeightedAndReleasedForPeers() {
         var budget = new InboundDataBudget(10, 8);
-        var queue = new Http2ServerStream.InboundDataQueue(budget);
-        var peerQueue = new Http2ServerStream.InboundDataQueue(budget);
+        var queue = new Http2ServerStream.InboundDataQueue(budget, context);
+        var peerQueue = new Http2ServerStream.InboundDataQueue(budget, context);
         Http2FrameHeader fullBudget = header(8);
         Http2FrameHeader peerFrame = header(1);
         assertThat(queue.offer(fullBudget, BufferData.create(new byte[8])),
@@ -125,7 +157,7 @@ class Http2ServerStreamInboundDataTest {
     @Test
     void abortOwnsQueuedAndInFlightCredit() throws InterruptedException {
         var budget = new InboundDataBudget(2, 20);
-        var queue = new Http2ServerStream.InboundDataQueue(budget);
+        var queue = new Http2ServerStream.InboundDataQueue(budget, context);
         Http2FrameHeader first = header(8);
         Http2FrameHeader second = header(12);
         assertThat(queue.offer(first, BufferData.create(new byte[8])),
@@ -150,7 +182,7 @@ class Http2ServerStreamInboundDataTest {
     @Test
     void completionCallbackDoesNotHoldQueueLock() throws InterruptedException {
         var budget = new InboundDataBudget(1, 8);
-        var queue = new Http2ServerStream.InboundDataQueue(budget);
+        var queue = new Http2ServerStream.InboundDataQueue(budget, context);
         assertThat(queue.offer(header(8), BufferData.create(new byte[8])),
                    is(Http2ServerStream.InboundDataQueue.OfferResult.ACCEPTED));
         Http2ServerStream.DataFrame frame = queue.take();
@@ -196,7 +228,7 @@ class Http2ServerStreamInboundDataTest {
 
     @Test
     void terminalIsDeliveredOnceAndAbortWakesWaiter() throws InterruptedException {
-        var queue = new Http2ServerStream.InboundDataQueue(new InboundDataBudget(1, 1));
+        var queue = new Http2ServerStream.InboundDataQueue(new InboundDataBudget(1, 1), context);
         queue.finish();
 
         Http2ServerStream.DataFrame terminal = queue.take();
@@ -218,20 +250,30 @@ class Http2ServerStreamInboundDataTest {
             }
         });
 
-        assertThat(started.await(5, TimeUnit.SECONDS), is(true));
-        assertThat(completed.await(100, TimeUnit.MILLISECONDS), is(false));
-        assertThat(queue.abortAndDrain(), is(0L));
+        try {
+            assertThat(started.await(5, TimeUnit.SECONDS), is(true));
+            long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(5);
+            Thread.State observed = waiter.getState();
+            while (observed != Thread.State.WAITING && observed != Thread.State.TERMINATED && System.nanoTime() < deadline) {
+                Thread.sleep(1);
+                observed = waiter.getState();
+            }
+            assertThat("stream worker parked after end-of-stream", observed, is(Thread.State.WAITING));
+        } finally {
+            assertThat(queue.abortAndDrain(), is(0L));
+        }
         assertThat(completed.await(5, TimeUnit.SECONDS), is(true));
         waiter.join();
         assertThat(failure.get(), nullValue());
         assertThat(result.get(), nullValue());
+        verifyNoMoreInteractions(context);
     }
 
     @Test
     void connectionWideAbortDrainsStreamsAndWakesWorkers() throws InterruptedException {
         var budget = new InboundDataBudget(2, 20);
-        var firstQueue = new Http2ServerStream.InboundDataQueue(budget);
-        var secondQueue = new Http2ServerStream.InboundDataQueue(budget);
+        var firstQueue = new Http2ServerStream.InboundDataQueue(budget, context);
+        var secondQueue = new Http2ServerStream.InboundDataQueue(budget, context);
         assertThat(firstQueue.offer(header(8), BufferData.create(new byte[8])),
                    is(Http2ServerStream.InboundDataQueue.OfferResult.ACCEPTED));
         assertThat(secondQueue.offer(header(12), BufferData.create(new byte[12])),
