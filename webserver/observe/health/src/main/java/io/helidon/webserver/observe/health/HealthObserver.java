@@ -20,7 +20,10 @@ import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collection;
 import java.util.Collections;
+import java.util.IdentityHashMap;
 import java.util.List;
+import java.util.ServiceLoader;
+import java.util.Set;
 import java.util.function.Consumer;
 import java.util.function.Supplier;
 import java.util.function.UnaryOperator;
@@ -28,9 +31,12 @@ import java.util.stream.Collectors;
 
 import io.helidon.builder.api.RuntimeType;
 import io.helidon.common.Api;
+import io.helidon.common.HelidonServiceLoader;
 import io.helidon.config.Config;
 import io.helidon.health.HealthCheck;
 import io.helidon.health.spi.HealthCheckProvider;
+import io.helidon.service.registry.GlobalServiceRegistry;
+import io.helidon.service.registry.ServiceLoader__ServiceDescriptor;
 import io.helidon.service.registry.Services;
 import io.helidon.webserver.http.HttpFeature;
 import io.helidon.webserver.http.HttpRouting;
@@ -49,7 +55,7 @@ public class HealthObserver implements Observer, RuntimeType.Api<HealthObserverC
     private HealthObserver(HealthObserverConfig config) {
         this(config,
              () -> Services.first(Config.class).or(config::config).map(Config::root).orElseGet(Config::empty),
-             () -> Services.all(HealthCheckProvider.class),
+             HealthObserver::loadHealthCheckProviders,
              () -> Services.all(HealthCheck.class));
     }
 
@@ -151,6 +157,56 @@ public class HealthObserver implements Observer, RuntimeType.Api<HealthObserverC
     // primarily for testing
     List<HealthCheck> all() {
         return Collections.unmodifiableList(all);
+    }
+
+    private static List<HealthCheckProvider> loadHealthCheckProviders() {
+        var registry = GlobalServiceRegistry.registry();
+        var providers = registry.all(HealthCheckProvider.class);
+        if (providers.isEmpty()) {
+            return providers;
+        }
+
+        // The bridge descriptors resolve to the same singletons. Native factories can supply multiple
+        // providers, so keep the full registry result for those.
+        var bridged = registry.allServices(HealthCheckProvider.class).stream()
+                .filter(ServiceLoader__ServiceDescriptor.class::isInstance)
+                .flatMap(info -> registry.<HealthCheckProvider>get(info).stream())
+                .toList();
+        if (bridged.isEmpty()) {
+            return providers;
+        }
+
+        // Apply the original exclusions and runtime weights without running discovery a second time.
+        var loader = HelidonServiceLoader.builder(ServiceLoader.load(HealthCheckProvider.class))
+                .useSystemServiceLoader(false);
+        bridged.forEach(loader::addService);
+        var ordered = loader.build().asList();
+        return bridged.size() == providers.size() ? ordered : mergeProviders(providers, bridged, ordered);
+    }
+
+    private static List<HealthCheckProvider> mergeProviders(List<HealthCheckProvider> providers,
+                                                            List<HealthCheckProvider> bridged,
+                                                            List<HealthCheckProvider> ordered) {
+        // Count registrations by identity. A native provider can have the same class as a bridged one,
+        // and several factories can return the same instance.
+        var remaining = new IdentityHashMap<HealthCheckProvider, Integer>();
+        bridged.forEach(provider -> remaining.merge(provider, 1, Integer::sum));
+        Set<HealthCheckProvider> enabled = Collections.newSetFromMap(new IdentityHashMap<>());
+        enabled.addAll(ordered);
+        var orderedProviders = ordered.iterator();
+        List<HealthCheckProvider> result = new ArrayList<>(providers.size());
+        for (var provider : providers) {
+            int count = remaining.getOrDefault(provider, 0);
+            if (count == 0) {
+                result.add(provider);
+            } else {
+                remaining.put(provider, count - 1);
+                if (enabled.contains(provider)) {
+                    result.add(orderedProviders.next());
+                }
+            }
+        }
+        return result;
     }
 
     private static class HealthHttpFeature implements HttpFeature {
