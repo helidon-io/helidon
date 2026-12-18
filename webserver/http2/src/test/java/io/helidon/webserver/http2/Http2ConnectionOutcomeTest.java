@@ -16,10 +16,15 @@
 
 package io.helidon.webserver.http2;
 
+import java.io.IOException;
 import java.io.InterruptedIOException;
 import java.io.UncheckedIOException;
+import java.net.InetAddress;
+import java.net.InetSocketAddress;
+import java.net.Socket;
 import java.net.SocketException;
 import java.net.SocketTimeoutException;
+import java.nio.channels.ServerSocketChannel;
 import java.time.Duration;
 import java.util.List;
 import java.util.Optional;
@@ -35,7 +40,9 @@ import io.helidon.common.buffers.BufferData;
 import io.helidon.common.buffers.DataReader;
 import io.helidon.common.buffers.DataWriter;
 import io.helidon.common.concurrency.limits.Limit;
+import io.helidon.common.socket.NioSocket;
 import io.helidon.common.socket.PeerInfo;
+import io.helidon.common.socket.SocketWriter;
 import io.helidon.http.HttpTransportObserver.ConnectionObservation;
 import io.helidon.http.HttpTransportObserver.ConnectionOutcome;
 import io.helidon.http.HttpTransportObserver.Direction;
@@ -57,6 +64,7 @@ import io.helidon.http.http2.Http2HuffmanEncoder;
 import io.helidon.http.http2.Http2Setting;
 import io.helidon.http.http2.Http2Settings;
 import io.helidon.http.http2.Http2StreamState;
+import io.helidon.webserver.CloseConnectionException;
 import io.helidon.webserver.ConnectionContext;
 import io.helidon.webserver.ErrorHandling;
 import io.helidon.webserver.HttpTransportObserverSupport.ConnectionObservationContext;
@@ -124,6 +132,31 @@ class Http2ConnectionOutcomeTest {
         observed.connection().writeGoAwayAndFinish(Http2ErrorCode.PROTOCOL, "invalid request");
 
         assertThat(observed.outcome().get(), is(ConnectionOutcome.ERROR));
+    }
+
+    @Test
+    void defensiveResetLimitSendsGoAwayToPeer() throws IOException {
+        try (var listener = ServerSocketChannel.open();
+             var peer = new Socket()) {
+            listener.bind(new InetSocketAddress(InetAddress.getLoopbackAddress(), 0));
+            peer.connect(listener.getLocalAddress());
+            peer.setSoTimeout(5000);
+            try (var channel = listener.accept();
+                 var writer = SocketWriter.create(NioSocket.server(channel, "child", "server"))) {
+                var connection = observedConnection(writer, mock(DataReader.class)).connection();
+                var checks = new Http2ConnectionChecks(Http2Config.builder().maxRapidResets(1).build(), connection);
+                checks.madeYouResetCheck();
+                assertThrows(CloseConnectionException.class, checks::madeYouResetCheck);
+
+                var input = peer.getInputStream();
+                var header = Http2FrameHeader.create(BufferData.create(input.readNBytes(Http2FrameHeader.LENGTH)));
+                assertThat(header.type(), is(Http2FrameType.GO_AWAY));
+                assertThat(header.streamId(), is(0));
+                var goAway = Http2GoAway.create(BufferData.create(input.readNBytes(header.length())));
+                assertThat(goAway.errorCode(), is(Http2ErrorCode.ENHANCE_YOUR_CALM));
+                assertThat(goAway.details(), is("MadeYouReset attack detected!"));
+            }
+        }
     }
 
     @Test

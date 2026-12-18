@@ -52,6 +52,7 @@ class Http2ServerResponse extends ServerResponseBase<Http2ServerResponse> {
     private final boolean validateResponseHeaders;
 
     private boolean isSent;
+    private boolean filterErrorHandled;
     private boolean streamingEntity;
     private boolean preparingResponse;
     private long bytesWritten;
@@ -68,6 +69,15 @@ class Http2ServerResponse extends ServerResponseBase<Http2ServerResponse> {
         this.validateResponseHeaders = validateResponseHeaders;
         this.headers = ServerResponseHeaders.create();
         this.trailers = ServerResponseTrailers.create();
+    }
+
+    @Override
+    public void handlerReturned(HandlerOutcome outcome) {
+        filterErrorHandled |= outcome == HandlerOutcome.FILTER_ERROR_HANDLED;
+    }
+
+    boolean filterErrorHandled() {
+        return filterErrorHandled;
     }
 
     @Override
