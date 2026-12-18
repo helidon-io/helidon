@@ -31,6 +31,7 @@ import io.helidon.common.configurable.Resource;
 import io.helidon.common.pki.Keys;
 import io.helidon.common.tls.Tls;
 import io.helidon.http.Status;
+import io.helidon.webclient.api.DnsAddressLookup;
 import io.helidon.webclient.api.Proxy;
 import io.helidon.webclient.http1.Http1Client;
 
@@ -86,7 +87,8 @@ class CloseDelimitedHttpsGzipTest {
                 return null;
             });
             var client = Http1Client.builder()
-                    .baseUri("https://127.0.0.1:" + server.getLocalPort())
+                    .baseUri("https://localhost:" + server.getLocalPort())
+                    .dnsAddressLookup(DnsAddressLookup.IPV4)
                     .tls(clientTls)
                     .proxy(Proxy.noProxy())
                     .connectTimeout(Duration.ofSeconds(5))
