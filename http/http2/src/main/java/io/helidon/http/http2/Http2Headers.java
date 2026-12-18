@@ -383,6 +383,9 @@ public class Http2Headers {
         if (!pseudoHeaders.hasStatus()) {
             throw new Http2Exception(Http2ErrorCode.PROTOCOL, "Missing :status pseudo header");
         }
+        if (pseudoHeaders.invalidStatus || pseudoHeaders.status().code() < 100 || pseudoHeaders.status().code() > 599) {
+            throw new Http2Exception(Http2ErrorCode.PROTOCOL, "Invalid :status pseudo header");
+        }
         if (headers.contains(HeaderNames.CONNECTION)) {
             throw new Http2Exception(Http2ErrorCode.PROTOCOL, "Connection in response headers");
         }
@@ -394,6 +397,9 @@ public class Http2Headers {
         }
         if (pseudoHeaders.hasMethod()) {
             throw new Http2Exception(Http2ErrorCode.PROTOCOL, ":method in response headers");
+        }
+        if (pseudoHeaders.hasAuthority()) {
+            throw new Http2Exception(Http2ErrorCode.PROTOCOL, ":authority in response headers");
         }
     }
 
@@ -517,8 +523,13 @@ public class Http2Headers {
      * @param table         dynamic table to use
      * @param huffman       huffman encoder to use
      * @param growingBuffer buffer to write to
+     * @throws Http2Exception with code {@link Http2ErrorCode#PROTOCOL} if a decoded {@code :status} does not consist
+     *         of three ASCII digits. The buffer and dynamic table are unchanged in this case.
      */
     public void write(DynamicTable table, Http2HuffmanEncoder huffman, BufferData growingBuffer) {
+        if (pseudoHeaders.invalidStatus) {
+            throw new Http2Exception(Http2ErrorCode.PROTOCOL, "Invalid :status pseudo header");
+        }
         int initialBufferSize = growingBuffer.available();
         table.beginEncoding();
         try {
@@ -782,17 +793,20 @@ public class Http2Headers {
                                                      + LogFormatter.escape(name));
                 }
                 if (name.charAt(0) == ':') {
-                    throw new Http2Exception(Http2ErrorCode.PROTOCOL,
-                                             "Received invalid pseudo-header field "
-                                                     + "(or explicit value instead of indexed): "
-                                                     + LogFormatter.escape(name));
+                    StaticHeader known = StaticHeader.BY_NAME_NO_VALUE.get(name);
+                    if (known == null) {
+                        throw new Http2Exception(Http2ErrorCode.PROTOCOL,
+                                                 "Received invalid pseudo-header field: " + LogFormatter.escape(name));
+                    }
+                    headerName = known.headerName();
+                } else {
+                    try {
+                        HttpToken.validate(name);
+                    } catch (IllegalArgumentException e) {
+                        throw new Http2Exception(Http2ErrorCode.PROTOCOL, "Received an invalid header name", e);
+                    }
+                    headerName = HeaderNames.create(name);
                 }
-                try {
-                    HttpToken.validate(name);
-                } catch (IllegalArgumentException e) {
-                    throw new Http2Exception(Http2ErrorCode.PROTOCOL, "Received an invalid header name", e);
-                }
-                headerName = HeaderNames.create(name);
             } else {
                 headerName = record.headerName();
             }
@@ -830,7 +844,7 @@ public class Http2Headers {
                 } else if (headerName.equals(SCHEME_NAME)) {
                     validateAndSetPseudoHeader(headerName, pseudoHeaders::hasScheme, pseudoHeaders::scheme, value);
                 } else if (headerName.equals(STATUS_NAME)) {
-                    validateAndSetPseudoHeader(headerName, pseudoHeaders::hasStatus, pseudoHeaders::status, value);
+                    validateAndSetPseudoHeader(headerName, pseudoHeaders::hasStatus, pseudoHeaders::decodedStatus, value);
                 }
             } else {
                 if (headerName == null || value == null) {
@@ -916,7 +930,7 @@ public class Http2Headers {
                                                    Consumer<String> setter,
                                                    String value) {
         if (isSet.get()) {
-            // it is safe to print the pseudo header name here, as we are sure it came from StaticHeader index
+            // It is safe to print the pseudo header name here, as it is a recognized StaticHeader name.
             throw new Http2Exception(Http2ErrorCode.PROTOCOL, "Duplicated pseudo header: " + name);
         }
         setter.accept(value);
@@ -1696,6 +1710,7 @@ public class Http2Headers {
         private String path;
         private String scheme;
         private Status status;
+        private boolean invalidStatus;
         private int size;
 
         public int size() {
@@ -1752,12 +1767,28 @@ public class Http2Headers {
             return this;
         }
 
+        void decodedStatus(String value) {
+            if (value.length() == 3) {
+                int hundreds = value.charAt(0) - '0';
+                int tens = value.charAt(1) - '0';
+                int units = value.charAt(2) - '0';
+                if (hundreds >= 0 && hundreds <= 9 && tens >= 0 && tens <= 9 && units >= 0 && units <= 9) {
+                    status(Status.create(hundreds * 100 + tens * 10 + units));
+                    return;
+                }
+            }
+            // Finish decoding so subsequent streams can use the connection's updated HPACK table.
+            invalidStatus = true;
+            size++;
+        }
+
         void status(String status) {
             status(Status.create(Integer.parseInt(status)));
         }
 
         PseudoHeaders status(Status status) {
             this.status = status;
+            this.invalidStatus = false;
             size++;
             return this;
         }
@@ -1798,7 +1829,7 @@ public class Http2Headers {
         }
 
         boolean hasStatus() {
-            return status != null;
+            return status != null || invalidStatus;
         }
 
         Status status() {
