@@ -2142,6 +2142,15 @@ classpath):
 | **gzip**      | GzipEncoding   | `io.helidon.http.encoding:helidon-http-encoding-gzip`    |
 | **deflate**   | DeflateEncoding | `io.helidon.http.encoding:helidon-http-encoding-deflate` |
 
+The providers in this table encode responses at runtime. Static content handlers
+can also serve existing pre-compressed files, including Brotli (`.br`) files,
+when `pre-compressed-enabled` is set to `true` and the client accepts `br`; see
+[Pre-compressed Files](#pre-compressed-files) for details.
+
+For example, with `app.js` and `app.js.br` present and pre-compressed serving
+enabled, requesting `app.js` with `Accept-Encoding: br` returns
+`Content-Encoding: br`.
+
 #### HTTP Compression Negotiation
 
 HTTP compression negotiation is controlled by clients using the
