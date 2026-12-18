@@ -98,8 +98,6 @@ class Http2HeadersTest {
 
         Http2Headers response = headers("00 " + lengthAndValue(":status") + " " + lengthAndValue("200"), table);
         response.validateResponse();
-        Http2Exception requestStatus = assertThrows(Http2Exception.class, response::validateRequest);
-        assertThat(requestStatus.code(), is(Http2ErrorCode.PROTOCOL));
         Http2Headers invalidResponse = headers("88 " + method, table);
         Http2Exception responseMethod = assertThrows(Http2Exception.class, invalidResponse::validateResponse);
         assertThat(responseMethod.code(), is(Http2ErrorCode.PROTOCOL));
@@ -114,6 +112,32 @@ class Http2HeadersTest {
             Http2Exception exception = assertThrows(Http2Exception.class, () -> headers(invalid, table));
             assertThat(exception.code(), is(Http2ErrorCode.PROTOCOL));
         }
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"200", "abc"})
+    void requestRejectsLiteralStatus(String status) {
+        String block = requestHeaders("example.com") + " " + literalWithNewName(":status", status);
+        Http2Headers request = headers(block, DynamicTable.create(Http2Settings.create()));
+
+        Http2Exception failure = assertThrows(Http2Exception.class, request::validateRequest);
+        assertThat(failure.code(), is(Http2ErrorCode.PROTOCOL));
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {true, false})
+    void requestPromotesHostToAuthority(boolean methodInHeaders) {
+        WritableHeaders<?> input = WritableHeaders.create().add(HeaderNames.HOST, "example.com");
+        if (methodInHeaders) {
+            input.add(Http2Headers.METHOD_NAME, "GET");
+        }
+        Http2Headers request = Http2Headers.create(input);
+        if (!methodInHeaders) {
+            request.method(Method.GET);
+        }
+
+        assertThat(request.authority(), is("example.com"));
+        assertThat(request.httpHeaders().contains(HeaderNames.HOST), is(false));
     }
 
     @Test
@@ -183,9 +207,10 @@ class Http2HeadersTest {
         }
     }
 
-    @Test
-    void cannotEncodeMalformedWireStatusBeforeValidation() {
-        for (String encoded : new String[] {literalWithIndexedName(8, "0200"), literalWithNewName(":status", "abc")}) {
+    @ParameterizedTest
+    @ValueSource(strings = {"0200", "abc", "099", "600"})
+    void cannotEncodeMalformedWireStatusBeforeValidation(String status) {
+        for (String encoded : new String[] {literalWithIndexedName(8, status), literalWithNewName(":status", status)}) {
             Http2Headers response = headers(encoded, DynamicTable.create(Http2Settings.create()));
             DynamicTable outbound = DynamicTable.create(Http2Settings.create());
             BufferData buffer = BufferData.growing(32);
@@ -194,6 +219,7 @@ class Http2HeadersTest {
             Http2Exception failure = assertThrows(Http2Exception.class,
                                                   () -> response.write(outbound, Http2HuffmanEncoder.create(), buffer));
             assertThat(failure.code(), is(Http2ErrorCode.PROTOCOL));
+            assertThat(outbound.currentTableSize(), is(0));
             assertThat(buffer.available(), is(1));
             assertThat(buffer.read(), is(42));
         }

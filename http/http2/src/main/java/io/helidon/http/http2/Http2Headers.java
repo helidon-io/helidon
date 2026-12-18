@@ -335,13 +335,17 @@ public class Http2Headers {
     }
 
     /**
-     * HTTP method to be used.
+     * HTTP method to be used. Setting the method promotes a regular {@code Host} header
+     * to {@code :authority} unless an explicit authority is already present.
      *
      * @param method HTTP method of the request
      * @return updated headers
      */
     public Http2Headers method(Method method) {
         this.pseudoHeaders.method(method);
+        if (headers instanceof WritableHeaders<?> writable) {
+            promoteHost(writable, pseudoHeaders);
+        }
         return this;
     }
 
@@ -387,9 +391,7 @@ public class Http2Headers {
         if (!pseudoHeaders.hasStatus()) {
             throw new Http2Exception(Http2ErrorCode.PROTOCOL, "Missing :status pseudo header");
         }
-        if (pseudoHeaders.invalidStatus || pseudoHeaders.status().code() < 100 || pseudoHeaders.status().code() > 599) {
-            throw new Http2Exception(Http2ErrorCode.PROTOCOL, "Invalid :status pseudo header");
-        }
+        pseudoHeaders.validateStatus();
         if (headers.contains(HeaderNames.CONNECTION)) {
             throw new Http2Exception(Http2ErrorCode.PROTOCOL, "Connection in response headers");
         }
@@ -528,13 +530,12 @@ public class Http2Headers {
      * @param huffman       huffman encoder to use
      * @param growingBuffer buffer to write to
      * @throws Http2Exception with code {@link Http2ErrorCode#PROTOCOL} if a decoded {@code :status} does not consist
-     *         of three ASCII digits. The buffer and dynamic table are unchanged in this case.
+     *         of three ASCII digits or the status code is outside the range 100 to 599. The buffer and dynamic table
+     *         remain unchanged in either case.
      */
     @Api.Internal
     public void write(DynamicTable table, Http2HuffmanEncoder huffman, BufferData growingBuffer) {
-        if (pseudoHeaders.invalidStatus) {
-            throw new Http2Exception(Http2ErrorCode.PROTOCOL, "Invalid :status pseudo header");
-        }
+        pseudoHeaders.validateStatus();
         int initialBufferSize = growingBuffer.available();
         table.beginEncoding();
         try {
@@ -949,13 +950,18 @@ public class Http2Headers {
         removeFromHeadersAddToPseudo(headers, pseudoHeaders::scheme, SCHEME_NAME);
         removeFromHeadersAddToPseudo(headers, pseudoHeaders::method, METHOD_NAME);
 
+        if (pseudoHeaders.hasMethod()) {
+            promoteHost(headers, pseudoHeaders);
+        }
+        return new Http2Headers(headers, pseudoHeaders);
+    }
+
+    private static void promoteHost(WritableHeaders<?> headers, PseudoHeaders pseudoHeaders) {
         headers.remove(HeaderNames.HOST, it -> {
             if (!pseudoHeaders.hasAuthority()) {
                 pseudoHeaders.authority(it.get());
             }
         });
-
-        return new Http2Headers(headers, pseudoHeaders);
     }
 
     /*
@@ -1793,10 +1799,18 @@ public class Http2Headers {
         }
 
         PseudoHeaders status(Status status) {
+            if (!hasStatus()) {
+                size++;
+            }
             this.status = status;
             this.invalidStatus = false;
-            size++;
             return this;
+        }
+
+        void validateStatus() {
+            if (invalidStatus || (status != null && status.family() == Status.Family.OTHER)) {
+                throw new Http2Exception(Http2ErrorCode.PROTOCOL, "Invalid :status pseudo header");
+            }
         }
 
         boolean hasAuthority() {
