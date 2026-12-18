@@ -233,6 +233,7 @@ class ErrorHandlersTest {
         }));
 
         assertAll(() -> assertThat(thrown, sameInstance(failure)),
+                  () -> verify(req).lastException(failure),
                   () -> verify(res).resetEntity());
     }
 

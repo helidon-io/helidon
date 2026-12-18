@@ -70,6 +70,7 @@ abstract class Http1ServerRequest implements RoutingRequest {
 
     private HttpPrologue prologue;
     private Context context;
+    private Throwable lastException;
     private String matchingPattern;
     private Supplier<Optional<String>> matchingPatternSupplier;
 
@@ -224,6 +225,16 @@ abstract class Http1ServerRequest implements RoutingRequest {
     public Http1ServerRequest prologue(HttpPrologue newPrologue) {
         this.prologue = newPrologue;
         return this;
+    }
+
+    @Override
+    public Optional<Throwable> lastException() {
+        return Optional.ofNullable(lastException);
+    }
+
+    @Override
+    public void lastException(Throwable exception) {
+        this.lastException = exception;
     }
 
     @Override

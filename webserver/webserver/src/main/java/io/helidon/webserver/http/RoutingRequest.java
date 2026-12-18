@@ -30,6 +30,30 @@ import io.helidon.http.RoutedPath;
 @Api.Stable
 public interface RoutingRequest extends ServerRequest {
     /**
+     * The most recent exception observed by routing error handling for this request.
+     * An enclosing filter can inspect it after {@link FilterChain#proceed()} returns normally.
+     * If an error handler sends a response, the original exception remains available. If the
+     * handler throws another exception, that exception becomes the most recent one, even if
+     * routing falls back to the original error response.
+     * <p>
+     * Sending an error status alone does not record an exception.
+     *
+     * @return the most recent exception, or empty if none was recorded
+     */
+    default Optional<Throwable> lastException() {
+        return Optional.empty();
+    }
+
+    /**
+     * Record the most recent exception observed by routing error handling.
+     *
+     * @param exception exception observed
+     */
+    @Api.Internal
+    default void lastException(Throwable exception) {
+    }
+
+    /**
      * Discard unused request content within the transport's cleanup budget.
      * This operation must not wait for additional request data.
      *

@@ -87,11 +87,24 @@ public final class ErrorHandlers {
         }
     }
 
-    @SuppressWarnings({"unchecked", "rawtypes"})
     void handleFailure(ConnectionContext ctx,
                        RoutingRequest request,
                        RoutingResponse response,
                        Throwable e) {
+        request.lastException(e);
+        try {
+            dispatchFailure(ctx, request, response, e);
+        } catch (Throwable failure) {
+            request.lastException(failure);
+            throw failure;
+        }
+    }
+
+    @SuppressWarnings({"unchecked", "rawtypes"})
+    private void dispatchFailure(ConnectionContext ctx,
+                                 RoutingRequest request,
+                                 RoutingResponse response,
+                                 Throwable e) {
         if (e instanceof CloseConnectionException terminal) {
             throw terminal;
         } else if (e instanceof RequestException requestException) {
@@ -289,8 +302,10 @@ public final class ErrorHandlers {
         } catch (CloseConnectionException terminal) {
             throw terminal;
         } catch (HttpException ex) {
+            request.lastException(ex);
             handleHttpException(ctx, request, response, ex, ex != e);
         } catch (Exception ex) {
+            request.lastException(ex);
             ctx.log(LOGGER, System.Logger.Level.TRACE, "Failed to handle exception.", ex);
             unhandledError(ctx, request, response, e);
         }
