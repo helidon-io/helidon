@@ -57,6 +57,7 @@ import io.helidon.http.http2.Http2WindowUpdate;
 import io.helidon.http.http2.StreamFlowControl;
 import io.helidon.http.http2.WindowSize;
 import io.helidon.webclient.api.ReleasableResource;
+import io.helidon.webclient.api.RequestBodyStoppedException;
 
 import static java.lang.System.Logger.Level.DEBUG;
 
@@ -111,6 +112,7 @@ public class Http2ClientStream implements Http2Stream, ReleasableResource {
     private boolean windowUpdateFailurePending;
     // Guarded by inboundStateLock; repeated peer resets must not launch repeated close workers.
     private boolean peerResetCloseScheduled;
+    private volatile boolean requestStopped;
     // streamId and buffer can only be created when we are locked in the stream id sequence
     private int streamId;
     private StreamBuffer buffer;
@@ -226,28 +228,12 @@ public class Http2ClientStream implements Http2Stream, ReleasableResource {
             deferWindowUpdateFailure(this::close);
             return false;
         }
-        boolean preserveResponse;
-        inboundStateLock.lock();
-        try {
-            preserveResponse = preserveCompletedResponseOnReset(rstStream.errorCode());
-            if (preserveResponse) {
-                locallyReset = true;
-                updateState(Http2StreamState.CLOSED);
-                connection.writer().closeStream(streamId, true);
-                closeObservation(StreamOutcome.COMPLETED);
-                inboundStateChanged.signalAll();
-            }
-        } finally {
-            inboundStateLock.unlock();
-        }
-        if (preserveResponse) {
-            close();
+        if (stopRequestAfterCompletedResponse(rstStream.errorCode())) {
             return false;
         }
         if (state == Http2StreamState.IDLE) {
             throw new Http2Exception(Http2ErrorCode.PROTOCOL,
-                                     "Received RST_STREAM for stream "
-                                             + streamId + " in IDLE state");
+                                     "Received RST_STREAM for stream " + streamId + " in IDLE state");
         }
         remoteReset(rstStream.errorCode());
         state = Http2StreamState.checkAndGetState(this.state,
@@ -259,18 +245,65 @@ public class Http2ClientStream implements Http2Stream, ReleasableResource {
         locallyReset = true;
         connection.writer().closeStream(streamId, true);
         releaseReservation();
-        close();
-        Http2Exception failure = new Http2Exception(rstStream.errorCode(), "Reset of " + streamId + " stream received");
-        StreamBuffer buffer = this.buffer;
-        if (buffer != null) {
-            buffer.fail(failure);
+        RuntimeException failure;
+        inboundStateLock.lock();
+        try {
+            failure = connectionFailure == null
+                    ? new Http2Exception(rstStream.errorCode(), "Reset of " + streamId + " stream received")
+                    : connectionFailure;
+            if (buffer != null) {
+                buffer.fail(failure);
+            }
+        } finally {
+            inboundStateLock.unlock();
         }
+        close();
         if (rstStream.errorCode() != Http2ErrorCode.NO_ERROR
                 && readState != ReadState.END
                 && !trailers.isDone()) {
             Thread.startVirtualThread(() -> trailers.completeExceptionally(failure));
         }
         return false;
+    }
+
+    boolean stopRequestAfterCompletedResponse(Http2ErrorCode errorCode) {
+        if (errorCode != Http2ErrorCode.NO_ERROR && errorCode != Http2ErrorCode.CANCEL) {
+            return false;
+        }
+        inboundStateLock.lock();
+        try {
+            if (inboundFailure != null || !responseComplete()) {
+                return false;
+            }
+            if (!preserveCompletedResponseOnReset(errorCode)) {
+                return false;
+            }
+            if (requestStopped) {
+                return true;
+            }
+            requestStopped = true;
+            locallyReset = true;
+            updateState(Http2StreamState.CLOSED);
+            connection.writer().closeStream(streamId, true);
+            closeObservation(StreamOutcome.COMPLETED);
+            inboundStateChanged.signalAll();
+        } finally {
+            inboundStateLock.unlock();
+        }
+        StreamFlowControl streamFlowControl = flowControl;
+        if (streamFlowControl != null) {
+            streamFlowControl.outbound().streamClosed();
+        }
+        close(false);
+        return true;
+    }
+
+    private boolean completedHeadersOnlyRejection() {
+        if (state != Http2StreamState.HALF_CLOSED_REMOTE || inboundEndQueued || currentHeaders == null) {
+            return false;
+        }
+        Status.Family family = currentHeaders.status().family();
+        return family == Status.Family.CLIENT_ERROR || family == Status.Family.SERVER_ERROR;
     }
 
     @Override
@@ -406,6 +439,9 @@ public class Http2ClientStream implements Http2Stream, ReleasableResource {
         boolean publish;
         inboundStateLock.lock();
         try {
+            if (requestStopped) {
+                return;
+            }
             publish = prepareResetLocked();
         } finally {
             inboundStateLock.unlock();
@@ -619,6 +655,10 @@ public class Http2ClientStream implements Http2Stream, ReleasableResource {
                 throwIfInboundFailed();
             }
             throwIfInboundFailed();
+            if (connectionFailure != null && !responseComplete()) {
+                throw connectionFailure;
+            }
+            buffer.checkFailure();
             if (currentHeaders != null) {
                 return currentHeaders.status();
             }
@@ -697,6 +737,7 @@ public class Http2ClientStream implements Http2Stream, ReleasableResource {
      *
      * @param entityBytes buffer data
      * @param endOfStream end of stream marker
+     * @throws RequestBodyStoppedException if the peer stopped the upload after completing its response
      */
     public void writeData(BufferData entityBytes, boolean endOfStream) {
         Http2FrameHeader frameHeader = Http2FrameHeader.create(entityBytes.available(),
@@ -708,7 +749,15 @@ public class Http2ClientStream implements Http2Stream, ReleasableResource {
         Http2FrameData frameData = new Http2FrameData(frameHeader, entityBytes);
         sendListener.frameHeader(ctx, streamId, frameHeader);
         sendListener.frame(ctx, streamId, entityBytes);
-        write(frameData, frameData.header().flags(Http2FrameTypes.DATA).endOfStream());
+        try {
+            write(frameData, frameData.header().flags(Http2FrameTypes.DATA).endOfStream());
+        } catch (Http2UploadResetException e) {
+            throw RequestBodyStoppedException.create(e);
+        }
+    }
+
+    boolean requestStopped() {
+        return requestStopped;
     }
 
     /**
@@ -897,6 +946,11 @@ public class Http2ClientStream implements Http2Stream, ReleasableResource {
         }
     }
 
+    private boolean responseComplete() {
+        // Called under inboundStateLock. The final DATA or trailers may still be queued for the caller.
+        return readState == ReadState.END || inboundEndQueued;
+    }
+
     private void connectionClosed(RuntimeException failure, boolean notifyConnectionFlowControl) {
         recordConnectionFailure(failure);
         RuntimeException actualFailure;
@@ -905,7 +959,7 @@ public class Http2ClientStream implements Http2Stream, ReleasableResource {
         inboundStateLock.lock();
         try {
             actualFailure = connectionFailure;
-            inboundComplete = readState == ReadState.END || inboundEndQueued;
+            inboundComplete = responseComplete();
             if (inboundComplete) {
                 streamBuffer = null;
             } else {
@@ -958,6 +1012,9 @@ public class Http2ClientStream implements Http2Stream, ReleasableResource {
         inboundStateLock.lock();
         try {
             throwIfInboundFailed();
+            if (hasEntity && readState != ReadState.END) {
+                buffer.checkFailure();
+            }
             return (preserveQueuedInbound || completedResponseReset
                     || state == Http2StreamState.OPEN || state == Http2StreamState.HALF_CLOSED_LOCAL)
                     && readState != ReadState.END
@@ -1137,14 +1194,16 @@ public class Http2ClientStream implements Http2Stream, ReleasableResource {
 
     private boolean preserveCompletedResponseOnReset(Http2ErrorCode errorCode) {
         // Called under inboundStateLock. RFC 9113 section 8.1 preserves a completed response after NO_ERROR.
-        if (errorCode != Http2ErrorCode.NO_ERROR) {
+        // Older servers also use CANCEL to stop an open upload after sending a headers-only rejection.
+        if (errorCode != Http2ErrorCode.NO_ERROR
+                && !(errorCode == Http2ErrorCode.CANCEL && completedHeadersOnlyRejection())) {
             return false;
         }
         if (uploadReset != null) {
             return true;
         }
         if (locallyReset || closed || windowUpdateFailurePending || inboundFailure != null || connectionFailure != null
-                || (!inboundEndQueued && readState != ReadState.END)) {
+                || !responseComplete()) {
             return false;
         }
         completedResponseReset = true;
@@ -1319,7 +1378,7 @@ public class Http2ClientStream implements Http2Stream, ReleasableResource {
 
     private boolean preserveResponseOnWindowUpdateFailure() {
         // Called with inboundStateLock held.
-        return state == Http2StreamState.CLOSED || readState == ReadState.END || inboundEndQueued;
+        return state == Http2StreamState.CLOSED || responseComplete();
     }
 
     private void applyWindowUpdate(Http2WindowUpdate windowUpdate, boolean fromReader) {

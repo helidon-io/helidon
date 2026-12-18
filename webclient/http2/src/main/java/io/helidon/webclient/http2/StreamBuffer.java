@@ -44,10 +44,7 @@ class StreamBuffer {
     }
 
     InboundItem poll(Duration timeout) {
-        RuntimeException failure = this.failure;
-        if (failure != null) {
-            throw failure;
-        }
+        checkFailure();
         try {
             // Block deque thread when queue is empty
             // avoid CPU burning
@@ -59,13 +56,17 @@ class StreamBuffer {
         }
         try {
             streamLock.lock();
-            failure = this.failure;
-            if (failure != null) {
-                throw failure;
-            }
+            checkFailure();
             return buffer.poll();
         } finally {
             streamLock.unlock();
+        }
+    }
+
+    void checkFailure() {
+        RuntimeException failure = this.failure;
+        if (failure != null) {
+            throw failure;
         }
     }
 

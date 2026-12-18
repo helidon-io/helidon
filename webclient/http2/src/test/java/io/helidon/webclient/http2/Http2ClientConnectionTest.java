@@ -87,6 +87,7 @@ import io.helidon.webclient.api.WebClientServiceResponse;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.CsvSource;
+import org.junit.jupiter.params.provider.EnumSource;
 import org.junit.jupiter.params.provider.ValueSource;
 import org.mockito.ArgumentCaptor;
 import org.mockito.InOrder;
@@ -484,6 +485,14 @@ class Http2ClientConnectionTest {
     private static Http2Headers requestHeaders() {
         return Http2Headers.create(WritableHeaders.create())
                 .method(Method.GET)
+                .scheme("http")
+                .path("/")
+                .authority("www.example.com");
+    }
+
+    private static Http2Headers expectContinueRequest() {
+        return Http2Headers.create(WritableHeaders.create().set(HeaderValues.EXPECT_100))
+                .method(Method.POST)
                 .scheme("http")
                 .path("/")
                 .authority("www.example.com");
@@ -1162,20 +1171,126 @@ class Http2ClientConnectionTest {
         }
     }
 
+    @ParameterizedTest
+    @CsvSource({"403", "417", "500"})
+    void completedRejectionCancelBeforeContinueWaitPreservesStatusAndHeaders(int statusCode) {
+        assertCancelBeforeContinueWait(statusCode, true, false, true);
+    }
+
+    @ParameterizedTest(name = "status={0}, responseEnded={1}, uploadEnded={2}")
+    @CsvSource({"403, false, false", "200, true, false", "403, true, true"})
+    void cancelBeforeContinueWaitStillFailsOtherExchanges(int statusCode, boolean responseEnded, boolean uploadEnded) {
+        assertCancelBeforeContinueWait(statusCode, responseEnded, uploadEnded, false);
+    }
+
+    private static void assertCancelBeforeContinueWait(int statusCode,
+                                                       boolean responseEnded,
+                                                       boolean uploadEnded,
+                                                       boolean preserveResponse) {
+        try (MockedConnectionTestContext test = new MockedConnectionTestContext()) {
+            test.offerInbound(settingsFrame(10));
+            Http2ClientConnection connection = test.createConnection(false);
+            Http2ClientStream stream = connection.createStream(STREAM_CONFIG);
+            stream.writeHeaders(expectContinueRequest(), uploadEnded);
+            Status expectedStatus = Status.create(statusCode);
+            var marker = HeaderNames.create("x-rejection-marker");
+            Http2Headers response = Http2Headers.create(WritableHeaders.create().set(marker, "retained"))
+                    .status(expectedStatus);
+            Http2Headers.DynamicTable inboundTable =
+                    Http2Headers.DynamicTable.create(Http2Setting.HEADER_TABLE_SIZE.defaultValue());
+            Http2HuffmanEncoder huffman = Http2HuffmanEncoder.create();
+            Http2FrameData finalHeaders = encodedHeaderFrame(stream.streamId(), response, inboundTable, huffman, responseEnded);
+            Http2FrameData cancel = new Http2RstStream(Http2ErrorCode.CANCEL)
+                    .toFrameData(null, stream.streamId(), Http2Flag.NoFlags.create());
+            try {
+                // Deliver both frames before the first continue wait so the reset cannot race the assertions.
+                assertThat(connection.handle(finalHeaders.header(), finalHeaders.data()), is(true));
+                assertThat(connection.handle(cancel.header(), cancel.data()), is(true));
+
+                if (preserveResponse) {
+                    assertThat(stream.waitFor100Continue(TEST_WAIT_TIMEOUT), is(expectedStatus));
+                    Http2Headers received = stream.readHeaders();
+                    assertThat(received.status(), is(expectedStatus));
+                    assertThat(received.httpHeaders().get(marker).get(), is("retained"));
+                    assertThat(stream.read().available(), is(0));
+                    assertThat(stream.requestStopped(), is(true));
+                } else {
+                    Http2Exception failure = assertThrows(Http2Exception.class,
+                                                          () -> stream.waitFor100Continue(TEST_WAIT_TIMEOUT));
+                    assertThat(failure.code(), is(Http2ErrorCode.CANCEL));
+                    assertThat(stream.requestStopped(), is(false));
+                }
+            } finally {
+                stream.close();
+                connection.close();
+            }
+        }
+    }
+
+    @ParameterizedTest
+    @EnumSource(ResponseEnd.class)
+    void goAwayBeforeContinueWaitPreservesOnlyCompleteResponses(ResponseEnd end) throws Exception {
+        try (MockedConnectionTestContext test = new MockedConnectionTestContext()) {
+            test.offerInbound(settingsFrame(10));
+            Http2ClientConnection connection = test.createConnection(false);
+            Http2ClientStream stream = connection.createStream(STREAM_CONFIG);
+            try {
+                stream.writeHeaders(expectContinueRequest(), false);
+                int id = stream.streamId();
+                var table = Http2Headers.DynamicTable.create(Http2Setting.HEADER_TABLE_SIZE.defaultValue());
+                var huffman = Http2HuffmanEncoder.create();
+                var response = Http2Headers.create(WritableHeaders.create()).status(Status.EXPECTATION_FAILED_417);
+                var headers = encodedHeaderFrame(id, response, table, huffman, end == ResponseEnd.HEADERS);
+                assertThat(connection.handle(headers.header(), headers.data()), is(true));
+                if (end != ResponseEnd.HEADERS) {
+                    var data = dataFrame(id, "rejected".getBytes(StandardCharsets.UTF_8), end == ResponseEnd.DATA);
+                    assertThat(connection.handle(data.header(), data.data()), is(true));
+                }
+                if (end == ResponseEnd.TRAILERS) {
+                    var trailers = encodedHeaderFrame(id, encodedTrailers(), table, huffman, true);
+                    assertThat(connection.handle(trailers.header(), trailers.data()), is(true));
+                }
+
+                // Process GOAWAY synchronously before the caller checks the final response.
+                var goAway = new Http2GoAway(id, Http2ErrorCode.NO_ERROR, "done")
+                        .toFrameData(Http2Settings.builder().build(), 0, Http2Flag.NoFlags.create());
+                assertThat(connection.handle(goAway.header(), goAway.data()), is(false));
+                if (end == ResponseEnd.INCOMPLETE) {
+                    Http2Exception failure = assertThrows(Http2Exception.class,
+                                                         () -> stream.waitFor100Continue(TEST_WAIT_TIMEOUT));
+                    assertThat(failure.code(), is(Http2ErrorCode.NO_ERROR));
+                    return;
+                }
+
+                assertThat(stream.waitFor100Continue(TEST_WAIT_TIMEOUT), is(Status.EXPECTATION_FAILED_417));
+                assertThat(stream.readHeaders().status(), is(Status.EXPECTATION_FAILED_417));
+                if (end != ResponseEnd.HEADERS) {
+                    BufferData entity = stream.read();
+                    assertThat(entity.readString(entity.available()), is("rejected"));
+                }
+                assertThat(stream.read().available(), is(0));
+                if (end == ResponseEnd.TRAILERS) {
+                    assertThat(stream.trailers().get(TEST_WAIT_TIMEOUT.toMillis(), TimeUnit.MILLISECONDS)
+                                       .value(GRPC_STATUS_HEADER).orElseThrow(), is("0"));
+                }
+            } finally {
+                stream.close();
+                connection.close();
+            }
+        }
+    }
+
+    private enum ResponseEnd {
+        HEADERS, DATA, TRAILERS, INCOMPLETE
+    }
+
     @Test
     void connectionLossFailsStreamWaitingFor100Continue() throws Exception {
         try (MockedConnectionTestContext test = new MockedConnectionTestContext()) {
             test.offerInbound(settingsFrame(10));
             Http2ClientConnection connection = test.createConnection(false);
             Http2ClientStream stream = connection.createStream(STREAM_CONFIG);
-            WritableHeaders<?> headers = WritableHeaders.create();
-            headers.set(HeaderValues.EXPECT_100);
-            Http2Headers requestHeaders = Http2Headers.create(headers)
-                    .method(Method.POST)
-                    .scheme("http")
-                    .path("/")
-                    .authority("www.example.com");
-            stream.writeHeaders(requestHeaders, false);
+            stream.writeHeaders(expectContinueRequest(), false);
 
             CountDownLatch continueWaitStarted = new CountDownLatch(1);
             CompletableFuture<Status> continueStatus = CompletableFuture.supplyAsync(() -> {
