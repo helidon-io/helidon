@@ -43,6 +43,8 @@ import java.util.concurrent.atomic.AtomicReference;
 import io.helidon.common.buffers.BufferData;
 import io.helidon.common.configurable.Resource;
 import io.helidon.common.pki.Keys;
+import io.helidon.common.socket.HelidonSocket;
+import io.helidon.common.socket.NioSocket;
 import io.helidon.common.socket.TlsNioSocket;
 import io.helidon.common.tls.Tls;
 import io.helidon.http.HeaderNames;
@@ -77,6 +79,7 @@ import static java.nio.charset.StandardCharsets.US_ASCII;
 import static org.hamcrest.CoreMatchers.is;
 import static org.hamcrest.CoreMatchers.instanceOf;
 import static org.hamcrest.CoreMatchers.notNullValue;
+import static org.hamcrest.CoreMatchers.nullValue;
 import static org.hamcrest.MatcherAssert.assertThat;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.fail;
@@ -630,7 +633,7 @@ public class UnixDomainSocketTest {
         UnixDomainSocketAddress address = UnixDomainSocketAddress.of(path);
         CountDownLatch firstConnectionClosed = new CountDownLatch(1);
         AtomicInteger connectCount = new AtomicInteger();
-        RawTlsHttp1Server server = rawTlsHttp1Server(address, firstConnectionClosed);
+        RawHttp1Server server = rawTlsHttp1Server(address, firstConnectionClosed);
         Http1Client http1Client = Http1Client.builder()
                 .shareConnectionCache(false)
                 .baseUri(LOGICAL_BASE_URI)
@@ -668,6 +671,49 @@ public class UnixDomainSocketTest {
             server.close();
             Files.deleteIfExists(path);
         }
+    }
+
+    @Test
+    @Timeout(value = 10, unit = TimeUnit.SECONDS)
+    public void http1PlainUnixSocketReusesIdleConnection() {
+        AtomicInteger connectCount = new AtomicInteger();
+        Http1Client client = Http1Client.builder()
+                .shareConnectionCache(false)
+                .connectionListener(new ConnectionListener() {
+                    @Override
+                    public void socketConnected(ConnectedSocketInfo socketInfo) {
+                    }
+
+                    @Override
+                    public void socketChannelConnected(ConnectedSocketChannelInfo socketInfo) {
+                        connectCount.incrementAndGet();
+                    }
+                })
+                .build();
+        try {
+            for (int i = 0; i < 2; i++) {
+                assertResponse(client.get()
+                                       .address(UnixDomainSocketAddress.of(socketPath))
+                                       .path("/test")
+                                       .request(String.class),
+                               "Hello World!");
+            }
+            assertThat("Healthy idle connection should be reused", connectCount.get(), is(1));
+        } finally {
+            client.closeResource();
+        }
+    }
+
+    @Test
+    @Timeout(value = 10, unit = TimeUnit.SECONDS)
+    public void http1PlainUnixSocketDiscardsConnectionClosedAfterRelease() throws Exception {
+        assertPlainUnixSocketDiscardsIdleConnection(false);
+    }
+
+    @Test
+    @Timeout(value = 10, unit = TimeUnit.SECONDS)
+    public void http1PlainUnixSocketDiscardsUnexpectedIdleData() throws Exception {
+        assertPlainUnixSocketDiscardsIdleConnection(true);
     }
 
     @Test
@@ -720,6 +766,84 @@ public class UnixDomainSocketTest {
             assertThat(channel.isOpen(), is(false));
 
             accepted.get(5, TimeUnit.SECONDS);
+        } finally {
+            client.closeResource();
+            Files.deleteIfExists(path);
+        }
+    }
+
+    private static void assertPlainUnixSocketDiscardsIdleConnection(boolean unexpectedData) throws Exception {
+        Path path = newSocketPath("helidon-plain-http1-stale");
+        UnixDomainSocketAddress address = UnixDomainSocketAddress.of(path);
+        CountDownLatch firstResponseReleased = new CountDownLatch(1);
+        CountDownLatch firstConnectionInvalidated = new CountDownLatch(1);
+        AtomicReference<SocketChannel> firstChannel = new AtomicReference<>();
+        AtomicInteger connectCount = new AtomicInteger();
+        Http1Client client = Http1Client.builder()
+                .shareConnectionCache(false)
+                .readTimeout(Duration.ofSeconds(3))
+                .connectionListener(new ConnectionListener() {
+                    @Override
+                    public void socketConnected(ConnectedSocketInfo socketInfo) {
+                    }
+
+                    @Override
+                    public void socketChannelConnected(ConnectedSocketChannelInfo socketInfo) {
+                        if (connectCount.incrementAndGet() == 1) {
+                            firstChannel.set(socketInfo.socketChannel());
+                        }
+                    }
+                })
+                .build();
+        try (ServerSocketChannel listener = ServerSocketChannel.open(StandardProtocolFamily.UNIX)) {
+            listener.bind(address);
+            AtomicReference<SocketChannel> accepted = new AtomicReference<>();
+            CompletableFuture<Void> serving = CompletableFuture.runAsync(() -> {
+                try {
+                    try (SocketChannel channel = listener.accept()) {
+                        accepted.set(channel);
+                        NioSocket socket = NioSocket.server(channel, "first", "listener");
+                        readRawHttp1Headers(socket);
+                        socket.write(BufferData.create("HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nFirst"));
+                        if (!firstResponseReleased.await(5, TimeUnit.SECONDS)) {
+                            throw new IllegalStateException("First response was not released");
+                        }
+                        if (unexpectedData) {
+                            // A single byte lets the probe consume all pending input before closing the socket.
+                            socket.write(BufferData.create("X"));
+                            firstConnectionInvalidated.countDown();
+                            assertThat("Client should discard the connection before writing the next request",
+                                       socket.get(), nullValue());
+                        }
+                    }
+                    firstConnectionInvalidated.countDown();
+                    try (SocketChannel channel = listener.accept()) {
+                        accepted.set(channel);
+                        NioSocket socket = NioSocket.server(channel, "second", "listener");
+                        readRawHttp1Headers(socket);
+                        socket.write(BufferData.create("HTTP/1.1 200 OK\r\nContent-Length: 6\r\n\r\nSecond"));
+                    }
+                } catch (IOException e) {
+                    throw new UncheckedIOException(e);
+                } catch (InterruptedException e) {
+                    Thread.currentThread().interrupt();
+                    throw new IllegalStateException(e);
+                } finally {
+                    accepted.set(null);
+                }
+            });
+            try (RawHttp1Server server = new RawHttp1Server(listener, accepted, serving)) {
+                assertResponse(client.get().address(address).path("/test").request(String.class), "First");
+                firstResponseReleased.countDown();
+                assertThat("Server should invalidate the connection after the response returns to the pool",
+                           firstConnectionInvalidated.await(5, TimeUnit.SECONDS), is(true));
+                assertThat("Client channel should still be locally open", firstChannel.get().isOpen(), is(true));
+                assertResponse(client.get().address(address).path("/test").request(String.class), "Second");
+                assertThat("Closed connection should be replaced", connectCount.get(), is(2));
+                server.await();
+            } finally {
+                firstResponseReleased.countDown();
+            }
         } finally {
             client.closeResource();
             Files.deleteIfExists(path);
@@ -794,7 +918,7 @@ public class UnixDomainSocketTest {
                 .start();
     }
 
-    private static RawTlsHttp1Server rawTlsHttp1Server(UnixDomainSocketAddress address,
+    private static RawHttp1Server rawTlsHttp1Server(UnixDomainSocketAddress address,
                                                        CountDownLatch firstConnectionClosed) throws IOException {
         ServerSocketChannel server = ServerSocketChannel.open(StandardProtocolFamily.UNIX);
         server.bind(address);
@@ -813,7 +937,7 @@ public class UnixDomainSocketTest {
                 }
             }
         });
-        return new RawTlsHttp1Server(server, accepted, future);
+        return new RawHttp1Server(server, accepted, future);
     }
 
     private static void handleRawTlsHttp1Request(ServerSocketChannel server,
@@ -842,7 +966,7 @@ public class UnixDomainSocketTest {
         }
     }
 
-    private record RawTlsHttp1Server(ServerSocketChannel channel,
+    private record RawHttp1Server(ServerSocketChannel channel,
                                      AtomicReference<SocketChannel> accepted,
                                      CompletableFuture<Void> future) implements AutoCloseable {
         void await() throws Exception {
@@ -875,7 +999,7 @@ public class UnixDomainSocketTest {
         }
     }
 
-    private static void readRawHttp1Headers(TlsNioSocket socket) {
+    private static void readRawHttp1Headers(HelidonSocket socket) {
         StringBuilder request = new StringBuilder();
         while (request.indexOf("\r\n\r\n") < 0) {
             byte[] data = socket.get();
