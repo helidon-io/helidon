@@ -83,7 +83,7 @@ class GrpcClientCall<ReqT, ResT> extends GrpcBaseClientCall<ReqT, ResT> {
     private final ReentrantLock heartbeatLock = new ReentrantLock();
     private final ReentrantLock writerLock = new ReentrantLock();
 
-    private final CountDownLatch startReadBarrier = new CountDownLatch(1);
+    private final CountDownLatch firstDemand = new CountDownLatch(1);
 
     private volatile Future<?> readStreamFuture;
     private volatile Thread readStreamThread;
@@ -115,7 +115,7 @@ class GrpcClientCall<ReqT, ResT> extends GrpcBaseClientCall<ReqT, ResT> {
         } finally {
             demandLock.unlock();
         }
-        startReadBarrier.countDown();
+        firstDemand.countDown();
     }
 
     @Override
@@ -165,7 +165,7 @@ class GrpcClientCall<ReqT, ResT> extends GrpcBaseClientCall<ReqT, ResT> {
             } finally {
                 demandLock.unlock();
             }
-            startReadBarrier.countDown();
+            firstDemand.countDown();
         });
         if (heartbeatPeriod().compareTo(Duration.ZERO) <= 0) {
             heartbeatStarted.set(true);
@@ -176,15 +176,15 @@ class GrpcClientCall<ReqT, ResT> extends GrpcBaseClientCall<ReqT, ResT> {
         scheduleWriter();
         FutureTask<Void> readTask = new FutureTask<>(() -> {
             try {
-                startReadBarrier.await();
                 socket().log(LOGGER, DEBUG, "[Reading thread] started");
                 Http2Headers responseHeaders = null;
                 while (!isClosed()) {
+                    boolean abortOnTimeout = abortPollTimeExpired();
                     try {
                         responseHeaders = clientStream().readHeaders();
                         break;
                     } catch (StreamTimeoutException e) {
-                        handleStreamTimeout(e);
+                        handleStreamTimeout(e, abortOnTimeout);
                     } catch (IllegalStateException e) {
                         RuntimeException resetFailure = this.resetFailure;
                         if (resetFailure != null) {
@@ -206,6 +206,8 @@ class GrpcClientCall<ReqT, ResT> extends GrpcBaseClientCall<ReqT, ResT> {
                     if (bufferData == null) {
                         continue;
                     }
+                    // A message-free response can finish without demand. Only subsequent requests have a timeout.
+                    firstDemand.await();
                     if (enableMetrics()) {
                         bytesRcvd().addAndGet(bufferData.available() - DATA_PREFIX_LENGTH);
                     }
@@ -246,6 +248,12 @@ class GrpcClientCall<ReqT, ResT> extends GrpcBaseClientCall<ReqT, ResT> {
             readStreamThread = readThread;
             readThread.start();
         }
+    }
+
+    @Override
+    boolean abortPollTimeExpired() {
+        // A poll started before the first request can expire just as demand arrives.
+        return super.abortPollTimeExpired() && firstDemand.getCount() == 0;
     }
 
     @Override

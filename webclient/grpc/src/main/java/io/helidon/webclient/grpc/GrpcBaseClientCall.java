@@ -465,13 +465,14 @@ abstract class GrpcBaseClientCall<ReqT, ResT> extends ClientCall<ReqT, ResT> {
         while (true) {
             if (data == null || data.available() == 0) {
                 Http2FrameData frameData;
+                boolean abortOnTimeout = abortPollTimeExpired();
                 try {
                     frameData = clientStream().readOne(pollWaitTime());
                 } catch (StreamTimeoutException e) {
                     if (deframer.hasPartialFrame() && responseEnded()) {
                         endOfStream();
                     }
-                    handleStreamTimeout(e);
+                    handleStreamTimeout(e, abortOnTimeout);
                     if (!deframer.hasPartialFrame()) {
                         return null;
                     }
@@ -683,8 +684,8 @@ abstract class GrpcBaseClientCall<ReqT, ResT> extends ClientCall<ReqT, ResT> {
         return bytesRcvd;
     }
 
-    void handleStreamTimeout(StreamTimeoutException e) {
-        if (abortPollTimeExpired()) {
+    void handleStreamTimeout(StreamTimeoutException e, boolean abortOnTimeout) {
+        if (abortOnTimeout) {
             socket().log(LOGGER, ERROR, "[Reading thread] HTTP/2 stream timeout, aborting");
             throw e;
         }
