@@ -22,6 +22,8 @@ import java.io.UncheckedIOException;
 import java.net.InetSocketAddress;
 import java.net.Socket;
 import java.net.SocketAddress;
+import java.nio.channels.SocketChannel;
+import java.time.Duration;
 import java.util.Arrays;
 
 import io.helidon.common.Api;
@@ -41,6 +43,7 @@ public sealed class PlainSocket implements HelidonSocket permits TlsSocket {
     private final String socketId;
     private final IdleInputStream inputStream;
     private final OutputStream outputStream;
+    private final SocketReadTimeout boundaryTimeout;
 
     /**
      * Plain socket.
@@ -50,7 +53,12 @@ public sealed class PlainSocket implements HelidonSocket permits TlsSocket {
      * @param socketId  server channel id
      */
     protected PlainSocket(Socket delegate, String childSocketId, String socketId) {
+        this(delegate, childSocketId, socketId, null);
+    }
+
+    PlainSocket(Socket delegate, String childSocketId, String socketId, SocketReadTimeout boundaryTimeout) {
         this.delegate = delegate;
+        this.boundaryTimeout = boundaryTimeout;
         this.childSocketId = childSocketId;
         this.socketId = socketId;
         try {
@@ -74,6 +82,26 @@ public sealed class PlainSocket implements HelidonSocket permits TlsSocket {
     }
 
     /**
+     * Create a plaintext server socket with a configured read timeout.
+     *
+     * @param channel accepted TCP channel
+     * @param channelId channel id
+     * @param serverChannelId server channel id
+     * @param timeout read timeout, or zero to wait indefinitely
+     * @return a new plain socket
+     */
+    public static PlainSocket server(SocketChannel channel, String channelId, String serverChannelId, Duration timeout) {
+        Socket socket = channel.socket();
+        try {
+            SocketReadTimeout.configureNativeTimeout(socket, timeout);
+        } catch (IOException e) {
+            throw new UncheckedIOException(e);
+        }
+        var boundaryTimeout = timeout.isZero() ? null : new SocketReadTimeout(channel, timeout);
+        return new PlainSocket(socket, channelId, serverChannelId, boundaryTimeout);
+    }
+
+    /**
      * Create a new client socket.
      *
      * @param delegate underlying socket
@@ -82,6 +110,13 @@ public sealed class PlainSocket implements HelidonSocket permits TlsSocket {
      */
     public static PlainSocket client(Socket delegate, String channelId) {
         return new PlainSocket(delegate, channelId, "client");
+    }
+
+    @Override
+    public void readDemand(boolean waiting) {
+        if (boundaryTimeout != null) {
+            boundaryTimeout.readDemand(waiting);
+        }
     }
 
     @Override
@@ -111,6 +146,9 @@ public sealed class PlainSocket implements HelidonSocket permits TlsSocket {
 
     @Override
     public void close() {
+        if (boundaryTimeout != null) {
+            boundaryTimeout.release();
+        }
         try {
             delegate.shutdownOutput();
             // according to the contract of Socket.getInputStream(), this will also close the socket
@@ -137,8 +175,18 @@ public sealed class PlainSocket implements HelidonSocket permits TlsSocket {
 
     @Override
     public byte[] get() {
+        return readBytes(false);
+    }
+
+    @Override
+    public byte[] readBytes(boolean idleWait) {
         try {
-            int r = inputStream.read(readBuffer);
+            int r;
+            if (idleWait && boundaryTimeout != null) {
+                r = boundaryTimeout.readNextMessage(inputStream, readBuffer, 0, readBuffer.length);
+            } else {
+                r = inputStream.read(readBuffer);
+            }
             if (r == -1) {
                 return null; // end of data
             } else if (r == 0) {

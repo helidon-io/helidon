@@ -23,10 +23,15 @@ import java.net.InetAddress;
 import java.net.InetSocketAddress;
 import java.net.ServerSocket;
 import java.net.Socket;
+import java.nio.channels.ServerSocketChannel;
+import java.nio.channels.SocketChannel;
+import java.time.Duration;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
 
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 
 import static org.hamcrest.CoreMatchers.is;
 import static org.hamcrest.CoreMatchers.nullValue;
@@ -34,6 +39,22 @@ import static org.hamcrest.MatcherAssert.assertThat;
 import static org.junit.jupiter.api.Assertions.assertAll;
 
 class PlainSocketIdleDataTest {
+
+    @ParameterizedTest
+    @ValueSource(ints = {0, 1000})
+    void messageBoundaryRestoresNativeReadTimeout(int timeoutMillis) throws IOException {
+        var address = new InetSocketAddress(InetAddress.getLoopbackAddress(), 0);
+        try (var listener = ServerSocketChannel.open().bind(address);
+             var peer = SocketChannel.open(listener.getLocalAddress());
+             var accepted = listener.accept()) {
+            accepted.socket().setSoTimeout(2000);
+            PlainSocket socket = PlainSocket.server(accepted, "accepted", "listener", Duration.ofMillis(timeoutMillis));
+            assertThat("native timeout on construction", accepted.socket().getSoTimeout(), is(timeoutMillis));
+            peer.socket().getOutputStream().write(42);
+            assertThat(socket.readBytes(true), is(new byte[] {42}));
+            assertThat("native timeout for the next active read", accepted.socket().getSoTimeout(), is(timeoutMillis));
+        }
+    }
 
     @Test
     void zeroBytePreservesConnectionAndRestoresTimeout() throws Exception {

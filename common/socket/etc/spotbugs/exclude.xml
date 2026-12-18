@@ -28,4 +28,10 @@
         <Method name="doHandshake" />
         <Bug pattern="SF_SWITCH_FALLTHROUGH" />
     </Match>
+    <Match>
+        <!-- JSSE encrypts the data before writing it to this accepted transport. -->
+        <Class name="io.helidon.common.socket.TlsTransportSocket" />
+        <Method name="&lt;init&gt;" />
+        <Bug pattern="UNENCRYPTED_SOCKET" />
+    </Match>
 </FindBugsFilter>

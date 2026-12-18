@@ -16,13 +16,19 @@
 
 package io.helidon.common.socket;
 
+import java.io.IOException;
+import java.net.Socket;
+import java.nio.channels.SocketChannel;
 import java.security.Principal;
 import java.security.cert.Certificate;
+import java.time.Duration;
 import java.util.Arrays;
 import java.util.Optional;
+import java.util.function.Consumer;
 
 import javax.net.ssl.SSLPeerUnverifiedException;
 import javax.net.ssl.SSLSocket;
+import javax.net.ssl.SSLSocketFactory;
 
 import io.helidon.common.Api;
 
@@ -32,14 +38,21 @@ import io.helidon.common.Api;
 @Api.Internal
 public final class TlsSocket extends PlainSocket {
     private final SSLSocket sslSocket;
+    private final TlsRecordInputStream records;
     private volatile PeerInfo localPeer;
     private volatile PeerInfo remotePeer;
     private volatile byte[] lastSslSessionId;
 
     private TlsSocket(SSLSocket socket, String channelId, String serverChannelId) {
-        super(socket, channelId, serverChannelId);
+        this(socket, channelId, serverChannelId, null, null);
+    }
+
+    private TlsSocket(SSLSocket socket, String channelId, String serverChannelId,
+                      TlsRecordInputStream records, SocketReadTimeout timeout) {
+        super(socket, channelId, serverChannelId, timeout);
 
         this.sslSocket = socket;
+        this.records = records;
         this.lastSslSessionId = socket.getSession().getId();
     }
 
@@ -58,6 +71,41 @@ public final class TlsSocket extends PlainSocket {
     }
 
     /**
+     * Configure and handshake a server TLS socket over an accepted TCP connection.
+     * Between messages, the first encrypted byte starts a record and subsequent reads use the socket timeout.
+     *
+     * @param channel accepted TCP channel
+     * @param factory TLS socket factory
+     * @param configure listener TLS configuration to apply before the handshake
+     * @param channelId connection channel id
+     * @param serverChannelId listener channel id
+     * @param timeout read timeout, or zero to wait indefinitely
+     * @return the negotiated server TLS socket
+     * @throws IOException if configuring the transport or negotiating TLS fails
+     */
+    public static TlsSocket server(SocketChannel channel,
+                                   SSLSocketFactory factory,
+                                   Consumer<SSLSocket> configure,
+                                   String channelId,
+                                   String serverChannelId,
+                                   Duration timeout) throws IOException {
+        Socket transport = channel.socket();
+        SocketReadTimeout.configureNativeTimeout(transport, timeout);
+        TlsRecordInputStream records = null;
+        SocketReadTimeout readTimeout = null;
+        if (!timeout.isZero()) {
+            readTimeout = new SocketReadTimeout(channel, timeout);
+            records = new TlsRecordInputStream(transport.getInputStream(), readTimeout);
+            transport = new TlsTransportSocket(transport, records);
+        }
+        // The connection handler closes the negotiated socket, which owns the accepted transport.
+        var socket = (SSLSocket) factory.createSocket(transport, null, true);
+        configure.accept(socket);
+        socket.startHandshake();
+        return new TlsSocket(socket, channelId, serverChannelId, records, readTimeout);
+    }
+
+    /**
      * Create a client TLS socket.
      *
      * @param delegate underlying socket
@@ -67,6 +115,20 @@ public final class TlsSocket extends PlainSocket {
     public static TlsSocket client(SSLSocket delegate,
                                    String channelId) {
         return new TlsSocket(delegate, channelId, "client");
+    }
+
+    @Override
+    public byte[] readBytes(boolean idleWait) {
+        if (!idleWait || records == null) {
+            return super.readBytes(idleWait);
+        }
+        records.idleRead(true);
+        try {
+            // The raw stream applies the idle policy separately at each TLS record boundary.
+            return super.readBytes(false);
+        } finally {
+            records.idleRead(false);
+        }
     }
 
     @Override
