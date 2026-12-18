@@ -53,6 +53,7 @@ import io.opentelemetry.semconv.DeploymentAttributes;
 import io.opentelemetry.semconv.ServiceAttributes;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.CsvSource;
 import org.junit.jupiter.params.provider.ValueSource;
 
 import static org.hamcrest.MatcherAssert.assertThat;
@@ -282,11 +283,13 @@ class TestResourceConfig {
     }
 
     @ParameterizedTest
-    @ValueSource(strings = {
-            "metrics: {readers: [{exporter: missing}]}",
-            "logging: {processors: [{type: simple, exporters: [missing]}]}"
+    @CsvSource(delimiter = '|', value = {
+            "metrics: {readers: [{exporter: missing}]} | must reference a configured exporter",
+            "logging: {processors: [{type: simple, exporters: [missing]}]} | must reference a configured exporter",
+            "metrics: {views: [{instrument-selector: {invalid-key: value}, aggregation: {type: default}}]}"
+                    + " | signals.metrics.views[0].instrument-selector must specify at least one selection criterion"
     })
-    void testLaterSignalConfigurationFailureDoesNotStartBatchWorkers(String invalidSignal) {
+    void testLaterSignalConfigurationFailureDoesNotStartBatchWorkers(String invalidSignal, String message) {
         var config = Config.just(ConfigSources.create(
                 """
                         service: test-otel
@@ -306,7 +309,46 @@ class TestResourceConfig {
         var newWorkers = batchWorkers();
         newWorkers.removeAll(existingWorkers);
         assertAll(
-                () -> assertThat(failure.getMessage(), containsString("must reference a configured exporter")),
+                () -> assertThat(failure.getMessage(), containsString(message)),
+                () -> assertThat("Batch workers started by failed configuration", newWorkers, empty()));
+    }
+
+    @Test
+    void testReportsMalformedSelectedCertificateContentAcrossSignals() {
+        var config = Config.just(ConfigSources.create(
+                """
+                        service: test-otel
+                        global: false
+                        signals:
+                          tracing:
+                            exporters:
+                              - type: console
+                            processors:
+                              - type: batch
+                          metrics:
+                            exporters:
+                              - certificate:
+                                  content: '???'
+                              - certificate:
+                                  content-plain: placeholder
+                                  content: '???'
+                          logging:
+                            exporters:
+                              - certificate:
+                                  content: '!!!'
+                        """,
+                MediaTypes.APPLICATION_YAML));
+
+        var existingWorkers = batchWorkers();
+        var failure = assertThrows(Errors.ErrorMessagesException.class, () -> OpenTelemetryConfig.create(config));
+        var newWorkers = batchWorkers();
+        newWorkers.removeAll(existingWorkers);
+        assertAll(
+                () -> assertThat(failure.getMessages(), hasSize(2)),
+                () -> assertThat(failure.getMessage(),
+                                 containsString("signals.metrics.exporters[0].certificate.content must be valid Base64")),
+                () -> assertThat(failure.getMessage(),
+                                 containsString("signals.logging.exporters[0].certificate.content must be valid Base64")),
                 () -> assertThat("Batch workers started by failed configuration", newWorkers, empty()));
     }
 

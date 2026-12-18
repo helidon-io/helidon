@@ -30,6 +30,7 @@ import java.util.function.Supplier;
 import java.util.regex.Pattern;
 
 import io.helidon.common.Errors;
+import io.helidon.common.configurable.Resource;
 import io.helidon.config.Config;
 import io.helidon.config.ConfigException;
 import io.helidon.config.ConfigValue;
@@ -236,17 +237,32 @@ final class TelemetryConfigValidation {
         if (!config.exists()) {
             return;
         }
+        // Match Resource's source precedence. Only the selected inline binary source is decoded.
         var sources = List.of("path", "resource-path", "uri", "content-plain", "content");
-        if (sources.stream().noneMatch(key -> config.get(key).exists())) {
+        var selected = sources.stream().filter(key -> config.get(key).hasValue()).findFirst();
+        if (selected.isEmpty()) {
             errors.fatal(field + " must specify path, resource-path, uri, content-plain, or content");
         }
         read(() -> config.get("path").as(Path.class), field + ".path", "must be a file path", errors);
         read(() -> config.get("uri").as(URI.class), field + ".uri", "must be a URI", errors);
-        for (var key : List.of("resource-path", "content-plain", "content", "proxy-host", "description")) {
+        for (var key : List.of("resource-path", "content-plain", "proxy-host", "description")) {
             read(config.get(key)::asString, field + "." + key, "must be a string", errors);
+        }
+        var content = read(config.get("content")::asString, field + ".content", "must be a string", errors);
+        if (selected.filter("content"::equals).isPresent()) {
+            content.ifPresent(value -> validateCertificateContent(value, field + ".content", errors));
         }
         read(config.get("proxy-port")::asInt, field + ".proxy-port", "must be an integer", errors);
         read(config.get("use-proxy")::asBoolean, field + ".use-proxy", "must be a boolean", errors);
+    }
+
+    private static void validateCertificateContent(String content, String field, Errors.Collector errors) {
+        try {
+            // Use the same decoder as resource mapping without opening external resources.
+            Resource.create(builder -> builder.content(content));
+        } catch (IllegalArgumentException _) {
+            errors.fatal(field + " must be valid Base64");
+        }
     }
 
     private static void validateProcessors(Config config, String field, Optional<Set<String>> names, Errors.Collector errors) {
@@ -367,9 +383,14 @@ final class TelemetryConfigValidation {
             errors.fatal(field + " is required");
             return;
         }
-        read(() -> config.get("type").as(InstrumentType.class),
-             field + ".type", "must be a supported instrument type", errors);
-        for (var key : List.of("name", "unit", "meter-name", "meter-version", "meter-schema-url")) {
+        var type = config.get("type");
+        var stringCriteria = List.of("name", "unit", "meter-name", "meter-version", "meter-schema-url");
+        if (!type.hasValue() && stringCriteria.stream().map(config::get).noneMatch(Config::hasValue)) {
+            errors.fatal(field + " must specify at least one selection criterion "
+                                 + "(type, name, unit, meter-name, meter-version, or meter-schema-url)");
+        }
+        read(() -> type.as(InstrumentType.class), field + ".type", "must be a supported instrument type", errors);
+        for (var key : stringCriteria) {
             read(config.get(key)::asString, field + "." + key, "must be a string", errors);
         }
     }
