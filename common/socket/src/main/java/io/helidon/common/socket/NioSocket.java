@@ -22,7 +22,10 @@ import java.net.InetSocketAddress;
 import java.net.SocketAddress;
 import java.net.UnixDomainSocketAddress;
 import java.nio.ByteBuffer;
+import java.nio.channels.ReadableByteChannel;
 import java.nio.channels.SocketChannel;
+import java.time.Duration;
+import java.util.Objects;
 
 import io.helidon.common.Api;
 import io.helidon.common.buffers.BufferData;
@@ -41,6 +44,7 @@ public sealed class NioSocket implements HelidonSocket permits TlsNioSocket {
     private final SocketChannel delegate;
     private final String childSocketId;
     private final String socketId;
+    private SocketReadTimeout readTimeout;
 
     /**
      * Plain socket.
@@ -78,6 +82,43 @@ public sealed class NioSocket implements HelidonSocket permits TlsNioSocket {
         return new NioSocket(delegate, channelId, "client");
     }
 
+    /**
+     * Create a readable view of a blocking socket channel with a timeout for each read.
+     * Closing the view between reads releases its timer and leaves the underlying channel open.
+     * Closing it during a read closes the underlying channel and the read throws
+     * {@link java.nio.channels.AsynchronousCloseException}. A read timeout also closes the underlying channel.
+     *
+     * @param channel accepted channel
+     * @param timeout timeout for each blocking read, or zero to wait indefinitely
+     * @return readable view of the channel
+     */
+    public static ReadableByteChannel readableChannel(SocketChannel channel, Duration timeout) {
+        return new SocketReadTimeout(channel, timeout);
+    }
+
+    /**
+     * Configure the timeout for blocking reads. Configure this before using the socket.
+     * A zero duration disables the timeout.
+     * If a blocking read times out, the channel is closed.
+     *
+     * @param timeout read timeout
+     */
+    public void readTimeout(Duration timeout) {
+        Objects.requireNonNull(timeout, "timeout");
+        var replacement = timeout.isZero() ? null : new SocketReadTimeout(delegate, timeout);
+        if (readTimeout != null) {
+            readTimeout.release();
+        }
+        readTimeout = replacement;
+    }
+
+    @Override
+    public void readDemand(boolean waiting) {
+        if (readTimeout != null) {
+            readTimeout.readDemand(waiting);
+        }
+    }
+
     @Override
     public PeerInfo remotePeer() {
         return PeerInfoImpl.createRemote(this);
@@ -105,6 +146,12 @@ public sealed class NioSocket implements HelidonSocket permits TlsNioSocket {
 
     @Override
     public void close() {
+        if (readTimeout != null) {
+            readTimeout.release();
+        }
+        if (!delegate.isOpen()) {
+            return;
+        }
         try {
             // if close() is called without shutdownOutput(), the remote sometimes does not receive last bytes sent
             delegate.shutdownOutput();
@@ -144,8 +191,13 @@ public sealed class NioSocket implements HelidonSocket permits TlsNioSocket {
 
     @Override
     public byte[] get() {
+        return readBytes(false);
+    }
+
+    @Override
+    public byte[] readBytes(boolean idleWait) {
         try {
-            int r = delegate.read(readBuffer);
+            int r = read(readBuffer, idleWait);
             readBuffer.flip();
             if (r == -1) {
                 return null; // end of data
@@ -156,8 +208,6 @@ public sealed class NioSocket implements HelidonSocket permits TlsNioSocket {
             byte[] result = new byte[r];
             readBuffer.get(result);
             return result;
-        } catch (IOException e) {
-            throw new UncheckedIOException(e);
         } finally {
             readBuffer.clear();
         }
@@ -186,8 +236,12 @@ public sealed class NioSocket implements HelidonSocket permits TlsNioSocket {
      * @return number of bytes read
      */
     protected int read(ByteBuffer buffer) {
+        return read(buffer, false);
+    }
+
+    int read(ByteBuffer buffer, boolean idleWait) {
         try {
-            return delegate.read(buffer);
+            return readTimeout == null ? delegate.read(buffer) : readTimeout.read(buffer, idleWait);
         } catch (IOException e) {
             throw new UncheckedIOException(e);
         }
