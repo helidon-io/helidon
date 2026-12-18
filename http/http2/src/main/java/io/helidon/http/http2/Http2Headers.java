@@ -240,6 +240,7 @@ public class Http2Headers {
         }
         BufferData data = BufferData.create(buffers);
         PseudoHeaders pseudoHeaders = new PseudoHeaders(caseSensitiveMethods);
+        pseudoHeaders.decodedOnly = writableHeaders.size() == 0;
         boolean lastIsPseudoHeader = true;
 
         while (true) {
@@ -415,6 +416,9 @@ public class Http2Headers {
         if (!pseudoHeaders.hasStatus()) {
             throw new Http2Exception(Http2ErrorCode.PROTOCOL, "Missing :status pseudo header");
         }
+        if (pseudoHeaders.invalidStatus || pseudoHeaders.status().code() < 100 || pseudoHeaders.status().code() > 599) {
+            throw new Http2Exception(Http2ErrorCode.PROTOCOL, "Invalid :status pseudo header");
+        }
         if (headers.contains(HeaderNames.CONNECTION)) {
             throw new Http2Exception(Http2ErrorCode.PROTOCOL, "Connection in response headers");
         }
@@ -426,6 +430,29 @@ public class Http2Headers {
         }
         if (pseudoHeaders.hasMethod()) {
             throw new Http2Exception(Http2ErrorCode.PROTOCOL, ":method in response headers");
+        }
+        if (pseudoHeaders.hasAuthority()) {
+            throw new Http2Exception(Http2ErrorCode.PROTOCOL, ":authority in response headers");
+        }
+    }
+
+    /**
+     * Validate that request or response trailers do not contain pseudo-headers.
+     *
+     * @throws Http2Exception if the trailers contain a pseudo-header
+     */
+    public void validateTrailers() throws Http2Exception {
+        if (pseudoHeaders.size() != 0) {
+            throw new Http2Exception(Http2ErrorCode.PROTOCOL, "Pseudo header in trailers");
+        }
+        // The decoder separates every pseudo-header. Only caller-supplied headers need another check.
+        if (pseudoHeaders.decodedOnly) {
+            return;
+        }
+        for (Header header : headers) {
+            if (header.headerName().isPseudoHeader()) {
+                throw new Http2Exception(Http2ErrorCode.PROTOCOL, "Pseudo header in trailers");
+            }
         }
     }
 
@@ -518,8 +545,13 @@ public class Http2Headers {
      * @param table         dynamic table to use
      * @param huffman       huffman encoder to use
      * @param growingBuffer buffer to write to
+     * @throws Http2Exception with code {@link Http2ErrorCode#PROTOCOL} if a decoded {@code :status} does not consist
+     *         of three ASCII digits. The buffer and dynamic table are unchanged in this case.
      */
     public void write(DynamicTable table, Http2HuffmanEncoder huffman, BufferData growingBuffer) {
+        if (pseudoHeaders.invalidStatus) {
+            throw new Http2Exception(Http2ErrorCode.PROTOCOL, "Invalid :status pseudo header");
+        }
         // A rejected header block is not sent to the peer, so validate the complete block before changing the
         // connection-scoped HPACK table.
         validateEncoding();
@@ -783,17 +815,20 @@ public class Http2Headers {
                                                      + LogFormatter.escape(name));
                 }
                 if (name.charAt(0) == ':') {
-                    throw new Http2Exception(Http2ErrorCode.PROTOCOL,
-                                             "Received invalid pseudo-header field "
-                                                     + "(or explicit value instead of indexed): "
-                                                     + LogFormatter.escape(name));
+                    StaticHeader known = StaticHeader.BY_NAME_NO_VALUE.get(name);
+                    if (known == null) {
+                        throw new Http2Exception(Http2ErrorCode.PROTOCOL,
+                                                 "Received invalid pseudo-header field: " + LogFormatter.escape(name));
+                    }
+                    headerName = known.headerName();
+                } else {
+                    try {
+                        HttpToken.validate(name);
+                    } catch (IllegalArgumentException e) {
+                        throw new Http2Exception(Http2ErrorCode.PROTOCOL, "Received an invalid header name", e);
+                    }
+                    headerName = HeaderNames.create(name);
                 }
-                try {
-                    HttpToken.validate(name);
-                } catch (IllegalArgumentException e) {
-                    throw new Http2Exception(Http2ErrorCode.PROTOCOL, "Received an invalid header name", e);
-                }
-                headerName = HeaderNames.create(name);
             } else {
                 headerName = record.headerName();
             }
@@ -834,7 +869,7 @@ public class Http2Headers {
                 } else if (headerName.equals(SCHEME_NAME)) {
                     validateAndSetPseudoHeader(headerName, pseudoHeaders::hasScheme, pseudoHeaders::scheme, value);
                 } else if (headerName.equals(STATUS_NAME)) {
-                    validateAndSetPseudoHeader(headerName, pseudoHeaders::hasStatus, pseudoHeaders::status, value);
+                    validateAndSetPseudoHeader(headerName, pseudoHeaders::hasStatus, pseudoHeaders::decodedStatus, value);
                 }
             } else {
                 if (headerName == null || value == null) {
@@ -920,7 +955,7 @@ public class Http2Headers {
                                                    Consumer<String> setter,
                                                    String value) {
         if (isSet.get()) {
-            // it is safe to print the pseudo header name here, as we are sure it came from StaticHeader index
+            // It is safe to print the pseudo header name here, as it is a recognized StaticHeader name.
             throw new Http2Exception(Http2ErrorCode.PROTOCOL, "Duplicated pseudo header: " + name);
         }
         setter.accept(value);
@@ -1601,6 +1636,8 @@ public class Http2Headers {
         private String path;
         private String scheme;
         private Status status;
+        private boolean invalidStatus;
+        private boolean decodedOnly;
         private int size;
 
         private PseudoHeaders() {
@@ -1665,12 +1702,28 @@ public class Http2Headers {
             return this;
         }
 
+        void decodedStatus(String value) {
+            if (value.length() == 3) {
+                int hundreds = value.charAt(0) - '0';
+                int tens = value.charAt(1) - '0';
+                int units = value.charAt(2) - '0';
+                if (hundreds >= 0 && hundreds <= 9 && tens >= 0 && tens <= 9 && units >= 0 && units <= 9) {
+                    status(Status.create(hundreds * 100 + tens * 10 + units));
+                    return;
+                }
+            }
+            // Finish decoding so subsequent streams can use the connection's updated HPACK table.
+            invalidStatus = true;
+            size++;
+        }
+
         void status(String status) {
             status(Status.create(Integer.parseInt(status)));
         }
 
         PseudoHeaders status(Status status) {
             this.status = status;
+            this.invalidStatus = false;
             size++;
             return this;
         }
@@ -1711,7 +1764,7 @@ public class Http2Headers {
         }
 
         boolean hasStatus() {
-            return status != null;
+            return status != null || invalidStatus;
         }
 
         Status status() {

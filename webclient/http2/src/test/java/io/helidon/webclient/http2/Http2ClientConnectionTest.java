@@ -309,6 +309,61 @@ class Http2ClientConnectionTest {
         }
     }
 
+    @ParameterizedTest
+    @CsvSource({"authority, example.com, false", "authority, example.com, true",
+            "status, 0200, false", "status, 0200, true", "status, abc, false", "status, abc, true"})
+    void invalidResponsePseudoHeaderResetsStreamAndPreservesHpackTable(String name,
+                                                                      String value,
+                                                                      boolean literalName) throws Exception {
+        try (MockedConnectionTestContext test = new MockedConnectionTestContext()) {
+            test.offerInbound(settingsFrame(10));
+            Http2ClientConnection connection = test.createConnection(false);
+            Http2ClientStream invalidStream = connection.createStream(STREAM_CONFIG);
+            Http2ClientStream siblingStream = connection.createStream(STREAM_CONFIG);
+            try {
+                invalidStream.writeHeaders(requestHeaders(), true);
+                siblingStream.writeHeaders(requestHeaders(), true);
+
+                BufferData block = BufferData.create(128);
+                if (name.equals("authority")) {
+                    block.write(0x88); // Indexed :status: 200.
+                }
+                block.write(literalName ? 0 : name.equals("authority") ? 1 : 8);
+                if (literalName) {
+                    block.write(name.length() + 1);
+                    block.writeAscii(":" + name);
+                }
+                block.write(value.length());
+                block.writeAscii(value);
+                block.write(0x40); // Literal with incremental indexing and a literal name.
+                block.write(6);
+                block.writeAscii("x-sync");
+                block.write(2);
+                block.writeAscii("ok");
+                block.rewind();
+                test.offerInbound(rawHeaderFrame(invalidStream.streamId(), block));
+
+                Http2Exception failure = assertThrows(Http2Exception.class,
+                                                      () -> invalidStream.readHeaders(TEST_WAIT_TIMEOUT));
+                assertThat(failure.code(), is(Http2ErrorCode.PROTOCOL));
+                Http2FrameData reset = test.awaitWrittenFrame(Http2FrameType.RST_STREAM);
+                assertThat(reset.header().streamId(), is(invalidStream.streamId()));
+                assertThat(Http2RstStream.create(reset.data()).errorCode(), is(Http2ErrorCode.PROTOCOL));
+
+                // Static :status: 200 followed by dynamic table entry 62 (x-sync: ok).
+                test.offerInbound(rawHeaderFrame(siblingStream.streamId(), BufferData.create(new byte[] {(byte) 0x88,
+                                                                                                       (byte) 0xbe})));
+                Http2Headers siblingHeaders = siblingStream.readHeaders(TEST_WAIT_TIMEOUT);
+                assertThat(siblingHeaders.status(), is(Status.OK_200));
+                assertThat(siblingHeaders.httpHeaders().get(HeaderNames.create("x-sync")).get(), is("ok"));
+            } finally {
+                invalidStream.close();
+                siblingStream.close();
+                connection.close();
+            }
+        }
+    }
+
     @Test
     void decodedResponseHeadersExceedingConfiguredLimitFailSiblingStreams() {
         int maxHeadersSize = 29;
@@ -1836,8 +1891,10 @@ class Http2ClientConnectionTest {
     }
 
     @ParameterizedTest
-    @CsvSource({"false, false", "false, true", "true, false", "true, true"})
-    void invalidMethodTrailersResetStreamAndPreserveConnection(boolean continued, boolean consumePriorData)
+    @CsvSource({"malformed, false, false", "malformed, false, true", "malformed, true, false", "malformed, true, true",
+                "literal, false, false", "literal, false, true", "literal, true, false", "literal, true, true",
+                "indexed, false, false", "indexed, false, true", "indexed, true, false", "indexed, true, true"})
+    void invalidMethodTrailersResetStreamAndPreserveConnection(String encoding, boolean continued, boolean consumePriorData)
             throws Exception {
         try (MockedConnectionTestContext test = new MockedConnectionTestContext()) {
             test.offerInbound(settingsFrame(2));
@@ -1864,8 +1921,13 @@ class Http2ClientConnectionTest {
                            connection.flowControl().incrementInboundConnectionWindowSize(0),
                            is(initialWindow - (consumePriorData ? 0 : queuedData.header().length())));
 
-                // Incremental :method G/T, followed by a new dynamic entry after the invalid method.
-                BufferData methodField = BufferData.create(new byte[] {0x42, 3, 'G', '/', 'T'});
+                BufferData methodField = switch (encoding) {
+                case "malformed" -> BufferData.create(new byte[] {0x42, 3, 'G', '/', 'T'});
+                case "literal" -> BufferData.create(new byte[] {0, 7, ':', 'm', 'e', 't', 'h', 'o', 'd', 3, 'G', 'E', 'T'});
+                case "indexed" -> BufferData.create(new byte[] {(byte) 0x82}); // Static :method: GET.
+                default -> throw new IllegalArgumentException(encoding);
+                };
+                // Insert a new dynamic entry after the invalid pseudo-header.
                 BufferData sharedField = BufferData.create(new byte[] {
                         0x40, 8, 'x', '-', 's', 'h', 'a', 'r', 'e', 'd',
                         12, 't', 'r', 'a', 'i', 'l', 'e', 'r', '-', 's', 'y', 'n', 'c'
@@ -2492,6 +2554,10 @@ class Http2ClientConnectionTest {
                                                                                                | Http2Flag.END_OF_STREAM),
                                                           streamId);
         return new Http2FrameData(header, data);
+    }
+
+    private static Http2FrameData rawHeaderFrame(int streamId, BufferData data) {
+        return rawHeaderFrame(streamId, data, Http2Flag.END_OF_HEADERS | Http2Flag.END_OF_STREAM);
     }
 
     private static Http2FrameData rawSettingsFrame(long... identifierValues) {
