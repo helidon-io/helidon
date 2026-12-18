@@ -61,7 +61,8 @@ public final class ServiceRegistryManager {
                 }
                 return 0;
             })
-            .thenComparing(ServiceInfo::serviceType);
+            .thenComparing(ServiceInfo::serviceType)
+            .thenComparingInt(ServiceLoader__ServiceDescriptor::registrationOrder);
     private static final System.Logger LOGGER = System.getLogger(ServiceRegistryManager.class.getName());
 
     private final ReentrantReadWriteLock lifecycleLock = new ReentrantReadWriteLock();

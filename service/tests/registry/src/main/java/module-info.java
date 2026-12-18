@@ -1,5 +1,5 @@
 /*
- * Copyright (c) 2024 Oracle and/or its affiliates.
+ * Copyright (c) 2024, 2026 Oracle and/or its affiliates.
  *
  * Licensed under the Apache License, Version 2.0 (the "License");
  * you may not use this file except in compliance with the License.
@@ -18,4 +18,8 @@ module io.helidon.service.tests.core {
     requires io.helidon.service.registry;
 
     exports io.helidon.service.test.registry;
+
+    provides io.helidon.service.test.registry.FactoryService
+            with io.helidon.service.test.registry.FactoryService.First,
+                 io.helidon.service.test.registry.FactoryService.Second;
 }

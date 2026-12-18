@@ -59,7 +59,7 @@ public abstract class ServiceLoader__ServiceDescriptor implements ServiceDescrip
             ProviderKey key = new ProviderKey(providerInterface, providerImpl);
             ServiceLoader__ServiceDescriptor descriptor = INSTANCE_CACHE.get(key);
             if (descriptor == null) {
-                descriptor = new ServiceProviderDescriptor(providerInterface, providerImpl, provider, weight);
+                descriptor = new ServiceProviderDescriptor(providerInterface, providerImpl, provider, weight, 0);
                 INSTANCE_CACHE.put(key, descriptor);
             }
 
@@ -87,6 +87,19 @@ public abstract class ServiceLoader__ServiceDescriptor implements ServiceDescrip
         return ServiceLoader__ServiceDescriptor.create(providerInterface, new ProviderImpl(implType, instanceSupplier), weight);
     }
 
+    static ServiceDescriptor<Object> create(TypeName contract,
+                                            ServiceLoader.Provider<Object> provider,
+                                            double weight,
+                                            int order) {
+        // A shared return type cannot identify a factory across discovery runs.
+        return order == 0 ? create(contract, provider, weight)
+                : new ServiceProviderDescriptor(contract, TypeName.create(provider.type()), provider, weight, order);
+    }
+
+    static int registrationOrder(ServiceInfo info) {
+        return info instanceof ServiceProviderDescriptor provider ? provider.order : 0;
+    }
+
     @Override
     public TypeName descriptorType() {
         return DESCRIPTOR_TYPE;
@@ -105,16 +118,19 @@ public abstract class ServiceLoader__ServiceDescriptor implements ServiceDescrip
         private final TypeName providerImpl;
         private final double weight;
         private final ServiceLoader.Provider<Object> provider;
+        private final int order;
 
         private ServiceProviderDescriptor(TypeName providerInterface,
                                           TypeName providerImpl,
                                           ServiceLoader.Provider<Object> provider,
-                                          double weight) {
+                                          double weight,
+                                          int order) {
             this.providerInterface = providerInterface;
             this.contracts = Set.of(ResolvedType.create(providerInterface));
             this.providerImpl = providerImpl;
             this.weight = weight;
             this.provider = provider;
+            this.order = order;
         }
 
         @Override
