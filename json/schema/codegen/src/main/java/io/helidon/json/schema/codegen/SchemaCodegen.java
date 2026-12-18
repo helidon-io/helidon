@@ -17,12 +17,15 @@
 package io.helidon.json.schema.codegen;
 
 import java.io.ByteArrayOutputStream;
+import java.io.IOException;
+import java.io.UncheckedIOException;
 import java.nio.charset.StandardCharsets;
 import java.util.Collection;
 import java.util.List;
 import java.util.Map;
 
 import io.helidon.codegen.CodegenException;
+import io.helidon.codegen.CodegenFiler;
 import io.helidon.codegen.CodegenUtil;
 import io.helidon.codegen.RoundContext;
 import io.helidon.codegen.classmodel.ClassModel;
@@ -41,6 +44,12 @@ import io.helidon.json.JsonObject;
 class SchemaCodegen implements CodegenExtension {
     private static final TypeName GENERATOR = TypeName.create(SchemaCodegen.class);
 
+    private final CodegenFiler filer;
+
+    SchemaCodegen(CodegenFiler filer) {
+        this.filer = filer;
+    }
+
     @Override
     public void process(RoundContext roundContext) {
         Collection<TypeInfo> schemas = roundContext.annotatedTypes(SchemaTypes.JSON_SCHEMA_SCHEMA);
@@ -54,11 +63,23 @@ class SchemaCodegen implements CodegenExtension {
 
     }
 
+    private static byte[] schemaBytes(JsonObject helidonSchema) {
+        ByteArrayOutputStream baos = new ByteArrayOutputStream();
+        JsonGenerator.create(baos, true)
+                .write(helidonSchema)
+                .close();
+        return baos.toByteArray();
+    }
+
     private void generateSchema(RoundContext roundContext, TypeInfo schema) {
-        TypeName annotatedTypeName = schema.typeName();
+        TypeName annotatedTypeName = schema.typeName().genericTypeName();
         SchemaInfo schemaInfo = SchemaInfo.create(schema, roundContext);
         TypeName typeName = schemaInfo.generatedSchema();
-        JsonObject helidonSchema = schemaInfo.schema();
+        String resourceName = typeName.classNameWithEnclosingNames() + ".json";
+        String resourcePath = typeName.packageName().isEmpty()
+                ? resourceName
+                : typeName.packageName().replace('.', '/') + "/" + resourceName;
+        filer.writeResource(schemaBytes(schemaInfo.schema()), resourcePath, schema.originatingElementValue());
         TypeName returnType = TypeName.builder()
                 .type(Class.class)
                 .addTypeArgument(TypeArgument.create("?"))
@@ -88,7 +109,7 @@ class SchemaCodegen implements CodegenExtension {
                         .accessModifier(AccessModifier.PRIVATE)
                         .name("STRING_SCHEMA")
                         .type(String.class)
-                        .defaultValueContent("\"\"\"\n" + generateSchemaString(helidonSchema) + "\"\"\""))
+                        .defaultValueContent("readSchema()"))
                 .addField(fieldBuilder -> fieldBuilder.isStatic(true)
                         .accessModifier(AccessModifier.PRIVATE)
                         .isFinal(true)
@@ -109,20 +130,28 @@ class SchemaCodegen implements CodegenExtension {
                 .addMethod(it -> it.name("schema")
                         .returnType(SchemaTypes.SCHEMA)
                         .addAnnotation(Annotations.OVERRIDE)
-                        .addContent("return LAZY_SCHEMA.get();"));
+                        .addContent("return LAZY_SCHEMA.get();"))
+                .addMethod(it -> it.name("readSchema")
+                        .accessModifier(AccessModifier.PRIVATE)
+                        .isStatic(true)
+                        .returnType(TypeNames.STRING)
+                        .addContent("try (var input = ").addContent(annotatedTypeName)
+                        .addContent(".class.getResourceAsStream(")
+                        .addContentLiteral(resourceName).addContentLine(")) {")
+                        .addContentLine("if (input == null) {")
+                        .addContent("throw new IllegalStateException(")
+                        .addContentLiteral("Missing schema resource " + resourceName)
+                        .addContentLine(");")
+                        .addContentLine("}")
+                        .addContent("return new String(input.readAllBytes(), ").addContent(StandardCharsets.class)
+                        .addContentLine(".UTF_8);")
+                        .addContent("}").addContent(" catch (").addContent(IOException.class).addContentLine(" e) {")
+                        .addContent("throw new ").addContent(UncheckedIOException.class).addContentLine("(e);")
+                        .addContentLine("}"));
 
         roundContext.addGeneratedType(typeName,
                                       builder,
                                       annotatedTypeName,
-                                      schema.originatingElement().orElse(annotatedTypeName));
+                                      schema.originatingElementValue());
     }
-
-    private String generateSchemaString(JsonObject helidonSchema) {
-        ByteArrayOutputStream baos = new ByteArrayOutputStream();
-        JsonGenerator.create(baos, true)
-                .write(helidonSchema)
-                .close();
-        return baos.toString(StandardCharsets.UTF_8);
-    }
-
 }

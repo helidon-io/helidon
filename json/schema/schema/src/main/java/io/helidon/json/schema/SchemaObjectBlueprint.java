@@ -16,7 +16,7 @@
 
 package io.helidon.json.schema;
 
-import java.util.HashSet;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
@@ -32,8 +32,20 @@ import io.helidon.json.JsonObject;
  */
 @Api.Incubating
 @Prototype.Blueprint(decorator = SchemaSupport.SchemaObjectDecorator.class)
+@Prototype.IncludeDefaultMethods("dialect")
 @Prototype.CustomMethods(SchemaSupport.SchemaObjectCustomMethods.class)
 interface SchemaObjectBlueprint extends SchemaItemBlueprint {
+
+    /**
+     * Effective dialect of a parsed object when it differs from the generator default.
+     *
+     * @return non-default dialect, including an inherited declaration
+     * @since 28.0.0
+     */
+    @Option.Access("")
+    default Optional<String> dialect() {
+        return Optional.empty();
+    }
 
     /**
      * Maximum number of the object properties.
@@ -135,22 +147,28 @@ interface SchemaObjectBlueprint extends SchemaItemBlueprint {
         minProperties().ifPresent(minProperties -> builder.set("minProperties", minProperties));
         additionalProperties()
                 .ifPresent(additionalProperties -> builder.set("additionalProperties", additionalProperties));
-        Set<String> requiredProperties = new HashSet<>();
+        Set<String> requiredProperties = new LinkedHashSet<>();
+        var declaredRequired = additionalKeywords().flatMap(keywords -> keywords.arrayValue("required"));
+        declaredRequired
+                .ifPresent(names -> names.values().forEach(name -> requiredProperties.add(name.asString().value())));
         Map<String, SchemaItem> properties = properties();
         if (!properties.isEmpty()) {
             JsonObject.Builder objectBuilder = JsonObject.builder();
             for (Map.Entry<String, SchemaItem> entry : properties.entrySet()) {
                 SchemaItem schemaItem = entry.getValue();
-                JsonObject.Builder itemBuilder = JsonObject.builder();
-                schemaItem.generate(itemBuilder);
-                objectBuilder.set(entry.getKey(), itemBuilder.build());
+                objectBuilder.set(entry.getKey(), SchemaParser.value(schemaItem));
                 if (schemaItem.required()) {
                     requiredProperties.add(entry.getKey());
+                } else {
+                    requiredProperties.remove(entry.getKey());
                 }
             }
             builder.set("properties", objectBuilder.build());
         }
-        if (!requiredProperties.isEmpty()) {
+        if (declaredRequired.isPresent()) {
+            builder.unset("required");
+        }
+        if (!requiredProperties.isEmpty() || declaredRequired.isPresent()) {
             builder.setStrings("required", List.copyOf(requiredProperties));
         }
     }

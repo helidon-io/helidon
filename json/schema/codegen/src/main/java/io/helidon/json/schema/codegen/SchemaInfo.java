@@ -44,6 +44,7 @@ import io.helidon.common.types.TypeInfo;
 import io.helidon.common.types.TypeName;
 import io.helidon.common.types.TypeNames;
 import io.helidon.common.types.TypedElementInfo;
+import io.helidon.json.JsonArray;
 import io.helidon.json.JsonObject;
 
 import static java.util.function.Predicate.not;
@@ -73,6 +74,17 @@ record SchemaInfo(TypeName generatedSchema, JsonObject schema) {
                                                         SchemaTypes.BIG_DECIMAL,
                                                         SchemaTypes.NUMBER);
 
+    private static final Set<TypeName> ARBITRARY_PRECISION_ITEMS = Set.of(SchemaTypes.NUMBER, SchemaTypes.BIG_INTEGER,
+                                                                          SchemaTypes.BIG_DECIMAL);
+    private static final JsonObject INTEGER_STRING = JsonObject.builder()
+            .set("type", "string")
+            .set("pattern", "^-?(0|[1-9][0-9]*)$")
+            .build();
+    private static final JsonObject NUMERIC_STRING = JsonObject.builder()
+            .set("type", "string")
+            .set("pattern", "^-?(0|[1-9][0-9]*)([.][0-9]+)?([eE][+-]?[0-9]+)?$")
+            .build();
+
     // Other time representations can omit seconds or offsets, or include a zone ID.
     // Keep them as strings without promising an incompatible standard format.
     private static final Map<TypeName, String> TIME_FORMATS = Map.of(
@@ -90,7 +102,7 @@ record SchemaInfo(TypeName generatedSchema, JsonObject schema) {
     static SchemaInfo create(TypeInfo annotatedType, RoundContext ctx) {
         TypeName annotatedTypeName = annotatedType.typeName();
         TypeName generatedTypeName = TypeName.builder()
-                .from(annotatedTypeName)
+                .from(annotatedTypeName.genericTypeName())
                 .className(annotatedTypeName.className() + "__JsonSchema")
                 .build();
 
@@ -102,7 +114,7 @@ record SchemaInfo(TypeName generatedSchema, JsonObject schema) {
         if (annotatedType.kind() == ElementKind.ENUM) {
             processEnum(schemaBuilder, annotatedType, new AtomicBoolean());
         } else {
-            processObject(schemaBuilder, annotatedType, ctx, new AtomicBoolean());
+            processObject(schemaBuilder, annotatedType, annotatedTypeName, ctx, new AtomicBoolean());
         }
         return new SchemaInfo(generatedTypeName, schemaBuilder.build());
     }
@@ -166,6 +178,7 @@ record SchemaInfo(TypeName generatedSchema, JsonObject schema) {
 
     private static void processObject(JsonObject.Builder builder,
                                       TypeInfo annotatedType,
+                                      TypeName useSite,
                                       RoundContext ctx,
                                       AtomicBoolean required) {
         builder.set("type", "object");
@@ -176,7 +189,8 @@ record SchemaInfo(TypeName generatedSchema, JsonObject schema) {
         JsonObject.Builder newBuilder = JsonObject.builder();
         objectProperties.forEach((name, properties) -> {
             AtomicBoolean requiredProperty = new AtomicBoolean();
-            processObjectElement(newBuilder, ctx, properties, name, requiredProperty);
+            TypeName memberType = SchemaTypeResolver.resolve(ctx, annotatedType, useSite, properties.getLast());
+            newBuilder.set(name, propertySchema(ctx, memberType, properties, requiredProperty));
             if (requiredProperty.get()) {
                 requiredProperties.add(name);
             }
@@ -249,7 +263,7 @@ record SchemaInfo(TypeName generatedSchema, JsonObject schema) {
                             continue;
                         }
                         properties.computeIfAbsent(name, key -> new ArrayList<>())
-                                .add(new SchemaObjectProperty(parameter, parameter.typeName()));
+                                .add(new SchemaObjectProperty(parameter, parameter.typeName(), Optional.of(creator)));
                     }
                     return creatorParams;
                 })
@@ -296,16 +310,27 @@ record SchemaInfo(TypeName generatedSchema, JsonObject schema) {
         return properties;
     }
 
-    private static void processObjectElement(JsonObject.Builder builder,
-                                             RoundContext ctx,
+    private static JsonObject propertySchema(RoundContext ctx,
+                                             TypeName memberType,
                                              List<SchemaObjectProperty> properties,
-                                             String name,
                                              AtomicBoolean required) {
         SchemaObjectProperty last = properties.getLast();
-        TypeName lastElementTypeName = last.typeName();
-        TypeName parameterTypeName = BOXED_TO_PRIMITIVE.getOrDefault(lastElementTypeName, lastElementTypeName);
+        TypeName resolved = SchemaTypeResolver.upperBound(memberType);
+        TypeName parameterTypeName = BOXED_TO_PRIMITIVE.getOrDefault(resolved, resolved);
         JsonObject.Builder newStructBuilder = JsonObject.builder();
-        if (INTEGERS.contains(parameterTypeName)) {
+        boolean doNotInspect = properties.stream()
+                .anyMatch(it -> it.annotated().hasAnnotation(SchemaTypes.JSON_SCHEMA_DO_NOT_INSPECT));
+        if (!parameterTypeName.array() && parameterTypeName.packageName().equals("jakarta.json")
+                && jsonProcessingType(newStructBuilder, parameterTypeName, properties, required)) {
+            return newStructBuilder.build();
+        }
+        if (parameterTypeName.array() || parameterTypeName.isList() || parameterTypeName.isSet()) {
+            newStructBuilder.set("type", "array");
+            properties.forEach(it -> processArrayAnnotations(newStructBuilder, it.annotated(), required));
+            if (!doNotInspect) {
+                itemSchema(ctx, parameterTypeName).ifPresent(items -> newStructBuilder.set("items", items));
+            }
+        } else if (INTEGERS.contains(parameterTypeName)) {
             properties.forEach(it -> processIntegerAnnotations(newStructBuilder, it.annotated(), required));
         } else if (NUMBERS.contains(parameterTypeName)) {
             properties.forEach(it -> processNumberAnnotations(newStructBuilder, it.annotated(), required));
@@ -323,13 +348,7 @@ record SchemaInfo(TypeName generatedSchema, JsonObject schema) {
             if (!format.isEmpty()) {
                 newStructBuilder.set("format", format);
             }
-        } else if (parameterTypeName.array()
-                || parameterTypeName.isList()
-                || parameterTypeName.isSet()) {
-            properties.forEach(it -> processArray(newStructBuilder, ctx, it.annotated(), parameterTypeName, required));
         } else {
-            boolean doNotInspect = properties.stream()
-                    .anyMatch(it -> it.annotated().hasAnnotation(SchemaTypes.JSON_SCHEMA_DO_NOT_INSPECT));
             Optional<TypeInfo> maybeTypeInfo = doNotInspect ? Optional.empty() : ctx.typeInfo(parameterTypeName);
             if (ctx.typeHierarchyResolver().resolveSupertype(parameterTypeName.genericTypeName(), TypeNames.MAP).isPresent()) {
                 newStructBuilder.set("type", "object");
@@ -348,14 +367,14 @@ record SchemaInfo(TypeName generatedSchema, JsonObject schema) {
                 TypeInfo typeInfo = maybeTypeInfo
                         .orElseThrow(() -> new CodegenException("Could not process required type: " + parameterTypeName,
                                                                 last.annotated()));
-                processObject(newStructBuilder, typeInfo, ctx, required);
+                processObject(newStructBuilder, typeInfo, parameterTypeName, ctx, required);
                 properties.forEach(it -> {
                     //process annotations on the method/field so they override the defaults from the type
                     processObjectAnnotations(newStructBuilder, it.annotated(), required);
                 });
             }
         }
-        builder.set(name, newStructBuilder.build());
+        return newStructBuilder.build();
     }
 
     private static void processNumberAnnotations(JsonObject.Builder numberBuilder,
@@ -393,51 +412,56 @@ record SchemaInfo(TypeName generatedSchema, JsonObject schema) {
                 .ifPresent(it -> builder.set("additionalProperties", it));
     }
 
-    private static void processArray(JsonObject.Builder builder,
-                                     RoundContext ctx,
-                                     Annotated element,
-                                     TypeName elementTypeName,
-                                     AtomicBoolean required) {
-        builder.set("type", "array");
-        processArrayAnnotations(builder, element, required);
-        TypeName typeName = elementTypeName;
-        if (typeName.array()) {
-            typeName = typeName.componentType().orElse(TypeNames.OBJECT);
-        } else if (typeName.isList() || typeName.isSet()) {
-            typeName = typeName.typeArguments().getFirst();
+    private static boolean jsonProcessingType(JsonObject.Builder builder,
+                                              TypeName type,
+                                              List<SchemaObjectProperty> properties,
+                                              AtomicBoolean required) {
+        switch (type.className()) {
+        case "JsonArray" -> {
+            builder.set("type", "array");
+            properties.forEach(it -> processArrayAnnotations(builder, it.annotated(), required));
         }
-        JsonObject.Builder itemsBuilder = JsonObject.builder();
-        TypeName finalTypeName = BOXED_TO_PRIMITIVE.getOrDefault(typeName, typeName);
-        if (INTEGERS.contains(finalTypeName)) {
-            processIntegerAnnotations(itemsBuilder, element, required);
-        } else if (NUMBERS.contains(finalTypeName)) {
-            processNumberAnnotations(itemsBuilder, element, required);
-        } else if (finalTypeName.primitive()) {
-            if (finalTypeName.equals(TypeNames.PRIMITIVE_BOOLEAN)) {
-                processBooleanAnnotations(itemsBuilder, element, required);
-            } else {
-                processStringAnnotations(itemsBuilder, element, required);
-            }
-        } else if (finalTypeName.equals(TypeNames.STRING)) {
-            processStringAnnotations(itemsBuilder, element, required);
-        } else if (finalTypeName.array()
-                || finalTypeName.isList()
-                || finalTypeName.isSet()) {
-            processArray(itemsBuilder, ctx, element, finalTypeName, required);
-        } else {
-            if (finalTypeName.packageName().startsWith("java")
-                    || element.hasAnnotation(SchemaTypes.JSON_SCHEMA_DO_NOT_INSPECT)) {
-                //Do not inspect java and javax package classes
-                //Only the annotations on the element should be processed
-                processObjectAnnotations(itemsBuilder, element, required);
-                return;
-            }
-            TypeInfo typeInfo = ctx.typeInfo(finalTypeName)
-                    .orElseThrow(() -> new CodegenException("Could not process required type: " + finalTypeName,
-                                                            element));
-            processObject(itemsBuilder, typeInfo, ctx, required);
-            processObjectAnnotations(itemsBuilder, element, required);
+        case "JsonObject" -> {
+            builder.set("type", "object");
+            properties.forEach(it -> processObjectAnnotations(builder, it.annotated(), required));
         }
+        case "JsonString" -> properties.forEach(it -> processStringAnnotations(builder, it.annotated(), required));
+        case "JsonNumber" -> properties.forEach(it -> processNumberAnnotations(builder, it.annotated(), required));
+        case "JsonStructure" -> {
+            builder.setStrings("type", List.of("object", "array"));
+            properties.forEach(it -> processCommonAnnotations(builder, it.annotated(), required));
+        }
+        case "JsonValue" -> {
+            properties.forEach(it -> processCommonAnnotations(builder, it.annotated(), required));
+        }
+        default -> {
+            return false;
+        }
+        }
+        return true;
+    }
+
+    private static Optional<JsonObject> itemSchema(RoundContext ctx, TypeName arrayType) {
+        Optional<TypeName> itemType = arrayType.array()
+                ? arrayType.componentType()
+                : arrayType.typeArguments().stream().findFirst();
+        return itemType.map(SchemaTypeResolver::upperBound)
+                .filter(type -> !type.equals(TypeNames.OBJECT))
+                .map(type -> {
+                    var property = new SchemaObjectProperty(type, type);
+                    JsonObject item = propertySchema(ctx, type, List.of(property), new AtomicBoolean());
+                    if (ARBITRARY_PRECISION_ITEMS.contains(type)) {
+                        // JSON-B 3.16 permits these item types to exceed the magnitude or precision of a double.
+                        var string = SchemaTypes.BIG_INTEGER.equals(type) ? INTEGER_STRING : NUMERIC_STRING;
+                        item = JsonObject.builder().set("anyOf", JsonArray.create(List.of(item, string))).build();
+                    }
+                    if (arrayType.array() && (!type.primitive() || type.array()) && !item.keysAsStrings().isEmpty()) {
+                        var nil = JsonObject.builder().set("type", "null").build();
+                        return JsonObject.builder().set("anyOf", JsonArray.create(List.of(item, nil))).build();
+                    }
+                    return item;
+                })
+                .filter(schema -> !schema.keysAsStrings().isEmpty());
     }
 
     private static void processArrayAnnotations(JsonObject.Builder arrayBuilder,

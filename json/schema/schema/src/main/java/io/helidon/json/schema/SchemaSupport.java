@@ -19,12 +19,13 @@ package io.helidon.json.schema;
 import java.io.ByteArrayOutputStream;
 import java.net.URI;
 import java.nio.charset.StandardCharsets;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Objects;
 import java.util.Optional;
+import java.util.Set;
 
 import io.helidon.builder.api.Prototype;
-import io.helidon.json.JsonArray;
 import io.helidon.json.JsonGenerator;
 import io.helidon.json.JsonObject;
 import io.helidon.json.JsonParser;
@@ -35,6 +36,8 @@ import io.helidon.service.registry.Qualifier;
 import io.helidon.service.registry.Services;
 
 final class SchemaSupport {
+    static final String DEFAULT_DIALECT = "https://json-schema.org/draft/2020-12/schema";
+
     private SchemaSupport() {
     }
 
@@ -53,17 +56,7 @@ final class SchemaSupport {
          */
         @Prototype.BuilderMethod
         static void rootFromSchema(Schema.BuilderBase<?, ?> target, Schema schema) {
-            SchemaItem root = schema.root();
-            switch (root.schemaType()) {
-            case OBJECT -> target.rootObject((SchemaObject) root);
-            case ARRAY -> target.rootArray((SchemaArray) root);
-            case NUMBER -> target.rootNumber((SchemaNumber) root);
-            case INTEGER -> target.rootInteger((SchemaInteger) root);
-            case BOOLEAN -> target.rootBoolean((SchemaBoolean) root);
-            case STRING -> target.rootString((SchemaString) root);
-            case NULL -> target.rootNull((SchemaNull) root);
-            default -> throw new JsonSchemaException("Unsupported schema type: " + root.schemaType());
-            }
+            setRoot(target, Objects.requireNonNull(schema).root());
         }
 
         /**
@@ -79,7 +72,7 @@ final class SchemaSupport {
 
         /**
          * Generate the String representation of the schema without schema keywords.
-         * Keywords like {@code $schema} or {@code $id} will not be included.
+         * Only the document-root {@code $schema} and {@code $id} are omitted. Embedded resources retain their metadata.
          *
          * @param schema schema
          * @return Json schema in a String format
@@ -98,7 +91,7 @@ final class SchemaSupport {
         @Prototype.PrototypeMethod
         static JsonObject generateObject(Schema schema) {
             JsonObject.Builder builder = JsonObject.builder();
-            builder.set("$schema", "https://json-schema.org/draft/2020-12/schema");
+            builder.set("$schema", schema.rootObject().flatMap(SchemaObject::dialect).orElse(DEFAULT_DIALECT));
             schema.id().ifPresent(id -> builder.set("$id", id.toString()));
             schema.root().generate(builder);
             return builder.build();
@@ -106,7 +99,7 @@ final class SchemaSupport {
 
         /**
          * Generate the {@link io.helidon.json.JsonObject} object of this schema without schema keywords.
-         * Keywords like {@code $schema} or {@code $id} will not be included.
+         * Only the document-root {@code $schema} and {@code $id} are omitted. Embedded resources retain their metadata.
          *
          * @param schema schema
          * @return json object
@@ -115,7 +108,7 @@ final class SchemaSupport {
         static JsonObject generateObjectNoKeywords(Schema schema) {
             JsonObject.Builder builder = JsonObject.builder();
             schema.root().generate(builder);
-            return builder.build();
+            return builder.unset("$schema").unset("$id").build();
         }
 
         /**
@@ -131,6 +124,8 @@ final class SchemaSupport {
         @Prototype.PrototypeFactoryMethod
         static Optional<Schema> find(Class<?> clazz) {
             return Services.first(JsonSchemaProvider.class, Qualifier.createNamed(clazz))
+                    .or(() -> Optional.of(clazz).filter(Class::isMemberClass).map(Class::getCanonicalName)
+                            .flatMap(name -> Services.first(JsonSchemaProvider.class, Qualifier.createNamed(name))))
                     .map(JsonSchemaProvider::schema);
         }
 
@@ -143,132 +138,28 @@ final class SchemaSupport {
         @Prototype.PrototypeFactoryMethod
         static Schema parse(String jsonSchema) {
             Schema.Builder builder = Schema.builder();
-            JsonObject struct = JsonParser.create(jsonSchema).readJsonObject();
-            struct.stringValue("$id").map(URI::create).ifPresent(builder::id);
-            SchemaType type = type(struct);
-            switch (type) {
-            case STRING -> builder.rootString(stringBuilder -> parseString(stringBuilder, struct));
-            case INTEGER -> builder.rootInteger(integerBuilder -> parseInteger(integerBuilder, struct));
-            case NUMBER -> builder.rootNumber(numberBuilder -> parseNumber(numberBuilder, struct));
-            case BOOLEAN -> builder.rootBoolean(booleanBuilder -> parseCommon(booleanBuilder, struct));
-            case OBJECT -> builder.rootObject(objectBuilder -> parseObject(objectBuilder, struct));
-            case ARRAY -> builder.rootArray(arrayBuilder -> parseArray(arrayBuilder, struct));
-            case NULL -> builder.rootNull(nullBuilder -> parseCommon(nullBuilder, struct));
-            default -> throw new JsonSchemaException("Unsupported root type: " + type);
+            JsonValue input = JsonParser.create(jsonSchema).readJsonValue();
+            if (!(input instanceof JsonObject document)) {
+                throw new JsonSchemaException("Schema.parse requires an object-form schema");
             }
+            document.stringValue("$id").map(URI::create).ifPresent(builder::id);
+            JsonObject body = document.containsKey("$id") ? JsonObject.builder().from(document).unset("$id").build() : document;
+            setRoot(builder, SchemaParser.parse(body, false, DEFAULT_DIALECT));
             return builder.build();
         }
 
-        private static void parseCommon(SchemaItem.BuilderBase<?, ?> itemBuilder, JsonObject jsonObject) {
-            jsonObject.stringValue("description").ifPresent(itemBuilder::description);
-            jsonObject.stringValue("title").ifPresent(itemBuilder::title);
-        }
-
-        private static void parseString(SchemaString.Builder stringBuilder, JsonObject jsonObject) {
-            parseCommon(stringBuilder, jsonObject);
-            jsonObject.numberValue("maxLength").ifPresent(it -> stringBuilder.maxLength(it.longValue()));
-            jsonObject.numberValue("minLength").ifPresent(it -> stringBuilder.minLength(it.longValue()));
-            jsonObject.stringValue("pattern").ifPresent(stringBuilder::pattern);
-            jsonObject.stringValue("format").ifPresent(stringBuilder::format);
-            jsonObject.arrayValue("enum").map(JsonArray::values).ifPresent(stringBuilder::enumValues);
-        }
-
-        private static void parseInteger(SchemaInteger.Builder integerBuilder, JsonObject jsonObject) {
-            parseCommon(integerBuilder, jsonObject);
-            jsonObject.numberValue("multipleOf").ifPresent(it -> integerBuilder.multipleOf(it.longValue()));
-            jsonObject.numberValue("minimum").ifPresent(it -> integerBuilder.minimum(it.longValue()));
-            jsonObject.numberValue("maximum").ifPresent(it -> integerBuilder.maximum(it.longValue()));
-            jsonObject.numberValue("exclusiveMaximum").ifPresent(it -> integerBuilder.exclusiveMaximum(it.longValue()));
-            jsonObject.numberValue("exclusiveMinimum").ifPresent(it -> integerBuilder.exclusiveMinimum(it.longValue()));
-        }
-
-        private static void parseNumber(SchemaNumber.Builder numberBuilder, JsonObject jsonObject) {
-            parseCommon(numberBuilder, jsonObject);
-            jsonObject.doubleValue("multipleOf").ifPresent(numberBuilder::multipleOf);
-            jsonObject.doubleValue("minimum").ifPresent(numberBuilder::minimum);
-            jsonObject.doubleValue("maximum").ifPresent(numberBuilder::maximum);
-            jsonObject.doubleValue("exclusiveMinimum").ifPresent(numberBuilder::exclusiveMinimum);
-            jsonObject.doubleValue("exclusiveMaximum").ifPresent(numberBuilder::exclusiveMaximum);
-        }
-
-        private static void parseArray(SchemaArray.Builder arrayBuilder, JsonObject jsonObject) {
-            parseCommon(arrayBuilder, jsonObject);
-            jsonObject.intValue("maxItems").ifPresent(arrayBuilder::maxItems);
-            jsonObject.intValue("minItems").ifPresent(arrayBuilder::minItems);
-            jsonObject.booleanValue("uniqueItems").ifPresent(arrayBuilder::uniqueItems);
-
-            jsonObject.objectValue("items")
-                    .ifPresent(items -> {
-                        SchemaType type = type(items);
-                        switch (type) {
-                        case STRING -> arrayBuilder.itemsString(stringBuilder -> parseString(stringBuilder, items));
-                        case INTEGER -> arrayBuilder.itemsInteger(integerBuilder -> parseInteger(integerBuilder, items));
-                        case NUMBER -> arrayBuilder.itemsNumber(numberBuilder -> parseNumber(numberBuilder, items));
-                        case BOOLEAN -> arrayBuilder.itemsBoolean(booleanBuilder -> parseCommon(booleanBuilder, items));
-                        case OBJECT -> arrayBuilder.itemsObject(objectBuilder -> parseObject(objectBuilder, items));
-                        case ARRAY -> arrayBuilder.itemsArray(arrayBuilder2 -> parseArray(arrayBuilder2, items));
-                        case NULL -> arrayBuilder.itemsNull(nullBuilder -> parseCommon(nullBuilder, items));
-                        default -> throw new JsonSchemaException("Unsupported type: " + type);
-                        }
-                    });
-        }
-
-        private static void parseObject(SchemaObject.Builder objectBuilder, JsonObject jsonObject) {
-            parseCommon(objectBuilder, jsonObject);
-            jsonObject.intValue("maxProperties").ifPresent(objectBuilder::maxProperties);
-            jsonObject.intValue("minProperties").ifPresent(objectBuilder::minProperties);
-            jsonObject.booleanValue("additionalProperties").ifPresent(objectBuilder::additionalProperties);
-            jsonObject.objectValue("properties")
-                    .ifPresent(properties -> {
-                        List<String> requiredProperties = jsonObject.arrayValue("required")
-                                .map(SchemaCustomMethods::stringArray)
-                                .orElse(List.of());
-                        properties.keysAsStrings()
-                                .forEach(key -> {
-                                    JsonObject object = properties.objectValue(key)
-                                            .orElseThrow(() -> new JsonSchemaException(
-                                                    "Missing required property '" + key + "'"));
-                                    SchemaType type = type(object);
-                                    switch (type) {
-                                    case OBJECT -> objectBuilder.addObjectProperty(key, objectBuilder2 -> {
-                                        parseObject(objectBuilder2, object);
-                                        objectBuilder2.required(requiredProperties.contains(key));
-                                    });
-                                    case ARRAY -> objectBuilder.addArrayProperty(key, arrayBuilder -> {
-                                        parseArray(arrayBuilder, object);
-                                        arrayBuilder.required(requiredProperties.contains(key));
-                                    });
-                                    case STRING -> objectBuilder.addStringProperty(key, stringBuilder -> {
-                                        parseString(stringBuilder, object);
-                                        stringBuilder.required(requiredProperties.contains(key));
-                                    });
-                                    case NUMBER -> objectBuilder.addNumberProperty(key, numberBuilder -> {
-                                        parseNumber(numberBuilder, object);
-                                        numberBuilder.required(requiredProperties.contains(key));
-                                    });
-                                    case INTEGER -> objectBuilder.addIntegerProperty(key, integerBuilder -> {
-                                        parseInteger(integerBuilder, object);
-                                        integerBuilder.required(requiredProperties.contains(key));
-                                    });
-                                    case BOOLEAN -> objectBuilder.addBooleanProperty(key, booleanBuilder -> {
-                                        parseCommon(booleanBuilder, object);
-                                        booleanBuilder.required(requiredProperties.contains(key));
-                                    });
-                                    case NULL -> objectBuilder.addNullProperty(key, nullBuilder -> {
-                                        parseCommon(nullBuilder, object);
-                                        nullBuilder.required(requiredProperties.contains(key));
-                                    });
-                                    default -> throw new JsonSchemaException("Unsupported type: " + type);
-                                    }
-                                });
-                    });
-        }
-
-        private static List<String> stringArray(JsonArray jsonArray) {
-            return jsonArray.values().stream()
-                    .map(JsonValue::asString)
-                    .map(it -> it.value())
-                    .toList();
+        private static void setRoot(Schema.BuilderBase<?, ?> target, SchemaItem root) {
+            switch (root.schemaType()) {
+            case UNSPECIFIED -> target.root(root);
+            case OBJECT -> target.rootObject((SchemaObject) root);
+            case ARRAY -> target.rootArray((SchemaArray) root);
+            case NUMBER -> target.rootNumber((SchemaNumber) root);
+            case INTEGER -> target.rootInteger((SchemaInteger) root);
+            case BOOLEAN -> target.rootBoolean((SchemaBoolean) root);
+            case STRING -> target.rootString((SchemaString) root);
+            case NULL -> target.rootNull((SchemaNull) root);
+            default -> throw new JsonSchemaException("Unsupported schema type: " + root.schemaType());
+            }
         }
 
         private static String toJsonString(JsonObject jsonObject) {
@@ -278,36 +169,27 @@ final class SchemaSupport {
                     .close();
             return baos.toString(StandardCharsets.UTF_8);
         }
-
-        private static SchemaType type(JsonObject struct) {
-            return struct.stringValue("type")
-                    .map(SchemaType::fromType)
-                    .orElseThrow(() -> new JsonSchemaException(
-                            "Required property 'type' missing in an object property."));
-        }
     }
 
     static class SchemaDecorator implements Prototype.BuilderDecorator<Schema.BuilderBase<?, ?>> {
 
         @Override
         public void decorate(Schema.BuilderBase<?, ?> target) {
-            target.rootObject().ifPresent(target::root);
-            addRoot(target, target.rootArray());
-            addRoot(target, target.rootInteger());
-            addRoot(target, target.rootNumber());
-            addRoot(target, target.rootString());
-            addRoot(target, target.rootBoolean());
-            addRoot(target, target.rootNull());
-        }
-
-        @SuppressWarnings("OptionalUsedAsFieldOrParameterType")
-        private static void addRoot(Schema.BuilderBase<?, ?> target, Optional<? extends SchemaItem> item) {
-            item.ifPresent(schemaItem -> {
-                if (target.root().isPresent()) {
-                    throw new JsonSchemaException("Only one root type is supported");
+            Optional<? extends SchemaItem> root = target.root().filter(item -> item.schemaType() == SchemaType.UNSPECIFIED);
+            for (var candidate : List.of(target.rootObject(), target.rootArray(), target.rootInteger(), target.rootNumber(),
+                                         target.rootString(), target.rootBoolean(), target.rootNull())) {
+                if (candidate.isPresent()) {
+                    if (root.isPresent()) {
+                        throw new JsonSchemaException("Only one root type is supported");
+                    }
+                    root = candidate;
                 }
-                target.root(schemaItem);
-            });
+            }
+            root.ifPresent(target::root);
+            if (target.id().isPresent() && root.isPresent() && SchemaParser.value(root.get()) instanceof JsonObject document) {
+                var resource = JsonObject.builder().from(document).set("$id", target.id().get().toString()).build();
+                SchemaEmbedding.collect(resource, new HashSet<>());
+            }
         }
 
     }
@@ -317,13 +199,21 @@ final class SchemaSupport {
         @Override
         public void decorate(SchemaArray.BuilderBase<?, ?> target) {
             target.schemaType(SchemaType.ARRAY);
-            target.itemsObject().ifPresent(target::items);
-            addRoot(target, target.itemsArray());
-            addRoot(target, target.itemsInteger());
-            addRoot(target, target.itemsNumber());
-            addRoot(target, target.itemsString());
-            addRoot(target, target.itemsBoolean());
-            addRoot(target, target.itemsNull());
+            Optional<? extends SchemaItem> item = target.items().filter(value -> value.schemaType() == SchemaType.UNSPECIFIED);
+            for (var candidate : List.of(target.itemsObject(), target.itemsArray(), target.itemsInteger(), target.itemsNumber(),
+                                         target.itemsString(), target.itemsBoolean(), target.itemsNull())) {
+                if (candidate.isPresent()) {
+                    if (item.isPresent()) {
+                        throw new JsonSchemaException("Only one array items type is supported");
+                    }
+                    item = candidate;
+                }
+            }
+            if (item.isPresent()) {
+                target.items(item.get());
+            } else {
+                target.clearItems();
+            }
 
             Optional<Integer> minItems = target.minItems();
             Optional<Integer> maxItems = target.maxItems();
@@ -338,16 +228,6 @@ final class SchemaSupport {
             if (maxItems.isPresent() && maxItems.get() < 0) {
                 throw new JsonSchemaException("Maximum items cannot be lower than 0");
             }
-        }
-
-        @SuppressWarnings("OptionalUsedAsFieldOrParameterType")
-        private static void addRoot(SchemaArray.BuilderBase<?, ?> target, Optional<? extends SchemaItem> item) {
-            item.ifPresent(schemaItem -> {
-                if (target.items().isPresent()) {
-                    throw new JsonSchemaException("Only one array items type is supported");
-                }
-                target.items(schemaItem);
-            });
         }
 
     }
@@ -460,12 +340,6 @@ final class SchemaSupport {
                     throw new JsonSchemaException("Minimum value cannot be greater than the maximum value");
                 }
             }
-            if (minimumNumber.isPresent() && minimumNumber.get() < 0) {
-                throw new JsonSchemaException("Minimum value cannot be lower than 0");
-            }
-            if (maximumNumber.isPresent() && maximumNumber.get() < 0) {
-                throw new JsonSchemaException("Maximum value cannot be lower than 0");
-            }
         }
 
     }
@@ -491,12 +365,6 @@ final class SchemaSupport {
                     throw new JsonSchemaException("Minimum value cannot be greater than the maximum value");
                 }
             }
-            if (minimumNumber.isPresent() && minimumNumber.get() < 0) {
-                throw new JsonSchemaException("Minimum value cannot be lower than 0");
-            }
-            if (maximumNumber.isPresent() && maximumNumber.get() < 0) {
-                throw new JsonSchemaException("Maximum value cannot be lower than 0");
-            }
         }
 
     }
@@ -507,16 +375,45 @@ final class SchemaSupport {
         }
 
         /**
-         * Add JSON schema property based on the provided schema root type.
+         * Add a standalone schema as a property of this object. A different dialect
+         * or a reference relative to the child resource requires an absolute resource identifier.
+         * Anonymous schemas must be independent of their location.
          *
          * @param target builder
          * @param name   property name
          * @param schema schema
+         * @throws io.helidon.json.schema.JsonSchemaException if embedding cannot preserve the resource context
          */
         @Prototype.BuilderMethod
         static void addSchema(SchemaObject.BuilderBase<?, ?> target, String name, Schema schema) {
-            SchemaItem root = schema.root();
+            Objects.requireNonNull(name);
+            SchemaItem root = Objects.requireNonNull(schema).root();
+            JsonObject document = schema.generateObject();
+            String dialect = target.dialect().orElse(DEFAULT_DIALECT);
+            Set<URI> resources = SchemaEmbedding.check(document, dialect);
+            if (!resources.isEmpty()) {
+                var existing = SchemaParser.value(SchemaObject.builder().from(target).build()).asObject();
+                var siblings = JsonObject.builder().from(existing);
+                existing.objectValue("properties").ifPresent(props ->
+                        siblings.set("properties", JsonObject.builder().from(props).unset(name).build()));
+                SchemaEmbedding.collect(siblings.build(), resources);
+            }
+            if (schema.id().isPresent() || root.schemaType() == SchemaType.UNSPECIFIED
+                    || root.additionalKeywords().filter(keywords -> keywords.containsKey("$schema")).isPresent()) {
+                JsonObject nested = schema.id().isPresent() ? document : schema.generateObjectNoKeywords();
+                root = SchemaParser.parse(nested, root.required(), dialect);
+            }
+            for (var properties : List.of(target.properties(), target.objectProperties(), target.arrayProperties(),
+                                          target.stringProperties(), target.integerProperties(), target.numberProperties(),
+                                          target.booleanProperties(), target.nullProperties())) {
+                properties.remove(name);
+            }
+            addProperty(target, name, root);
+        }
+
+        static void addProperty(SchemaObject.BuilderBase<?, ?> target, String name, SchemaItem root) {
             switch (root.schemaType()) {
+            case UNSPECIFIED -> target.putProperty(name, root);
             case OBJECT -> target.addObjectProperty(name, (SchemaObject) root);
             case ARRAY -> target.addArrayProperty(name, (SchemaArray) root);
             case NUMBER -> target.addNumberProperty(name, (SchemaNumber) root);
@@ -534,6 +431,7 @@ final class SchemaSupport {
 
         @Override
         public void decorate(SchemaObject.BuilderBase<?, ?> target) {
+            target.properties().values().removeIf(property -> property.schemaType() != SchemaType.UNSPECIFIED);
             target.integerProperties().forEach(target.properties()::putIfAbsent);
             target.numberProperties().forEach(target.properties()::putIfAbsent);
             target.stringProperties().forEach(target.properties()::putIfAbsent);
@@ -544,4 +442,5 @@ final class SchemaSupport {
         }
 
     }
+
 }
