@@ -20,7 +20,6 @@ import java.io.UncheckedIOException;
 import java.lang.System.Logger.Level;
 import java.nio.charset.StandardCharsets;
 import java.time.Duration;
-import java.time.ZonedDateTime;
 import java.util.Optional;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.locks.Lock;
@@ -33,10 +32,10 @@ import io.helidon.common.concurrency.limits.Limit;
 import io.helidon.common.concurrency.limits.LimitException;
 import io.helidon.common.socket.SocketContext;
 import io.helidon.common.socket.SocketWriterException;
-import io.helidon.http.DateTime;
 import io.helidon.http.Headers;
 import io.helidon.http.HttpPrologue;
 import io.helidon.webserver.CloseConnectionException;
+import io.helidon.webserver.ConnectionActivity;
 import io.helidon.webserver.ConnectionContext;
 import io.helidon.webserver.ServerConnectionException;
 import io.helidon.webserver.spi.ServerConnection;
@@ -67,6 +66,7 @@ public class WsConnection implements ServerConnection, WsSession {
     private final BufferData sendBuffer = BufferData.growing(1024);
     private final DataReader dataReader;
     private final Lock sendLock = new ReentrantLock();
+    private final Lock closeReplyLock = new ReentrantLock();
 
     private ContinuationType recvContinuation = ContinuationType.NONE;
     private boolean sendContinuation;
@@ -74,11 +74,12 @@ public class WsConnection implements ServerConnection, WsSession {
     private final AtomicBoolean closeNotified = new AtomicBoolean();
     private WsCloseException pendingClose;
     private boolean sendPendingClose;
+    private boolean waitingForCloseReply;
 
     private volatile Thread myThread;
     private volatile boolean canRun = true;
     private volatile boolean readingNetwork;
-    private volatile ZonedDateTime lastRequestTimestamp;
+    private final ConnectionActivity activity = ConnectionActivity.create();
 
     private WsConnection(ConnectionContext ctx,
                          HttpPrologue prologue,
@@ -111,7 +112,6 @@ public class WsConnection implements ServerConnection, WsSession {
         this.wsKey = wsKey;
         this.listener = wsListener;
         this.dataReader = ctx.dataReader();
-        this.lastRequestTimestamp = DateTime.timestamp();
         this.wsConfig = wsConfig;
     }
 
@@ -163,75 +163,11 @@ public class WsConnection implements ServerConnection, WsSession {
     @Override
     public void handle(Limit limit) {
         myThread = Thread.currentThread();
-
         try {
-            limit.run(() -> listener.onOpen(this));
-        } catch (LimitException e) {
-            close(WsCloseCodes.TRY_AGAIN_LATER, "Too Many Concurrent Requests");
-            return;
-        } catch (CloseConnectionException e) {
-            throw e;
-        } catch (Exception e) {
-            ctx.log(LOGGER, Level.WARNING, "WebSocket listener failed during onOpen", e);
-            close(WsCloseCodes.UNEXPECTED_CONDITION, "Internal server error");
-            return;
+            handleFrames(limit);
+        } finally {
+            finishReading();
         }
-
-        while (canRun) {
-            readingNetwork = true;
-            ClientWsFrame frame = readFrame();
-            readingNetwork = false;
-            lastRequestTimestamp = DateTime.timestamp();
-            try {
-                boolean result = limit.call(() -> {
-                    try {
-                        return processFrame(frame);
-                    } catch (WsCloseException e) {
-                        if (!closeNotified.compareAndSet(false, true)) {
-                            throw e;
-                        }
-                        pendingClose = e;
-                        sendPendingClose = closeSent.compareAndSet(false, true);
-                        listener.onClose(this, e.closeCode(), e.getMessage());
-                        return false;
-                    }
-                }).result();
-                if (!result) {
-                    lastRequestTimestamp = DateTime.timestamp();
-                    return;
-                }
-                lastRequestTimestamp = DateTime.timestamp();
-            } catch (LimitException e) {
-                if (pendingClose != null) {
-                    throw e;
-                }
-                listener.onClose(this, WsCloseCodes.TRY_AGAIN_LATER, "Too Many Concurrent Requests");
-                close(WsCloseCodes.TRY_AGAIN_LATER, "Too Many Concurrent Requests");
-                return;
-            } catch (CloseConnectionException e) {
-                throw e;
-            } catch (Exception e) {
-                if (pendingClose != null) {
-                    if (e instanceof RuntimeException runtimeException) {
-                        throw runtimeException;
-                    }
-                    throw new IllegalStateException(e);
-                }
-                ctx.log(LOGGER, Level.WARNING, "WebSocket listener failed during frame processing", e);
-                listener.onError(this, e);
-                this.close(WsCloseCodes.UNEXPECTED_CONDITION, "Internal server error");
-                return;
-            } finally {
-                WsCloseException close = pendingClose;
-                boolean sendClose = sendPendingClose;
-                pendingClose = null;
-                sendPendingClose = false;
-                if (sendClose) {
-                    sendClose(close.closeCode(), close.getMessage());
-                }
-            }
-        }
-        this.close(WsCloseCodes.NORMAL_CLOSE, "Idle timeout");
     }
 
     @Override
@@ -280,7 +216,30 @@ public class WsConnection implements ServerConnection, WsSession {
             return this;
         }
 
-        return sendClose(code, reason);
+        if (!canRun || !activity.start()) {
+            return sendClose(code, reason);
+        }
+
+        // Protect the write from the idle sweep. Transfer that activity to the reader if a reply is still due.
+        boolean transferred = false;
+        try {
+            sendClose(code, reason);
+            closeReplyLock.lock();
+            try {
+                if (canRun) {
+                    ctx.readDemand(true);
+                    waitingForCloseReply = true;
+                    transferred = true;
+                }
+            } finally {
+                closeReplyLock.unlock();
+            }
+        } finally {
+            if (!transferred) {
+                activity.finish();
+            }
+        }
+        return this;
     }
 
     private WsSession sendClose(int code, String reason) {
@@ -320,7 +279,12 @@ public class WsConnection implements ServerConnection, WsSession {
 
     @Override
     public Duration idleTime() {
-        return Duration.between(lastRequestTimestamp, DateTime.timestamp());
+        return activity.idleTime();
+    }
+
+    @Override
+    public boolean tryClaimIdleTimeout(Duration timeout, IdleTimeoutListener listener) {
+        return activity.tryClaimIdleTimeout(timeout, listener);
     }
 
     @Override
@@ -343,6 +307,98 @@ public class WsConnection implements ServerConnection, WsSession {
     @Override
     public HttpPrologue prologue() {
         return prologue;
+    }
+
+    private void handleFrames(Limit limit) {
+        try {
+            limit.run(() -> listener.onOpen(this));
+        } catch (LimitException e) {
+            close(WsCloseCodes.TRY_AGAIN_LATER, "Too Many Concurrent Requests");
+            return;
+        } catch (CloseConnectionException e) {
+            throw e;
+        } catch (Exception e) {
+            ctx.log(LOGGER, Level.WARNING, "WebSocket listener failed during onOpen", e);
+            close(WsCloseCodes.UNEXPECTED_CONDITION, "Internal server error");
+            return;
+        }
+
+        boolean messageInProgress = false;
+        while (canRun) {
+            readingNetwork = true;
+            ClientWsFrame frame = readFrame(messageInProgress);
+            if (frame == null) {
+                break;
+            }
+            readingNetwork = false;
+            if (frame.isPayload() || frame.opCode() == WsOpCode.CONTINUATION) {
+                messageInProgress = !frame.fin();
+            }
+            try {
+                boolean result = limit.call(() -> {
+                    try {
+                        return processFrame(frame);
+                    } catch (WsCloseException e) {
+                        if (!closeNotified.compareAndSet(false, true)) {
+                            throw e;
+                        }
+                        pendingClose = e;
+                        sendPendingClose = closeSent.compareAndSet(false, true);
+                        listener.onClose(this, e.closeCode(), e.getMessage());
+                        return false;
+                    }
+                }).result();
+                if (!result) {
+                    return;
+                }
+            } catch (LimitException e) {
+                if (pendingClose != null) {
+                    throw e;
+                }
+                listener.onClose(this, WsCloseCodes.TRY_AGAIN_LATER, "Too Many Concurrent Requests");
+                close(WsCloseCodes.TRY_AGAIN_LATER, "Too Many Concurrent Requests");
+                return;
+            } catch (CloseConnectionException e) {
+                throw e;
+            } catch (Exception e) {
+                if (pendingClose != null) {
+                    if (e instanceof RuntimeException runtimeException) {
+                        throw runtimeException;
+                    }
+                    throw new IllegalStateException(e);
+                }
+                ctx.log(LOGGER, Level.WARNING, "WebSocket listener failed during frame processing", e);
+                listener.onError(this, e);
+                this.close(WsCloseCodes.UNEXPECTED_CONDITION, "Internal server error");
+                return;
+            } finally {
+                WsCloseException close = pendingClose;
+                boolean sendClose = sendPendingClose;
+                pendingClose = null;
+                sendPendingClose = false;
+                if (sendClose) {
+                    sendClose(close.closeCode(), close.getMessage());
+                }
+            }
+        }
+        this.close(WsCloseCodes.NORMAL_CLOSE, "Idle timeout");
+    }
+
+    private void finishReading() {
+        closeReplyLock.lock();
+        try {
+            canRun = false;
+            if (waitingForCloseReply) {
+                waitingForCloseReply = false;
+                try {
+                    ctx.readDemand(false);
+                } finally {
+                    activity.finish();
+                }
+            }
+        } finally {
+            closeReplyLock.unlock();
+        }
     }
 
     private boolean processFrame(ClientWsFrame frame) {
@@ -376,6 +432,7 @@ public class WsConnection implements ServerConnection, WsSession {
             listener.onMessage(this, payload, frame.fin());
         }
         case CLOSE -> {
+            finishReading();
             int status = WsCloseCodes.NORMAL_CLOSE;
             String reason = "normal";
             if (payload.available() > 0) {
@@ -399,8 +456,11 @@ public class WsConnection implements ServerConnection, WsSession {
         return true;
     }
 
-    private ClientWsFrame readFrame() {
+    private ClientWsFrame readFrame(boolean messageInProgress) {
         try {
+            if (!messageInProgress && !activity.awaitInput(ctx, true)) {
+                return null;
+            }
             return ClientWsFrame.read(ctx, dataReader, wsConfig.maxFrameLength());
         } catch (DataReader.InsufficientDataAvailableException e) {
             throw new CloseConnectionException("Socket closed by the other side", e);

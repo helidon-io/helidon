@@ -62,6 +62,7 @@ import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.fail;
 import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.Mockito.doCallRealMethod;
 import static org.mockito.Mockito.doThrow;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.when;
@@ -149,6 +150,54 @@ class WsConnectionTest {
                 () -> assertThat("close thread did not finish", closeThread.isAlive(), is(false)),
                 () -> assertThat("duplicate close thread did not finish", duplicateCloseThread.isAlive(), is(false))
         );
+    }
+
+    @Test
+    void idleSweepSkipsFrameParsingAndCallbacks() {
+        var frames = BufferData.growing(32);
+        writeMaskedTextFrame(frames, 1, false, "part");
+        var ref = new AtomicReference<WsConnection>();
+        var reads = new AtomicInteger();
+        var messages = new AtomicInteger();
+        var reader = DataReader.create(() -> switch (reads.getAndIncrement()) {
+        case 0 -> new byte[] {(byte) frames.read()};
+        case 1 -> {
+            assertThat("frame in progress", ref.get().tryClaimIdleTimeout(Duration.ZERO, () -> true), is(false));
+            yield frames.readBytes();
+        }
+        case 2 -> {
+            assertThat("fragmented message in progress", ref.get().tryClaimIdleTimeout(Duration.ZERO, () -> true), is(false));
+            var continuation = BufferData.growing(32);
+            writeMaskedTextFrame(continuation, 0, true, "end");
+            yield continuation.readBytes();
+        }
+        case 3 -> {
+            long afterMessage = System.nanoTime();
+            while (System.nanoTime() == afterMessage) {
+                Thread.onSpinWait();
+            }
+            assertThat("waiting for next frame", ref.get().tryClaimIdleTimeout(Duration.ZERO, () -> true), is(true));
+            yield new byte[] {0};
+        }
+        default -> throw new AssertionError("Reader resumed after idle close");
+        });
+        var listener = new WsListener() {
+            @Override
+            public void onOpen(WsSession session) {
+                assertThat("open callback", ref.get().tryClaimIdleTimeout(Duration.ZERO, () -> true), is(false));
+            }
+
+            @Override
+            public void onMessage(WsSession session, String text, boolean last) {
+                assertThat("message callback", ref.get().tryClaimIdleTimeout(Duration.ZERO, () -> true), is(false));
+                messages.incrementAndGet();
+            }
+        };
+        var connection = createConnection(reader, new CapturingDataWriter(), listener, WsConfig.create());
+        ref.set(connection);
+        connection.handle(FixedLimit.create());
+        assertThat(messages.get(), is(2));
+        assertThat(reads.get(), is(4));
     }
 
     @Test
@@ -465,6 +514,7 @@ class WsConnectionTest {
                                                  WsConfig wsConfig) {
         ConnectionContext ctx = mock(ConnectionContext.class);
         when(ctx.dataReader()).thenReturn(dataReader);
+        doCallRealMethod().when(ctx).awaitNextMessage();
         when(ctx.dataWriter()).thenReturn(dataWriter);
         return WsConnection.create(ctx,
                                    mock(HttpPrologue.class),
