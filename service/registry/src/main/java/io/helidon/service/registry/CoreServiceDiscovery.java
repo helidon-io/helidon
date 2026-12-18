@@ -1,5 +1,5 @@
 /*
- * Copyright (c) 2024, 2025 Oracle and/or its affiliates.
+ * Copyright (c) 2024, 2026 Oracle and/or its affiliates.
  *
  * Licensed under the Apache License, Version 2.0 (the "License");
  * you may not use this file except in compliance with the License.
@@ -22,6 +22,7 @@ import java.io.InputStreamReader;
 import java.lang.System.Logger.Level;
 import java.lang.reflect.Field;
 import java.util.ArrayList;
+import java.util.HashSet;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
@@ -72,8 +73,9 @@ class CoreServiceDiscovery implements ServiceDiscovery {
                     .flatMap(CoreServiceDiscovery::loadLines)
                     .filter(not(Line::isEmpty))
                     .filter(not(Line::isComment))
-                    .flatMap(DescriptorHandlerImpl::parseServiceProvider)
-                    .forEach(result::add);
+                    .map(line -> CoreServiceDiscovery.<Object>toClass(TypeName.create(line.line.trim())))
+                    .distinct()
+                    .forEachOrdered(contract -> addProviders(contract, result));
         }
 
         this.allDescriptors = List.copyOf(result);
@@ -150,8 +152,32 @@ class CoreServiceDiscovery implements ServiceDiscovery {
         }
     }
 
+    private static void addProviders(Class<Object> providerClass, List<DescriptorHandler> result) {
+        CoreServiceDiscovery.class.getModule().addUses(providerClass);
+        TypeName contract = TypeName.create(providerClass);
+        var providers = ServiceLoader.load(providerClass).stream().toList();
+        if (providers.size() <= 1) {
+            providers.forEach(provider -> result.add(createServiceProviderDescriptor(contract, provider, 0)));
+            return;
+        }
+
+        // JPMS provider methods can declare the same return type. Only those registrations need a tie-breaker.
+        Set<Class<?>> seen = new HashSet<>();
+        Set<Class<?>> repeated = new HashSet<>();
+        for (var provider : providers) {
+            if (!seen.add(provider.type())) {
+                repeated.add(provider.type());
+            }
+        }
+        for (var provider : providers) {
+            int order = repeated.contains(provider.type()) ? result.size() + 1 : 0;
+            result.add(createServiceProviderDescriptor(contract, provider, order));
+        }
+    }
+
     private static DescriptorHandlerImpl createServiceProviderDescriptor(TypeName providerType,
-                                                                         ServiceLoader.Provider<Object> provider) {
+                                                                         ServiceLoader.Provider<Object> provider,
+                                                                         int order) {
         Class<?> serviceClass = provider.type();
         double weight = Weights.find(serviceClass, Weighted.DEFAULT_WEIGHT);
 
@@ -162,7 +188,7 @@ class CoreServiceDiscovery implements ServiceDiscovery {
                                                                                            weight));
         }
 
-        ServiceDescriptor<Object> descriptor = ServiceLoader__ServiceDescriptor.create(providerType, provider, weight);
+        var descriptor = ServiceLoader__ServiceDescriptor.create(providerType, provider, weight, order);
         return new DescriptorHandlerImpl(DescriptorMetadata.create(descriptor.descriptorType(),
                                                                    weight,
                                                                    descriptor.contracts(),
@@ -233,20 +259,6 @@ class CoreServiceDiscovery implements ServiceDiscovery {
         @Override
         public Hson.Struct toHson() {
             return metadata.toHson();
-        }
-
-        private static Stream<DescriptorHandlerImpl> parseServiceProvider(Line line) {
-            // io.helidon.config.ConfigSource
-            TypeName providerType = TypeName.create(line.line.trim());
-
-            Class<Object> providerClass = toClass(providerType);
-            CoreServiceDiscovery.class.getModule()
-                    .addUses(providerClass);
-
-            ServiceLoader<Object> serviceLoader = ServiceLoader.load(providerClass);
-
-            return serviceLoader.stream()
-                    .map(it -> CoreServiceDiscovery.createServiceProviderDescriptor(providerType, it));
         }
     }
 
