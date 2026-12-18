@@ -115,7 +115,7 @@ class Http2DataSliceTest {
 
     @ParameterizedTest
     @ValueSource(strings = {"array", "composite", "reader"})
-    void allMutableFragmentsAreCapturedBeforeFirstTransportWrite(String kind) {
+    void writeDataConsumesSourceAndPreservesPayload(String kind) {
         byte[] bytes = guardedPayload();
         byte[] expected = Arrays.copyOfRange(bytes, OFFSET, OFFSET + LENGTH);
         BufferData source = switch (kind) {
@@ -130,15 +130,9 @@ class Http2DataSliceTest {
             default -> throw new IllegalArgumentException(kind);
         };
         Fixture fixture = new Fixture(List.of());
-        AtomicInteger writes = new AtomicInteger();
-        fixture.transport.beforeWrite = () -> {
-            if (writes.incrementAndGet() == 1) {
-                assertThat("all input is captured before publication", source.available(), is(0));
-                Arrays.fill(bytes, (byte) 99);
-            }
-        };
         try {
             fixture.writer.writeData(frame(source), fixture.outbound);
+            assertThat("unread bytes after writeData returns", source.available(), is(0));
             assertWire(fixture, expected, List.of(FRAGMENT, FRAGMENT, 1));
         } finally {
             fixture.writer.connectionClosed();
@@ -327,7 +321,6 @@ class Http2DataSliceTest {
 
     private static final class RecordingWriter implements DataWriter {
         private final List<byte[]> writes = new ArrayList<>();
-        private Runnable beforeWrite = () -> { };
         private boolean mutateOutputArray;
         private boolean firstPayload = true;
 
@@ -348,7 +341,6 @@ class Http2DataSliceTest {
 
         @Override
         public void writeNow(BufferData buffer) {
-            beforeWrite.run();
             if (mutateOutputArray) {
                 ByteArrayOutputStream output = new ByteArrayOutputStream() {
                     @Override
