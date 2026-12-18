@@ -88,7 +88,7 @@ class JdbcBatchTest {
     }
 
     @Test
-    void unchangedBinaryBindingsShareOnlyWithinOneItem() throws Exception {
+    void changedBinaryBindingsKeepEachRowStable() throws Exception {
         byte[] value = {0};
         List<byte[]> captured = new ArrayList<>();
         AtomicInteger callbacks = new AtomicInteger();
@@ -125,6 +125,143 @@ class JdbcBatchTest {
         verify(source).getConnection();
         verify(prepared).close();
         verify(connection).close();
+    }
+
+    @Test
+    void unchangedBinarySnapshotsAreSharedOnlyWithinCapture() throws Exception {
+        for (boolean reusable : List.of(false, true)) {
+            setup();
+            String scenario = reusable ? "The reusable definition" : "The literal statement";
+            byte[] constant = new byte[65536];
+            byte[] changing = {0};
+            Arrays.fill(constant, (byte) 7);
+            List<byte[]> stableSnapshots = new ArrayList<>();
+            List<byte[]> changedSnapshots = new ArrayList<>();
+            doAnswer(invocation -> {
+                int position = invocation.getArgument(0);
+                if (position == 2) {
+                    stableSnapshots.add(invocation.getArgument(1));
+                } else {
+                    assertThat(scenario + " must bind the changing column in position three.", position, is(3));
+                    changedSnapshots.add(invocation.getArgument(1));
+                }
+                return null;
+            }).when(prepared).setBytes(anyInt(), any(byte[].class));
+            when(prepared.executeBatch()).thenReturn(new int[] {1, 1, 1});
+            Supplier<JdbcClient.Statement> definition = reusable
+                    ? client.prepare("INSERT INTO T VALUES (:id, :constant, :changing)")
+                    : () -> client.create("INSERT INTO T VALUES (?, ?, ?)");
+
+            for (int batch = 0; batch < 2; batch++) {
+                JdbcClient.BatchResult result = definition.get().executeBatch(List.of(1, 9, 1), (bindings, version) -> {
+                    changing[0] = version.byteValue();
+                    bindings.bind(1, version).bind(2, constant).bind(3, changing);
+                });
+                assertThat(scenario + ", batch=" + batch + " must retain the exact total.",
+                           result.totalUpdateCount().orElseThrow(), is(3L));
+            }
+            Arrays.fill(constant, (byte) 3);
+            changing[0] = 3;
+            assertThat(scenario + " must retain every stable binding.", stableSnapshots.size(), is(6));
+            assertThat(scenario + " must retain every changing binding.", changedSnapshots.size(), is(6));
+            byte[] expected = new byte[constant.length];
+            Arrays.fill(expected, (byte) 7);
+            for (int row = 0; row < 6; row++) {
+                String phase = scenario + ", row=" + row;
+                assertThat(phase + " must preserve the original constant.", stableSnapshots.get(row), is(expected));
+                assertThat(phase + " must detach the application buffer.", stableSnapshots.get(row), not(sameInstance(constant)));
+                assertThat(phase + " must reuse only its own capture snapshot.",
+                           stableSnapshots.get(row), sameInstance(stableSnapshots.get(row / 3 * 3)));
+                assertThat(phase + " must preserve changing and restored contents.",
+                           changedSnapshots.get(row), is(new byte[] {(byte) (row % 3 == 1 ? 9 : 1)}));
+                assertThat(phase + " must detach changing contents.", changedSnapshots.get(row), not(sameInstance(changing)));
+            }
+            assertThat(scenario + " must start the next capture independently.",
+                       stableSnapshots.get(3), not(sameInstance(stableSnapshots.getFirst())));
+            verify(source, times(2).description(scenario)).getConnection();
+            verify(prepared, times(2).description(scenario)).close();
+            verify(connection, times(2).description(scenario)).close();
+        }
+    }
+
+    /**
+     * JDBC retains binary references across submissions while the application mutates and restores its source.
+     */
+    @Test
+    void binarySnapshotsRemainStableThroughRetainedSubmissions() throws Exception {
+        for (int length : new int[] {0, 1, 64, 65536}) {
+            for (String variant : List.of("literal", "literal-sized", "prepared", "prepared-sized")) {
+                setup();
+                String scenario = variant + ", bytes=" + length;
+                boolean sized = variant.endsWith("sized");
+                boolean named = variant.startsWith("prepared");
+                byte[] value = new byte[length];
+                int[] versions = {1, 9, 1, 1};
+                AtomicInteger callbacks = new AtomicInteger();
+                List<byte[]> retained = new ArrayList<>();
+                List<JdbcClient.BatchBindings> views = new ArrayList<>();
+                int[] counts = sized ? new int[] {1, 1} : new int[] {1, 1, 1, 1};
+                when(source.getConnection()).thenAnswer(_ -> {
+                    assertThat(scenario + " must capture all rows before acquisition.", callbacks.get(), is(4));
+                    for (int row = 0; row < views.size(); row++) {
+                        JdbcClient.BatchBindings view = views.get(row);
+                        assertThrows(IllegalStateException.class, () -> view.bind(2, value),
+                                     scenario + ", view=" + row + " must expire before acquisition.");
+                    }
+                    return connection;
+                });
+                doAnswer(invocation -> {
+                    retained.add(invocation.getArgument(1));
+                    return null;
+                }).when(prepared).setBytes(anyInt(), any(byte[].class));
+                when(prepared.executeBatch()).thenAnswer(_ -> {
+                    for (int bind = 0; bind < retained.size(); bind++) {
+                        byte[] expected = new byte[length];
+                        Arrays.fill(expected, (byte) 7);
+                        if (length > 0) {
+                            expected[0] = (byte) versions[bind / 2];
+                        }
+                        assertThat(scenario + ", retained bind=" + bind, retained.get(bind), is(expected));
+                    }
+                    return counts;
+                });
+                JdbcClient.Statement stage = named
+                        ? client.prepare("INSERT INTO T VALUES (:id, :bytes, :bytes, :empty)").get()
+                        : client.create("INSERT INTO T VALUES (?, ?, ?, ?)");
+                JdbcClient.BatchBinder<Integer> binder = (bindings, row) -> {
+                    Arrays.fill(value, (byte) 7);
+                    if (length > 0) {
+                        value[0] = (byte) versions[row];
+                    }
+                    views.add(bindings);
+                    if (named) {
+                        bindings.bind("id", row).bind("bytes", value).bindNull("empty", JDBCType.INTEGER);
+                    } else {
+                        bindings.bind(1, row).bind(2, value).bind(3, value).bindNull(4, JDBCType.INTEGER);
+                    }
+                    callbacks.incrementAndGet();
+                    Arrays.fill(value, (byte) 3);
+                    assertThat(scenario + " must finish capture before any JDBC binding.", retained.size(), is(0));
+                };
+                JdbcClient.BatchResult result = sized
+                        ? stage.executeBatch(List.of(0, 1, 2, 3), 2, binder)
+                        : stage.executeBatch(List.of(0, 1, 2, 3), binder);
+                assertThat(scenario + " must preserve the exact total.", result.totalUpdateCount().orElseThrow(), is(4L));
+                assertThat(scenario + " must retain both binary positions for every row.", retained.size(), is(8));
+                for (int row = 0; row < versions.length; row++) {
+                    assertThat(scenario + ", row=" + row + " must remain isolated from application input.",
+                               retained.get(row * 2), not(sameInstance(value)));
+                    assertThat(scenario + ", row=" + row + " must share its repeated physical markers.",
+                               retained.get(row * 2 + 1), sameInstance(retained.get(row * 2)));
+                }
+                verify(prepared, times(sized ? 2 : 1).description(scenario)).executeBatch();
+                verify(prepared, times(sized ? 1 : 0).description(scenario)).clearBatch();
+                verify(prepared, times(1).description(scenario)).close();
+                verify(connection, times(1).description(scenario)).close();
+                verify(connection, never().description(scenario)).commit();
+                verify(connection, never().description(scenario)).rollback();
+            }
+        }
     }
 
     /**
@@ -191,7 +328,6 @@ class JdbcBatchTest {
                 assertThat(rowScenario, captured.get(offset + 4), sameInstance(captured.get(offset + 3)));
             }
             assertThat(scenario, captured.get(0), not(sameInstance(captured.get(5))));
-            assertThat(scenario, captured.get(3), not(sameInstance(captured.get(8))));
             verify(prepared, times(2)).setNull(4, Types.VARBINARY);
             verify(prepared, times(2)).executeBatch();
             verify(prepared).clearBatch();
@@ -206,15 +342,21 @@ class JdbcBatchTest {
             setup();
             String scenario = reusable ? "The reusable statement" : "The fresh statement";
             JdbcClient.BatchBindings[] escaped = new JdbcClient.BatchBindings[1];
+            byte[] value = new byte[65536];
+            AtomicInteger callbacks = new AtomicInteger();
             IllegalStateException expected = new IllegalStateException("The application rejected binary capture.");
             JdbcClient.Statement statement = stage(reusable, "INSERT INTO T VALUES (?, ?)");
             IllegalStateException failure = assertThrows(IllegalStateException.class,
-                    () -> statement.executeBatch(List.of(new byte[] {1}),
-                    1, (bindings, value) -> {
+                    () -> statement.executeBatch(List.of(1, 2, 3),
+                    1, (bindings, item) -> {
                         escaped[0] = bindings;
                         bindings.bind(1, value).bind(2, value);
-                        throw expected;
+                        callbacks.incrementAndGet();
+                        if (item == 3) {
+                            throw expected;
+                        }
                     }), scenario + " must propagate the binary capture failure.");
+            assertThat(scenario + " must capture earlier rows before the failing callback.", callbacks.get(), is(3));
             assertThat(scenario + " must preserve the binary capture exception.", failure, sameInstance(expected));
             assertThrows(IllegalStateException.class, () -> escaped[0].bind(1, new byte[] {2}),
                          scenario + " must expire the failed binary capture view.");

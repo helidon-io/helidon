@@ -199,7 +199,7 @@ class GeneratedBatchTest {
         when(broken.get(anyString())).thenThrow(new ConfigException("SQL_CANARY"));
         DataException failure = assertThrows(DataException.class,
                                              () -> new BatchCollisionRepository_Configured__Jdbc(client, broken));
-        assertConfidential(failure);
+        assertConfidential("The configured SQL lookup failure", failure);
         assertThat(failure.getCause(), is((Throwable) null));
         assertThat(failure.getSuppressed().length, is(0));
         verifyNoInteractions(source);
@@ -355,6 +355,82 @@ class GeneratedBatchTest {
     }
 
     @Test
+    void scalarBinaryConstantsRetainPerRowSnapshots() throws SQLException {
+        for (String variant : List.of("literal", "literal-sized", "configured", "configured-sized")) {
+            String scenario = "The " + variant + " batch ";
+            boolean configured = variant.startsWith("configured");
+            boolean sized = variant.endsWith("sized");
+            byte[] payload = new byte[64];
+            Arrays.fill(payload, (byte) 7);
+            byte[] afterCapture = new byte[64];
+            Arrays.fill(afterCapture, (byte) 3);
+            int[] versions = {1, 9, 1};
+            AtomicInteger produced = new AtomicInteger();
+            List<byte[]> captured = new ArrayList<>();
+            DataSource source = mock(DataSource.class);
+            Connection connection = mock(Connection.class);
+            PreparedStatement statement = mock(PreparedStatement.class);
+            when(source.getConnection()).thenAnswer(_ -> {
+                assertThat(scenario + "must capture every identifier before acquisition.", produced.get(), is(3));
+                assertThat(scenario + "must finish source mutation before acquisition.", payload, is(afterCapture));
+                return connection;
+            });
+            when(connection.getAutoCommit()).thenReturn(true);
+            when(connection.prepareStatement(anyString())).thenReturn(statement);
+            when(statement.executeBatch()).thenReturn(sized ? new int[] {1} : new int[] {1, 1, 1});
+            doAnswer(invocation -> {
+                captured.add(invocation.getArgument(1));
+                return null;
+            }).when(statement).setBytes(anyInt(), any(byte[].class));
+            Iterator<Integer> ids = new Iterator<>() {
+                @Override
+                public boolean hasNext() {
+                    if (produced.get() == versions.length) {
+                        Arrays.fill(payload, (byte) 3);
+                        return false;
+                    }
+                    return true;
+                }
+
+                @Override
+                public Integer next() {
+                    if (!hasNext()) {
+                        throw new NoSuchElementException();
+                    }
+                    int row = produced.getAndIncrement();
+                    payload[0] = (byte) versions[row];
+                    return row;
+                }
+            };
+            JdbcClient client = JdbcClient.builder().dataSource(source).build();
+            JdbcClient.BatchResult result;
+            if (configured) {
+                Configured repository = new BatchCollisionRepository_Configured__Jdbc(client, Config.empty());
+                result = sized ? repository.binaryConstantSized(ids, payload) : repository.binaryConstant(ids, payload);
+            } else {
+                Literal repository = new BatchCollisionRepository_Literal__Jdbc(client);
+                result = sized ? repository.binaryConstantSized(ids, payload) : repository.binaryConstant(ids, payload);
+            }
+            assertThat(scenario + "must retain all three exact counts.", result.totalUpdateCount().orElseThrow(), is(3L));
+            assertThat(scenario + "must bind both binary positions in every row.", captured.size(), is(6));
+            for (int row = 0; row < versions.length; row++) {
+                byte[] expected = new byte[64];
+                Arrays.fill(expected, (byte) 7);
+                expected[0] = (byte) versions[row];
+                String phase = scenario + "row " + row;
+                assertThat(phase + " must retain the contents observed during capture.", captured.get(row * 2), is(expected));
+                assertThat(phase + " must share its repeated marker snapshot.", captured.get(row * 2 + 1),
+                           sameInstance(captured.get(row * 2)));
+            }
+            verify(statement, times(sized ? 3 : 1).description(scenario + "must execute the expected submissions."))
+                    .executeBatch();
+            verify(statement, times(sized ? 2 : 0).description(scenario + "must clear only between submissions.")).clearBatch();
+            verify(statement, times(1).description(scenario + "must release its statement.")).close();
+            verify(connection, times(1).description(scenario + "must release its connection.")).close();
+        }
+    }
+
+    @Test
     void configuredBatchesRetainPartialAndCleanupEvidenceWithoutDriverDetails() throws SQLException {
         DataSource source = mock(DataSource.class);
         Connection connection = mock(Connection.class);
@@ -376,20 +452,22 @@ class GeneratedBatchTest {
                 () -> repository.scalar(List.of("first", "second"), null));
         assertThat(partial.result().entries().stream().map(JdbcClient.BatchResult.Entry::status).toList(),
                    is(List.of(JdbcClient.BatchResult.Status.EXACT_COUNT, JdbcClient.BatchResult.Status.NOT_REPORTED)));
-        assertConfidential(partial);
+        assertConfidential("The partial execution failure", partial);
         for (int[] counts : new int[][] {null, {}, {1}, {1, 1, 1}, {1, -8}, {1, Statement.EXECUTE_FAILED}}) {
+            String scenario = "The JDBC count array " + Arrays.toString(counts);
             doReturn(counts).when(statement).executeBatch();
             JdbcBatchException malformed = assertThrows(JdbcBatchException.class,
-                    () -> repository.scalar(List.of("first", "second"), null));
-            assertThat(malformed.result().entries().size(), is(2));
-            assertConfidential(malformed);
+                    () -> repository.scalar(List.of("first", "second"), null),
+                    scenario + " must be rejected as malformed.");
+            assertThat(scenario + " must retain both outcomes.", malformed.result().entries().size(), is(2));
+            assertConfidential(scenario, malformed);
         }
         doReturn(new int[] {1, 1}).when(statement).executeBatch();
         doThrow(new SQLException("CLEANUP_CANARY")).when(statement).close();
         JdbcBatchException cleanup = assertThrows(JdbcBatchException.class,
                 () -> repository.scalar(List.of("first", "second"), null));
         assertThat(cleanup.result().totalUpdateCount().orElseThrow(), is(2L));
-        assertConfidential(cleanup);
+        assertConfidential("The statement cleanup failure", cleanup);
         verify(statement, times(9)).executeBatch();
         verify(connection, times(9)).close();
     }
@@ -407,20 +485,29 @@ class GeneratedBatchTest {
         when(connection.prepareStatement("INSERT INTO T VALUES (?, ?)")).thenReturn(statement);
         Literal repository = new BatchCollisionRepository_Literal__Jdbc(
                 JdbcClient.builder().dataSource(source).build());
-        for (BiFunction<int[], byte[], JdbcClient.BatchResult> execute
-                : List.<BiFunction<int[], byte[], JdbcClient.BatchResult>>of(
-                        repository::array, repository::inferredArray, repository::explicitArray)) {
-            assertThat(execute.apply(new int[0], new byte[0]).totalUpdateCount().orElseThrow(), is(0L));
-            assertThrows(IllegalArgumentException.class, () -> execute.apply(new int[] {1}, new byte[0]));
+        List<Map.Entry<String, BiFunction<int[], byte[], JdbcClient.BatchResult>>> executions = List.of(
+                Map.entry("array", repository::array),
+                Map.entry("inferredArray", repository::inferredArray),
+                Map.entry("explicitArray", repository::explicitArray));
+        for (var execution : executions) {
+            String scenario = "The " + execution.getKey() + " batch";
+            var execute = execution.getValue();
+            assertThat(scenario + " must report zero for empty input.",
+                       execute.apply(new int[0], new byte[0]).totalUpdateCount().orElseThrow(), is(0L));
+            assertThrows(IllegalArgumentException.class, () -> execute.apply(new int[] {1}, new byte[0]),
+                         scenario + " must reject unequal input lengths.");
             when(statement.executeBatch()).thenReturn(new int[] {0, Statement.SUCCESS_NO_INFO});
             JdbcClient.BatchResult result = execute.apply(new int[] {1, 2}, new byte[] {3, 4});
-            assertThat(result.entries().stream().map(JdbcClient.BatchResult.Entry::status).toList(),
+            assertThat(scenario + " must retain successful statuses.",
+                       result.entries().stream().map(JdbcClient.BatchResult.Entry::status).toList(),
                        is(List.of(JdbcClient.BatchResult.Status.EXACT_COUNT, JdbcClient.BatchResult.Status.SUCCESS_NO_INFO)));
-            assertThat(result.totalUpdateCount(), is(OptionalLong.empty()));
+            assertThat(scenario + " must omit an inexact total.", result.totalUpdateCount(), is(OptionalLong.empty()));
             when(statement.executeBatch()).thenReturn(new int[] {1});
             JdbcBatchException failure = assertThrows(JdbcBatchException.class,
-                    () -> execute.apply(new int[] {1, 2}, new byte[] {3, 4}));
-            assertThat(failure.result().entries().getLast().status(), is(JdbcClient.BatchResult.Status.NOT_REPORTED));
+                    () -> execute.apply(new int[] {1, 2}, new byte[] {3, 4}),
+                    scenario + " must reject malformed driver counts.");
+            assertThat(scenario + " must mark the missing count as unreported.",
+                       failure.result().entries().getLast().status(), is(JdbcClient.BatchResult.Status.NOT_REPORTED));
         }
         verify(source, times(6)).getConnection();
         verify(statement, times(12)).addBatch();
@@ -835,13 +922,13 @@ class GeneratedBatchTest {
         verify(statement, times(2)).clearBatch();
     }
 
-    private static void assertConfidential(Throwable failure) {
-        assertThat(failure.toString(), not(containsString("CANARY")));
+    private static void assertConfidential(String scenario, Throwable failure) {
+        assertThat(scenario + " must omit confidential driver details.", failure.toString(), not(containsString("CANARY")));
         if (failure.getCause() != null) {
-            assertConfidential(failure.getCause());
+            assertConfidential(scenario, failure.getCause());
         }
         for (Throwable suppressed : failure.getSuppressed()) {
-            assertConfidential(suppressed);
+            assertConfidential(scenario, suppressed);
         }
     }
 

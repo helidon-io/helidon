@@ -100,6 +100,13 @@ final class BatchCollisionRepository {
         @Jdbc.BatchSize(1)
         JdbcClient.BatchResult binarySized(Iterator<byte[]> values);
 
+        @Jdbc.Statement("INSERT INTO T VALUES (:id, :payload, :payload)")
+        JdbcClient.BatchResult binaryConstant(Iterator<Integer> id, byte[] payload);
+
+        @Jdbc.Statement("INSERT INTO T VALUES (:id, :payload, :payload)")
+        @Jdbc.BatchSize(1)
+        JdbcClient.BatchResult binaryConstantSized(Iterator<Integer> id, byte[] payload);
+
         @Jdbc.Statement("INSERT INTO T VALUES (:batchSize, :size, :offset, :counts)")
         @Jdbc.BatchSize(2)
         JdbcClient.BatchResult sized(Iterable<String> batchSize, String size, long[] offset, int... counts);
@@ -158,6 +165,13 @@ final class BatchCollisionRepository {
         @SuppressWarnings("checkstyle:ParameterName")
         @Jdbc.Statement("${app.original-adapter-names:INSERT INTO T VALUES (:Objects, :JDBCType)}")
         JdbcClient.BatchResult originalAdapterNames(Iterable<String> Objects, String JDBCType);
+
+        @Jdbc.Statement("${app.binary-constant:INSERT INTO T VALUES (:id, :payload, :payload)}")
+        JdbcClient.BatchResult binaryConstant(Iterator<Integer> id, byte[] payload);
+
+        @Jdbc.Statement("${app.binary-constant:INSERT INTO T VALUES (:id, :payload, :payload)}")
+        @Jdbc.BatchSize(1)
+        JdbcClient.BatchResult binaryConstantSized(Iterator<Integer> id, byte[] payload);
 
         @Jdbc.Statement("${app.sized:INSERT INTO T VALUES (:name, :email)}")
         @Jdbc.BatchSize(2)
