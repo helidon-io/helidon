@@ -275,6 +275,9 @@ public final class Jdbc {
      * Selects an application row mapper for query rows, generated keys, direct callable rows,
      * or rows from a single callable {@code REF_CURSOR} output.
      * <p>
+     * Apply this annotation to repository methods. Record components and their accessors
+     * cannot select individual mappers.
+     * <p>
      * With a mapper class, generated code injects that exact service type.
      * Without an explicit mapper class, generated code requires a row mapper
      * service whose generic result type exactly matches the mapped row type.

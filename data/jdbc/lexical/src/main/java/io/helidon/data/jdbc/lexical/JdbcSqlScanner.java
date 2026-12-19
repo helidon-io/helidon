@@ -95,7 +95,8 @@ public final class JdbcSqlScanner {
         while (index + 1 < source.length()) {
             if (source.charAt(index) == '/' && source.charAt(index + 1) == '*') {
                 int end = source.indexOf("*/", index + 2);
-                int nested = source.indexOf("/*", index + 2);
+                // Include the closing asterisk so an overlapping nested opener is still rejected.
+                int nested = source.indexOf("/*", index + 2, end < 0 ? source.length() : end + 1);
                 if (nested >= 0 && (end < 0 || nested < end)) {
                     throw new JdbcSqlLexicalException("Nested block comments are not supported", PROFILE, nested);
                 }

@@ -15,9 +15,12 @@
  */
 package io.helidon.data.jdbc.codegen;
 
+import java.util.ArrayList;
+import java.util.HashMap;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Locale;
+import java.util.Map;
 import java.util.Set;
 import java.util.stream.BaseStream;
 
@@ -219,6 +222,37 @@ final class JdbcMethodPlan {
      */
     static CodegenException failure(TypedElementInfo method, String message) {
         return new CodegenException(message, method.originatingElementValue());
+    }
+
+    /**
+     * Resolves record components and retains annotations exposed through their accessors.
+     *
+     * @param info The type information describes the record.
+     * @param recordType The record type supplies the resolved type arguments.
+     * @param context The context supplies metadata for the current processing round.
+     * @return The components retain constructor order and resolved types.
+     */
+    static List<TypedElementInfo> recordComponents(TypeInfo info, TypeName recordType, RoundContext context) {
+        // Class files can retain propagated method annotations only on component accessors.
+        Map<String, List<TypedElementInfo>> accessors = new HashMap<>();
+        for (TypedElementInfo element : info.elementInfo()) {
+            if (element.kind() == ElementKind.METHOD && element.parameterArguments().isEmpty()) {
+                accessors.computeIfAbsent(element.elementName(), _ -> new ArrayList<>()).add(element);
+            }
+        }
+        return info.elementInfo().stream().filter(element -> element.kind() == ElementKind.RECORD_COMPONENT)
+                .map(element -> {
+                    TypedElementInfo.Builder builder = TypedElementInfo.builder(element)
+                            .typeName(context.typeHierarchyResolver().resolveMemberType(info, recordType, element.typeName()));
+                    accessors.getOrDefault(element.elementName(), List.of()).forEach(accessor -> {
+                        JdbcCallablePlan.declarations(accessor).forEach(builder::addAnnotation);
+                        if (!element.hasAnnotation(JdbcCodegenTypes.JDBC_ROW_MAPPER)) {
+                            accessor.findAnnotation(JdbcCodegenTypes.JDBC_ROW_MAPPER).ifPresent(builder::addAnnotation);
+                        }
+                    });
+                    return builder.build();
+                })
+                .toList();
     }
 
     JdbcCallablePlan callable() {
@@ -513,6 +547,20 @@ final class JdbcMethodPlan {
             }
             return Mapping.of(MappingKind.NONE);
         }
+        TypeInfo typeInfo = JdbcScalarTypes.isScalar(mappedType) ? null : roundContext.typeInfo(mappedType).orElse(null);
+        List<TypedElementInfo> components = List.of();
+        if (typeInfo != null && typeInfo.kind() == ElementKind.RECORD) {
+            components = recordComponents(typeInfo, mappedType, roundContext);
+            // Check placement before mapper selection so a method mapper cannot hide an ignored component annotation.
+            for (TypedElementInfo component : components) {
+                if (component.hasAnnotation(JdbcCodegenTypes.JDBC_ROW_MAPPER)) {
+                    throw failure(method, "Record component '" + component.elementName()
+                            + "' cannot select a row mapper. "
+                            + "For an output aggregate, use CallMapper with explicit cursor mappers. "
+                            + "For other row results, apply @Jdbc.RowMapper to the repository method.");
+                }
+            }
+        }
         if (rowMapperRequested) {
             if (mappedType.primitive()) {
                 throw failure(method, "@Jdbc.RowMapper does not support the primitive result type '"
@@ -530,20 +578,10 @@ final class JdbcMethodPlan {
         if (JdbcScalarTypes.isScalar(mappedType)) {
             return Mapping.of(MappingKind.SCALAR);
         }
-        // RoundContext presents records known to javac and records generated earlier in this processing run
-        // through the same TypeInfo contract.
-        TypeInfo typeInfo = roundContext.typeInfo(mappedType)
-                .orElseThrow(() -> failure(method, "Type information is unavailable for mapped result '"
-                        + mappedType.resolvedName() + "'."));
+        if (typeInfo == null) {
+            throw failure(method, "Type information is unavailable for mapped result '" + mappedType.resolvedName() + "'.");
+        }
         if (typeInfo.kind() == ElementKind.RECORD) {
-            TypeHierarchyResolver typeResolver = roundContext.typeHierarchyResolver();
-            List<TypedElementInfo> components = typeInfo.elementInfo()
-                    .stream()
-                    .filter(element -> element.kind() == ElementKind.RECORD_COMPONENT)
-                    .map(component -> TypedElementInfo.builder(component)
-                            .typeName(typeResolver.resolveMemberType(typeInfo, mappedType, component.typeName()))
-                            .build())
-                    .toList();
             validateRecordComponents(method, components);
             return new Mapping(MappingKind.RECORD, components);
         }

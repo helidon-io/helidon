@@ -403,31 +403,11 @@ record JdbcCallablePlan(List<Output> outputs, List<Output> components, TypedElem
         while ((type.isOptional() || type.isList()) && type.typeArguments().size() == 1) {
             type = type.typeArguments().getFirst();
         }
-        TypeName recordType = type;
         TypeInfo info = context.typeInfo(type).orElse(null);
         if (info == null || info.kind() != ElementKind.RECORD) {
             return List.of();
         }
-        Map<String, List<TypedElementInfo>> accessors = new HashMap<>();
-        for (TypedElementInfo element : info.elementInfo()) {
-            if (element.kind() == ElementKind.METHOD && element.parameterArguments().isEmpty()) {
-                accessors.computeIfAbsent(element.elementName(), _ -> new ArrayList<>()).add(element);
-            }
-        }
-        return info.elementInfo().stream().filter(element -> element.kind() == ElementKind.RECORD_COMPONENT)
-                .map(element -> {
-                    TypedElementInfo.Builder builder = TypedElementInfo.builder(element)
-                            .typeName(context.typeHierarchyResolver().resolveMemberType(info, recordType, element.typeName()));
-                    // Method annotations on a legacy record component can be present only on its accessor.
-                    accessors.getOrDefault(element.elementName(), List.of()).forEach(accessor -> {
-                        declarations(accessor).forEach(builder::addAnnotation);
-                        if (!element.hasAnnotation(JdbcCodegenTypes.JDBC_ROW_MAPPER)) {
-                            accessor.findAnnotation(JdbcCodegenTypes.JDBC_ROW_MAPPER).ifPresent(builder::addAnnotation);
-                        }
-                    });
-                    return builder.build();
-                })
-                .toList();
+        return JdbcMethodPlan.recordComponents(info, type, context);
     }
 
     record Parameters(JdbcSqlParameterPlan plan,

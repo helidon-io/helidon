@@ -73,6 +73,7 @@ import static org.mockito.ArgumentMatchers.anyString;
 import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.CALLS_REAL_METHODS;
 import static org.mockito.Mockito.clearInvocations;
+import static org.mockito.Mockito.description;
 import static org.mockito.Mockito.doAnswer;
 import static org.mockito.Mockito.doThrow;
 import static org.mockito.Mockito.inOrder;
@@ -1132,21 +1133,29 @@ class JdbcCallTest {
 
     @Test
     void resolvesReturnWithNamedArgumentsAndReorderedOutputs() throws Exception {
-        var definition = client.prepare("{? = call routine(:value, :input)}", List.of("return", "input", "value"));
-        JdbcClient.Statement stage = definition.get();
-        assertThrows(IllegalArgumentException.class, () -> stage.bind("return", 7));
-        assertThrows(IllegalArgumentException.class, () -> stage.bind(1, 7));
-        JdbcClient.Call call = stage.bind("input", 9).call();
-        assertThrows(IllegalArgumentException.class, () -> call.out("return", JDBCType.INTEGER));
-        assertThrows(NullPointerException.class, () -> call.out("return", JDBCType.INTEGER, (String) null));
-        assertThrows(NullPointerException.class, () -> call.returns(JDBCType.INTEGER, (String) null));
-        when(statement.getInt(1)).thenReturn(42);
-        when(statement.getInt(2)).thenReturn(43);
-        JdbcClient.OutParameters result = call.out("value", JDBCType.INTEGER).returns(JDBCType.INTEGER).outputs();
-        assertThat(result.get("return", Integer.class), is(42));
-        assertThat(result.get("value", Integer.class), is(43));
-        verify(statement).setInt(3, 9);
-        verify(connection).prepareCall("{? = call routine(?, ?)}");
+        for (List<String> names : List.of(List.of("return", "input", "value"),
+                                           List.of("input", "return", "value"),
+                                           List.of("value", "input", "return"))) {
+            setup();
+            String description = names.toString();
+            var definition = client.prepare("{? = call routine(:value, :input)}", names);
+            JdbcClient.Statement stage = definition.get();
+            assertThrows(IllegalArgumentException.class, () -> stage.bind("return", 7), description);
+            assertThrows(IllegalArgumentException.class, () -> stage.bind(1, 7), description);
+            JdbcClient.Call call = stage.bind("input", 9).call();
+            assertThrows(IllegalArgumentException.class, () -> call.out("return", JDBCType.INTEGER), description);
+            assertThrows(NullPointerException.class, () -> call.out("return", JDBCType.INTEGER, (String) null), description);
+            assertThrows(NullPointerException.class, () -> call.returns(JDBCType.INTEGER, (String) null), description);
+            when(statement.getInt(1)).thenReturn(42);
+            when(statement.getInt(2)).thenReturn(43);
+            JdbcClient.OutParameters result = call.out("value", JDBCType.INTEGER).returns(JDBCType.INTEGER).outputs();
+            assertThat(description, result.get("return", Integer.class), is(42));
+            assertThat(description, result.get("value", Integer.class), is(43));
+            verify(statement, description(description)).setInt(3, 9);
+            verify(connection, description(description)).prepareCall("{? = call routine(?, ?)}");
+            verify(statement, description(description)).close();
+            verify(connection, description(description)).close();
+        }
     }
 
     @Test

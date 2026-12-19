@@ -457,7 +457,7 @@ database and driver support them.
 | `@Jdbc.Execution(Jdbc.ExecutionType.CALL)` | Explicitly selects callable execution, including calls with only IN parameters. |
 | `@Jdbc.OutParameter` | Declares an output on a repository method. Its members are `value`, `type`, `typeName`, and `scale`. |
 | `@Jdbc.OutParameterDeclarations` | Holds repeated output declarations. Repeating `@Jdbc.OutParameter` is equivalent. |
-| `@Jdbc.RowMapper` | Selects a row mapper for a method returning one cursor. |
+| `@Jdbc.RowMapper` | Selects a row mapper for direct callable result rows or rows from a single `REF_CURSOR` output. |
 | `Consumer<JdbcClient.CallResult>` | Gives a `void` method a synchronous callback for processing callable results. |
 | `JdbcClient.CallMapper<R>` | Gives a method returning `R` a callback that constructs its detached result. |
 

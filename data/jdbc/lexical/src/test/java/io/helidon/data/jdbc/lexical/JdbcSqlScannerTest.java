@@ -24,6 +24,7 @@ import static org.hamcrest.CoreMatchers.containsString;
 import static org.hamcrest.CoreMatchers.endsWith;
 import static org.hamcrest.CoreMatchers.is;
 import static org.hamcrest.CoreMatchers.not;
+import static org.hamcrest.CoreMatchers.startsWith;
 import static org.hamcrest.MatcherAssert.assertThat;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 
@@ -33,6 +34,7 @@ class JdbcSqlScannerTest {
     void recognizesCallableReturnPrefix() {
         for (String sql : List.of("{?=call routine()}", " \t\n{ \f ? \r= CaLl routine(:input)}",
                                   "/* comment ? */ {? = call routine()}", "-- comment ?\n{? = call routine()}",
+                                  "/* tag */ {? = call routine('/*')}",
                                   "/* first */ \t-- second\r\n/* third */{?=call routine()}")) {
             int marker = sql.lastIndexOf('?');
             assertThat(sql, JdbcSqlScanner.hasCallableReturn(sql), is(true));
@@ -43,7 +45,7 @@ class JdbcSqlScannerTest {
         int namedMarker = named.indexOf(':');
         assertThat(named, JdbcSqlScanner.callableReturnMarker(named, namedMarker, namedMarker + ":output".length()), is(true));
         for (String sql : List.of("   SELECT ?", "/* {? = call hidden()} */ SELECT ?", "{? = caller(?)}",
-                                  "\u2003{? = call routine()}", "{   ", "   ")) {
+                                  "/* tag */ SELECT '/*', ?", "\u2003{? = call routine()}", "{   ", "   ")) {
             assertThat(sql, JdbcSqlScanner.hasCallableReturn(sql), is(false));
         }
     }
@@ -56,6 +58,12 @@ class JdbcSqlScannerTest {
             assertThat(sql, failure.getMessage(), not(containsString("secret")));
             assertThrows(IllegalArgumentException.class,
                          () -> JdbcSqlScanner.callableReturnMarker(sql, 0, 1), sql);
+        }
+        for (String sql : List.of("/* /*/ secret", "/* /* secret")) {
+            IllegalArgumentException failure = assertThrows(IllegalArgumentException.class,
+                    () -> JdbcSqlScanner.hasCallableReturn(sql), sql);
+            assertThat(sql, failure.getMessage(), startsWith("Nested block comments are not supported."));
+            assertThat(sql, failure.getMessage(), not(containsString("secret")));
         }
         for (String sql : List.of("/* comment */", "-- comment", "/* comment */ SELECT ?")) {
             assertThat(sql, JdbcSqlScanner.hasCallableReturn(sql), is(false));
