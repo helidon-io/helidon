@@ -177,12 +177,15 @@ public class JdbcClientCreationJmhBenchmark {
     }
 
     /**
-     * Uses the same SQL and input for both paths so only leading whitespace and statement creation vary.
+     * Uses the same SQL and input for both paths while varying leading text and SQL body length.
      */
     @State(Scope.Benchmark)
     public static class BindingState {
-        @Param({"plain", "whitespace"})
+        @Param({"plain", "whitespace", "blockComment"})
         private String prefix;
+
+        @Param({"64", "3072"})
+        private int bodyLength;
 
         private JdbcClient client;
         private String sql;
@@ -192,8 +195,20 @@ public class JdbcClientCreationJmhBenchmark {
          */
         @Setup
         public void setup() {
-            sql = prefix.equals("whitespace") ? " \t\n  " + SQL[0] : SQL[0];
+            String body = "SELECT ? FROM BENCHMARK_VALUE WHERE ID = ?";
+            String leading = switch (prefix) {
+                case "plain" -> "";
+                case "whitespace" -> " \t\n  ";
+                case "blockComment" -> "/* tag */ ";
+                default -> throw new IllegalArgumentException("The benchmark SQL prefix is unsupported.");
+            };
+            // Keep the body free of later block openers so the leading-comment search is measured.
+            sql = leading + body + " ".repeat(bodyLength - body.length());
             client = JdbcClient.builder().dataSource(new UnusedDataSource()).build();
+            if (client.prototype().parameterCountCacheCapacity() == 0
+                    || sql.length() > client.prototype().parameterCountCacheMaxSqlLength()) {
+                throw new IllegalStateException("The benchmark SQL must be eligible for the parameter count cache.");
+            }
             client.create(sql);
         }
     }

@@ -173,19 +173,21 @@ public interface JdbcClient extends RuntimeType.Api<JdbcClientConfig> {
     }
 
     /**
-     * Prepares a reusable SQL definition with logical parameter names supplied in order.
+     * Prepares a reusable SQL definition with logical parameter names.
      * Names must be unique and follow Java identifier character rules, without a colon prefix.
      * Named SQL must use exactly these names and may repeat markers. Positional SQL
      * must have one marker per name and associates names with positions in list order.
-     * For CALL, include every IN, OUT, and INOUT parameter once. Include return first
-     * for a leading callable return. Bind only inputs and register outputs through the call stage.
+     * For CALL, include every IN, OUT, and INOUT parameter once. A leading callable return
+     * requires the name {@code return}. Place it first for positional SQL. For named SQL,
+     * marker positions come from the SQL regardless of list order.
+     * Bind only inputs and register outputs through the call stage.
      * A leading return cannot be bound as an input. Repeated OUT or INOUT markers are rejected.
      * SQL without markers requires an empty list. Indexed bindings always address JDBC
      * positions. The list is defensively copied. Each supplier invocation creates a new
      * statement with independent bindings. Other preparation rules match {@link #prepare(String)}.
      *
      * @param sql The SQL text defines one trusted statement.
-     * @param inputNames The names identify logical parameters in list order.
+     * @param inputNames The names identify logical parameters and specify their positions for positional SQL.
      * @return The supplier creates new statements with independent bindings.
      * @throws NullPointerException The SQL, list, or a list entry is null.
      * @throws IllegalArgumentException The SQL or input contract is invalid.

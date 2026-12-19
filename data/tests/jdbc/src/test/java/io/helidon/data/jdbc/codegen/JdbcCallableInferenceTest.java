@@ -227,6 +227,101 @@ class JdbcCallableInferenceTest {
     }
 
     @Test
+    void rejectsComponentRowMappers() {
+        for (String mapping : List.of("@Jdbc.RowMapper", "@Jdbc.RowMapper(ComponentMapper.class)")) {
+            for (String method : List.of(
+                    "@Jdbc.Statement(\"SELECT value FROM ITEMS\") Row value();",
+                    "@Jdbc.Statement(\"insert into ITEMS default values\") @Jdbc.GeneratedKeys Row value();",
+                    "@Jdbc.Statement(\"{call routine()}\") @Jdbc.Execution(Jdbc.ExecutionType.CALL) Row value();",
+                    "@Jdbc.Statement(\"{call routine(:rows)}\") @Jdbc.OutParameter(\"rows\") List<Row> value();",
+                    "@Jdbc.Statement(\"{call routine(:count, :rows)}\") @Jdbc.OutParameter(\"count\") "
+                            + "@Jdbc.OutParameter(\"rows\") Outputs value();",
+                    "@Jdbc.Statement(\"SELECT value FROM ITEMS\") @Jdbc.RowMapper Row value();")) {
+                TestCompiler.Result result = compile("""
+                        record Row(%s int value) { }
+                        record Outputs(int count, List<Row> rows) { }
+                        class ComponentMapper implements JdbcClient.RowMapper<Integer> {
+                            @Override
+                            public Integer map(JdbcClient.Row row) {
+                                return row.get(1, Integer.class);
+                            }
+                        }
+                        %s
+                        """.formatted(mapping, method));
+                String description = mapping + " on " + method + ": " + result.diagnostics();
+                assertThat(description, result.success(), is(false));
+                assertThat(description, result.diagnostics().toString(), containsString(
+                        "Record component 'value' cannot select a row mapper. "
+                                + "For an output aggregate, use CallMapper with explicit cursor mappers. "
+                                + "For other row results, apply @Jdbc.RowMapper to the repository method."));
+            }
+        }
+    }
+
+    @Test
+    void rejectsPrecompiledComponentRowMappers() {
+        for (boolean accessor : List.of(false, true)) {
+            String component = accessor ? "T value" : "@Jdbc.RowMapper T value";
+            String body = accessor ? "@Jdbc.RowMapper public T value() { return value; }" : "";
+            TestCompiler.Result library = TestCompiler.builder().currentRelease().printDiagnostics(false)
+                    .addClasspath(List.of(RuntimeType.class, JdbcClient.class))
+                    .addSource("example/Row.java", """
+                            package example;
+                            import io.helidon.data.jdbc.Jdbc;
+                            public record Row<T>(%s) { %s }
+                            """.formatted(component, body)).build().compile();
+            String phase = "accessor=" + accessor;
+            assertThat(phase + library.diagnostics(), library.success(), is(true));
+            for (String method : List.of(
+                    "@Jdbc.Statement(\"SELECT value FROM ITEMS\") Row<Integer> value();",
+                    "@Jdbc.Statement(\"insert into ITEMS default values\") @Jdbc.GeneratedKeys Row<Integer> value();",
+                    "@Jdbc.Statement(\"{call routine()}\") @Jdbc.Execution(Jdbc.ExecutionType.CALL) Row<Integer> value();",
+                    "@Jdbc.Statement(\"{call routine(:rows)}\") @Jdbc.OutParameter(\"rows\") List<Row<Integer>> value();",
+                    "@Jdbc.Statement(\"{call routine(:count, :rows)}\") @Jdbc.OutParameter(\"count\") "
+                            + "@Jdbc.OutParameter(\"rows\") Outputs value();")) {
+                TestCompiler.Result result = compiler().addClasspathEntry(library.classOutput())
+                        .addSource("example/Repository.java", """
+                                package example;
+                                import java.util.List;
+                                import io.helidon.data.Data;
+                                import io.helidon.data.jdbc.Jdbc;
+                                @Data.Repository @Data.Provider("jdbc")
+                                public interface Repository {
+                                    record Outputs(int count, List<Row<Integer>> rows) { }
+                                    %s
+                                }
+                                """.formatted(method)).build().compile();
+                String description = phase + " on " + method + ": " + result.diagnostics();
+                assertThat(description, result.success(), is(false));
+                assertThat(description, result.diagnostics().toString(), containsString(
+                        "Record component 'value' cannot select a row mapper. "
+                                + "For an output aggregate, use CallMapper with explicit cursor mappers. "
+                                + "For other row results, apply @Jdbc.RowMapper to the repository method."));
+            }
+        }
+    }
+
+    @Test
+    void preservesCustomRecordMappers() {
+        TestCompiler.Result result = compile("""
+                record Row(List<String> values) { }
+                class Mapper implements JdbcClient.RowMapper<Row> {
+                    @Override
+                    public Row map(JdbcClient.Row row) {
+                        return new Row(List.of(row.get(1, String.class)));
+                    }
+                }
+                @Jdbc.Statement("SELECT value FROM ITEMS") @Jdbc.RowMapper(Mapper.class)
+                Row query();
+                @Jdbc.Statement("{call routine()}") @Jdbc.Execution(Jdbc.ExecutionType.CALL)
+                @Jdbc.RowMapper(Mapper.class) Row direct();
+                @Jdbc.Statement("{call routine(:rows)}") @Jdbc.OutParameter("rows")
+                @Jdbc.RowMapper(Mapper.class) List<Row> cursor();
+                """);
+        assertThat(result.diagnostics().toString(), result.success(), is(true));
+    }
+
+    @Test
     void rejectsPrecompiledAggregateAccessorMapper() {
         TestCompiler.Result library = TestCompiler.builder().currentRelease()
                 .addClasspath(List.of(RuntimeType.class, JdbcClient.class))

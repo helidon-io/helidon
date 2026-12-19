@@ -303,9 +303,11 @@ String status = readStatus.get()
         .get("status", String.class);
 ```
 
-For positional SQL, `prepare(sql, names)` associates each name with its JDBC marker
-position in list order. For CALL, the list includes every logical input and output
-once, with `"return"` first when a leading return is present.
+For CALL, the list passed to `prepare(sql, names)` includes every logical input and output once.
+For positional SQL, list order assigns JDBC marker positions, with `"return"` first
+when a leading return is present. For named SQL, the list must contain exactly the
+SQL marker names, including `"return"` for a leading return. Positions come from the
+SQL markers regardless of list order.
 `out(name, type)` resolves a named SQL marker or a name supplied through that list.
 Bind an INOUT value and register its output using the same name. An OUT slot needs no
 input binding. These logical registrations require a prepared definition.
