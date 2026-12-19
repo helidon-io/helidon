@@ -56,7 +56,7 @@ final class JdbcCallResult implements JdbcClient.CallResult {
     private final Map<String, JdbcCallOutput> outputs;
     private final JdbcConnectionLease lease;
     private final Thread thread = Thread.currentThread();
-    private final Set<String> selectedCursors = new HashSet<>();
+    private Set<String> selectedCursors;
     private BitSet retrievedOutputs;
     private JdbcClient.CallResultKind kind;
     private long count;
@@ -350,6 +350,10 @@ final class JdbcCallResult implements JdbcClient.CallResult {
         JdbcCallOutput output = output(name);
         if (output.type() != JDBCType.REF_CURSOR) {
             throw new IllegalArgumentException("The output is not registered as REF_CURSOR.");
+        }
+        // Calls that never select a cursor do not need selection tracking.
+        if (selectedCursors == null) {
+            selectedCursors = new HashSet<>();
         }
         if (!selectedCursors.add(name)) {
             throw new IllegalStateException("The cursor has already been selected.");

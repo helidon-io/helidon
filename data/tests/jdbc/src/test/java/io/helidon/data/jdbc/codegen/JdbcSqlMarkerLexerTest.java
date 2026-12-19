@@ -91,6 +91,17 @@ class JdbcSqlMarkerLexerTest {
     }
 
     @Test
+    void recognizesReturnsWithoutCallableExecution() {
+        for (String prefix : List.of("", "/* ? :hidden */ ", "-- ? :hidden\n")) {
+            String sql = prefix + "{? = call routine(?)}";
+            JdbcSqlMarkerLexer.Result result = JdbcSqlMarkerLexer.parse(sql);
+            assertThat(sql, result.leadingReturn(), is(true));
+            assertThat(sql, result.markers(), is(List.of("", "")));
+            assertThat(sql, result.sql(), is(sql));
+        }
+    }
+
+    @Test
     void distinguishesEscapeFormsWithoutClassifyingRoutineNames() {
         for (String routine : List.of("procedure", "function")) {
             for (String prefix : List.of("{call ", "{?=call ", "{ ? = CALL ")) {

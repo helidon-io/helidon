@@ -65,6 +65,10 @@ record JdbcSqlParameterPlan(String sql, List<Bind> binds, int parameterCount) {
         } catch (IllegalArgumentException e) {
             throw failure(method, e.getMessage());
         }
+        // Ordinary bindings cannot register the return slot that CALL execution requires.
+        if (parsed.leadingReturn()) {
+            throw failure(method, "A leading callable return requires CALL execution.");
+        }
         if (parsed.style() == JdbcSqlMarkerLexer.MarkerStyle.POSITIONAL
                 && parameters.stream().anyMatch(parameter -> parameter.hasAnnotation(JdbcCodegenTypes.DATA_PARAM))) {
             throw failure(method, "@Data.Param requires named SQL markers and cannot be used with positional SQL.");

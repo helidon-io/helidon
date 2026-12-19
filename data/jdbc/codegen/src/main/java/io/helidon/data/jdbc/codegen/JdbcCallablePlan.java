@@ -57,10 +57,32 @@ record JdbcCallablePlan(List<Output> outputs, List<Output> components, TypedElem
             Map.entry("LONGVARBINARY", Set.of("VARBINARY")));
 
     static boolean selected(TypedElementInfo method, RoundContext context) {
-        return JdbcExecutionSelection.create(method) == JdbcExecutionSelection.CALL
-                || !declarations(method).isEmpty()
-                || resultComponents(method.typeName(), context).stream()
-                        .anyMatch(component -> !declarations(component).isEmpty());
+        if (JdbcExecutionSelection.create(method) == JdbcExecutionSelection.CALL || !declarations(method).isEmpty()) {
+            return true;
+        }
+        TypeName type = method.typeName();
+        while ((type.isOptional() || type.isList()) && type.typeArguments().size() == 1) {
+            type = type.typeArguments().getFirst();
+        }
+        TypeInfo info = context.typeInfo(type).orElse(null);
+        if (info == null || info.kind() != ElementKind.RECORD) {
+            return false;
+        }
+        // Legacy detection needs annotation presence, not resolved component types or a mapped projection.
+        Set<String> componentNames = new HashSet<>();
+        for (TypedElementInfo element : info.elementInfo()) {
+            if (element.kind() == ElementKind.RECORD_COMPONENT) {
+                if (!declarations(element).isEmpty()) {
+                    return true;
+                }
+                componentNames.add(element.elementName());
+            }
+        }
+        // Also inspect accessors because legacy annotations may be absent from the components.
+        return info.elementInfo().stream()
+                .filter(element -> element.kind() == ElementKind.METHOD && element.parameterArguments().isEmpty()
+                        && componentNames.contains(element.elementName()))
+                .anyMatch(accessor -> !declarations(accessor).isEmpty());
     }
 
     static List<Annotation> declarations(TypedElementInfo declaration) {
@@ -300,7 +322,14 @@ record JdbcCallablePlan(List<Output> outputs, List<Output> components, TypedElem
             throw JdbcMethodPlan.failure(method, "An unnamed callable return must be the only output declaration.");
         }
         TypeName returnType = method.typeName();
-        List<TypedElementInfo> recordComponents = resultComponents(returnType, context);
+        // Resolve wrapped record components before checking legacy output annotations.
+        TypeName componentType = returnType;
+        while ((componentType.isOptional() || componentType.isList()) && componentType.typeArguments().size() == 1) {
+            componentType = componentType.typeArguments().getFirst();
+        }
+        TypeInfo info = context.typeInfo(componentType).orElse(null);
+        List<TypedElementInfo> recordComponents = info != null && info.kind() == ElementKind.RECORD
+                ? JdbcMethodPlan.recordComponents(info, componentType, context) : List.of();
         for (TypedElementInfo component : recordComponents) {
             if (!declarations(component).isEmpty()) {
                 throw JdbcMethodPlan.failure(method,
@@ -397,17 +426,6 @@ record JdbcCallablePlan(List<Output> outputs, List<Output> components, TypedElem
                             + "Use CallMapper for scalar wrapper records.");
         }
         return null;
-    }
-
-    private static List<TypedElementInfo> resultComponents(TypeName type, RoundContext context) {
-        while ((type.isOptional() || type.isList()) && type.typeArguments().size() == 1) {
-            type = type.typeArguments().getFirst();
-        }
-        TypeInfo info = context.typeInfo(type).orElse(null);
-        if (info == null || info.kind() != ElementKind.RECORD) {
-            return List.of();
-        }
-        return JdbcMethodPlan.recordComponents(info, type, context);
     }
 
     record Parameters(JdbcSqlParameterPlan plan,

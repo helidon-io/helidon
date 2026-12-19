@@ -231,23 +231,35 @@ class JdbcPrecompiledParentGenerationTest {
     }
 
     @Test
-    void rejectsConflictingInheritedLogicalInputNames() {
-        TestCompiler.Result result = compile("Child.java", """
-                package example;
-                import io.helidon.data.Data;
-                import io.helidon.data.jdbc.Jdbc;
-                interface Left {
-                    @Jdbc.Statement("${application.sql.find}") String find(String left);
+    void validatesInheritedConfiguredInputNames() {
+        for (int count : List.of(2, 3)) {
+            for (boolean conflict : List.of(false, true)) {
+                String parents = count == 2 ? "Left, Right" : "Left, Middle, Right";
+                String lastName = conflict ? "other" : "value";
+                String description = count + " parents, conflict=" + conflict;
+                TestCompiler.Result result = compile("Child.java", """
+                        package example;
+                        import io.helidon.data.Data;
+                        import io.helidon.data.jdbc.Jdbc;
+                        interface Left {
+                            @Jdbc.Statement("${application.sql.find}") String find(String value);
+                        }
+                        interface Middle {
+                            @Jdbc.Statement("${application.sql.find}") String find(String value);
+                        }
+                        interface Right {
+                            @Jdbc.Statement("${application.sql.find}") String find(String %s);
+                        }
+                        @Data.Repository @Data.Provider("jdbc")
+                        interface Child extends %s {
+                        }
+                        """.formatted(lastName, parents));
+                assertThat(description + result.diagnostics(), result.success(), is(!conflict));
+                if (conflict) {
+                    assertThat(description, result.diagnostics().toString(), containsString("incompatible parameter names"));
                 }
-                interface Right {
-                    @Jdbc.Statement("${application.sql.find}") String find(String right);
-                }
-                @Data.Repository @Data.Provider("jdbc")
-                interface Child extends Left, Right {
-                }
-                """);
-        assertThat(String.join("\n", result.diagnostics()), result.success(), is(false));
-        assertThat(String.join("\n", result.diagnostics()), containsString("incompatible parameter names"));
+            }
+        }
     }
 
     /**
