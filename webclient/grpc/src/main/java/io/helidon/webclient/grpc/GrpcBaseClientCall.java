@@ -175,6 +175,7 @@ abstract class GrpcBaseClientCall<ReqT, ResT> extends ClientCall<ReqT, ResT> {
     private AtomicLong bytesRcvd;
     private BufferData unreadData;
     private boolean dataEndReceived;
+    private boolean discardHttpErrorBody;
 
     GrpcBaseClientCall(GrpcChannel grpcChannel, MethodDescriptor<ReqT, ResT> methodDescriptor, CallOptions callOptions) {
         this.grpcClient = (GrpcClientImpl) grpcChannel.grpcClient();
@@ -488,6 +489,10 @@ abstract class GrpcBaseClientCall<ReqT, ResT> extends ClientCall<ReqT, ResT> {
                     continue;
                 }
                 dataEndReceived = (frameData.header().flags() & Http2Flag.END_OF_STREAM) != 0;
+                if (discardHttpErrorBody) {
+                    // Drain non-gRPC DATA so that any trailing grpc-status still takes precedence.
+                    return null;
+                }
                 data = frameData.data();
             }
 
@@ -591,6 +596,13 @@ abstract class GrpcBaseClientCall<ReqT, ResT> extends ClientCall<ReqT, ResT> {
                                                                  _ -> false,
                                                                  registration == null ? _ -> { } : registration::closed);
         return registration == null ? connection.connect() : registration.connect(connection);
+    }
+
+    final Http2Headers readResponseHeaders() {
+        Http2Headers headers = clientStream().readHeaders();
+        discardHttpErrorBody = headers.status().code() >= 400
+                && !isGrpcContentType(headers.httpHeaders().first(HeaderNames.CONTENT_TYPE).orElse(""));
+        return headers;
     }
 
     boolean hasResponseData() {
@@ -710,6 +722,14 @@ abstract class GrpcBaseClientCall<ReqT, ResT> extends ClientCall<ReqT, ResT> {
 
             return new MethodMetrics(callStarted, new ConcurrentHashMap<>());
         });
+    }
+
+    private static boolean isGrpcContentType(String contentType) {
+        String grpc = GRPC_CONTENT_TYPE.get();
+        int parameters = contentType.indexOf(';');
+        String mediaType = (parameters < 0 ? contentType : contentType.substring(0, parameters)).trim();
+        return mediaType.regionMatches(true, 0, grpc, 0, grpc.length())
+                && (mediaType.length() == grpc.length() || mediaType.charAt(grpc.length()) == '+');
     }
 
     private static Status missingStatus(int httpStatus) {

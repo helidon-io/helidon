@@ -181,7 +181,7 @@ class GrpcClientCall<ReqT, ResT> extends GrpcBaseClientCall<ReqT, ResT> {
                 while (!isClosed()) {
                     boolean abortOnTimeout = abortPollTimeExpired();
                     try {
-                        responseHeaders = clientStream().readHeaders();
+                        responseHeaders = readResponseHeaders();
                         break;
                     } catch (StreamTimeoutException e) {
                         handleStreamTimeout(e, abortOnTimeout);

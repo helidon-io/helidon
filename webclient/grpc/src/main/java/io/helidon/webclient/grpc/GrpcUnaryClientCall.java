@@ -119,7 +119,7 @@ class GrpcUnaryClientCall<ReqT, ResT> extends GrpcBaseClientCall<ReqT, ResT> {
         }
 
         // read response headers, or trailers if an error occurred
-        responseHeaders = clientStream().readHeaders();
+        responseHeaders = readResponseHeaders();
 
         while (!isClosed() && hasResponseData()) {
             // read single gRPC frame

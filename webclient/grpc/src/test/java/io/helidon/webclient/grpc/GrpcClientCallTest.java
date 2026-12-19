@@ -89,6 +89,34 @@ class GrpcClientCallTest {
                                        int httpStatus,
                                        String trailerName,
                                        Status.Code expected) throws Exception {
+        assertResponseStatus(type, httpStatus, trailerName, expected, "application/grpc");
+    }
+
+    @Test
+    void grpcSubtypeOnHttpErrorStillDeliversMessage() throws Exception {
+        assertResponseStatus(MethodDescriptor.MethodType.UNARY, 503, null, Status.Code.UNAVAILABLE,
+                             "Application/Grpc+proto; charset=utf-8");
+    }
+
+    @ParameterizedTest
+    @CsvSource({"UNARY,,UNAVAILABLE",
+                "BIDI_STREAMING,,UNAVAILABLE",
+                "UNARY,x-marker,UNAVAILABLE",
+                "BIDI_STREAMING,x-marker,UNAVAILABLE",
+                "UNARY,grpc-status,PERMISSION_DENIED",
+                "BIDI_STREAMING,grpc-status,PERMISSION_DENIED"})
+    void plainHttpErrorPreservesStatus(MethodDescriptor.MethodType type,
+                                      String trailerName,
+                                      Status.Code expected) throws Exception {
+        assertResponseStatus(type, 503, trailerName, expected, "text/plain");
+    }
+
+    private static void assertResponseStatus(MethodDescriptor.MethodType type,
+                                             int httpStatus,
+                                             String trailerName,
+                                             Status.Code expected,
+                                             String contentType) throws Exception {
+        boolean plainText = "text/plain".equals(contentType);
         var status = new CompletableFuture<Status>();
         var trailersReceived = new CompletableFuture<Metadata>();
         var received = new CompletableFuture<String>();
@@ -98,9 +126,18 @@ class GrpcClientCallTest {
             var peer = executor.submit(() -> {
                 try (Socket socket = listening.accept()) {
                     socket.setSoTimeout(5000);
-                    int streamId = sendResponseHeaders(socket, false, httpStatus);
+                    int streamId = sendResponseHeaders(socket, false, httpStatus, contentType);
                     readRequestEnd(socket, streamId);
-                    sendResponseMessage(socket, streamId, "response", trailerName == null);
+                    if (plainText) {
+                        byte[] body = "busy".getBytes(StandardCharsets.US_ASCII);
+                        var output = socket.getOutputStream();
+                        var flags = Http2Flag.DataFlags.create(trailerName == null ? Http2Flag.END_OF_STREAM : 0);
+                        Http2FrameHeader.create(body.length, Http2FrameTypes.DATA, flags, streamId).write().writeTo(output);
+                        output.write(body);
+                        output.flush();
+                    } else {
+                        sendResponseMessage(socket, streamId, "response", trailerName == null);
+                    }
                     if (trailerName != null) {
                         // HPACK literal without indexing with the value "7".
                         byte[] name = trailerName.getBytes(StandardCharsets.US_ASCII);
@@ -141,8 +178,8 @@ class GrpcClientCallTest {
                 call.halfClose();
                 Status result = status.get(5, TimeUnit.SECONDS);
                 peer.get(5, TimeUnit.SECONDS);
-                assertThat(received.getNow(null), is("response"));
-                assertThat(result.getCode(), is(expected));
+                assertThat(result.toString(), result.getCode(), is(expected));
+                assertThat(received.getNow(null), is(plainText ? null : "response"));
                 if (!"grpc-status".equals(trailerName)) {
                     assertThat(result.getDescription(), is("Missing grpc-status in HTTP " + httpStatus + " response"));
                 }
@@ -211,7 +248,8 @@ class GrpcClientCallTest {
                             0, 15, 'x', '-', 'u', 'p', 'l', 'o', 'a', 'd', '-', 'r', 'e', 's', 'u', 'l', 't',
                             7, 's', 't', 'o', 'p', 'p', 'e', 'd'};
                     var output = new BufferedOutputStream(socket.getOutputStream());
-                    byte[] headers = response == UploadResponse.TRAILERS_ONLY ? responseHeaders(200) : new byte[0];
+                    byte[] headers = response == UploadResponse.TRAILERS_ONLY
+                            ? responseHeaders(200, "application/grpc") : new byte[0];
                     Http2FrameHeader.create(headers.length + trailers.length, Http2FrameTypes.HEADERS,
                                            Http2Flag.HeaderFlags.create(Http2Flag.END_OF_HEADERS | Http2Flag.END_OF_STREAM),
                                            streamId).write().writeTo(output);
@@ -618,13 +656,14 @@ class GrpcClientCallTest {
     }
 
     private static int sendResponseHeaders(Socket socket, boolean stopUpload) throws IOException {
-        return sendResponseHeaders(socket, stopUpload, 200);
+        return sendResponseHeaders(socket, stopUpload, 200, "application/grpc");
     }
 
-    private static int sendResponseHeaders(Socket socket, boolean stopUpload, int httpStatus) throws IOException {
+    private static int sendResponseHeaders(Socket socket, boolean stopUpload, int httpStatus, String contentType)
+            throws IOException {
         int streamId = readRequestHeaders(socket, stopUpload);
         var output = socket.getOutputStream();
-        byte[] headers = responseHeaders(httpStatus);
+        byte[] headers = responseHeaders(httpStatus, contentType);
         Http2FrameHeader.create(headers.length, Http2FrameTypes.HEADERS,
                                Http2Flag.HeaderFlags.create(Http2Flag.END_OF_HEADERS), streamId)
                 .write().writeTo(output);
@@ -658,10 +697,10 @@ class GrpcClientCallTest {
         }
     }
 
-    private static byte[] responseHeaders(int httpStatus) {
+    private static byte[] responseHeaders(int httpStatus, String mediaType) {
         // HPACK literals without indexing using static name indices 8 (:status) and 31 (content-type).
         byte[] status = Integer.toString(httpStatus).getBytes(StandardCharsets.US_ASCII);
-        byte[] contentType = "application/grpc".getBytes(StandardCharsets.US_ASCII);
+        byte[] contentType = mediaType.getBytes(StandardCharsets.US_ASCII);
         var headers = BufferData.create(5 + status.length + contentType.length);
         headers.write(new byte[] {0x08, (byte) status.length});
         headers.write(status);
