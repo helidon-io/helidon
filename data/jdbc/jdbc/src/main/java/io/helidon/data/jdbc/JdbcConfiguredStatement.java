@@ -120,8 +120,9 @@ final class JdbcConfiguredStatement {
 
     static JdbcConfiguredStatement createStatement(String source, List<String> names, boolean namedOnly) {
         JdbcConfiguredStatement definition = create(source, names);
-        if (definition.leadingReturn && definition.namedMarkers) {
-            throw new IllegalArgumentException("A leading return with named arguments requires CALL execution.");
+        // Reject the return before an ordinary generated repository can bind it as an input.
+        if (definition.leadingReturn) {
+            throw new IllegalArgumentException("A leading callable return requires CALL execution.");
         }
         if (namedOnly && !definition.namedMarkers) {
             throw new IllegalArgumentException("The repository parameter contract requires named SQL markers.");

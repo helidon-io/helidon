@@ -141,7 +141,9 @@ final class JdbcTypeHierarchy {
                 .findAnnotation(JdbcCodegenTypes.JDBC_STATEMENT).flatMap(Annotation::stringValue);
         if (value.isPresent() && JdbcSqlReference.parse(value.get(), declarations.getFirst()) != null) {
             List<ConfiguredParameterBinding> bindings = configuredParameterBindings(declarations.getFirst(), context);
-            for (TypedElementInfo declaration : declarations) {
+            // The first declaration already supplies the binding contract for all later comparisons.
+            for (int index = 1; index < declarations.size(); index++) {
+                TypedElementInfo declaration = declarations.get(index);
                 if (!bindings.equals(configuredParameterBindings(declaration, context))) {
                     throw new CodegenException("Inherited configured statements have incompatible parameter names or types.",
                                                declaration.originatingElementValue());
@@ -206,15 +208,16 @@ final class JdbcTypeHierarchy {
     }
 
     private static boolean sameMethodAnnotations(TypedElementInfo first, TypedElementInfo second, RoundContext context) {
+        Optional<String> statement = first.findAnnotation(JdbcCodegenTypes.JDBC_STATEMENT).flatMap(Annotation::stringValue);
+        if (!statement.equals(second.findAnnotation(JdbcCodegenTypes.JDBC_STATEMENT).flatMap(Annotation::stringValue))) {
+            return false;
+        }
+        // Reuse selection throughout this comparison so record metadata is inspected once per declaration.
+        boolean firstCallable = JdbcCallablePlan.selected(first, context);
+        boolean secondCallable = JdbcCallablePlan.selected(second, context);
         for (TypeName annotation : EXACT_METHOD_ANNOTATIONS) {
             if (annotation.equals(JdbcCodegenTypes.JDBC_STATEMENT)) {
-                Optional<String> statement = first.findAnnotation(annotation).flatMap(Annotation::stringValue);
-                if (!statement.equals(second.findAnnotation(annotation).flatMap(Annotation::stringValue))) {
-                    return false;
-                }
-                if (statement.isPresent()
-                        && JdbcCallablePlan.selected(first, context)
-                        && JdbcCallablePlan.selected(second, context)) {
+                if (statement.isPresent() && firstCallable && secondCallable) {
                     JdbcCallablePlan.Parameters firstCall = callableParameters(first, context);
                     JdbcCallablePlan.Parameters secondCall = callableParameters(second, context);
                     if (JdbcSqlReference.parse(statement.get(), first) != null) {
@@ -240,8 +243,12 @@ final class JdbcTypeHierarchy {
                 return false;
             }
         }
-        return effectiveExecution(first, context) == effectiveExecution(second, context)
-                && outputContract(first, context).equals(outputContract(second, context));
+        if (effectiveExecution(first, firstCallable) != effectiveExecution(second, secondCallable)) {
+            return false;
+        }
+        // Ordinary declarations have no callable output contract to normalize during inheritance comparison.
+        return (!firstCallable && !secondCallable)
+                || outputContract(first, context).equals(outputContract(second, context));
     }
 
     private static JdbcCallablePlan.Parameters callableParameters(TypedElementInfo method, RoundContext context) {
@@ -251,9 +258,9 @@ final class JdbcTypeHierarchy {
                                                     JdbcCallablePlan.methodOutputs(method, context));
     }
 
-    private static JdbcExecutionSelection effectiveExecution(TypedElementInfo method, RoundContext context) {
+    private static JdbcExecutionSelection effectiveExecution(TypedElementInfo method, boolean callable) {
         JdbcExecutionSelection requested = JdbcExecutionSelection.create(method);
-        return requested == JdbcExecutionSelection.AUTO && JdbcCallablePlan.selected(method, context)
+        return requested == JdbcExecutionSelection.AUTO && callable
                 ? JdbcExecutionSelection.CALL : requested;
     }
 

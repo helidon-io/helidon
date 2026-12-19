@@ -80,6 +80,9 @@ class JdbcCallableGenerationTest {
                         @Jdbc.Statement("%s")
                         @Jdbc.OutParameter
                         int value(int input);
+                        @Jdbc.Statement("SELECT routine(?)")
+                        @Jdbc.Execution(Jdbc.ExecutionType.QUERY)
+                        int ordinary(int input);
                         """.formatted(sql));
                 assertThat(sql + ": " + result.diagnostics(), result.success(), is(true));
                 TestCompiler.Result invalid = compile("""
@@ -837,14 +840,41 @@ class JdbcCallableGenerationTest {
     }
 
     @Test
+    void rejectsReturnsForOrdinaryExecution() {
+        for (String declaration : List.of(
+                "@Jdbc.Execution(Jdbc.ExecutionType.QUERY) int execute(int first, int second);",
+                "@Jdbc.Execution(Jdbc.ExecutionType.UPDATE) int execute(int first, int second);",
+                "String execute(int first, int second);",
+                "void execute(int first, int second);",
+                "@Jdbc.GeneratedKeys int execute(int first, int second);")) {
+            for (String prefix : List.of("", "/* ? :hidden */ ", "-- ? :hidden\\n")) {
+                for (String template : List.of("%s", "${application.sql:%s}")) {
+                    String sql = template.formatted(prefix + "{? = call routine(?)}");
+                    String source = "@Jdbc.Statement(\"" + sql + "\")\n" + declaration;
+                    TestCompiler.Result result = compile(source);
+                    assertThat(source + result.diagnostics(), result.success(), is(false));
+                    assertThat(source, result.diagnostics().toString(),
+                               containsString("A leading callable return requires CALL execution."));
+                }
+            }
+        }
+    }
+
+    @Test
     void rejectsQueryOutputsAndSnapshotCursors() {
-        TestCompiler.Result query = compile("""
-                @Jdbc.Statement("{call routine(:value)}")
-                @Jdbc.Execution(Jdbc.ExecutionType.QUERY)
-                @Jdbc.OutParameter(value = "value", type = JDBCType.INTEGER)
-                int execute();
-                """);
-        assertThat(query.success(), is(false));
+        for (String annotations : List.of("@Jdbc.Execution(Jdbc.ExecutionType.QUERY)",
+                                           "@Jdbc.Execution(Jdbc.ExecutionType.UPDATE)",
+                                           "@Jdbc.GeneratedKeys")) {
+            TestCompiler.Result result = compile("""
+                    @Jdbc.Statement("{call routine(:value)}")
+                    %s
+                    @Jdbc.OutParameter(value = "value", type = JDBCType.INTEGER)
+                    int execute();
+                    """.formatted(annotations));
+            assertThat(annotations + result.diagnostics(), result.success(), is(false));
+            assertThat(annotations, result.diagnostics().toString(),
+                       containsString("Callable outputs require CALL execution and cannot request generated keys."));
+        }
         TestCompiler.Result cursor = compile("""
                 @Jdbc.Statement("{call routine(:value)}")
                 @Jdbc.OutParameter(value = "value", type = JDBCType.REF_CURSOR)
@@ -866,6 +896,40 @@ class JdbcCallableGenerationTest {
                     """ + type + " execute();");
             assertThat(String.join("\n", result.diagnostics()), result.success(), is(false));
         }
+        for (boolean cursor : List.of(false, true)) {
+            List<String> types = new ArrayList<>(List.of("JdbcClient.Row", "Optional<JdbcClient.Row>",
+                                                       "List<JdbcClient.Row>"));
+            if (cursor) {
+                types.add("Optional<List<JdbcClient.Row>>");
+            }
+            for (String type : types) {
+                for (String mapper : List.of("@Jdbc.RowMapper", "@Jdbc.RowMapper(IdentityMapper.class)")) {
+                    String declaration = cursor
+                            ? "@Jdbc.Statement(\"{call routine(:rows)}\") "
+                                    + "@Jdbc.OutParameter(value = \"rows\", type = JDBCType.REF_CURSOR)"
+                            : "@Jdbc.Statement(\"{call routine()}\") @Jdbc.Execution(Jdbc.ExecutionType.CALL)";
+                    TestCompiler.Result result = compile("""
+                            class IdentityMapper implements JdbcClient.RowMapper<JdbcClient.Row> {
+                                public JdbcClient.Row map(JdbcClient.Row row) { return row; }
+                            }
+                            %s %s %s execute();
+                            """.formatted(declaration, mapper, type));
+                    String description = "cursor=" + cursor + ", " + type + ", " + mapper + ": " + result.diagnostics();
+                    assertThat(description, result.success(), is(false));
+                    assertThat(description, result.diagnostics().toString(), containsString(
+                            "Callable row mapping cannot return nested containers, snapshots, or live JDBC resources."));
+                }
+            }
+        }
+        TestCompiler.Result aggregate = compile("""
+                record Outputs(int count, List<JdbcClient.Row> rows) { }
+                @Jdbc.Statement("{call routine(:count, :rows)}")
+                @Jdbc.OutParameter("count") @Jdbc.OutParameter("rows")
+                Outputs execute();
+                """);
+        assertThat(aggregate.diagnostics().toString(), aggregate.success(), is(false));
+        assertThat(aggregate.diagnostics().toString(), containsString(
+                "Callable row mapping cannot return nested containers, snapshots, or live JDBC resources."));
     }
 
     @Test

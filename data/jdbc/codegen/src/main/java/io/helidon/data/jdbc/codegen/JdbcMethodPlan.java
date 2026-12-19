@@ -50,6 +50,7 @@ final class JdbcMethodPlan {
                                                                              TypeName.create(BaseStream.class));
 
     private static final Set<TypeName> UNSUPPORTED_CALL_ROW_TYPES = Set.of(
+            JdbcCodegenTypes.JDBC_CLIENT_ROW,
             TypeName.create("io.helidon.data.jdbc.JdbcClient.Rows"),
             TypeName.create("io.helidon.data.jdbc.JdbcClient.CallResult"),
             TypeName.create("io.helidon.data.jdbc.JdbcClient.Call"),

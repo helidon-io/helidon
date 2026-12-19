@@ -150,7 +150,7 @@ class GeneratedJdbcDataTest {
 
         IllegalArgumentException failure = assertThrows(IllegalArgumentException.class,
                 () -> GeneratedJdbcData.prepareNamed(client, "{? = call routine(:input)}", List.of("return", "input")));
-        assertThat(failure.getMessage(), is("A leading return with named arguments requires CALL execution."));
+        assertThat(failure.getMessage(), is("A leading callable return requires CALL execution."));
         GeneratedJdbcData.prepareNamed(client, "SELECT :return", List.of("return")).get().bind("return", 7);
         verifyNoInteractions(source);
     }

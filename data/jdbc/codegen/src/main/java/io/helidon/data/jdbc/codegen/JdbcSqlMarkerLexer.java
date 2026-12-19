@@ -58,9 +58,10 @@ final class JdbcSqlMarkerLexer implements JdbcSqlScanHandler {
     static Result parse(String sql, boolean callable) {
         JdbcSqlMarkerLexer lexer = new JdbcSqlMarkerLexer(sql);
         JdbcSqlScanner.scan(sql, lexer);
-        boolean leadingReturn = callable && lexer.firstPosition >= 0
+        // A leading return remains an output slot even when ordinary execution was selected.
+        boolean leadingReturn = lexer.firstPosition >= 0
                 && JdbcSqlScanner.callableReturnMarker(sql, lexer.firstPosition, lexer.firstPosition + 1);
-        if (lexer.named && lexer.positional && !(leadingReturn && lexer.positionalCount == 1)) {
+        if (lexer.named && lexer.positional && !(callable && leadingReturn && lexer.positionalCount == 1)) {
             throw malformed("Declarative SQL cannot mix named and positional markers", sql.length());
         }
         MarkerStyle style = lexer.named

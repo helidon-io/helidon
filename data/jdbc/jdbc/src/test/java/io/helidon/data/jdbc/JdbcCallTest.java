@@ -81,6 +81,7 @@ import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
+import static org.mockito.Mockito.verifyNoInteractions;
 import static org.mockito.Mockito.when;
 
 class JdbcCallTest {
@@ -601,8 +602,11 @@ class JdbcCallTest {
 
     @Test
     void distinguishesNullOptionalCursorAndRequiredCursor() throws Exception {
-        client.create("{call routine(?)}").call().out("cursor", 1, JDBCType.REF_CURSOR).consume(result ->
-                assertThat(result.optionalCursor("cursor", _ -> 1), is(Optional.empty())));
+        client.create("{call routine(?)}").call().out("cursor", 1, JDBCType.REF_CURSOR).consume(result -> {
+            assertThat(result.optionalCursor("cursor", _ -> 1), is(Optional.empty()));
+            assertThrows(IllegalStateException.class, () -> result.optionalCursor("cursor", _ -> 1));
+            assertThrows(IllegalStateException.class, () -> result.cursor("cursor", _ -> 1));
+        });
         assertThrows(IllegalArgumentException.class, () -> client.create("{call routine(?)}").call()
                 .out("cursor", 1, JDBCType.REF_CURSOR).consume(result -> result.cursor("cursor", _ -> 1).list()));
     }
@@ -1229,17 +1233,46 @@ class JdbcCallTest {
     void rejectsInvalidReturnsWhilePreparingDefinitions() throws Exception {
         String mixed = "{? = call routine(:input)}";
         for (boolean namedOnly : new boolean[] {false, true}) {
-            IllegalArgumentException failure = assertThrows(IllegalArgumentException.class,
-                    () -> GeneratedJdbcData.prepareStatement(client, mixed, List.of("return", "input"), namedOnly),
-                    "namedOnly=" + namedOnly);
-            assertThat("namedOnly=" + namedOnly, failure.getMessage(), containsString("requires CALL execution"));
+            for (String sql : List.of("{? = call routine(?)}", mixed, "/* ? :hidden */ {? = call routine(?)}",
+                                      "-- ? :hidden\n{? = call routine(?)}")) {
+                String scenario = "namedOnly=" + namedOnly + ", sql=" + sql;
+                IllegalArgumentException failure = assertThrows(IllegalArgumentException.class,
+                        () -> GeneratedJdbcData.prepareStatement(client, sql, List.of("return", "input"), namedOnly),
+                        scenario);
+                assertThat(scenario, failure.getMessage(), is("A leading callable return requires CALL execution."));
+            }
         }
         assertThrows(IllegalArgumentException.class,
                 () -> GeneratedJdbcData.prepareCall(client, "{ :value=call routine(:input)}",
                                                     List.of("value", "input"), true, false));
         assertThrows(IllegalArgumentException.class, () -> client.prepare("{:value = call routine(:input)}"));
         client.prepare(mixed, List.of("return", "input")).get().bind("input", 7).call().returns(JDBCType.INTEGER);
+        client.prepare("{? = call routine(?)}", List.of("return", "input"))
+                .get().bind(2, 7).call().returns(JDBCType.INTEGER);
+        GeneratedJdbcData.prepareStatement(client, "SELECT routine(?)", List.of("input"), false).get().bind(1, 7);
         verify(source, never()).getConnection();
+    }
+
+    @Test
+    void rejectsOrdinaryReturnsBeforeDelegation() {
+        JdbcClient alternate = mock(JdbcClient.class);
+        for (String prefix : List.of("", "/* ? :hidden */ ", "-- ? :hidden\n")) {
+            String sql = prefix + "{? = call routine(?)}";
+            IllegalArgumentException failure = assertThrows(IllegalArgumentException.class,
+                    () -> GeneratedJdbcData.prepareStatement(alternate, sql, List.of("return", "input"), false), sql);
+            assertThat(sql, failure.getMessage(), is("A leading callable return requires CALL execution."));
+            assertThrows(UnsupportedOperationException.class,
+                    () -> GeneratedJdbcData.prepareStatement(alternate, sql, List.of("return", "input"), true), sql);
+        }
+        assertThrows(NullPointerException.class,
+                () -> GeneratedJdbcData.prepareStatement(alternate, "{? = call routine(?)}", null, true));
+        verifyNoInteractions(alternate);
+
+        Supplier<JdbcClient.Statement> expected = () -> mock(JdbcClient.Statement.class);
+        when(alternate.prepare("SELECT routine(?)", List.of("input"))).thenReturn(expected);
+        assertThat(GeneratedJdbcData.prepareStatement(alternate, "SELECT routine(?)", List.of("input"), false),
+                   sameInstance(expected));
+        verify(alternate).prepare("SELECT routine(?)", List.of("input"));
     }
 
     @Test
