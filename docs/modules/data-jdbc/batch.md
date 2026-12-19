@@ -283,23 +283,31 @@ try {
 }
 ```
 
-`JdbcBatchException` extends `DataException`. Helidon throws it for runtime failures
+`JdbcBatchException` extends `DataException`. Helidon throws it for nonfatal failures
 during JDBC acquisition, preparation, binding, execution, or cleanup, and for invalid
 driver counts. The result contains one entry per captured item. It preserves earlier
 outcomes and any attributable counts from the failing submission, including counts
 for items that succeeded after the driver encountered a failure. Helidon stops further
-submissions and marks items with no reliable counts `NOT_REPORTED`. If cleanup fails
-after successful execution, the exception still contains the successful entries.
+submissions and marks items with no reliable counts `NOT_REPORTED`. A nonfatal cleanup
+failure after successful execution still produces an exception with the successful entries.
 
 The exception preserves supported SQLSTATE and vendor-code diagnostics while excluding
 SQL, bound values, credentials, and raw driver messages. Source traversal and application
 binder failures propagate unchanged before batch JDBC work and are not automatically
-redacted. An `Error` follows the existing cleanup and exception precedence rules. See
+redacted. See
 [Errors and JDBC Warnings](data-jdbc.md#errors-and-jdbc-warnings) for shared diagnostic rules.
 
-A transaction boundary can wrap a batch failure in `TxException`. Follow the cause
-chain to find the batch result. Check the transaction outcome before treating a
-reported success as committed.
+During batch JDBC work and cleanup, the first `Error` takes precedence over nonfatal
+failures. For example, if execution throws an `SQLException` and statement cleanup then
+throws an `Error`, Helidon propagates the `Error` with the sanitized execution failure
+attached as a suppressed exception. It still attempts the remaining resource releases.
+Batch execution does not wrap the `Error` in `JdbcBatchException` or expose a `BatchResult`
+on this path. Ordinary query, update, and generated-key operations instead keep an existing
+SQL execution failure primary when cleanup subsequently throws an `Error`.
+
+If a transaction boundary wraps a `JdbcBatchException` in `TxException`, follow the
+cause chain to find the batch exception and its result. Check the transaction outcome
+before treating a reported success as committed.
 
 ## Transactions and Cleanup
 
