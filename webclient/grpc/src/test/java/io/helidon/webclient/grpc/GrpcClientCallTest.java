@@ -163,6 +163,8 @@ class GrpcClientCallTest {
                                                                   UploadResponse response) throws Exception {
         boolean unary = type == MethodDescriptor.MethodType.UNARY;
         boolean withMessage = response == UploadResponse.MESSAGE;
+        var demandIssued = new AtomicBoolean();
+        var deliveredBeforeDemand = new AtomicBoolean();
         var accepted = new CompletableFuture<Socket>();
         var resetSent = new CompletableFuture<Void>();
         var status = new CompletableFuture<Status>();
@@ -237,6 +239,9 @@ class GrpcClientCallTest {
                 call.start(new ClientCall.Listener<>() {
                     @Override
                     public void onMessage(String message) {
+                        if (!unary && !demandIssued.get()) {
+                            deliveredBeforeDemand.set(true);
+                        }
                         received.complete(message);
                     }
 
@@ -256,10 +261,12 @@ class GrpcClientCallTest {
                     assertThat("the completed response stops producer readiness", call.isReady(), is(false));
                     if (withMessage) {
                         assertThat("upload completion waits for response demand", status.isDone(), is(false));
+                        demandIssued.set(true);
                         call.request(1);
                     }
                 }
                 assertThat(status.get(5, TimeUnit.SECONDS).getCode(), is(Status.Code.PERMISSION_DENIED));
+                assertThat("No response message before request(1)", deliveredBeforeDemand.get(), is(false));
                 assertThat(received.getNow(null), is(withMessage ? "response" : null));
                 assertThat(trailersReceived.get(5, TimeUnit.SECONDS).get(marker), is("stopped"));
                 assertThat("the reset prevents additional request DATA", peer.get(5, TimeUnit.SECONDS),
