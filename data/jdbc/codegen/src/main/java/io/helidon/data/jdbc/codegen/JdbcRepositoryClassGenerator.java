@@ -37,6 +37,8 @@ import io.helidon.data.codegen.common.RepositoryInfo;
  */
 final class JdbcRepositoryClassGenerator {
 
+    static final List<TypeName> CONFIGURATION_QUALIFIER_TYPES = List.of(JdbcCodegenTypes.CONFIG, TypeNames.LIST);
+
     /**
      * Prevents construction of the generator utility.
      */
@@ -81,6 +83,7 @@ final class JdbcRepositoryClassGenerator {
         JdbcMethodGenerator.generate(codegenContext,
                                      roundContext,
                                      repositoryInfo,
+                                     className,
                                      classModel);
     }
 
@@ -93,11 +96,13 @@ final class JdbcRepositoryClassGenerator {
      * @param repositoryInfo The metadata describes the repository contract.
      * @param mapperDependencies The dependencies identify the statically typed mapper services.
      * @param plans The plans describe the validated repository methods.
+     * @param support The support resolves calls and constants hidden by inherited names.
      */
     static void generateConstructor(ClassModel.Builder classModel,
                                     RepositoryInfo repositoryInfo,
                                     Iterable<JdbcMethodGenerator.MapperDependency> mapperDependencies,
-                                    List<JdbcMethodPlan> plans) {
+                                    List<JdbcMethodPlan> plans,
+                                    JdbcBatchSupport support) {
         Constructor.Builder constructor = Constructor.builder()
                 .accessModifier(AccessModifier.PACKAGE_PRIVATE);
         Annotation provider = Annotation.builder()
@@ -150,6 +155,8 @@ final class JdbcRepositoryClassGenerator {
         }
         if (plans.stream().anyMatch(plan -> plan.reference() != null)) {
             constructor.addParameter(Parameter.builder().name("config").type(JdbcCodegenTypes.CONFIG).build());
+            TypeName configOwner = support.owner(JdbcCodegenTypes.CONFIG);
+            String configValue = configOwner.equals(JdbcCodegenTypes.CONFIG) ? ".Type.VALUE" : ".CONFIG_VALUE";
             // Mapper parameter names include a mapper suffix, so these lookup locals cannot collide with them.
             String sqlName = JdbcCodegenConstants.GENERATED_VARIABLE_PREFIX + "sql";
             String nodeName = JdbcCodegenConstants.GENERATED_VARIABLE_PREFIX + "sqlNode";
@@ -166,8 +173,8 @@ final class JdbcRepositoryClassGenerator {
                         .addContent(JdbcCodegenTypes.CONFIG).addContent(" ").addContent(nodeName)
                         .addContent(" = config.get(").addContentLiteral(reference.key()).addContentLine(");")
                         .addContent("if (").addContent(nodeName).addContent(".exists() && ")
-                        .addContent(nodeName).addContent(".type() != ").addContent(JdbcCodegenTypes.CONFIG)
-                        .addContentLine(".Type.VALUE) {")
+                        .addContent(nodeName).addContent(".type() != ").addContent(configOwner)
+                        .addContentLine(configValue + ") {")
                         .addContent("throw new ").addContent(JdbcCodegenTypes.DATA_EXCEPTION)
                         .addContentLine("(\"The configured SQL must be a scalar value.\");")
                         .addContentLine("}")
@@ -185,23 +192,38 @@ final class JdbcRepositoryClassGenerator {
                         .addContentLine("}")
                         .addContent("this.").addContent(plan.sqlFieldName()).addContent(" = ");
                 // Any parameter alias requires named SQL for the whole method input contract.
-                if (plan.method().parameterArguments().stream()
+                boolean batch = plan.operation() == JdbcMethodPlan.Operation.BATCH;
+                if (batch) {
+                    constructor.addContent(support.owner(JdbcCodegenTypes.GENERATED_JDBC_DATA)).addContent(".prepareBatch(")
+                            .addContent(JdbcCodegenConstants.JDBC_CLIENT_NAME).addContent(", ");
+                } else if (plan.method().parameterArguments().stream()
                         .anyMatch(parameter -> parameter.hasAnnotation(JdbcCodegenTypes.DATA_PARAM))) {
-                    constructor.addContent(JdbcCodegenTypes.GENERATED_JDBC_DATA).addContent(".prepareNamed(")
+                    constructor.addContent(support.owner(JdbcCodegenTypes.GENERATED_JDBC_DATA)).addContent(".prepareNamed(")
                             .addContent(JdbcCodegenConstants.JDBC_CLIENT_NAME).addContent(", ");
                 } else {
                     constructor.addContent(JdbcCodegenConstants.JDBC_CLIENT_NAME).addContent(".prepare(");
                 }
-                constructor.addContent(sqlName).addContent(", ").addContent(List.class).addContent(".of(");
+                constructor.addContent(sqlName).addContent(", ");
+                if (batch) {
+                    constructor.addContent(String.valueOf(plan.batchPlan().values().size())).addContent(", ");
+                }
+                constructor.addContent(support.owner(TypeNames.LIST)).addContent(".of(");
                 boolean first = true;
-                for (JdbcSqlParameterPlan.Bind bind : plan.parameterPlan().binds()) {
+                List<String> inputNames = batch ? plan.batchPlan().inputNames()
+                        : plan.parameterPlan().binds().stream()
+                                .map(bind -> JdbcSqlParameterPlan.effectiveName(bind.parameter())).toList();
+                for (String inputName : inputNames) {
                     if (!first) {
                         constructor.addContent(", ");
                     }
-                    constructor.addContentLiteral(JdbcSqlParameterPlan.effectiveName(bind.parameter()));
+                    constructor.addContentLiteral(inputName);
                     first = false;
                 }
-                constructor.addContentLine("));").addContentLine("}");
+                constructor.addContent(")");
+                if (batch) {
+                    constructor.addContent(", " + plan.batchPlan().namedOnly());
+                }
+                constructor.addContentLine(");").addContentLine("}");
             }
         }
         classModel.addConstructor(constructor);

@@ -102,6 +102,44 @@ public final class GeneratedJdbcData {
     }
 
     /**
+     * Prepares a reusable statement definition for a generated batch that uses configured SQL.
+     * Count inputs in method parameter order. A scalar source or constant contributes one input. A flat record source
+     * contributes its components in declaration order.
+     * <p>
+     * For named SQL, supply one unique name per input in that order. Names use Java identifier characters.
+     * The SQL must use every supplied name and can repeat markers for the same input. Positional SQL requires
+     * one marker per input in order and accepts an empty name list. When {@code namedOnly} is true, a nonempty
+     * name list and named SQL are required. Otherwise, zero inputs allow SQL without markers.
+     * <p>
+     * The Helidon JDBC provider scans and validates SQL once before acquiring any JDBC resources. It copies the input
+     * names into an immutable definition. The supplier creates fresh statements without rescanning SQL, rereading
+     * configuration, or capturing a transaction context. The bridge checks reference arguments before rejecting
+     * clients from other providers and makes no calls to those clients.
+     *
+     * @param client The client from the Helidon JDBC provider owns execution.
+     * @param sql The SQL defines the resolved prepared DML statement.
+     * @param inputCount The count covers all scalar inputs for one batch item.
+     * @param inputNames The list contains every known, unique input name or is empty.
+     * @param namedOnly The flag requires named markers when true.
+     * @return The shareable supplier creates fresh statements with independent bindings.
+     * @throws NullPointerException The client, SQL, name list, or a list entry is null.
+     * @throws IllegalArgumentException The input count, input names, SQL, marker style, or marker coverage is invalid.
+     * @throws UnsupportedOperationException The client is not from the Helidon JDBC provider.
+     */
+    @Api.Since("28.0.0")
+    public static Supplier<Statement> prepareBatch(JdbcClient client, String sql, int inputCount,
+                                                    List<String> inputNames, boolean namedOnly) {
+        Objects.requireNonNull(client, "The JDBC client must not be null.");
+        Objects.requireNonNull(sql, "The SQL statement must not be null.");
+        Objects.requireNonNull(inputNames, "The input names must not be null.");
+        inputNames.forEach(name -> Objects.requireNonNull(name, "The input name must not be null."));
+        if (client instanceof JdbcClientImpl clientImpl) {
+            return clientImpl.prepareBatch(sql, inputCount, inputNames, namedOnly);
+        }
+        throw new UnsupportedOperationException("Configured batch preparation requires a client from the Helidon JDBC provider.");
+    }
+
+    /**
      * Binds SQL {@code NULL} for a generated declarative repository.
      * <p>
      * This method accepts only a statement created by Helidon's JDBC provider.
