@@ -1086,13 +1086,18 @@ routing.error(ForbiddenException.class, (req, res, original) -> {
 });
 ```
 
-By default, the direct handler receives an empty message for the replacement exception.
-With `error-handling.include-entity` enabled, it receives the replacement's message
-(`"Not found"` in this example).
+WebServer applies default error handling to the replacement without invoking
+another registered error handler. In this example, the direct handler
+receives an empty string by default.
+With `error-handling.include-entity` enabled, it receives `"Not found"`.
 
-The replacement uses default error handling
-without invoking another registered error handler. Rethrowing the original exception
-uses default error handling for that exception. A `CloseConnectionException` propagates
+If the error handler throws a `BadRequestException`, WebServer delegates the
+400 response to the transport. An enclosing filter's `finally` block can run
+before the transport writes the response. With `error-handling.include-entity`
+disabled, the HTTP/1.1 and HTTP/2 direct handlers receive `null` as the message.
+
+Rethrowing the original exception uses default error handling for that
+exception. A `CloseConnectionException` propagates
 to the transport. Other exceptions from the error handler fall back to the original failure.
 
 ### Default Error Handling
