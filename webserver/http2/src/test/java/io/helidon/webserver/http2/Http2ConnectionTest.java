@@ -1402,6 +1402,44 @@ class Http2ConnectionTest {
     }
 
     @Test
+    void invalidWindowUpdatesOnSparseStreamsTriggerGoAway() {
+        record Frame(Http2FrameType type, int streamId, Http2ErrorCode code) {
+        }
+
+        int first = 1_000_001;
+        int second = 1_010_001;
+        Queue<byte[]> input = new ConcurrentLinkedQueue<>();
+        input.add(uploadHeadersFrame(first, false));
+        input.add(frameBytes(new Http2WindowUpdate(0).toFrameData(null, first, Http2Flag.NoFlags.create())));
+        input.add(uploadHeadersFrame(second, false));
+        input.add(frameBytes(new Http2WindowUpdate(Integer.MAX_VALUE)
+                                     .toFrameData(null, second, Http2Flag.NoFlags.create())));
+
+        ConnectionContext ctx = runnableConnectionContext(input);
+        // Keep both requests open until the dispatcher processes their respective WINDOW_UPDATE frames.
+        when(ctx.executor()).thenReturn(mock(ExecutorService.class));
+        List<Frame> frames = new ArrayList<>();
+        DataWriter writer = ctx.dataWriter();
+        doAnswer(invocation -> {
+            BufferData data = invocation.<BufferData>getArgument(0).copy();
+            Http2FrameHeader header = Http2FrameHeader.create(data);
+            if (header.type() == Http2FrameType.RST_STREAM) {
+                frames.add(new Frame(header.type(), header.streamId(), Http2RstStream.create(data).errorCode()));
+            } else if (header.type() == Http2FrameType.GO_AWAY) {
+                frames.add(new Frame(header.type(), header.streamId(), Http2GoAway.create(data).errorCode()));
+            }
+            return null;
+        }).when(writer).writeNow(any(BufferData.class));
+
+        Http2Config config = Http2Config.builder().maxRapidResets(1).build();
+        var connection = new Http2Connection(ctx, config, List.of());
+        assertThrows(CloseConnectionException.class, () -> connection.handle(FixedLimit.create()));
+        assertThat(frames, contains(new Frame(Http2FrameType.RST_STREAM, first, Http2ErrorCode.PROTOCOL),
+                                    new Frame(Http2FrameType.RST_STREAM, second, Http2ErrorCode.FLOW_CONTROL),
+                                    new Frame(Http2FrameType.GO_AWAY, 0, Http2ErrorCode.ENHANCE_YOUR_CALM)));
+    }
+
+    @Test
     void madeYouResetClosesWhenThresholdIsExceeded() {
         DataWriter writer = mock(DataWriter.class);
         Http2Config config = Http2Config.builder()
