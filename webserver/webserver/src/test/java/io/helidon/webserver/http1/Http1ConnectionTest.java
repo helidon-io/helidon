@@ -89,6 +89,7 @@ import static org.hamcrest.CoreMatchers.containsString;
 import static org.hamcrest.CoreMatchers.endsWith;
 import static org.hamcrest.CoreMatchers.instanceOf;
 import static org.hamcrest.CoreMatchers.is;
+import static org.hamcrest.CoreMatchers.not;
 import static org.hamcrest.CoreMatchers.sameInstance;
 import static org.hamcrest.MatcherAssert.assertThat;
 import static org.junit.jupiter.api.Assertions.assertAll;
@@ -192,6 +193,18 @@ class Http1ConnectionTest {
     }
 
     @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void consumedContinueRequestPreservesPipelinedRequest(boolean chunked) throws InterruptedException {
+        // The client has stopped waiting for 100 Continue and sent the body followed by its next request.
+        String framing = chunked ? "Transfer-Encoding: chunked\r\n" : "Content-Length: 4\r\n";
+        String body = chunked ? "4\r\ndata\r\n0\r\nX-Result: done\r\n\r\n" : "data";
+        String response = assertRejectedBodyCleanup(framing + "Expect: 100-continue\r\n", body, true, false, "filter-consume");
+        assertThat(response, not(containsString("HTTP/1.1 100 Continue")));
+        assertThat(response, containsString("HTTP/1.1 200 OK"));
+        assertThat(response, endsWith("\r\n\r\nnext"));
+    }
+
+    @ParameterizedTest
     @CsvSource({"4, 4, send, true", "512, 2, send, false", "4, 4, read, true", "8193, 8193, read, true"})
     void applicationWrittenRejectionUsesBufferedCleanupAfterRouting(int declaredBytes,
                                                                    int bufferedBytes,
@@ -249,6 +262,7 @@ class Http1ConnectionTest {
                                                     String expectedBody) throws InterruptedException {
         String nextRequest = "GET /next HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n";
         boolean applicationResponse = handlerOutcome.startsWith("application-");
+        boolean consumeInFilter = handlerOutcome.equals("filter-consume");
         byte[] bytes = ("POST /reject HTTP/1.1\r\nHost: localhost\r\n" + framing + "\r\n" + body
                 + (reusable || applicationResponse ? nextRequest : "")).getBytes(StandardCharsets.US_ASCII);
         var source = new AtomicReference<>(bytes);
@@ -280,6 +294,10 @@ class Http1ConnectionTest {
         } else {
             routing.addFilter((chain, request, _) -> {
                 if (request.prologue().method() == Method.POST) {
+                    if (consumeInFilter) {
+                        request.content().consume();
+                        assertThat("Filter consumed the request body", request.content().consumed(), is(true));
+                    }
                     throw new ForbiddenException("Rejected by filter");
                 }
                 chain.proceed();
@@ -289,7 +307,7 @@ class Http1ConnectionTest {
             nextRequests.incrementAndGet();
             response.send("next".getBytes(StandardCharsets.US_ASCII));
         });
-        boolean customErrorHandler = !applicationResponse && !handlerOutcome.equals("default");
+        boolean customErrorHandler = !applicationResponse && !consumeInFilter && !handlerOutcome.equals("default");
         if (customErrorHandler) {
             routing.error(ForbiddenException.class, (request, response, failure) -> {
                 handlerInvocations.incrementAndGet();

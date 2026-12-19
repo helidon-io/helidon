@@ -95,11 +95,12 @@ final class Http1ServerRequestWithEntity extends Http1ServerRequest {
     @Override
     public boolean discardEntity() {
         entityDiscarded = true;
-        if (!continueSent) {
-            connection.reset();
-            return connection.discardEntity(false);
+        // An explicit consume can finish the body without sending a deferred 100 Continue.
+        if (continueSent || (entity.isLoaded() && entity.get().consumed())) {
+            return connection.discardEntity(true);
         }
-        return connection.discardEntity(true);
+        connection.reset();
+        return connection.discardEntity(false);
     }
 
     @Override
