@@ -16,12 +16,16 @@
 
 package io.helidon.declarative.codegen.messaging;
 
+import java.nio.charset.StandardCharsets;
+import java.security.MessageDigest;
+import java.security.NoSuchAlgorithmException;
 import java.time.Duration;
 import java.time.format.DateTimeParseException;
 import java.util.ArrayList;
 import java.util.Collection;
 import java.util.HashMap;
 import java.util.HashSet;
+import java.util.HexFormat;
 import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
 import java.util.List;
@@ -43,13 +47,14 @@ import io.helidon.common.types.TypeName;
 import io.helidon.common.types.TypeNames;
 import io.helidon.common.types.TypedElementInfo;
 import io.helidon.declarative.codegen.DeclarativeTypes;
-import io.helidon.declarative.codegen.DeclarativeUtils;
 import io.helidon.service.codegen.RegistryCodegenContext;
 import io.helidon.service.codegen.RegistryRoundContext;
 import io.helidon.service.codegen.ServiceCodegenTypes;
 import io.helidon.service.codegen.spi.RegistryCodegenExtension;
 
 class MessagingExtension implements RegistryCodegenExtension {
+    // Service codegen appends "__ServiceDescriptor" and javac may add nested-class suffixes.
+    private static final int MAX_GENERATED_CLASS_NAME_UTF8_BYTES = 200;
     private static final TypeName GENERATOR = TypeName.create(MessagingExtension.class);
 
     private final RegistryCodegenContext ctx;
@@ -1511,7 +1516,48 @@ class MessagingExtension implements RegistryCodegenExtension {
 
     private static String generatedClassName(TypeName serviceType, String marker, String identity) {
         String ownerName = serviceType.classNameWithEnclosingNames().replace('.', '_');
-        return DeclarativeUtils.generatedClassName(ownerName, marker, identity);
+        String suffix = marker + stableIdentifier(identity);
+        int ownerPrefixBytes = MAX_GENERATED_CLASS_NAME_UTF8_BYTES
+                - suffix.getBytes(StandardCharsets.UTF_8).length;
+        return utf8Prefix(ownerName, ownerPrefixBytes) + suffix;
+    }
+
+    private static String utf8Prefix(String value, int maxBytes) {
+        int byteCount = 0;
+        int end = 0;
+        while (end < value.length()) {
+            int codePoint = value.codePointAt(end);
+            int codePointBytes = utf8Length(codePoint);
+            if (byteCount + codePointBytes > maxBytes) {
+                break;
+            }
+            byteCount += codePointBytes;
+            end += Character.charCount(codePoint);
+        }
+        return value.substring(0, end);
+    }
+
+    private static int utf8Length(int codePoint) {
+        if (codePoint <= 0x7F) {
+            return 1;
+        }
+        if (codePoint <= 0x7FF) {
+            return 2;
+        }
+        if (codePoint <= 0xFFFF) {
+            return 3;
+        }
+        return 4;
+    }
+
+    private static String stableIdentifier(String value) {
+        try {
+            byte[] digest = MessageDigest.getInstance("SHA-256")
+                    .digest(value.getBytes(StandardCharsets.UTF_8));
+            return HexFormat.of().formatHex(digest);
+        } catch (NoSuchAlgorithmException e) {
+            throw new IllegalStateException("SHA-256 is not available", e);
+        }
     }
 
     private String handlerId(TypeInfo typeInfo, TypedElementInfo element) {

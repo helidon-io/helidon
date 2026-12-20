@@ -18,7 +18,6 @@ package io.helidon.declarative.codegen;
 
 import java.io.IOException;
 import java.nio.file.Files;
-import java.nio.file.Path;
 import java.util.List;
 
 import io.helidon.builder.api.Prototype;
@@ -45,8 +44,6 @@ import static org.hamcrest.CoreMatchers.containsString;
 import static org.hamcrest.CoreMatchers.is;
 import static org.hamcrest.CoreMatchers.not;
 import static org.hamcrest.MatcherAssert.assertThat;
-import static org.hamcrest.Matchers.empty;
-import static org.hamcrest.Matchers.hasSize;
 
 class FactoryProvidedContractAnnotationsCodegenTest {
     private static final List<Class<?>> CLASSPATH = List.of(
@@ -98,9 +95,7 @@ class FactoryProvidedContractAnnotationsCodegenTest {
         String diagnostics = String.join("\n", result.diagnostics());
         assertThat(diagnostics, result.success(), is(true));
 
-        List<Path> interceptors = retryInterceptors(result.sourceOutput());
-        assertThat(interceptors, hasSize(1));
-        String generated = Files.readString(interceptors.getFirst());
+        String generated = Files.readString(result.sourceOutput().resolve("com/example/RetriedService_value__Retry.java"));
         assertThat(generated, containsString("RetryConfig.builder()"));
         assertThat(generated, containsString(".jitterFactor(0.2)"));
         assertThat(generated, containsString(".maxDelay(Duration.parse(\"PT5S\"))"));
@@ -145,7 +140,8 @@ class FactoryProvidedContractAnnotationsCodegenTest {
 
         String diagnostics = String.join("\n", result.diagnostics());
         assertThat(diagnostics, result.success(), is(true));
-        assertThat(retryInterceptors(result.sourceOutput()), is(empty()));
+        assertThat(Files.exists(result.sourceOutput().resolve("com/example/ProvidedFtApiSupplier_value__Retry.java")),
+                   is(false));
     }
 
     @Test
@@ -231,12 +227,5 @@ class FactoryProvidedContractAnnotationsCodegenTest {
         assertThat(diagnostics, result.success(), is(true));
         assertThat(Files.exists(result.sourceOutput().resolve("com/example/ProvidedTracingApiSupplier__TracedInterceptor.java")),
                    is(false));
-    }
-
-    private static List<Path> retryInterceptors(Path sourceOutput) throws IOException {
-        try (var files = Files.list(sourceOutput.resolve("com/example"))) {
-            return files.filter(file -> file.getFileName().toString().matches(".*__Retry(_[0-9a-f]+)?\\.java"))
-                    .toList();
-        }
     }
 }

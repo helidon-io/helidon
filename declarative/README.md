@@ -23,11 +23,11 @@ Rules for Helidon Declarative:
    annotations. Foundational generators, such as Service Registry, builders, JSON binding, and Data, live in their own modules.
 4. It is forbidden to use reflection in any declarative feature; if reflection seems to be needed, replace it with code-generated
    type (example: fault tolerance fallback needs to invoke a fallback method, as this would require reflection, there is a
-   generated type such as `GreetEndpoint_failingFallback__Fallback_<hash>` that is named with the unique identification of the method it
+   generated type such as `GreetEndpoint_failingFallback__Fallback` that is named with the unique identification of the method it
    is generated for, and has the required code generated, the interceptor for fallback then looks it up at runtime to correctly
    handle invocation)
 5. If there is a good reason the user may want to use a custom named service implementation, provide a way to inject it (see Retry
-   generated code for named retries, such as `GreetEndpoint_retriable__Retry_<hash>.java`)
+   generated code for named retries, such as `GreetEndpoint_retriable__Retry.java`)
 6. Integrate feature services and their lifecycle with the Service Registry. Configuration and annotation overrides are
    feature-specific; there is no universal configuration override for every annotation property.
 
@@ -515,18 +515,19 @@ Configuration override for annotation values is currently not supported.
 
 ### Implementation
 
-Helidon computes `<hash>` from the fully qualified declaring type and method signature using SHA-256.
-Overloaded methods have distinct hashes, and the names stay stable when the processing order changes.
+When methods in the same processing round produce the same interceptor name, including after truncation, Helidon sorts
+them by fully qualified signature. The first keeps the base name (for example, `Catalog_value__Retry`). Subsequent names
+receive a numeric suffix (`Catalog_value__Retry_1`, `Catalog_value__Retry_2`, and so on). Earlier rounds keep their indexes.
 
 #### Fallback
 
-An element interceptor class `ClassName_methodName__Fallback_<hash>` is generated for each `@Ft.Fallback` annotated method.
+An element interceptor class `ClassName_methodName__Fallback` is generated for each `@Ft.Fallback` annotated method.
 The generated type implements the fallback functionality without the use of reflection. The `fallback` method decides whether to
 re-throw the exception (if it should be skipped), or calls the fallback method (if it should be applied).
 
 #### Async
 
-An element interceptor class `ClassName_methodName__Async_<hash>` is generated for each `@Ft.Async` annotated method.
+An element interceptor class `ClassName_methodName__Async` is generated for each `@Ft.Async` annotated method.
 The `Async` instance can be named - in this case the generated code tries to get a named instance from the registry and use it. If
 not available, a new async is produced.
 The `ExecutorService` used with produced async can be named - in this case the generated code tries to get a named executor from
@@ -534,26 +535,25 @@ the service registry and use it. If not available, no executor is explicitly con
 
 #### Retry
 
-An element interceptor class `ClassName_methodName__Retry_<hash>` is generated for each `@Ft.Retry` annotated method.
+An element interceptor class `ClassName_methodName__Retry` is generated for each `@Ft.Retry` annotated method.
 The `Retry` instance can be named - in this case the generated code tries to get a named instance from the registry and use it. If
 not available, a new retry instance is produced from annotation properties.
 
 #### Timeout
 
-An element interceptor class `ClassName_methodName__Timeout_<hash>` is generated for each `@Ft.Timeout` annotated method.
+An element interceptor class `ClassName_methodName__Timeout` is generated for each `@Ft.Timeout` annotated method.
 The `Timeout` instance can be named - in this case the generated code tries to get a named instance from the registry and use it.
 If not available, a new timeout instance is produced from annotation properties.
 
 #### Bulkhead
 
-An element interceptor class `ClassName_methodName__Bulkhead_<hash>` is generated for each `@Ft.Bulkhead` annotated method.
+An element interceptor class `ClassName_methodName__Bulkhead` is generated for each `@Ft.Bulkhead` annotated method.
 The `Bulkhead` instance can be named - in this case the generated code tries to get a named instance from the registry and use it.
 If not available, a new bulkhead instance is produced from annotation properties.
 
 #### Circuit Breaker
 
-An element interceptor class `ClassName_methodName__CircuitBreaker_<hash>` is generated for each `@Ft.CircuitBreaker`
-annotated method.
+An element interceptor class `ClassName_methodName__CircuitBreaker` is generated for each `@Ft.CircuitBreaker` annotated method.
 The `CircuitBreaker` instance can be named - in this case the generated code tries to get a named instance from the registry and
 use it. If not available, a new circuit breaker instance is produced from annotation properties.
 

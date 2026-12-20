@@ -17,13 +17,9 @@
 package io.helidon.declarative.codegen.faulttolerance;
 
 import java.io.IOException;
-import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
-import java.util.ArrayList;
-import java.util.LinkedHashMap;
 import java.util.List;
-import java.util.Map;
 
 import io.helidon.builder.api.Prototype;
 import io.helidon.codegen.apt.AptProcessor;
@@ -36,127 +32,98 @@ import io.helidon.service.registry.Service;
 
 import org.junit.jupiter.api.Test;
 
+import static org.hamcrest.CoreMatchers.containsString;
 import static org.hamcrest.CoreMatchers.is;
-import static org.hamcrest.CoreMatchers.not;
 import static org.hamcrest.MatcherAssert.assertThat;
-import static org.hamcrest.Matchers.hasSize;
-import static org.hamcrest.Matchers.lessThanOrEqualTo;
 
 class FtInterceptorNameCodegenTest {
-    private static final String RETRIED_METHOD = """
-            @Ft.Retry(calls = 2)
-            String value() {
-                return "value";
-            }
-            """;
-
     @Test
-    void namesAreStableWhenServicesCompileTogetherOrSeparately() throws IOException {
-        var services = new LinkedHashMap<String, String>();
-        services.put("Catalog", RETRIED_METHOD);
-        services.put("Inventory", RETRIED_METHOD);
+    void overloadsAreNumberedBySignatureWithinEachService() throws IOException {
+        Path generated = compile("""
+                @Service.Singleton
+                class Catalog {
+                    @Ft.Retry
+                    @Ft.Timeout(time = "PT1S")
+                    String value(String argument) {
+                        return argument;
+                    }
 
-        Path together = compile(services);
-        Path reversed = compile(services.reversed());
-        for (String service : services.keySet()) {
-            Path alone = compile(Map.of(service, RETRIED_METHOD));
-            String target = service + ".value()";
-            String name = interceptorName(alone, "Retry", target);
-            assertThat(interceptorName(together, "Retry", target), is(name));
-            assertThat(interceptorName(reversed, "Retry", target), is(name));
-        }
-    }
+                    @Ft.Retry
+                    String value(int argument) {
+                        return Integer.toString(argument);
+                    }
 
-    @Test
-    void overloadsKeepTheirNamesWhenMethodsAreReorderedOrAdded() throws IOException {
-        String overload = """
-                @Ft.Retry(calls = 3)
-                String value(String argument) {
-                    return argument;
+                    @Ft.Retry
+                    String name() {
+                        return "catalog";
+                    }
                 }
-                """;
-        String other = """
-                @Ft.Retry(calls = 2)
-                String other() {
-                    return "other";
-                }
-                """;
-        Path original = compile(Map.of("Catalog", RETRIED_METHOD + overload));
-        Path reordered = compile(Map.of("Catalog", other + overload + RETRIED_METHOD));
-
-        String noArgs = interceptorName(original, "Retry", "Catalog.value()");
-        String withArg = interceptorName(original, "Retry", "Catalog.value(java.lang.String)");
-        assertThat(withArg, not(is(noArgs)));
-        assertThat(interceptorName(reordered, "Retry", "Catalog.value()"), is(noArgs));
-        assertThat(interceptorName(reordered, "Retry", "Catalog.value(java.lang.String)"), is(withArg));
-    }
-
-    @Test
-    void annotationsOnTheSameMethodHaveDistinctNames() throws IOException {
-        Path original = compile(Map.of("Catalog", RETRIED_METHOD));
-        Path combined = compile(Map.of("Catalog", "@Ft.Timeout(time = \"PT1S\")\n" + RETRIED_METHOD));
-
-        String retry = interceptorName(original, "Retry", "Catalog.value()");
-        assertThat(interceptorName(combined, "Retry", "Catalog.value()"), is(retry));
-        assertThat(interceptorName(combined, "Timeout", "Catalog.value()"), not(is(retry)));
-    }
-
-    @Test
-    void longMethodNamesWithTheSameMultibytePrefixStayDistinct() throws IOException {
-        // Without truncation, both generated class filenames exceed 255 UTF-8 bytes.
-        String prefix = "read" + "界".repeat(80);
-        Path generated = compile(Map.of("Catalog", """
-                @Ft.Retry
-                String %1$sA() {
-                    return "a";
-                }
-                @Ft.Retry
-                String %1$sB() {
-                    return "b";
-                }
-                """.formatted(prefix)));
-
-        String first = interceptorName(generated, "Retry", "Catalog." + prefix + "A()");
-        String second = interceptorName(generated, "Retry", "Catalog." + prefix + "B()");
-        assertThat(first, not(is(second)));
-        for (String name : List.of(first, second)) {
-            assertThat(name, name.getBytes(StandardCharsets.UTF_8).length, lessThanOrEqualTo(255 - ".class".length()));
-        }
-    }
-
-    private static Path compile(Map<String, String> services) {
-        var compiler = TestCompiler.builder()
-                .currentRelease()
-                .addClasspath(List.of(Annotation.class, Config.class, Ft.class, Generated.class, Prototype.class, Service.class))
-                .addProcessor(AptProcessor::new);
-        services.forEach((name, methods) -> compiler.addSource(name + ".java", """
-                package com.example;
-
-                import io.helidon.faulttolerance.Ft;
-                import io.helidon.service.registry.Service;
 
                 @Service.Singleton
-                class %s {
-                %s
+                class Inventory {
+                    @Ft.Retry
+                    String value() {
+                        return "value";
+                    }
                 }
-                """.formatted(name, methods.indent(4).stripTrailing())));
-        var result = compiler.build().compile();
-        assertThat(String.join("\n", result.diagnostics()), result.success(), is(true));
-        return result.sourceOutput().resolve("com/example");
+                """);
+
+        assertThat(Files.readString(generated.resolve("Catalog_value__Retry.java")),
+                   containsString("@Service.Named(\"com.example.Catalog.value(int)\")"));
+        assertThat(Files.readString(generated.resolve("Catalog_value__Retry_1.java")),
+                   containsString("@Service.Named(\"com.example.Catalog.value(java.lang.String)\")"));
+        assertThat(Files.readString(generated.resolve("Catalog_value__Timeout.java")),
+                   containsString("@Service.Named(\"com.example.Catalog.value(java.lang.String)\")"));
+        assertThat(Files.readString(generated.resolve("Catalog_name__Retry.java")),
+                   containsString("@Service.Named(\"com.example.Catalog.name()\")"));
+        assertThat(Files.readString(generated.resolve("Inventory_value__Retry.java")),
+                   containsString("@Service.Named(\"com.example.Inventory.value()\")"));
     }
 
-    private static String interceptorName(Path generated, String annotation, String target) throws IOException {
-        String qualifier = "@Service.Named(\"com.example." + target + "\")";
-        List<String> names = new ArrayList<>();
-        try (var sources = Files.list(generated)) {
-            for (Path source : sources.toList()) {
-                String fileName = source.getFileName().toString();
-                if (fileName.contains("__" + annotation) && Files.readString(source).contains(qualifier)) {
-                    names.add(fileName.substring(0, fileName.length() - ".java".length()));
+    @Test
+    void methodsWithTheSameTruncatedPrefixAreNumberedBySignature() throws IOException {
+        String prefix = "read" + "界".repeat(80);
+        Path generated = compile("""
+                @Service.Singleton
+                class Catalog {
+                    @Ft.Retry
+                    String %1$sB() {
+                        return "b";
+                    }
+
+                    @Ft.Retry
+                    String %1$sA() {
+                        return "a";
+                    }
                 }
-            }
+                """.formatted(prefix));
+
+        try (var sources = Files.newDirectoryStream(generated, "Catalog_read*__Retry.java")) {
+            Path first = sources.iterator().next();
+            Path second = generated.resolve(first.getFileName().toString().replace(".java", "_1.java"));
+            assertThat(Files.readString(first),
+                       containsString("@Service.Named(\"com.example.Catalog." + prefix + "A()\")"));
+            assertThat(Files.readString(second),
+                       containsString("@Service.Named(\"com.example.Catalog." + prefix + "B()\")"));
         }
-        assertThat(annotation + " interceptor for " + target, names, hasSize(1));
-        return names.getFirst();
+    }
+
+    private static Path compile(String services) {
+        var result = TestCompiler.builder()
+                .currentRelease()
+                .addClasspath(List.of(Annotation.class, Config.class, Ft.class, Generated.class, Prototype.class, Service.class))
+                .addProcessor(AptProcessor::new)
+                .addSource("Catalog.java", """
+                        package com.example;
+
+                        import io.helidon.faulttolerance.Ft;
+                        import io.helidon.service.registry.Service;
+
+                        """ + services)
+                .build()
+                .compile();
+
+        assertThat(String.join("\n", result.diagnostics()), result.success(), is(true));
+        return result.sourceOutput().resolve("com/example");
     }
 }
