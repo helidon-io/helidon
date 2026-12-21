@@ -90,6 +90,9 @@ import static org.hamcrest.CoreMatchers.notNullValue;
 import static org.hamcrest.CoreMatchers.nullValue;
 import static org.hamcrest.MatcherAssert.assertThat;
 import static org.hamcrest.Matchers.greaterThan;
+import static org.mockito.Mockito.inOrder;
+import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.verifyNoMoreInteractions;
 
 @Timeout(15)
 class GrpcDisconnectTest {
@@ -527,6 +530,22 @@ class GrpcDisconnectTest {
             releaseBlocked.complete(null);
             server.stop();
         }
+    }
+
+    @Test
+    void gatedConnectionForwardsIdleWaitAndReadDemand() {
+        var delegate = mock(ConnectionContext.class);
+        var context = new GatedConnectionContext(delegate, mock(DataWriter.class));
+
+        context.awaitNextMessage();
+        context.readDemand(true);
+        context.readDemand(false);
+
+        var order = inOrder(delegate);
+        order.verify(delegate).awaitNextMessage();
+        order.verify(delegate).readDemand(true);
+        order.verify(delegate).readDemand(false);
+        verifyNoMoreInteractions(delegate);
     }
 
     @Test
