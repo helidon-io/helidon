@@ -265,10 +265,11 @@ class WriteTimeoutSocketTest {
             fixture.clock.set(10);
             fixture.tasks.getFirst().run();
             assertThat(fixture.tasks.size(), is(2));
-            verify(fixture.abort, never()).run();
+            verify(fixture.recordTimeout, never()).run();
 
             fixture.clock.set(11);
             fixture.tasks.get(1).run();
+            verify(fixture.recordTimeout).run();
 
             ExecutionException failure = assertThrows(ExecutionException.class,
                                                       () -> secondWrite.get(5, TimeUnit.SECONDS));
