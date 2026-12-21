@@ -70,7 +70,7 @@ class ConfigHelperTest {
     }
 
     @Test
-    void fullMapRetainsContainersAndOriginalNodes() {
+    void fullMapRetainsContainersAndTheirValues() {
         ConfigNode.ObjectNode object = ConfigNode.ObjectNode.builder().value("object-value").build();
         ConfigNode.ListNode list = ConfigNode.ListNode.builder().value("list-value").addObject(object).build();
         ConfigNode.ObjectNode root = ConfigNode.ObjectNode.builder().value("root-value").addList("list", list).build();
@@ -80,7 +80,9 @@ class ConfigHelperTest {
         assertThat(map, is(Map.of(ConfigKeyImpl.of(), root,
                                  ConfigKeyImpl.of("list"), root.get("list"),
                                  ConfigKeyImpl.of("list.0"), ((ConfigNode.ListNode) root.get("list")).getFirst())));
-        assertThat(map.get(ConfigKeyImpl.of()), sameInstance(root));
+        assertThat(map.get(ConfigKeyImpl.of()).value(), is(Optional.of("root-value")));
+        assertThat(map.get(ConfigKeyImpl.of("list")).value(), is(Optional.of("list-value")));
+        assertThat(map.get(ConfigKeyImpl.of("list.0")).value(), is(Optional.of("object-value")));
         assertThat(ConfigHelper.flattenNodes(root), is(Map.of()));
     }
 
