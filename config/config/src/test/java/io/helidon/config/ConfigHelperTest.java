@@ -55,6 +55,21 @@ class ConfigHelperTest {
     }
 
     @Test
+    void flattenNodesHandlesWideTrees() {
+        ConfigNode.ObjectNode.Builder settings = ConfigNode.ObjectNode.builder();
+        for (int i = 0; i < 10_000; i++) {
+            settings.addObject("setting-" + i, ConfigNode.ObjectNode.simple("value", "value-" + i));
+        }
+        ConfigNode.ObjectNode root = ConfigNode.ObjectNode.builder().addObject("settings", settings.build()).build();
+
+        Map<String, String> map = ConfigHelper.flattenNodes(root);
+
+        assertThat(map.size(), is(10_000));
+        assertThat(map.get("settings.setting-0.value"), is("value-0"));
+        assertThat(map.get("settings.setting-9999.value"), is("value-9999"));
+    }
+
+    @Test
     void fullMapRetainsContainersAndOriginalNodes() {
         ConfigNode.ObjectNode object = ConfigNode.ObjectNode.builder().value("object-value").build();
         ConfigNode.ListNode list = ConfigNode.ListNode.builder().value("list-value").addObject(object).build();
