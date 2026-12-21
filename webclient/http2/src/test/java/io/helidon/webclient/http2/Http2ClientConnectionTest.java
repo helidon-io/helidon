@@ -20,6 +20,7 @@ import java.io.ByteArrayInputStream;
 import java.io.FilterInputStream;
 import java.io.IOException;
 import java.io.InputStream;
+import java.io.SequenceInputStream;
 import java.io.UncheckedIOException;
 import java.net.InetAddress;
 import java.nio.charset.StandardCharsets;
@@ -3519,9 +3520,9 @@ class Http2ClientConnectionTest {
         }
     }
 
-    @ParameterizedTest(name = "independent replacement={0}")
-    @ValueSource(booleans = {false, true})
-    void queuedEndStreamProbesOnlyForwardedMultipartInput(boolean replacement) {
+    @ParameterizedTest
+    @EnumSource(MultipartInput.class)
+    void queuedEndStreamProbesOnlyForwardedMultipartInput(MultipartInput mode) {
         try (MockedConnectionTestContext test = new MockedConnectionTestContext()) {
             test.offerInbound(settingsFrame(1));
             Http2ClientConnection connection = test.createConnection(false);
@@ -3542,7 +3543,7 @@ class Http2ClientConnectionTest {
                 var callbacks = new AtomicInteger();
                 var closes = new AtomicInteger();
                 try (var response = publicResponse(test, stream, headers, completed,
-                                                   (input, _) -> multipartServiceInput(input, payload, replacement, closes))) {
+                                                   (input, _) -> multipartServiceInput(input, payload, mode, closes))) {
                     var copy = response.entity().copy(callbacks::incrementAndGet);
                     try (MultiPart parts = copy.as(MultiPart.class)) {
                         assertThat(parts.next().as(String.class), is("body"));
@@ -3550,11 +3551,12 @@ class Http2ClientConnectionTest {
                         assertThat(connection.handle(end.header(), end.data()), is(true));
                         assertThat(parts.hasNext(), is(false));
                         assertThat(completed.isDone(), is(true));
-                        assertThat(copy.consumed(), is(!replacement));
+                        assertThat("Final iteration closes the selected input", closes.get(), is(1));
+                        assertThat(copy.consumed(), is(mode == MultipartInput.FORWARDED));
                     }
                 }
                 assertThat(closes.get(), is(1));
-                assertThat(callbacks.get(), is(replacement ? 0 : 1));
+                assertThat(callbacks.get(), is(mode == MultipartInput.FORWARDED ? 1 : 0));
             } finally {
                 stream.close();
                 connection.close();
@@ -3564,23 +3566,32 @@ class Http2ClientConnectionTest {
 
     private static InputStream multipartServiceInput(InputStream input,
                                                      byte[] payload,
-                                                     boolean replacement,
+                                                     MultipartInput mode,
                                                      AtomicInteger closes) {
-        if (replacement) {
+        InputStream selected = input;
+        if (mode != MultipartInput.FORWARDED) {
             try {
                 byte[] prefetched = new byte[payload.length];
                 assertThat(input.readNBytes(prefetched, 0, prefetched.length), is(payload.length));
                 assertThat(prefetched, is(payload));
+                selected = mode == MultipartInput.REPLAYED
+                        ? new SequenceInputStream(new ByteArrayInputStream(prefetched), input)
+                        : new ByteArrayInputStream(payload);
             } catch (IOException e) {
                 throw new UncheckedIOException(e);
             }
         }
-        return new FilterInputStream(replacement ? new ByteArrayInputStream(payload) : input) {
+        return new FilterInputStream(selected) {
+            private int remaining = payload.length;
+
             @Override
             public int read(byte[] bytes, int offset, int length) throws IOException {
+                if (mode != MultipartInput.FORWARDED) {
+                    assertThat("Do not read past the prefetched MIME delimiter", remaining, is(greaterThan(0)));
+                }
                 int read = super.read(bytes, offset, length);
-                if (replacement) {
-                    assertThat("Do not read past the replacement MIME delimiter", read, is(greaterThan(0)));
+                if (read > 0) {
+                    remaining -= read;
                 }
                 return read;
             }
@@ -4673,6 +4684,12 @@ class Http2ClientConnectionTest {
             stream.close();
             connection.close();
         }
+    }
+
+    private enum MultipartInput {
+        FORWARDED,
+        REPLACED,
+        REPLAYED
     }
 
     private enum DeclaredLength {
