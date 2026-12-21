@@ -1354,8 +1354,7 @@ final class GenerateAbstractBuilder {
                 .toList();
 
         equalsMethod(classBuilder, ifaceName, hasSuper, equalityFields);
-        boolean shadowsJava = options.stream().anyMatch(it -> it.option().name().equals("java"));
-        hashCodeMethod(classBuilder, hasSuper, equalityFields, shadowsJava);
+        hashCodeMethod(classBuilder, hasSuper, equalityFields);
     }
 
     private static void equalsMethod(InnerClass.Builder classBuilder,
@@ -1436,8 +1435,7 @@ final class GenerateAbstractBuilder {
 
     private static void hashCodeMethod(InnerClass.Builder classBuilder,
                                        boolean hasSuper,
-                                       List<OptionHandler> equalityFields,
-                                       boolean shadowsJava) {
+                                       List<OptionHandler> equalityFields) {
         Method.Builder method = Method.builder()
                 .name("hashCode")
                 .returnType(TypeName.create(int.class))
@@ -1473,18 +1471,9 @@ final class GenerateAbstractBuilder {
                 }
                 method.addContentLine("int result = 1;");
                 for (OptionHandler field : ordinaryFields) {
-                    OptionInfo option = field.option();
                     method.addContent("result = 31 * result + ");
-                    // A field or a type in the blueprint package can shadow a wrapper's simple name.
-                    // If a field shadows the package name too, use the null-safe object form.
-                    if (option.declaredType().primitive() && !shadowsJava) {
-                        method.addContent(option.declaredType().boxed().fqName());
-                    } else {
-                        method.addContent(Objects.class);
-                    }
-                    method.addContent(".hashCode(this.")
-                            .addContent(option.name())
-                            .addContentLine(");");
+                    fieldHash(method, field.option());
+                    method.addContentLine(";");
                 }
                 method.addContent(hasSuper ? "return 31 * superHash + result" : "return result");
             }
@@ -1504,6 +1493,20 @@ final class GenerateAbstractBuilder {
         }
 
         classBuilder.addMethod(method);
+    }
+
+    private static void fieldHash(Method.Builder method, OptionInfo option) {
+        String field = "this." + option.name();
+        // A blueprint can shadow both a wrapper name and the java package. Emit the integral and
+        // boolean hash values directly. Keep the JDK's NaN and signed-zero handling for float and double.
+        switch (option.declaredType().fqName()) {
+            case "byte", "short", "char", "int" -> method.addContent(field);
+            case "long" -> method.addContent("(int) (" + field + " ^ (" + field + " >>> 32))");
+            case "boolean" -> method.addContent("(" + field + " ? " + Boolean.hashCode(true)
+                                                      + " : " + Boolean.hashCode(false) + ")");
+            default -> method.addContent(Objects.class)
+                    .addContent(".hashCode(" + field + ")");
+        }
     }
 
     private static void toString(InnerClass.Builder classBuilder,

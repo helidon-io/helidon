@@ -70,8 +70,8 @@ class GeneratedHashTest {
                     .superHash(iteration + 2)
                     .build();
             int expected = Objects.hash(value.booleanValue(), value.byteValue(), value.shortValue(), value.charValue(),
-                                        value.intValue(), value.Integer(), value.longValue(), value.floatValue(), value.doubleValue(),
-                                        value.result(), value.hash(), value.superHash());
+                                        value.intValue(), value.Integer(), value.longValue(), value.floatValue(),
+                                        value.doubleValue(), value.result(), value.hash(), value.superHash());
             assertThat("iteration " + iteration, value.hashCode(), is(expected));
         }
     }
@@ -80,8 +80,8 @@ class GeneratedHashTest {
     void absentReferencesAndWrappersRemainNullSafe() {
         var value = Primitives.builder().build();
         int expected = Objects.hash(value.booleanValue(), value.byteValue(), value.shortValue(), value.charValue(),
-                                    value.intValue(), value.Integer(), value.longValue(), value.floatValue(), value.doubleValue(),
-                                    value.result(), value.hash(), value.superHash());
+                                    value.intValue(), value.Integer(), value.longValue(), value.floatValue(),
+                                    value.doubleValue(), value.result(), value.hash(), value.superHash());
         assertThat(value.hashCode(), is(expected));
         var refs = Refs.builder().ignored("excluded").build();
         assertThat(refs.hashCode(), is(Objects.hash(refs.first(), refs.second(), refs.third())));

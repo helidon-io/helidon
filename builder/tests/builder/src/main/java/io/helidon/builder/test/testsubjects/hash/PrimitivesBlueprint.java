@@ -20,7 +20,7 @@ import io.helidon.builder.api.Option;
 import io.helidon.builder.api.Prototype;
 
 @Prototype.Blueprint
-interface PrimitivesBlueprint {
+interface PrimitivesBlueprint extends HashConstants {
     boolean booleanValue();
     byte byteValue();
     short shortValue();
