@@ -93,7 +93,6 @@ public class ConfigTreeProcessingJmhBenchmark {
         startupSources = sources(new TreeSource(firstTree));
         Config startup = startup();
         verify(startup, "revision-0");
-        startup.context().stopChangeSupport();
 
         changingSource = new ChangingSource(firstTree);
         reloadConfig = builder(sources(changingSource)).build();
@@ -142,8 +141,8 @@ public class ConfigTreeProcessingJmhBenchmark {
      */
     @TearDown(Level.Trial)
     public void tearDown() {
-        if (reloadConfig != null) {
-            reloadConfig.context().stopChangeSupport();
+        if (changingSource != null) {
+            changingSource.stopChangeSupport();
         }
     }
 
@@ -221,8 +220,7 @@ public class ConfigTreeProcessingJmhBenchmark {
             this.listener = listener;
         }
 
-        @Override
-        public void stopChangeSupport() {
+        private void stopChangeSupport() {
             listener = null;
         }
 
