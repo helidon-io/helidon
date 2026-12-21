@@ -258,9 +258,7 @@ public class Http2ClientStream implements Http2Stream, ReleasableResource {
             inboundStateLock.unlock();
         }
         close();
-        if (rstStream.errorCode() != Http2ErrorCode.NO_ERROR
-                && readState != ReadState.END
-                && !trailers.isDone()) {
+        if (readState != ReadState.END && !trailers.isDone()) {
             Thread.startVirtualThread(() -> trailers.completeExceptionally(failure));
         }
         return false;

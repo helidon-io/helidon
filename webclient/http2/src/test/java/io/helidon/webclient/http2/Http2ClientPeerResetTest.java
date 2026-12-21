@@ -214,6 +214,37 @@ class Http2ClientPeerResetTest {
         }
     }
 
+    @Test
+    void noErrorResetFailsPendingTrailersForIncompleteResponse() {
+        try (Fixture fixture = new Fixture()) {
+            Http2ClientStream stream = fixture.openStream();
+            fixture.queueResponseBeforeTrailers(stream);
+            CompletableFuture<Headers> trailers = stream.trailers();
+
+            fixture.receiveReset(stream, Http2ErrorCode.NO_ERROR);
+
+            Http2Exception bodyFailure = assertThrows(Http2Exception.class, () -> stream.readOne(WAIT_TIMEOUT));
+            assertThat(bodyFailure.code(), is(Http2ErrorCode.NO_ERROR));
+            ExecutionException trailersFailure = assertThrows(ExecutionException.class,
+                    () -> trailers.get(WAIT_TIMEOUT.toMillis(), TimeUnit.MILLISECONDS));
+            assertThat(trailersFailure.getCause(), sameInstance(bodyFailure));
+        }
+    }
+
+    @Test
+    void noErrorResetPreservesQueuedTrailersForCompleteResponse() throws Exception {
+        try (Fixture fixture = new Fixture()) {
+            Http2ClientStream stream = fixture.openStream();
+            fixture.queueResponseWithTrailers(stream);
+
+            fixture.receiveReset(stream, Http2ErrorCode.NO_ERROR);
+
+            assertBody(stream, "queued response");
+            Headers trailers = stream.trailers().get(WAIT_TIMEOUT.toMillis(), TimeUnit.MILLISECONDS);
+            assertThat(trailers.get(HeaderNames.create("x-check")).get(), is("done"));
+        }
+    }
+
     @ParameterizedTest
     @EnumSource(value = Http2ErrorCode.class, names = {"CANCEL", "REFUSED_STREAM"})
     void peerErrorResetFailsQueuedTrailersAfterRequestEnd(Http2ErrorCode errorCode) throws Exception {
@@ -724,12 +755,16 @@ class Http2ClientPeerResetTest {
             receive(new Http2RstStream(errorCode).toFrameData(null, stream.streamId(), Http2Flag.NoFlags.create()));
         }
 
-        private void queueResponseWithTrailers(Http2ClientStream stream) {
+        private void queueResponseBeforeTrailers(Http2ClientStream stream) {
             WritableHeaders<?> headers = WritableHeaders.create();
             headers.set(HeaderNames.TRAILER, "x-check");
             receive(headersFrame(stream.streamId(), Http2Headers.create(headers).status(Status.OK_200), false));
             assertThat(stream.readHeaders(WAIT_TIMEOUT).status(), is(Status.OK_200));
             receive(dataFrame(stream.streamId(), "queued response", false));
+        }
+
+        private void queueResponseWithTrailers(Http2ClientStream stream) {
+            queueResponseBeforeTrailers(stream);
             WritableHeaders<?> trailers = WritableHeaders.create();
             trailers.set(HeaderNames.create("x-check"), "done");
             receive(headersFrame(stream.streamId(), Http2Headers.create(trailers), true));
