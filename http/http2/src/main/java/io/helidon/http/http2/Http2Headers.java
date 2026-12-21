@@ -94,6 +94,12 @@ public class Http2Headers {
     private static final String HTTPS = "https";
     private static final String PATH_SLASH = "/";
     private static final String PATH_INDEX = "/index.html";
+    private static final int MAX_PORT = 65535;
+    private static final int METHOD_MASK = 1;
+    private static final int SCHEME_MASK = 1 << 1;
+    private static final int AUTHORITY_MASK = 1 << 2;
+    private static final int PATH_MASK = 1 << 3;
+    private static final int STATUS_MASK = 1 << 4;
     private static final int SHOULD_INDEX = 1;
     private static final int NEVER_INDEX = 1 << 1;
     private static final int VALIDATE_NAME = 1 << 2;
@@ -276,7 +282,9 @@ public class Http2Headers {
     /**
      * Status pseudo header.
      *
-     * @return status or null if none defined
+     * @return status or {@code null} if absent
+     * @throws Http2Exception with code {@link Http2ErrorCode#PROTOCOL} if the decoded {@code :status}
+     *         does not consist of three ASCII digits
      */
     public Status status() {
         return pseudoHeaders.status();
@@ -331,13 +339,18 @@ public class Http2Headers {
     }
 
     /**
-     * HTTP method to be used.
+     * HTTP method to be used. If {@code :authority} is absent, setting the method moves
+     * {@code Host} from the writable headers to {@code :authority}. Otherwise, both
+     * fields are preserved for request validation.
      *
      * @param method HTTP method of the request
      * @return updated headers
      */
     public Http2Headers method(Method method) {
         this.pseudoHeaders.method(method);
+        if (headers instanceof WritableHeaders<?> writable) {
+            promoteHost(writable, pseudoHeaders);
+        }
         return this;
     }
 
@@ -383,6 +396,7 @@ public class Http2Headers {
         if (!pseudoHeaders.hasStatus()) {
             throw new Http2Exception(Http2ErrorCode.PROTOCOL, "Missing :status pseudo header");
         }
+        pseudoHeaders.validateStatus();
         if (headers.contains(HeaderNames.CONNECTION)) {
             throw new Http2Exception(Http2ErrorCode.PROTOCOL, "Connection in response headers");
         }
@@ -394,6 +408,9 @@ public class Http2Headers {
         }
         if (pseudoHeaders.hasMethod()) {
             throw new Http2Exception(Http2ErrorCode.PROTOCOL, ":method in response headers");
+        }
+        if (pseudoHeaders.hasAuthority()) {
+            throw new Http2Exception(Http2ErrorCode.PROTOCOL, ":authority in response headers");
         }
     }
 
@@ -473,11 +490,13 @@ public class Http2Headers {
                 throw new Http2Exception(Http2ErrorCode.PROTOCOL, ":path pseudo header has empty value", true);
             }
         }
-        List<String> hostValues = headers.all(HeaderNames.HOST, List::of);
-        if (hostValues.size() > 1) {
+        Header hostHeader = headers.find(HeaderNames.HOST).orElse(null);
+        int hostCount = hostHeader == null ? 0 : hostHeader.valueCount();
+        if (hostCount > 1) {
             throw new Http2Exception(Http2ErrorCode.PROTOCOL, "Repeated Host header");
         }
-        boolean hasHost = hostValues.size() == 1 && !hostValues.get(0).isEmpty();
+        String host = hostCount == 1 ? hostHeader.get() : null;
+        boolean hasHost = host != null && !host.isEmpty();
         boolean hasAuthority = pseudoHeaders.hasAuthority() && !pseudoHeaders.authority().isEmpty();
         if (connect && !hasAuthority) {
             throw new Http2Exception(Http2ErrorCode.PROTOCOL, "Missing :authority pseudo header in CONNECT request");
@@ -485,12 +504,14 @@ public class Http2Headers {
         if (!connect && !hasAuthority && !hasHost) {
             throw new Http2Exception(Http2ErrorCode.PROTOCOL, "Missing :authority pseudo header or Host header");
         }
-        if (!hostValues.isEmpty() && hostValues.get(0).indexOf('@') >= 0) {
+        if (host != null && host.indexOf('@') >= 0) {
             throw new Http2Exception(Http2ErrorCode.PROTOCOL, "Host header must not contain userinfo");
         }
-        validateAuthority(scheme, hasAuthority ? pseudoHeaders.authority() : hostValues.get(0));
-        if (pseudoHeaders.hasAuthority() && !hostValues.isEmpty()
-                && !authoritiesMatch(pseudoHeaders.scheme(), pseudoHeaders.authority(), hostValues.get(0))) {
+        boolean compareAuthorities = pseudoHeaders.hasAuthority() && host != null;
+        // Keep the existing syntax check for a single field. Comparing two fields requires valid port numbers.
+        validateAuthority(scheme, hasAuthority ? pseudoHeaders.authority() : host,
+                          compareAuthorities ? MAX_PORT : Integer.MAX_VALUE);
+        if (compareAuthorities && !authoritiesMatch(scheme, pseudoHeaders.authority(), host)) {
             throw new Http2Exception(Http2ErrorCode.PROTOCOL, "Host header does not match :authority pseudo header");
         }
     }
@@ -517,8 +538,12 @@ public class Http2Headers {
      * @param table         dynamic table to use
      * @param huffman       huffman encoder to use
      * @param growingBuffer buffer to write to
+     * @throws Http2Exception with code {@link Http2ErrorCode#PROTOCOL} if a decoded {@code :status} does not consist
+     *         of three ASCII digits or the status code is outside the range 100 to 599. The buffer and dynamic table
+     *         remain unchanged in either case.
      */
     public void write(DynamicTable table, Http2HuffmanEncoder huffman, BufferData growingBuffer) {
+        pseudoHeaders.validateStatus();
         int initialBufferSize = growingBuffer.available();
         table.beginEncoding();
         try {
@@ -557,8 +582,16 @@ public class Http2Headers {
     }
 
     private static boolean authoritiesMatch(String scheme, String authority, String host) {
+        // The authority is already valid. An identical Host need not be parsed as a DNS name.
+        if (authority.equals(host)) {
+            return true;
+        }
         try {
-            validateAuthority(scheme, host);
+            validateAuthority(scheme, host, MAX_PORT);
+            // URI host normalization strips a trailing DNS dot, which can distinguish an absolute name.
+            if (hasTerminalDot(authority) != hasTerminalDot(host)) {
+                return false;
+            }
             // An empty URI port is unspecified, including when comparing :authority with Host.
             if (authority.endsWith(":")) {
                 authority = authority.substring(0, authority.length() - 1);
@@ -575,8 +608,8 @@ public class Http2Headers {
                 }
             }
             int defaultPort = scheme == null ? UriAuthority.UNDEFINED_PORT : defaultPort(scheme);
-            UriAuthority authorityValue = UriAuthority.create(authority);
-            UriAuthority hostValue = UriAuthority.create(host);
+            UriAuthority authorityValue = UriAuthority.createForUri(authority);
+            UriAuthority hostValue = UriAuthority.createForUri(host);
             return authorityValue.host().equals(hostValue.host())
                     && authorityValue.portOrDefault(defaultPort) == hostValue.portOrDefault(defaultPort);
         } catch (IllegalArgumentException e) {
@@ -584,7 +617,13 @@ public class Http2Headers {
         }
     }
 
-    private static void validateAuthority(String scheme, String authority) {
+    private static boolean hasTerminalDot(String authority) {
+        int port = authorityPortDelimiter(authority);
+        int end = port < 0 ? authority.length() : port;
+        return authority.startsWith(".", end - 1) || authority.regionMatches(true, end - 3, "%2E", 0, 3);
+    }
+
+    private static void validateAuthority(String scheme, String authority, int maxPort) {
         try {
             String hostAndPort = authority;
             int userInfoDelimiter = authority.lastIndexOf('@');
@@ -615,7 +654,7 @@ public class Http2Headers {
                     }
                     int digit = c - '0';
                     port = port * 10 + digit;
-                    if (port > Integer.MAX_VALUE) {
+                    if (port > maxPort) {
                         throw new IllegalArgumentException("Port is out of range");
                     }
                 }
@@ -702,7 +741,7 @@ public class Http2Headers {
                 throw new IllegalArgumentException("Authority port must contain only digits");
             }
             result = result * 10 + c - '0';
-            if (result > 65535) {
+            if (result > MAX_PORT) {
                 throw new IllegalArgumentException("Authority port must be between 0 and 65535");
             }
         }
@@ -782,17 +821,20 @@ public class Http2Headers {
                                                      + LogFormatter.escape(name));
                 }
                 if (name.charAt(0) == ':') {
-                    throw new Http2Exception(Http2ErrorCode.PROTOCOL,
-                                             "Received invalid pseudo-header field "
-                                                     + "(or explicit value instead of indexed): "
-                                                     + LogFormatter.escape(name));
+                    StaticHeader known = StaticHeader.BY_NAME_NO_VALUE.get(name);
+                    if (known == null) {
+                        throw new Http2Exception(Http2ErrorCode.PROTOCOL,
+                                                 "Received invalid pseudo-header field: " + LogFormatter.escape(name));
+                    }
+                    headerName = known.headerName();
+                } else {
+                    try {
+                        HttpToken.validate(name);
+                    } catch (IllegalArgumentException e) {
+                        throw new Http2Exception(Http2ErrorCode.PROTOCOL, "Received an invalid header name", e);
+                    }
+                    headerName = HeaderNames.create(name);
                 }
-                try {
-                    HttpToken.validate(name);
-                } catch (IllegalArgumentException e) {
-                    throw new Http2Exception(Http2ErrorCode.PROTOCOL, "Received an invalid header name", e);
-                }
-                headerName = HeaderNames.create(name);
             } else {
                 headerName = record.headerName();
             }
@@ -823,14 +865,19 @@ public class Http2Headers {
                 }
                 if (headerName.equals(PATH_NAME)) {
                     validateAndSetPseudoHeader(headerName, pseudoHeaders::hasPath, pseudoHeaders::path, value);
+                    pseudoHeaders.recordIndexing(PATH_MASK, approach.neverIndex);
                 } else if (headerName.equals(AUTHORITY_NAME)) {
                     validateAndSetPseudoHeader(headerName, pseudoHeaders::hasAuthority, pseudoHeaders::authority, value);
+                    pseudoHeaders.recordIndexing(AUTHORITY_MASK, approach.neverIndex);
                 } else if (headerName.equals(METHOD_NAME)) {
                     validateAndSetPseudoHeader(headerName, pseudoHeaders::hasMethod, pseudoHeaders::decodedMethod, value);
+                    pseudoHeaders.recordIndexing(METHOD_MASK, approach.neverIndex);
                 } else if (headerName.equals(SCHEME_NAME)) {
                     validateAndSetPseudoHeader(headerName, pseudoHeaders::hasScheme, pseudoHeaders::scheme, value);
+                    pseudoHeaders.recordIndexing(SCHEME_MASK, approach.neverIndex);
                 } else if (headerName.equals(STATUS_NAME)) {
-                    validateAndSetPseudoHeader(headerName, pseudoHeaders::hasStatus, pseudoHeaders::status, value);
+                    validateAndSetPseudoHeader(headerName, pseudoHeaders::hasStatus, pseudoHeaders::decodedStatus, value);
+                    pseudoHeaders.recordIndexing(STATUS_MASK, approach.neverIndex);
                 }
             } else {
                 if (headerName == null || value == null) {
@@ -911,12 +958,18 @@ public class Http2Headers {
         }
     }
 
+    private static void writeNeverIndexed(Http2HuffmanEncoder huffman, BufferData buffer, HeaderName name, String value) {
+        // RFC 7541 section 6.2.3 permits an indexed name but requires a literal value.
+        int index = StaticHeader.BY_NAME_NO_VALUE.get(name.lowerCase()).index();
+        new HeaderApproach(false, true, false, true, index).write(huffman, buffer, name, value);
+    }
+
     private static void validateAndSetPseudoHeader(HeaderName name,
                                                    Supplier<Boolean> isSet,
                                                    Consumer<String> setter,
                                                    String value) {
         if (isSet.get()) {
-            // it is safe to print the pseudo header name here, as we are sure it came from StaticHeader index
+            // It is safe to print the pseudo header name here, as it is a recognized StaticHeader name.
             throw new Http2Exception(Http2ErrorCode.PROTOCOL, "Duplicated pseudo header: " + name);
         }
         setter.accept(value);
@@ -930,13 +983,16 @@ public class Http2Headers {
         removeFromHeadersAddToPseudo(headers, pseudoHeaders::scheme, SCHEME_NAME);
         removeFromHeadersAddToPseudo(headers, pseudoHeaders::method, METHOD_NAME);
 
-        headers.remove(HeaderNames.HOST, it -> {
-            if (!pseudoHeaders.hasAuthority()) {
-                pseudoHeaders.authority(it.get());
-            }
-        });
-
+        if (pseudoHeaders.hasMethod()) {
+            promoteHost(headers, pseudoHeaders);
+        }
         return new Http2Headers(headers, pseudoHeaders);
+    }
+
+    private static void promoteHost(WritableHeaders<?> headers, PseudoHeaders pseudoHeaders) {
+        if (!pseudoHeaders.hasAuthority()) {
+            headers.remove(HeaderNames.HOST, host -> pseudoHeaders.authority(host.get()));
+        }
     }
 
     /*
@@ -995,7 +1051,9 @@ public class Http2Headers {
             } else if (status == Status.INTERNAL_SERVER_ERROR_500) {
                 indexed = StaticHeader.STATUS_500;
             }
-            if (indexed == null) {
+            if (pseudoHeaders.neverIndex(STATUS_MASK)) {
+                writeNeverIndexed(huffman, growingBuffer, STATUS_NAME, status.codeText());
+            } else if (indexed == null) {
                 writeHeader(huffman,
                             table,
                             growingBuffer,
@@ -1014,7 +1072,9 @@ public class Http2Headers {
             } else if (method == Method.POST) {
                 indexed = StaticHeader.METHOD_POST;
             }
-            if (indexed == null) {
+            if (pseudoHeaders.neverIndex(METHOD_MASK)) {
+                writeNeverIndexed(huffman, growingBuffer, METHOD_NAME, method.text());
+            } else if (indexed == null) {
                 writeHeader(huffman, table, growingBuffer, METHOD_NAME, method.text(), SHOULD_INDEX);
             } else {
                 writeHeader(growingBuffer, indexed);
@@ -1022,7 +1082,9 @@ public class Http2Headers {
         }
         if (pseudoHeaders.hasScheme()) {
             String scheme = pseudoHeaders.scheme();
-            if (scheme.equals(HTTP)) {
+            if (pseudoHeaders.neverIndex(SCHEME_MASK)) {
+                writeNeverIndexed(huffman, growingBuffer, SCHEME_NAME, scheme);
+            } else if (scheme.equals(HTTP)) {
                 writeHeader(growingBuffer, StaticHeader.SCHEME_HTTP);
             } else if (scheme.equals(HTTPS)) {
                 writeHeader(growingBuffer, StaticHeader.SCHEME_HTTPS);
@@ -1032,7 +1094,9 @@ public class Http2Headers {
         }
         if (pseudoHeaders.hasPath()) {
             String path = pseudoHeaders.path();
-            if (path.equals(PATH_SLASH)) {
+            if (pseudoHeaders.neverIndex(PATH_MASK)) {
+                writeNeverIndexed(huffman, growingBuffer, PATH_NAME, path);
+            } else if (path.equals(PATH_SLASH)) {
                 writeHeader(growingBuffer, StaticHeader.PATH_ROOT);
             } else if (path.equals(PATH_INDEX)) {
                 writeHeader(growingBuffer, StaticHeader.PATH_INDEX);
@@ -1041,7 +1105,11 @@ public class Http2Headers {
             }
         }
         if (pseudoHeaders.hasAuthority()) {
-            writeHeader(huffman, table, growingBuffer, AUTHORITY_NAME, pseudoHeaders.authority, SHOULD_INDEX);
+            if (pseudoHeaders.neverIndex(AUTHORITY_MASK)) {
+                writeNeverIndexed(huffman, growingBuffer, AUTHORITY_NAME, pseudoHeaders.authority());
+            } else {
+                writeHeader(huffman, table, growingBuffer, AUTHORITY_NAME, pseudoHeaders.authority, SHOULD_INDEX);
+            }
         }
 
         for (Header header : headers) {
@@ -1696,10 +1764,22 @@ public class Http2Headers {
         private String path;
         private String scheme;
         private Status status;
+        private boolean invalidStatus;
+        private byte neverIndexMask;
         private int size;
 
         public int size() {
             return size;
+        }
+
+        void recordIndexing(int field, boolean neverIndex) {
+            if (neverIndex) {
+                neverIndexMask |= field;
+            }
+        }
+
+        boolean neverIndex(int field) {
+            return (neverIndexMask & field) != 0;
         }
 
         @Override
@@ -1752,14 +1832,38 @@ public class Http2Headers {
             return this;
         }
 
+        void decodedStatus(String value) {
+            if (value.length() == 3) {
+                int hundreds = value.charAt(0) - '0';
+                int tens = value.charAt(1) - '0';
+                int units = value.charAt(2) - '0';
+                if (hundreds >= 0 && hundreds <= 9 && tens >= 0 && tens <= 9 && units >= 0 && units <= 9) {
+                    status(Status.create(hundreds * 100 + tens * 10 + units));
+                    return;
+                }
+            }
+            // Finish decoding so subsequent streams can use the connection's updated HPACK table.
+            invalidStatus = true;
+            size++;
+        }
+
         void status(String status) {
             status(Status.create(Integer.parseInt(status)));
         }
 
         PseudoHeaders status(Status status) {
+            if (!hasStatus()) {
+                size++;
+            }
             this.status = status;
-            size++;
+            this.invalidStatus = false;
             return this;
+        }
+
+        void validateStatus() {
+            if (invalidStatus || (status != null && status.family() == Status.Family.OTHER)) {
+                throw new Http2Exception(Http2ErrorCode.PROTOCOL, "Invalid :status pseudo header");
+            }
         }
 
         boolean hasAuthority() {
@@ -1798,10 +1902,13 @@ public class Http2Headers {
         }
 
         boolean hasStatus() {
-            return status != null;
+            return status != null || invalidStatus;
         }
 
         Status status() {
+            if (invalidStatus) {
+                throw new Http2Exception(Http2ErrorCode.PROTOCOL, "Invalid :status pseudo header");
+            }
             return status;
         }
     }
