@@ -25,6 +25,7 @@ import io.helidon.common.buffers.BufferData;
 import io.helidon.common.buffers.DataReader;
 import io.helidon.common.buffers.DataWriter;
 import io.helidon.common.concurrency.limits.FixedLimit;
+import io.helidon.common.concurrency.limits.Limit;
 import io.helidon.http.Headers;
 import io.helidon.http.HttpPrologue;
 import io.helidon.webserver.ConnectionContext;
@@ -41,6 +42,7 @@ import static org.hamcrest.MatcherAssert.assertThat;
 import static org.hamcrest.Matchers.hasSize;
 import static org.hamcrest.Matchers.is;
 import static org.junit.jupiter.api.Assertions.assertAll;
+import static org.mockito.AdditionalAnswers.delegatesTo;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.ArgumentMatchers.same;
@@ -79,6 +81,21 @@ class WsConnectionErrorTest {
     @Test
     void onMessageExceptionWithLongMessageClosesCleanly() {
         assertOnMessageFailure(new IllegalStateException("Internal failure details ".repeat(20)));
+    }
+
+    @Test
+    void interruptedFrameAdmissionWithoutWriteTimeoutReportsFailure() throws Exception {
+        var failure = new InterruptedException("Admission interrupted");
+        Limit limit = mock(Limit.class, delegatesTo(FixedLimit.create()));
+        doThrow(failure).when(limit).call(any());
+        WsListener listener = mock(WsListener.class);
+        List<BufferData> frames = new ArrayList<>();
+        WsConnection connection = createConnection(listener, frames);
+
+        connection.handle(limit);
+
+        verify(listener).onError(same(connection), same(failure));
+        assertCloseFrame(frames, WsCloseCodes.UNEXPECTED_CONDITION, "Internal server error");
     }
 
     @Test

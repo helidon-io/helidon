@@ -26,6 +26,7 @@ import java.util.List;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
+import java.util.concurrent.FutureTask;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
@@ -58,6 +59,7 @@ import io.helidon.websocket.WsListenerBase;
 import io.helidon.websocket.WsSession;
 
 import org.junit.jupiter.api.Test;
+import org.mockito.stubbing.Answer;
 
 import static org.hamcrest.CoreMatchers.instanceOf;
 import static org.hamcrest.MatcherAssert.assertThat;
@@ -121,6 +123,16 @@ class WsConnectionTest {
     @Test
     void writeTimeoutDuringRejectedFrameAdmissionSkipsCloseWrite() throws Exception {
         verifyTimeoutDuringAdmission(true);
+    }
+
+    @Test
+    void writeTimeoutInterruptsCustomOpenAdmission() throws Exception {
+        verifyInterruptedAdmission(true);
+    }
+
+    @Test
+    void writeTimeoutInterruptsCustomFrameAdmission() throws Exception {
+        verifyInterruptedAdmission(false);
     }
 
     @Test
@@ -599,6 +611,58 @@ class WsConnectionTest {
                        is(afterDispatch ? 2 : 4));
         } finally {
             available.forEach(LimitAlgorithm.Token::ignore);
+        }
+    }
+
+    private static void verifyInterruptedAdmission(boolean opening) throws Exception {
+        var frames = BufferData.growing(32);
+        writeMaskedTextFrame(frames, 0x01, true, "queued");
+        var inbound = new AtomicReference<>(frames.readBytes());
+        var writer = new CapturingDataWriter();
+        var listener = mock(WsListener.class);
+        var connection = createConnection(DataReader.create(() -> inbound.getAndSet(null)),
+                                          writer,
+                                          listener,
+                                          WsConfig.create(),
+                                          WebServer.builder().writeTimeout(Duration.ofSeconds(1)).buildPrototype());
+        var timedOut = new AtomicBoolean();
+        when(((ConnectionContext) connection.socketContext()).writeTimedOut()).thenAnswer(_ -> timedOut.get());
+        var entering = new CountDownLatch(1);
+        var release = new CountDownLatch(1);
+        Answer<?> waitForAdmission = _ -> {
+            entering.countDown();
+            release.await();
+            throw new AssertionError("Admission returned without interruption");
+        };
+        Limit limit = mock(Limit.class, CALLS_REAL_METHODS);
+        if (opening) {
+            doAnswer(waitForAdmission).when(limit).run(any());
+        } else {
+            var delegate = FixedLimit.create();
+            when(limit.tryAcquireOutcome(true)).thenAnswer(_ -> delegate.tryAcquireOutcome(true));
+            doAnswer(waitForAdmission).when(limit).call(any());
+        }
+        var execution = new FutureTask<>(() -> {
+            var failure = assertThrows(CloseConnectionException.class, () -> connection.handle(limit));
+            assertThat("Interrupt status restored", Thread.currentThread().isInterrupted(), is(true));
+            return failure;
+        });
+        var handler = Thread.ofVirtual().start(execution);
+        try {
+            assertThat("Custom limit entered", entering.await(TEST_TIMEOUT_SECONDS, TimeUnit.SECONDS), is(true));
+            timedOut.set(true);
+            connection.onWriteTimeout();
+
+            var failure = execution.get(TEST_TIMEOUT_SECONDS, TimeUnit.SECONDS);
+            assertThat(failure.getCause(), instanceOf(SocketTimeoutException.class));
+            assertThat("No close frame after timeout", writer.data.get(), is(nullValue()));
+            if (!opening) {
+                verify(listener).onOpen(connection);
+            }
+            verifyNoMoreInteractions(listener);
+        } finally {
+            release.countDown();
+            handler.join(Duration.ofSeconds(TEST_TIMEOUT_SECONDS));
         }
     }
 

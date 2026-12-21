@@ -187,6 +187,7 @@ public class WsConnection implements ServerConnection, WsSession {
         } catch (CloseConnectionException e) {
             throw e;
         } catch (Exception e) {
+            checkInterruptedAdmission(e);
             ctx.log(LOGGER, Level.WARNING, "WebSocket listener failed during onOpen", e);
             close(WsCloseCodes.UNEXPECTED_CONDITION, "Internal server error");
             return;
@@ -235,6 +236,7 @@ public class WsConnection implements ServerConnection, WsSession {
                     }
                     throw new IllegalStateException(e);
                 }
+                checkInterruptedAdmission(e);
                 ctx.log(LOGGER, Level.WARNING, "WebSocket listener failed during frame processing", e);
                 listener.onError(this, e);
                 this.close(WsCloseCodes.UNEXPECTED_CONDITION, "Internal server error");
@@ -383,6 +385,13 @@ public class WsConnection implements ServerConnection, WsSession {
 
     private void checkWriteTimeout() {
         if (ctx.writeTimedOut()) {
+            throw writeTimeoutException();
+        }
+    }
+
+    private void checkInterruptedAdmission(Exception failure) {
+        if (failure instanceof InterruptedException && ctx.writeTimedOut()) {
+            Thread.currentThread().interrupt();
             throw writeTimeoutException();
         }
     }
