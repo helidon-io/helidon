@@ -62,6 +62,10 @@ public interface ConnectionContext extends SocketContext {
      * Wait for input at a message boundary on an established connection. Already buffered bytes
      * remain available to the protocol reader. On accepted socket connections the listener idle timeout
      * governs this wait while the protocol has no pending read demand.
+     * <p>
+     * The default implementation waits directly on the data reader. A decorator that uses the
+     * underlying connection's reader must also delegate this method and {@link #readDemand(boolean)}
+     * so the connection can distinguish an idle wait from a timed read.
      */
     @Api.Internal
     default void awaitNextMessage() {
@@ -77,6 +81,8 @@ public interface ConnectionContext extends SocketContext {
      * Call {@code readDemand(true)} once per wait and {@code readDemand(false)} once when that wait ends,
      * including on cancellation. Other streams can still be waiting on the same connection.
      * The default implementation does nothing.
+     * A decorator that uses the underlying connection's reader must forward both registration
+     * and release to the same connection as {@link #awaitNextMessage()}.
      *
      * @param waiting {@code true} to register one wait, {@code false} to release one wait
      * @see HelidonSocket#readDemand(boolean)

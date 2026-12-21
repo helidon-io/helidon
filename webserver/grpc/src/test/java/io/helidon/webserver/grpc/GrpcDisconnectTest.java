@@ -29,6 +29,7 @@ import java.util.Locale;
 import java.util.Optional;
 import java.util.Set;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
@@ -529,6 +530,61 @@ class GrpcDisconnectTest {
     }
 
     @Test
+    void decoratedConnectionTimesOutOnlyWhileWaitingForRequestData() throws Exception {
+        var readTimeout = Duration.ofMillis(500);
+        var started = new CountDownLatch(1);
+        var cancelled = new CountDownLatch(1);
+        var service = ServerServiceDefinition.builder("test.Disconnect")
+                .addMethod(descriptor("Small"), (call, _) -> new ServerCall.Listener<>() {
+                    @Override
+                    public void onHalfClose() {
+                        call.sendHeaders(new Metadata());
+                        call.sendMessage("small response");
+                        call.close(Status.OK, new Metadata());
+                    }
+                })
+                .addMethod(descriptor("Pending"), (_, _) -> {
+                    started.countDown();
+                    return new ServerCall.Listener<>() {
+                        @Override
+                        public void onCancel() {
+                            cancelled.countDown();
+                        }
+                    };
+                })
+                .build();
+        var selector = Http2ConnectionSelector.builder()
+                .http2Config(Http2Config.create())
+                .addSubProtocolSelector(GrpcProtocolSelector.create(GrpcConfig.create()))
+                .build();
+        var gate = new TransportGate();
+        var server = WebServer.builder()
+                .host("127.0.0.1")
+                .port(0)
+                .connectionOptions(options -> options.readTimeout(readTimeout))
+                .addConnectionSelector(new GatedTransportSelector(selector, gate))
+                .addRouting(GrpcRouting.builder().config(Config.empty()).service(service))
+                .build()
+                .start();
+        try (var socket = new Socket(); gate) {
+            initializeLargeWindowConnection(socket, server.port());
+            startCall(socket, 1, "Small", null);
+            var table = Http2Headers.DynamicTable.create(Http2Setting.HEADER_TABLE_SIZE.defaultValue());
+            var body = new ByteArrayOutputStream();
+            assertThat("first RPC completed", readResponse(socket, 1, table, Http2HuffmanDecoder.create(), body), is(0));
+            assertResponse(body);
+
+            Thread.sleep(readTimeout.multipliedBy(3));
+            // Reuse the quiet connection, then withhold DATA and END_STREAM from the second call.
+            startCall(socket, 3, "Pending", null, false);
+            assertThat("quiet connection accepts another RPC", started.await(5, TimeUnit.SECONDS), is(true));
+            assertThat("read timeout cancels the stalled RPC", cancelled.await(5, TimeUnit.SECONDS), is(true));
+        } finally {
+            server.stop();
+        }
+    }
+
+    @Test
     void disconnectCancelsIdleCallWithLongDeadline() throws Exception {
         var started = new CompletableFuture<Context>();
         var contextCancelled = new CompletableFuture<Context>();
@@ -634,6 +690,11 @@ class GrpcDisconnectTest {
     }
 
     private static void startCall(Socket socket, int streamId, String method, String timeout) throws IOException {
+        startCall(socket, streamId, method, timeout, true);
+    }
+
+    private static void startCall(Socket socket, int streamId, String method, String timeout, boolean endStream)
+            throws IOException {
         var writable = WritableHeaders.create()
                 .set(HeaderNames.CONTENT_TYPE, "application/grpc")
                 .set(HeaderNames.TE, "trailers");
@@ -648,8 +709,9 @@ class GrpcDisconnectTest {
         var encoded = BufferData.growing(512);
         headers.write(Http2Headers.DynamicTable.create(Http2Setting.HEADER_TABLE_SIZE.defaultValue()),
                       Http2HuffmanEncoder.create(), encoded);
+        var flags = Http2Flag.HeaderFlags.create(Http2Flag.END_OF_HEADERS | (endStream ? Http2Flag.END_OF_STREAM : 0));
         writeFrame(socket, new Http2FrameData(Http2FrameHeader.create(encoded.available(), Http2FrameTypes.HEADERS,
-                Http2Flag.HeaderFlags.create(Http2Flag.END_OF_HEADERS | Http2Flag.END_OF_STREAM), streamId), encoded));
+                                                                    flags, streamId), encoded));
     }
 
     private static void writeFrame(Socket socket, Http2FrameData frame) throws IOException {
@@ -1000,6 +1062,16 @@ class GrpcDisconnectTest {
         @Override
         public DataReader dataReader() {
             return delegate.dataReader();
+        }
+
+        @Override
+        public void awaitNextMessage() {
+            delegate.awaitNextMessage();
+        }
+
+        @Override
+        public void readDemand(boolean waiting) {
+            delegate.readDemand(waiting);
         }
 
         @Override
