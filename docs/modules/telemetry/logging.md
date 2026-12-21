@@ -97,28 +97,32 @@ Here `Context` is `io.opentelemetry.context.Context` and `LogBridgeContext` is
 
 ## Export-Time Suppression
 
-Add `io.helidon.telemetry:helidon-telemetry-logging-sdk` when owning an SDK. This
-optional SDK integration is separate from the API-only bridge contracts. It
-registers an OpenTelemetry autoconfiguration customizer that decorates log
-exporters late, without constructing or owning the SDK. For programmatic SDK
-construction, use `LogRecordExporters.suppressLogging(exporter)` before adding an
-exporter to its processor. Install suppression as the outermost decorator;
-repeated decoration is harmless.
+For an SDK initialized through OpenTelemetry's property-based autoconfiguration,
+add `io.helidon.telemetry:helidon-telemetry-logging-sdk`. This optional integration
+registers a customizer that decorates log exporters without constructing or owning
+the SDK.
 
-Helidon's declarative OpenTelemetry logging configuration constructs its processors
-and exporters directly; it does not run OpenTelemetry SDK autoconfiguration.
-Adding `helidon-telemetry-logging-sdk` alone therefore does **not** install
-suppression on that path. The declarative path currently has no automatic exporter
-decoration hook for this adapter. When using native log capture, construct the
-logging processors programmatically with each exporter wrapped by
-`LogRecordExporters.suppressLogging(exporter)`, then supply those processors to
-the logging configuration or SDK. Do not also configure unwrapped exporters for
-the same capture pipeline. For example:
+In OpenTelemetry Java 1.67.0, the SDK's declarative file path (`OTEL_CONFIG_FILE`)
+returns before loading autoconfiguration customizers. Helidon's declarative
+OpenTelemetry logging configuration builds processors and exporters directly.
+Both paths require explicit exporter suppression when using native log capture.
+
+To install suppression programmatically, wrap each exporter before constructing
+its processor. Install suppression as the outermost decorator. Repeated
+decoration is harmless.
 
 ```java
 LogRecordExporter protectedExporter = LogRecordExporters.suppressLogging(exporter);
 BatchLogRecordProcessor processor = BatchLogRecordProcessor.builder(protectedExporter).build();
 ```
+
+Add the protected processors to the SDK's logger provider, or supply them with
+`OpenTelemetryLoggingConfig.Builder.addProcessor(...)` if using Helidon's logging
+configuration. In the Helidon configuration, omit declarative entries under
+`processors` when supplying processors this way. Helidon adds declarative
+processors alongside programmatic ones. A declarative processor with no
+available exporter uses the default OTLP HTTP exporter, even if the configuration
+omits `exporters`.
 
 Export-time suppression covers batch-worker callbacks and is carried through
 native async logging queues. Custom exporters launching their own asynchronous
@@ -166,12 +170,13 @@ failure. Shutdown removes only integration-owned hooks and listeners.
 If the application configures its backend programmatically, finish the initial
 Log4j 2 configuration or Logback reset and configuration before starting the
 bridge. During normal operation, keep the bridge active across an in-place
-Log4j 2 reconfiguration or Logback reset. The bridge reattaches its hook during
-the backend callback. If a reconfiguration or reset is part of shutdown, stop
-the bridge first so its hook stays detached. Before replacing or stopping the
-native context, shut down the bridge using the sequence above. If the Logback
-context stops first, its registration becomes inactive. Close it and create a
-fresh bridge after restarting the backend.
+Log4j 2 reconfiguration or Logback reset. The bridge attaches to the new
+Log4j 2 configuration while the old configuration drains its queue (for example,
+with `AsyncRoot`). It reattaches after a Logback reset. If a reconfiguration or
+reset is part of shutdown, stop the bridge first so its hook stays detached.
+Before replacing or stopping the native context, shut down the bridge using the
+sequence above. If the Logback context stops first, its registration becomes
+inactive. Close it and create a fresh bridge after restarting the backend.
 
 A standalone JUL `LogManager.reset()` removes handlers without notifying configuration
 listeners: capture stops and `active()` reports false until a configuration read or

@@ -120,25 +120,20 @@ class JulTelemetryTest {
                     operation.run();
                 }
             };
-            var bridge = new JulLogBridgeProvider().create(context);
-            try {
+            try (var bridge = new JulLogBridgeProvider().create(context)) {
                 bridge.start();
                 Logger.getLogger("custom-exporter").warning("initial");
                 assertThat(firstExport.await(5, TimeUnit.SECONDS), is(true));
                 Logger.getLogger("custom-exporter").warning("barrier");
                 assertThat(barrier.await(5, TimeUnit.SECONDS), is(true));
                 assertThat(attempts.get(), is(1));
-            } finally {
-                bridge.stop();
-                bridge.close();
             }
         }
     }
 
     @Test
     void creationDoesNotAttachHooksAndClosingBeforeStartPreventsReopening() {
-        try (var support = new BridgeTestSupport()) {
-            var bridge = new JulLogBridgeProvider().create(support);
+        try (var support = new BridgeTestSupport(); var bridge = new JulLogBridgeProvider().create(support)) {
             Logger.getLogger("application").warning("before-start");
             assertThat(support.records.isEmpty(), is(true));
             bridge.stop();
@@ -378,8 +373,7 @@ class JulTelemetryTest {
         };
         root.addHandler(other);
         int before = root.getHandlers().length;
-        try (var support = new BridgeTestSupport()) {
-            var bridge = startBridge(support);
+        try (var support = new BridgeTestSupport(); var bridge = startBridge(support)) {
             assertThat(root.getHandlers().length, is(before + 1));
             bridge.stop();
             bridge.close();

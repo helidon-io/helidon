@@ -117,7 +117,10 @@ class Log4jTelemetryTest {
     @Test
     void failedReattachmentDisablesFurtherAttachmentAndCanBeClosed() {
         var logging = (LoggerContext) LogManager.getContext(false);
+        var previous = logging.getConfiguration();
         try (var support = new BridgeTestSupport(); var bridge = startBridge(support)) {
+            String hook = previous.getRootLogger().getAppenders().keySet().stream()
+                    .filter(name -> name.startsWith("helidon-otel-logging-")).findFirst().orElseThrow();
             var broken = new DefaultConfiguration() {
                 @Override
                 public void addAppender(Appender appender) {
@@ -132,6 +135,8 @@ class Log4jTelemetryTest {
                 assertThat(bridge.active(), is(false));
                 bridge.close();
                 bridge.close();
+                assertThat(previous.getRootLogger().getAppenders().containsKey(hook), is(false));
+                assertThat(previous.getAppenders().containsKey(hook), is(false));
             } finally {
                 logging.setConfiguration(new DefaultConfiguration());
             }
@@ -179,8 +184,7 @@ class Log4jTelemetryTest {
 
     @Test
     void creationDoesNotAttachHooksAndClosingBeforeStartPreventsReopening() {
-        try (var support = new BridgeTestSupport()) {
-            var bridge = new Log4jLogBridgeProvider().create(support);
+        try (var support = new BridgeTestSupport(); var bridge = new Log4jLogBridgeProvider().create(support)) {
             LogManager.getLogger("application").error("before-start");
             assertThat(support.records.isEmpty(), is(true));
             bridge.stop();
@@ -322,8 +326,7 @@ class Log4jTelemetryTest {
     @Test
     void survivesReconfigurationAndDoesNotCloseBorrowedSdk() {
         var logging = (LoggerContext) LogManager.getContext(false);
-        try (var support = new BridgeTestSupport()) {
-            var bridge = startBridge(support);
+        try (var support = new BridgeTestSupport(); var bridge = startBridge(support)) {
             logging.setConfiguration(new DefaultConfiguration());
             LogManager.getLogger("application").error("after-reconfiguration");
             assertThat(support.records.stream().filter(log -> log.getBodyValue().asString().equals("after-reconfiguration")).count(),

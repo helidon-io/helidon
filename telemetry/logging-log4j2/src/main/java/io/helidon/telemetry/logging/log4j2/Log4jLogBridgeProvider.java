@@ -17,6 +17,8 @@ package io.helidon.telemetry.logging.log4j2;
 
 import java.beans.PropertyChangeEvent;
 import java.beans.PropertyChangeListener;
+import java.util.IdentityHashMap;
+import java.util.Map;
 import java.util.Objects;
 import java.util.UUID;
 import java.util.concurrent.ConcurrentHashMap;
@@ -70,30 +72,21 @@ public final class Log4jLogBridgeProvider implements LogBridgeProvider {
     private static final class Registration implements LogBridge, PropertyChangeListener {
         private final ReentrantLock lock = new ReentrantLock();
         private final LoggerContext logging;
+        private final LogBridgeContext context;
+        private final String appenderName = "helidon-otel-logging-" + UUID.randomUUID();
         private final OpenTelemetryAppender delegate;
-        private final AbstractAppender appender;
-        private Configuration installed;
+        // Guarded by lock. Each configuration owns its native hook. The registration owns the shared delegate.
+        private final Map<Configuration, AbstractAppender> appenders = new IdentityHashMap<>();
         private final ConcurrentMap<String, Logger> loggers = new ConcurrentHashMap<>();
         private State state = State.NEW;
 
         private Registration(LoggerContext logging, LogBridgeContext context) {
             this.logging = logging;
-            String name = "helidon-otel-logging-" + UUID.randomUUID();
-            delegate = OpenTelemetryAppender.builder().setName(name + "-otel").setOpenTelemetry(context.telemetry()).build();
-            appender = new AbstractAppender(name, null, null, true, Property.EMPTY_ARRAY) {
-                @Override
-                public void append(LogEvent event) {
-                    String loggerName = event.getLoggerName() == null ? "" : event.getLoggerName();
-                    var producer = LogBridgeContextDataInjector.context(event);
-                    context.publish(loggerName, producer, () -> {
-                        var logger = loggers.computeIfAbsent(loggerName.isEmpty() ? "ROOT" : loggerName,
-                                                            context.telemetry().getLogsBridge()::get);
-                        if (logger.isEnabled(severity(event.getLevel()), producer)) {
-                            delegate.append(LogBridgeContextDataInjector.forOpenTelemetry(event));
-                        }
-                    });
-                }
-            };
+            this.context = context;
+            delegate = OpenTelemetryAppender.builder()
+                    .setName(appenderName + "-otel")
+                    .setOpenTelemetry(context.telemetry())
+                    .build();
         }
 
         @Override
@@ -152,10 +145,8 @@ public final class Log4jLogBridgeProvider implements LogBridgeProvider {
                 }
                 state = State.STOPPING;
                 logging.removePropertyChangeListener(this);
-                notify = installed != null;
-                if (notify) {
-                    detach(installed);
-                }
+                notify = !appenders.isEmpty();
+                appenders.forEach(Registration::detach);
             } finally {
                 lock.unlock();
             }
@@ -181,11 +172,12 @@ public final class Log4jLogBridgeProvider implements LogBridgeProvider {
                 if (state == State.CLOSED) {
                     return;
                 }
-                if (installed != null) {
-                    installed.getAppenders().remove(appender.getName(), appender);
-                }
-                appender.stop();
+                appenders.forEach((configuration, appender) -> {
+                    configuration.getAppenders().remove(appenderName, appender);
+                    appender.stop();
+                });
                 delegate.stop();
+                appenders.clear();
                 state = State.CLOSED;
             } finally {
                 lock.unlock();
@@ -220,9 +212,10 @@ public final class Log4jLogBridgeProvider implements LogBridgeProvider {
             }
         }
 
-        private void detach(Configuration configuration) {
-            if (configuration.getRootLogger().getAppenders().get(appender.getName()) == appender) {
-                configuration.getRootLogger().removeAppender(appender.getName());
+        private static void detach(Configuration configuration, AbstractAppender appender) {
+            String name = appender.getName();
+            if (configuration.getRootLogger().getAppenders().get(name) == appender) {
+                configuration.getRootLogger().removeAppender(name);
             }
         }
 
@@ -244,21 +237,52 @@ public final class Log4jLogBridgeProvider implements LogBridgeProvider {
                 return false;
             }
             var configuration = logging.getConfiguration();
-            if (installed == configuration && appender.isStarted()
-                    && configuration.getRootLogger().getAppenders().get(appender.getName()) == appender) {
+            removeStoppedConfigurations(configuration);
+
+            var appender = appenders.computeIfAbsent(configuration, _ -> createAppender());
+            var root = configuration.getRootLogger();
+            var attached = root.getAppenders().get(appenderName);
+            if (attached != null && (attached != appender || appender.isStarted())) {
                 return false;
             }
-            if (installed != null && installed != configuration) {
-                detach(installed);
-                installed.getAppenders().remove(appender.getName(), appender);
-            }
-            installed = configuration;
             if (!appender.isStarted()) {
                 appender.start();
             }
             configuration.addAppender(appender);
-            configuration.getRootLogger().addAppender(appender, null, null);
+            root.addAppender(appender, null, null);
             return true;
+        }
+
+        private void removeStoppedConfigurations(Configuration current) {
+            // Log4j notifies us again after stopping the previous configuration. Until then its root
+            // must retain its own appender so queued AsyncLoggerConfig events can still reach it.
+            appenders.entrySet().removeIf(entry -> {
+                var configuration = entry.getKey();
+                if (configuration == current || !configuration.isStopped()) {
+                    return false;
+                }
+                var appender = entry.getValue();
+                detach(configuration, appender);
+                configuration.getAppenders().remove(appenderName, appender);
+                return true;
+            });
+        }
+
+        private AbstractAppender createAppender() {
+            return new AbstractAppender(appenderName, null, null, true, Property.EMPTY_ARRAY) {
+                @Override
+                public void append(LogEvent event) {
+                    String loggerName = event.getLoggerName() == null ? "" : event.getLoggerName();
+                    var producer = LogBridgeContextDataInjector.context(event);
+                    context.publish(loggerName, producer, () -> {
+                        var logger = loggers.computeIfAbsent(loggerName.isEmpty() ? "ROOT" : loggerName,
+                                                            context.telemetry().getLogsBridge()::get);
+                        if (logger.isEnabled(severity(event.getLevel()), producer)) {
+                            delegate.append(LogBridgeContextDataInjector.forOpenTelemetry(event));
+                        }
+                    });
+                }
+            };
         }
 
         private enum State {

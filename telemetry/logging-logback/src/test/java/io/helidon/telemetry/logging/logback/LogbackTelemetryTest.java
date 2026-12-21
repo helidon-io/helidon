@@ -119,8 +119,7 @@ class LogbackTelemetryTest {
 
     @Test
     void creationDoesNotAttachHooksAndClosingBeforeStartPreventsReopening() {
-        try (var support = new BridgeTestSupport()) {
-            var bridge = new LogbackLogBridgeProvider().create(support);
+        try (var support = new BridgeTestSupport(); var bridge = new LogbackLogBridgeProvider().create(support)) {
             LoggerFactory.getLogger("application").warn("before-start");
             assertThat(support.records.isEmpty(), is(true));
             bridge.stop();
@@ -240,8 +239,7 @@ class LogbackTelemetryTest {
     void survivesContextResetAndReleasesOnlyOwnedHooks() {
         var logging = (LoggerContext) LoggerFactory.getILoggerFactory();
         int listeners = logging.getCopyOfListenerList().size();
-        try (var support = new BridgeTestSupport()) {
-            var bridge = startBridge(support);
+        try (var support = new BridgeTestSupport(); var bridge = startBridge(support)) {
             logging.reset();
             LoggerFactory.getLogger("application").warn("after-reset");
             assertThat(support.records.stream().filter(log -> log.getBodyValue().asString().equals("after-reset")).count(), is(1L));
