@@ -380,11 +380,12 @@ public abstract class ReadableEntityBase implements ReadableEntity {
     }
 
     /**
-     * Receive notice that a streaming reader reached its expected end before closing the input.
+     * Receive notice that a streaming reader is closing the input.
      *
      * @param stream input supplied to the reader
+     * @param completed whether the reader reached its expected end with no buffered entity bytes left over
      */
-    protected void streamCompleted(InputStream stream) {
+    protected void streamClosing(InputStream stream, boolean completed) {
     }
 
     private static void consumeStream(InputStream stream) {
@@ -642,8 +643,8 @@ public abstract class ReadableEntityBase implements ReadableEntity {
         }
 
         @Override
-        public void streamCompleted(InputStream stream) {
-            ReadableEntityBase.this.streamCompleted(stream);
+        public void streamClosing(InputStream stream, boolean completed) {
+            ReadableEntityBase.this.streamClosing(stream, completed);
         }
     }
 }

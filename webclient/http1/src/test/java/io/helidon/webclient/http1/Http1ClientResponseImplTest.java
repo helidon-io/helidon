@@ -24,6 +24,7 @@ import java.io.InputStream;
 import java.io.OutputStream;
 import java.io.SequenceInputStream;
 import java.io.UncheckedIOException;
+import java.net.SocketTimeoutException;
 import java.net.URI;
 import java.nio.charset.StandardCharsets;
 import java.time.Duration;
@@ -308,21 +309,22 @@ class Http1ClientResponseImplTest {
         assertThat(connection.closeCount(), is(0));
     }
 
-    @Test
-    void lazyReaderCloseCompletesBufferedChunkedTrailersAndReleasesConnection() throws IOException {
-        var connection = new TestConnection(bufferedReaderWithoutFurtherReads("2\r\nOK\r\n0\r\nX-Test: value\r\n\r\n"));
-        var context = MediaContext.builder()
-                .mediaSupportsDiscoverServices(false)
-                .addMediaSupport(new LazyStreamSupport())
-                .build();
-        try (var response = chunkedResponse(connection, true, Http1ClientProtocolConfig.create(), context)) {
+    @ParameterizedTest(name = "split={0}, advertised={1}")
+    @CsvSource({"false, true", "true, true", "false, false", "true, false"})
+    void lazyReaderCloseCompletesChunkedTrailersAndReleasesConnection(boolean split, boolean advertised) throws IOException {
+        String chunk = "2\r\nOK\r\n";
+        String trailers = "0\r\nX-Test: value\r\n\r\n";
+        var fragments = (split ? List.of(chunk, trailers) : List.of(chunk + trailers)).iterator();
+        var connection = new TestConnection(DataReader.create(() -> fragments.next().getBytes(StandardCharsets.US_ASCII)));
+        try (var response = chunkedResponse(connection, advertised, Http1ClientProtocolConfig.create(), lazyReaderContext())) {
             try (FilterInputStream lazy = response.as(FilterInputStream.class)) {
                 assertThat(lazy.readNBytes(2), is("OK".getBytes(StandardCharsets.US_ASCII)));
+                assertThat("Separate framing is still pending before close", fragments.hasNext(), is(split));
                 assertThat("Response remains owned before the lazy result closes", connection.releaseCount(), is(0));
             }
             assertThat(response.trailers(), hasHeader(HeaderNames.create("X-Test"), "value"));
             assertThat(connection.reader().available(), is(0));
-            assertThat("Buffered terminal framing permits reuse", connection.releaseCount(), is(1));
+            assertThat("Complete terminal framing permits reuse", connection.releaseCount(), is(1));
             assertThat(connection.closeCount(), is(0));
         }
         assertThat(connection.releaseCount(), is(1));
@@ -656,20 +658,51 @@ class Http1ClientResponseImplTest {
     }
 
     @Test
-    void lazyReaderCloseRetiresChunkedResponseWhenNextChunkIsUnavailable() throws IOException {
-        var connection = new TestConnection(bufferedReaderWithoutFurtherReads("2\r\nOK\r\n"));
-        var context = MediaContext.builder()
-                .mediaSupportsDiscoverServices(false)
-                .addMediaSupport(new LazyStreamSupport())
-                .build();
-        try (var response = chunkedResponse(connection, true, Http1ClientProtocolConfig.create(), context)) {
+    void explicitMultipartCloseDoesNotWaitForNextChunk() {
+        var connection = new TestConnection(bufferedReaderWithoutFurtherReads(MULTIPART_CHUNK));
+        try (var response = chunkedResponse(connection,
+                                            advertisedMultipartTrailers(),
+                                            Http1ClientProtocolConfig.create(),
+                                            MULTIPART_CONTEXT)) {
+            try (MultiPart parts = response.as(MultiPart.class)) {
+                assertThat(parts.next().as(String.class), is("OK"));
+            }
+            assertThat(connection.closeCount(), is(1));
+            assertThat(connection.releaseCount(), is(0));
+        }
+    }
+
+    @Test
+    void lazyReaderClosePropagatesFinalChunkTimeout() throws IOException {
+        var timeout = new UncheckedIOException(new SocketTimeoutException("Waiting for the final chunk"));
+        var reads = new AtomicInteger();
+        var connection = new TestConnection(DataReader.create(() -> switch (reads.getAndIncrement()) {
+            case 0 -> "2\r\nOK\r\n".getBytes(StandardCharsets.US_ASCII);
+            case 1 -> throw timeout;
+            default -> throw new AssertionError("Retried the timed-out read");
+        }));
+        try (var response = chunkedResponse(connection, true, Http1ClientProtocolConfig.create(), lazyReaderContext())) {
+            try (FilterInputStream lazy = response.as(FilterInputStream.class)) {
+                assertThat(lazy.readNBytes(2), is("OK".getBytes(StandardCharsets.US_ASCII)));
+                assertThat(assertThrows(UncheckedIOException.class, lazy::close), sameInstance(timeout));
+            }
+        }
+        assertThat(connection.closeCount(), is(1));
+        assertThat(connection.releaseCount(), is(0));
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"3\r\nOK", "2\r\nOK\r\n1\r\n"})
+    void lazyReaderCloseDoesNotReadRemainingChunkPayload(String prefix) throws IOException {
+        var connection = new TestConnection(bufferedReaderWithoutFurtherReads(prefix));
+        try (var response = chunkedResponse(connection, true, Http1ClientProtocolConfig.create(), lazyReaderContext())) {
             try (FilterInputStream lazy = response.as(FilterInputStream.class)) {
                 assertThat(lazy.readNBytes(2), is("OK".getBytes(StandardCharsets.US_ASCII)));
                 assertThat(connection.releaseCount(), is(0));
                 assertThat(connection.closeCount(), is(0));
             }
-            assertThat("Pending chunk framing prevents reuse", connection.releaseCount(), is(0));
-            assertThat("Lazy cleanup retires the connection without reading the next chunk",
+            assertThat("Unread payload prevents reuse", connection.releaseCount(), is(0));
+            assertThat("Lazy cleanup retires the connection without reading more payload",
                        connection.closeCount(), is(1));
         }
         assertThat(connection.closeCount(), is(1));
@@ -700,10 +733,6 @@ class Http1ClientResponseImplTest {
                 super.close();
             }
         };
-        var context = MediaContext.builder()
-                .mediaSupportsDiscoverServices(false)
-                .addMediaSupport(new LazyStreamSupport())
-                .build();
         var completed = new CompletableFuture<Void>();
         try (var response = new Http1ClientResponseImpl(HttpClientConfig.builder().build(),
                                                         Http1ClientProtocolConfig.create(),
@@ -713,7 +742,7 @@ class Http1ClientResponseImplTest {
                                                         headers,
                                                         (ClientConnection) serviceResponse.connection(),
                                                         decorated,
-                                                        context,
+                                                        lazyReaderContext(),
                                                         ClientUri.create(URI.create("http://localhost/test")),
                                                         completed,
                                                         serviceResponse,
@@ -1715,6 +1744,13 @@ class Http1ClientResponseImplTest {
                                            complete,
                                            serviceResponse,
                                            observation);
+    }
+
+    private static MediaContext lazyReaderContext() {
+        return MediaContext.builder()
+                .mediaSupportsDiscoverServices(false)
+                .addMediaSupport(new LazyStreamSupport())
+                .build();
     }
 
     private static Stream<Arguments> multipartBodies() {

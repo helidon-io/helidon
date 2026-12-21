@@ -160,8 +160,8 @@ class MultiPartImpl extends MultiPart {
         if (!streamClosed) {
             streamClosed = true;
             try (InputStream input = stream) {
-                if (closingBoundaryRead && readerContext != null) {
-                    readerContext.streamCompleted(input);
+                if (readerContext != null) {
+                    readerContext.streamClosing(input, closingBoundaryRead);
                 }
             }
         }

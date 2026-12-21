@@ -69,12 +69,17 @@ public interface EntityReaderContext {
                Headers responseHeaders);
 
     /**
-     * Notify the owning entity that a streaming reader reached its expected end and has no buffered entity bytes
-     * left over. The reader still owns and closes the input. The owning entity may use this notification to finish
-     * reading its framing during close.
+     * Notify the owning entity before a streaming reader closes its input. A reader that stops early or fails
+     * can report that it abandoned the input so the owner can release it without requesting more payload.
+     * Reaching the reader's expected end allows the owner to check for remaining transport framing.
+     * The reader still owns and closes the input.
+     * <p>
+     * This notification is optional. Without it, closing a chunked HTTP/1 response at a chunk boundary
+     * can wait for the next chunk header and any trailers, subject to the configured read timeout.
      *
      * @param stream input supplied to the streaming reader
+     * @param completed whether the reader reached its expected end with no buffered entity bytes left over
      */
-    default void streamCompleted(InputStream stream) {
+    default void streamClosing(InputStream stream, boolean completed) {
     }
 }

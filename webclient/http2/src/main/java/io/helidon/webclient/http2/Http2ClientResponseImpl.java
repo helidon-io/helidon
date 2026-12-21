@@ -194,6 +194,19 @@ class Http2ClientResponseImpl implements Http2ClientResponse, ClientResponseEnti
     }
 
     @Override
+    public void closeStreaming(Runnable checkEof) {
+        if (stream instanceof Http2CallChainBase.Http1ResponseResource fallback && canProbeEntity) {
+            try (Http2ClientResponse _ = this) {
+                if (!closed.get()) {
+                    fallback.closeStreaming(checkEof);
+                }
+            }
+        } else {
+            abandonStreaming();
+        }
+    }
+
+    @Override
     public void finishStreaming(Runnable checkEof) {
         if (closed.get()) {
             return;

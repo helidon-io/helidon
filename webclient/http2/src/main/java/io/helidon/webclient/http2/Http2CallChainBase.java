@@ -696,6 +696,14 @@ abstract class Http2CallChainBase implements WebClientService.TransportChain {
             return inputStream;
         }
 
+        void closeStreaming(Runnable checkEof) {
+            try (HttpClientResponse _ = response) {
+                if (owner != null) {
+                    owner.closeStreaming(checkEof);
+                }
+            }
+        }
+
         void finishStreaming(Runnable checkEof) {
             try (HttpClientResponse _ = response) {
                 if (owner != null) {

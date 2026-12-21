@@ -147,18 +147,32 @@ public final class ClientResponseEntity extends ReadableEntityBase implements Re
     }
 
     @Override
-    protected void streamCompleted(InputStream stream) {
+    protected void streamClosing(InputStream stream, boolean completed) {
         if (stream instanceof ResponseInputStream responseStream) {
-            responseStream.completed = true;
+            responseStream.completion = completed ? Completion.COMPLETE : Completion.ABANDONED;
         }
+    }
+
+    private enum Completion {
+        UNSPECIFIED,
+        COMPLETE,
+        ABANDONED
     }
 
     /**
      * Owns completion of a streaming response, including its selected input and transport.
-     * Both operations must tolerate repeated close, including close from a response callback.
+     * All operations must tolerate repeated close, including close from a response callback.
      */
     @Api.Internal
     public interface StreamingResponse {
+        /**
+         * The reader closed its input without reporting completion or abandonment.
+         * Check for remaining framing when the transport permits it.
+         *
+         * @param checkEof close the reader input to observe EOF, only when another read is safe
+         */
+        void closeStreaming(Runnable checkEof);
+
         /**
          * The reader reached its logical end. Finish any remaining HTTP framing or abandon the response
          * if payload remains. The reader's end alone does not establish entity EOF.
@@ -175,7 +189,7 @@ public final class ClientResponseEntity extends ReadableEntityBase implements Re
 
     private static final class ResponseInputStream extends FilterInputStream {
         private final StreamingResponse response;
-        private boolean completed;
+        private Completion completion = Completion.UNSPECIFIED;
         private boolean closed;
 
         private ResponseInputStream(InputStream delegate, StreamingResponse response) {
@@ -187,10 +201,10 @@ public final class ClientResponseEntity extends ReadableEntityBase implements Re
         public void close() {
             if (!closed) {
                 closed = true;
-                if (completed) {
-                    response.finishStreaming(this::checkEof);
-                } else {
-                    response.abandonStreaming();
+                switch (completion) {
+                case COMPLETE -> response.finishStreaming(this::checkEof);
+                case ABANDONED -> response.abandonStreaming();
+                default -> response.closeStreaming(this::checkEof);
                 }
             }
         }

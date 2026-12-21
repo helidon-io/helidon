@@ -226,6 +226,18 @@ class Http1ClientResponseImpl implements Http1ClientResponse, ClientResponseEnti
     }
 
     @Override
+    public void closeStreaming(Runnable checkEof) {
+        if (closed.get()) {
+            return;
+        }
+        if (entityLength == ENTITY_LENGTH_CHUNKED) {
+            finishStreaming(checkEof);
+        } else {
+            abandonStreaming();
+        }
+    }
+
+    @Override
     public void finishStreaming(Runnable checkEof) {
         if (closed.get() || !finishFraming()) {
             discardStreamingEntity();
