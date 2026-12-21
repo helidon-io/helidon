@@ -1496,16 +1496,19 @@ final class GenerateAbstractBuilder {
     }
 
     private static void fieldHash(Method.Builder method, OptionInfo option) {
+        TypeName type = option.declaredType();
         String field = "this." + option.name();
         // A blueprint can shadow both a wrapper name and the java package. Emit the integral and
         // boolean hash values directly. Keep the JDK's NaN and signed-zero handling for float and double.
-        switch (option.declaredType().fqName()) {
-            case "byte", "short", "char", "int" -> method.addContent(field);
-            case "long" -> method.addContent("(int) (" + field + " ^ (" + field + " >>> 32))");
-            case "boolean" -> method.addContent("(" + field + " ? " + Boolean.hashCode(true)
-                                                      + " : " + Boolean.hashCode(false) + ")");
-            default -> method.addContent(Objects.class)
+        if (!type.primitive() || type.equals(TypeNames.PRIMITIVE_FLOAT) || type.equals(TypeNames.PRIMITIVE_DOUBLE)) {
+            method.addContent(Objects.class)
                     .addContent(".hashCode(" + field + ")");
+        } else if (type.equals(TypeNames.PRIMITIVE_BOOLEAN)) {
+            method.addContent("(" + field + " ? " + Boolean.hashCode(true) + " : " + Boolean.hashCode(false) + ")");
+        } else if (type.equals(TypeNames.PRIMITIVE_LONG)) {
+            method.addContent("(int) (" + field + " ^ (" + field + " >>> 32))");
+        } else {
+            method.addContent(field);
         }
     }
 
