@@ -22,6 +22,7 @@ import io.helidon.builder.api.Prototype;
 interface ArraysBlueprint {
     Object[] refs();
     byte[] bytes();
+    int offset();
     char[] chars();
     Object last();
 }

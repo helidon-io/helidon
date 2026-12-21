@@ -182,16 +182,23 @@ class GeneratedHashTest {
     }
 
     @Test
-    void arrayContainingFallbackMatchesOriginalVarargsBinding() {
+    void singleReferenceArrayBindsToVarargs() {
         var single = SingleReferenceArray.builder().values(new String[] {"a", null, "b"}).build();
         assertThat(single.hashCode(), is(Objects.hash((Object[]) single.values())));
         var absent = SingleReferenceArray.builder().build();
         assertThat(absent.hashCode(), is(Objects.hash((Object[]) absent.values())));
+        var matrix = Matrix.builder().values(new int[][] {{1}, {2}}).build();
+        assertThat(matrix.hashCode(), is(Objects.hash((Object[]) matrix.values())));
+    }
+
+    @Test
+    void primitiveArrayAndMixedFieldsHashArraysByIdentity() {
         var primitive = SinglePrimitiveArray.builder().values(new int[] {1, 2}).build();
         assertThat(primitive.hashCode(), is(Objects.hash(primitive.values())));
-        var arrays = Arrays.builder().refs(new Object[] {"a"}).bytes(new byte[] {1}).chars(new char[] {'x'})
+        var arrays = Arrays.builder().refs(new Object[] {"a"}).bytes(new byte[] {1}).offset(257).chars(new char[] {'x'})
                 .last(new Object[] {"not flattened"}).build();
-        assertThat(arrays.hashCode(), is(Objects.hash(arrays.refs(), arrays.bytes(), arrays.chars(), arrays.last())));
+        assertThat(arrays.hashCode(),
+                   is(Objects.hash(arrays.refs(), arrays.bytes(), arrays.offset(), arrays.chars(), arrays.last())));
     }
 
     @Test

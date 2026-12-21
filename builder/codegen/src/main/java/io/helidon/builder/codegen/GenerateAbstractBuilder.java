@@ -1454,16 +1454,12 @@ final class GenerateAbstractBuilder {
                     .filter(it -> !(it.option().declaredType().isOptional()
                             && it.typeHandler().type().equals(Types.CHAR_ARRAY)))
                     .toList();
-            boolean arrayFields = ordinaryFields.stream().anyMatch(it -> it.option().declaredType().array());
-            if (arrayFields) {
+            if (ordinaryFields.size() == 1 && isReferenceArray(ordinaryFields.getFirst().option().declaredType())) {
                 // A single reference array binds directly to the varargs parameter.
                 method.addContent(hasSuper ? "return 31 * super.hashCode() + " : "return ")
                         .addContent(Objects.class)
                         .addContent(".hash(")
-                        .addContent(ordinaryFields.stream()
-                                            .map(OptionHandler::option)
-                                            .map(OptionInfo::name)
-                                            .collect(Collectors.joining(", ")))
+                        .addContent(ordinaryFields.getFirst().option().name())
                         .addContent(")");
             } else {
                 if (hasSuper) {
@@ -1495,12 +1491,18 @@ final class GenerateAbstractBuilder {
         classBuilder.addMethod(method);
     }
 
+    private static boolean isReferenceArray(TypeName type) {
+        // The primitive flag describes the innermost element, so int[][] is both primitive and an Object[].
+        return type.array() && (!type.primitive() || type.componentType().map(TypeName::array).orElse(false));
+    }
+
     private static void fieldHash(Method.Builder method, OptionInfo option) {
         TypeName type = option.declaredType();
         String field = "this." + option.name();
         // A blueprint can shadow both a wrapper name and the java package. Emit the integral and
         // boolean hash values directly. Keep the JDK's NaN and signed-zero handling for float and double.
-        if (!type.primitive() || type.equals(TypeNames.PRIMITIVE_FLOAT) || type.equals(TypeNames.PRIMITIVE_DOUBLE)) {
+        if (type.array() || !type.primitive()
+                || type.equals(TypeNames.PRIMITIVE_FLOAT) || type.equals(TypeNames.PRIMITIVE_DOUBLE)) {
             method.addContent(Objects.class)
                     .addContent(".hashCode(" + field + ")");
         } else if (type.equals(TypeNames.PRIMITIVE_BOOLEAN)) {
