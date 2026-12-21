@@ -1082,11 +1082,11 @@ public class Http2ClientStream implements Http2Stream, ReleasableResource {
         if (advertisedTrailers) {
             responseTrailers = trailers.thenApply(ClientResponseTrailers::create);
         }
-        if (advertisedTrailers && hasEntity && !responseNoContent) {
+        if (hasEntity && !responseNoContent) {
             try {
                 remainingContentLength = headers.httpHeaders().contentLength().orElse(-1);
             } catch (IllegalArgumentException _) {
-                // Use the declaration only to avoid waiting for trailers while body bytes remain.
+                // Only a known length can rule out completion while body bytes remain.
                 remainingContentLength = -1;
             }
         }

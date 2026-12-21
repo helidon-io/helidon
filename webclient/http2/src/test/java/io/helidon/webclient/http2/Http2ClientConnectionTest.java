@@ -3441,29 +3441,37 @@ class Http2ClientConnectionTest {
         }
     }
 
-    @ParameterizedTest(name = "padding={0}, unread payload={1}, END_STREAM={2}")
-    @CsvSource({"0, false, true", "7, false, true", "7, true, true", "7, false, false"})
-    void multipartCompletionChecksQueuedDataWithoutAdvertisedTrailers(int padding, boolean unreadPayload, boolean endStream) {
+    @ParameterizedTest(name = "queued padding={0}, unread payload={1}, END_STREAM={2}, missing bytes={3}")
+    @CsvSource({"0, false, true,", "7, false, true,", "7, true, true,", "7, false, false,",
+                "0, false, true, 0", "7, false, true, 0", "0, false, true, 1", "7, false, true, 1"})
+    void multipartCompletionChecksQueuedDataWithoutAdvertisedTrailers(int padding,
+                                                                      boolean unreadPayload,
+                                                                      boolean endStream,
+                                                                      Integer missingBytes) {
         try (MockedConnectionTestContext test = new MockedConnectionTestContext()) {
             test.offerInbound(settingsFrame(1));
             Http2ClientConnection connection = test.createConnection(false);
             Http2ClientStream stream = connection.createStream(STREAM_CONFIG);
             try {
                 stream.writeHeaders(requestHeaders(), true);
-                var headers = Http2Headers.create(WritableHeaders.create()
-                        .set(HeaderNames.CONTENT_TYPE, "multipart/form-data; boundary=boundary")).status(Status.OK_200);
+                String mime = "--boundary\r\nContent-Disposition: form-data; name=part\r\n\r\nbody\r\n--boundary--\r\n";
+                byte[] multipart = mime.getBytes(StandardCharsets.US_ASCII);
+                var fields = WritableHeaders.create().set(HeaderNames.CONTENT_TYPE, "multipart/form-data; boundary=boundary");
+                if (missingBytes != null) {
+                    fields.set(HeaderNames.CONTENT_LENGTH, Integer.toString(multipart.length + missingBytes));
+                }
+                var headers = Http2Headers.create(fields).status(Status.OK_200);
                 var table = Http2Headers.DynamicTable.create(Http2Setting.HEADER_TABLE_SIZE.defaultValue());
                 test.offerInbound(encodedHeaderFrame(stream.streamId(), headers, table, Http2HuffmanEncoder.create()));
                 assertThat(stream.readHeaders().status(), is(Status.OK_200));
 
                 var flowControl = connection.flowControl();
                 long initialWindow = flowControl.incrementInboundConnectionWindowSize(0);
-                String mime = "--boundary\r\nContent-Disposition: form-data; name=part\r\n\r\nbody\r\n--boundary--\r\n";
-                var body = dataFrame(stream.streamId(), mime.getBytes(StandardCharsets.US_ASCII), false);
+                var body = dataFrame(stream.streamId(), multipart, false);
                 assertThat(connection.handle(body.header(), body.data()), is(true));
                 var completed = new CompletableFuture<WebClientServiceResponse>();
                 var callbacks = new AtomicInteger();
-                boolean expectCompletion = endStream && !unreadPayload;
+                boolean expectCompletion = endStream && !unreadPayload && (missingBytes == null || missingBytes == 0);
                 try (var response = publicResponse(test, stream, headers, completed, (input, _) -> input)) {
                     var copy = response.entity().copy(callbacks::incrementAndGet);
                     try (MultiPart parts = copy.as(MultiPart.class)) {
