@@ -326,9 +326,40 @@ class Http1ClientResponseImplTest {
         assertThat(connection.releaseCount(), is(1));
     }
 
-    @Test
-    void fullMultipartIterationReadsAdvertisedChunkedTrailersFromNextFragment() {
-        var fragments = List.of(MULTIPART_CHUNK, "0\r\nX-Test: value\r\n\r\n");
+    @ParameterizedTest
+    @ValueSource(strings = {"", "extra\r\n"})
+    void fullMultipartIterationCompletesFixedLengthCopy(String epilogue) {
+        String body = MULTIPART_PAYLOAD + epilogue;
+        var connection = new TestConnection(bufferedReaderWithoutFurtherReads(body));
+        var headers = ClientResponseHeaders.create(WritableHeaders.create()
+                .set(HeaderNames.CONTENT_TYPE, MULTIPART_CONTENT_TYPE)
+                .set(HeaderNames.CONTENT_LENGTH, Integer.toString(body.length())));
+        var completions = new AtomicInteger();
+        try (var response = networkResponse(connection,
+                                            new TestServiceRequest(Method.GET),
+                                            headers,
+                                            headers,
+                                            Http1ClientProtocolConfig.create(),
+                                            MULTIPART_CONTEXT)) {
+            var copy = response.entity().copy(completions::incrementAndGet);
+            try (MultiPart parts = copy.as(MultiPart.class)) {
+                assertThat(parts.next().as(String.class), is("OK"));
+                assertThat(completions.get(), is(0));
+                assertThat(parts.hasNext(), is(false));
+                assertThat(copy.consumed(), is(true));
+                assertThat(completions.get(), is(1));
+                assertThat(connection.releaseCount(), is(1));
+            }
+        }
+        assertThat("Repeated close preserves single completion", completions.get(), is(1));
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"", "extra\r\n"})
+    void fullMultipartIterationReadsAdvertisedChunkedTrailersFromNextFragment(String epilogue) {
+        String body = MULTIPART_PAYLOAD + epilogue;
+        String chunk = Integer.toHexString(body.length()) + "\r\n" + body + "\r\n";
+        var fragments = List.of(chunk, "0\r\nX-Test: value\r\n\r\n");
         var reads = new AtomicInteger();
         DataReader reader = DataReader.create(() -> {
             int index = reads.getAndIncrement();
@@ -510,9 +541,9 @@ class Http1ClientResponseImplTest {
     }
 
     @ParameterizedTest
-    @ValueSource(strings = {"", "epilogue\r\n"})
-    void fullMultipartIterationRetiresChunkedResponseWithEpilogue(String bufferedSuffix) {
-        // The epilogue is either still on the wire or already buffered by the multipart reader.
+    @ValueSource(strings = {"", "epi"})
+    void fullMultipartIterationRetiresChunkedResponseWithUnreadEpilogue(String bufferedSuffix) {
+        // Some or all of the epilogue is still on the wire.
         String prefix = Integer.toHexString(MULTIPART_PAYLOAD.length() + "epilogue".length())
                 + "\r\n" + MULTIPART_PAYLOAD + bufferedSuffix;
         var connection = new TestConnection(bufferedReaderWithoutFurtherReads(prefix));

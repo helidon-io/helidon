@@ -140,8 +140,12 @@ class MultiPartImpl extends MultiPart {
             next = new ReadablePartNoLength(context, headers, dataReader, index++, boundary, endBoundary, readerContext);
             return true;
         }
-        // The closing delimiter's CRLF is still buffered. Any additional bytes form an epilogue.
-        finish(probablyBoundary.equals(endBoundary) && dataReader.available() == 2);
+        boolean closingBoundaryRead = probablyBoundary.equals(endBoundary);
+        if (closingBoundaryRead) {
+            // Discard the delimiter's CRLF and any buffered epilogue without reading more input.
+            dataReader.skip(dataReader.available());
+        }
+        finish(closingBoundaryRead);
         return false;
     }
 
