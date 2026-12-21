@@ -61,6 +61,7 @@ class GeneratedHashTest {
                     .shortValue(iteration % 2 == 0 ? Short.MIN_VALUE : Short.MAX_VALUE)
                     .charValue(iteration % 2 == 0 ? Character.MIN_VALUE : Character.MAX_VALUE)
                     .intValue(iteration % 2 == 0 ? Integer.MIN_VALUE : Integer.MAX_VALUE)
+                    .Integer(iteration + 3)
                     .longValue(iteration % 2 == 0 ? Long.MIN_VALUE : Long.MAX_VALUE)
                     .floatValue(floatValue)
                     .doubleValue(doubleValue)
@@ -69,7 +70,7 @@ class GeneratedHashTest {
                     .superHash(iteration + 2)
                     .build();
             int expected = Objects.hash(value.booleanValue(), value.byteValue(), value.shortValue(), value.charValue(),
-                                        value.intValue(), value.longValue(), value.floatValue(), value.doubleValue(),
+                                        value.intValue(), value.Integer(), value.longValue(), value.floatValue(), value.doubleValue(),
                                         value.result(), value.hash(), value.superHash());
             assertThat("iteration " + iteration, value.hashCode(), is(expected));
         }
@@ -79,11 +80,17 @@ class GeneratedHashTest {
     void absentReferencesAndWrappersRemainNullSafe() {
         var value = Primitives.builder().build();
         int expected = Objects.hash(value.booleanValue(), value.byteValue(), value.shortValue(), value.charValue(),
-                                    value.intValue(), value.longValue(), value.floatValue(), value.doubleValue(),
+                                    value.intValue(), value.Integer(), value.longValue(), value.floatValue(), value.doubleValue(),
                                     value.result(), value.hash(), value.superHash());
         assertThat(value.hashCode(), is(expected));
         var refs = Refs.builder().ignored("excluded").build();
         assertThat(refs.hashCode(), is(Objects.hash(refs.first(), refs.second(), refs.third())));
+    }
+
+    @Test
+    void excludedJavaFieldDoesNotShadowPrimitiveHash() {
+        var value = JavaField.builder().java(2).count(12345).build();
+        assertThat(value.hashCode(), is(Objects.hash(value.count())));
     }
 
     @Test

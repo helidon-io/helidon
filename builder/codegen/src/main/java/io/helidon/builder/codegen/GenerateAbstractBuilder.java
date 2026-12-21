@@ -1354,7 +1354,8 @@ final class GenerateAbstractBuilder {
                 .toList();
 
         equalsMethod(classBuilder, ifaceName, hasSuper, equalityFields);
-        hashCodeMethod(classBuilder, hasSuper, equalityFields);
+        boolean shadowsJava = options.stream().anyMatch(it -> it.option().name().equals("java"));
+        hashCodeMethod(classBuilder, hasSuper, equalityFields, shadowsJava);
     }
 
     private static void equalsMethod(InnerClass.Builder classBuilder,
@@ -1435,7 +1436,8 @@ final class GenerateAbstractBuilder {
 
     private static void hashCodeMethod(InnerClass.Builder classBuilder,
                                        boolean hasSuper,
-                                       List<OptionHandler> equalityFields) {
+                                       List<OptionHandler> equalityFields,
+                                       boolean shadowsJava) {
         Method.Builder method = Method.builder()
                 .name("hashCode")
                 .returnType(TypeName.create(int.class))
@@ -1456,25 +1458,15 @@ final class GenerateAbstractBuilder {
                     .toList();
             boolean arrayFields = ordinaryFields.stream().anyMatch(it -> it.option().declaredType().array());
             if (arrayFields) {
-                if (hasSuper) {
-                    method.addContent("return 31 * super.hashCode() + ")
-                            .addContent(Objects.class)
-                            .addContent(".hash(");
-                } else {
-                    method.addContent("return ")
-                            .addContent(Objects.class)
-                            .addContent(".hash(");
-                }
-
-                method.addContent(equalityFields.stream()
-                                          .filter(it -> !(
-                                                  it.option().declaredType().isOptional()
-                                                          && it.typeHandler().type().equals(Types.CHAR_ARRAY)))
-                                          .map(OptionHandler::option)
-                                          .map(OptionInfo::name)
-                                          .collect(Collectors.joining(", ")))
+                // A single reference array binds directly to the varargs parameter.
+                method.addContent(hasSuper ? "return 31 * super.hashCode() + " : "return ")
+                        .addContent(Objects.class)
+                        .addContent(".hash(")
+                        .addContent(ordinaryFields.stream()
+                                            .map(OptionHandler::option)
+                                            .map(OptionInfo::name)
+                                            .collect(Collectors.joining(", ")))
                         .addContent(")");
-
             } else {
                 if (hasSuper) {
                     method.addContentLine("int superHash = super.hashCode();");
@@ -1483,20 +1475,10 @@ final class GenerateAbstractBuilder {
                 for (OptionHandler field : ordinaryFields) {
                     OptionInfo option = field.option();
                     method.addContent("result = 31 * result + ");
-                    if (option.declaredType().primitive()) {
-                        Class<?> wrapper = switch (option.declaredType().fqName()) {
-                            case "boolean" -> Boolean.class;
-                            case "byte" -> Byte.class;
-                            case "short" -> Short.class;
-                            case "char" -> Character.class;
-                            case "int" -> Integer.class;
-                            case "long" -> Long.class;
-                            case "float" -> Float.class;
-                            case "double" -> Double.class;
-                            default -> throw new IllegalArgumentException("Unsupported primitive hash option: "
-                                                                                 + option.declaredType());
-                        };
-                        method.addContent(wrapper);
+                    // A field or a type in the blueprint package can shadow a wrapper's simple name.
+                    // If a field shadows the package name too, use the null-safe object form.
+                    if (option.declaredType().primitive() && !shadowsJava) {
+                        method.addContent(option.declaredType().boxed().fqName());
                     } else {
                         method.addContent(Objects.class);
                     }

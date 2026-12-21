@@ -26,6 +26,7 @@ interface PrimitivesBlueprint {
     short shortValue();
     char charValue();
     int intValue();
+    int Integer();
     long longValue();
     float floatValue();
     double doubleValue();
