@@ -44,9 +44,11 @@ final class EntityReadTrackingStream extends FilterInputStream {
         return bytesRead;
     }
 
-    // Let a service decorator finish without reading or closing the retired HTTP/1 entity.
-    void detach() {
+    // Expose EOF to a service decorator and return the original input to its owner for cleanup.
+    InputStream detach() {
+        InputStream original = in;
         in = InputStream.nullInputStream();
+        return original;
     }
 
     @Override

@@ -3063,6 +3063,47 @@ class Http2ClientConnectionTest {
         }
     }
 
+    @Test
+    void abandoningStreamingResponseRefundsQueuedDataWithoutDrainingIt() {
+        try (MockedConnectionTestContext test = new MockedConnectionTestContext()) {
+            test.offerInbound(settingsFrame(1));
+            Http2ClientConnection connection = test.createConnection(false);
+            Http2ClientStream stream = connection.createStream(STREAM_CONFIG);
+            try {
+                stream.writeHeaders(requestHeaders(), true);
+                var headers = encodedResponseHeaders(false);
+                var table = Http2Headers.DynamicTable.create(Http2Setting.HEADER_TABLE_SIZE.defaultValue());
+                test.offerInbound(encodedHeaderFrame(stream.streamId(), headers, table, Http2HuffmanEncoder.create()));
+                assertThat(stream.readHeaders().status(), is(Status.OK_200));
+
+                var flowControl = connection.flowControl();
+                long initialWindow = flowControl.incrementInboundConnectionWindowSize(0);
+                var queued = paddedDataFrame(stream.streamId(), new byte[] {'x'}, false, 7);
+                assertThat(connection.handle(queued.header(), queued.data()), is(true));
+                assertThat(flowControl.incrementInboundConnectionWindowSize(0), is(initialWindow - queued.header().length()));
+
+                var completed = new CompletableFuture<WebClientServiceResponse>();
+                var response = publicResponse(test, stream, headers, completed, (input, _) -> new FilterInputStream(input) {
+                    @Override
+                    public void close() throws IOException {
+                        assertThat("Decorator cannot consume queued DATA", in.read(), is(-1));
+                        super.close();
+                    }
+                });
+                response.abandonStreaming();
+                assertThat(completed.isDone(), is(true));
+                assertThat("Cancellation refunds payload and padding",
+                           flowControl.incrementInboundConnectionWindowSize(0), is(initialWindow));
+                response.close();
+                assertThat("Repeated close preserves the window",
+                           flowControl.incrementInboundConnectionWindowSize(0), is(initialWindow));
+            } finally {
+                stream.close();
+                connection.close();
+            }
+        }
+    }
+
     @ParameterizedTest(name = "termination: {0}, queued end: {1}")
     @CsvSource({"peer reset, none", "peer reset, DATA", "peer reset, HEADERS", "stream.cancel, none", "response.close, none"})
     void multipartTrailerCancellationRestoresQueuedConnectionCreditExactlyOnce(String termination, String queuedEnd)

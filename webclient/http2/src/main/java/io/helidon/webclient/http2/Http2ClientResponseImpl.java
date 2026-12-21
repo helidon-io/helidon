@@ -223,6 +223,10 @@ class Http2ClientResponseImpl implements Http2ClientResponse, ClientResponseEnti
 
     @Override
     public void abandonStreaming() {
+        if (stream instanceof Http2ClientStream) {
+            close(null, true);
+            return;
+        }
         try (Http2ClientResponse _ = this) {
             if (!closed.get() && stream instanceof Http2CallChainBase.Http1ResponseResource fallback) {
                 fallback.abandonStreaming();
@@ -265,10 +269,10 @@ class Http2ClientResponseImpl implements Http2ClientResponse, ClientResponseEnti
 
     @Override
     public void close() {
-        close(null);
+        close(null, false);
     }
 
-    private void close(Throwable entityFailure) {
+    private void close(Throwable entityFailure, boolean abandon) {
         if (closed.getAndSet(true)) {
             return;
         }
@@ -278,7 +282,7 @@ class Http2ClientResponseImpl implements Http2ClientResponse, ClientResponseEnti
                 pending = http2Stream.cancelIfTrailersPending(entityFailure);
             } catch (RuntimeException | Error failure) {
                 try {
-                    closeResources();
+                    closeResources(abandon);
                 } catch (RuntimeException | Error closeFailure) {
                     if (closeFailure != failure) {
                         failure.addSuppressed(closeFailure);
@@ -289,7 +293,7 @@ class Http2ClientResponseImpl implements Http2ClientResponse, ClientResponseEnti
             if (pending != null) {
                 // The reset listener may itself have called close. Let cancellation finish before notifying services.
                 pending.handleAsync((_, _) -> {
-                    closeResources();
+                    closeResources(abandon);
                     return null;
                 }, Thread::startVirtualThread).exceptionally(failure -> {
                     LOGGER.log(System.Logger.Level.WARNING, "Deferred HTTP/2 response close failed", failure);
@@ -298,36 +302,39 @@ class Http2ClientResponseImpl implements Http2ClientResponse, ClientResponseEnti
                 return;
             }
         }
-        closeResources();
+        closeResources(abandon);
     }
 
-    private void closeResources() {
+    private void closeResources(boolean abandon) {
         try {
             // HTTP/1 owns its original input. A service can wrap or replace it on the outer response.
             boolean fallback = stream instanceof Http2CallChainBase.Http1ResponseResource;
             if (inputStream != null && (!fallback || inputStream != decodedInput)) {
+                InputStream decoder = null;
                 if (fallback && decodedInput != null) {
                     decodedInput.detach();
+                } else if (abandon && stream instanceof Http2ClientStream http2Stream) {
+                    Http2CallChainBase.discardEntity(http2Stream.responseInputStream());
+                    if (decodedInput != null) {
+                        // A decoder may still hold payload. Close it once after the decorator has seen EOF.
+                        decoder = decodedInput.detach();
+                    }
                 }
-                closeInputStream();
+                try (InputStream _ = decoder) {
+                    inputStream.close();
+                }
             }
+        } catch (IOException e) {
+            throw new UncheckedIOException(e);
         } finally {
             complete.complete(null);
             closeResponseRunnable.run();
         }
     }
 
-    private void closeInputStream() {
-        try {
-            inputStream.close();
-        } catch (IOException e) {
-            throw new UncheckedIOException(e);
-        }
-    }
-
     private void closeAfterEntityFailure(Throwable failure) {
         try {
-            close(failure);
+            close(failure, false);
         } catch (RuntimeException closeFailure) {
             if (closeFailure != failure) {
                 failure.addSuppressed(closeFailure);

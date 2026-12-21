@@ -139,6 +139,13 @@ abstract class Http2CallChainBase implements WebClientService.TransportChain {
                 && (requesting.finished || (!requesting.hasPendingPayload() && requesting.stream.entityFullyRead()));
     }
 
+    static void discardEntity(InputStream inputStream) {
+        if (inputStream instanceof RequestingInputStream requesting) {
+            requesting.finished = true;
+            requesting.currentBuffer = null;
+        }
+    }
+
     static boolean readPendingTrailers(InputStream inputStream, boolean waitForTrailers) {
         // Only wait after the original stream supplied DATA to the entity reader.
         return inputStream instanceof RequestingInputStream requesting

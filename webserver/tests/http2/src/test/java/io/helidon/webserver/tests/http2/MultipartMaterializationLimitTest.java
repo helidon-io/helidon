@@ -112,6 +112,7 @@ class MultipartMaterializationLimitTest {
     private static final String REPLACEMENT_AFTER_END_PATH = "/replacement-multipart-after-end";
     private static final String REPLACEMENT_AFTER_END_WITH_TRAILERS_PATH = "/replacement-multipart-after-end-with-trailers";
     private static final String FORWARDED_PATH = "/forwarded-multipart";
+    private static final String DRAIN_ON_CLOSE_PATH = "/multipart-drain-on-close";
     private static final String PREBUFFERED_PATH = "/prebuffered-multipart";
     private static final String KNOWN_LENGTH_TRAILERS_PATH = "/multipart-known-length-trailers";
     private static final String DELAYED_EPILOGUE_PATH = "/multipart-delayed-epilogue";
@@ -182,6 +183,43 @@ class MultipartMaterializationLimitTest {
                        completed.isDone(), is(true));
             try (var next = connection.client.get("/accepted").request()) {
                 assertThat(next.status(), is(Status.OK_200));
+                assertThat(readParts(next.as(MultiPart.class), Kind.STRING), is((long) PART_LIMIT));
+            }
+        }
+    }
+
+    @ParameterizedTest
+    @CsvSource({"false, identity", "true, identity", "false, gzip", "true, gzip", "false, deflate", "true, deflate"})
+    void earlyMultipartCloseStopsDrainingDecorator(boolean partialRead, String encoding) throws Exception {
+        var observer = new StreamEndObserver();
+        try (var connection = new Connection(Kind.STRING, true, false, observer)) {
+            String socket;
+            try (var response = connection.client.get(DRAIN_ON_CLOSE_PATH)
+                    .header(HeaderNames.ACCEPT_ENCODING, encoding)
+                    .readTimeout(Duration.ofSeconds(5))
+                    .request()) {
+                assertThat(response.protocolId(), is("h2"));
+                assertThat(response.headers().contains(HeaderNames.TRAILER), is(false));
+                if (!encoding.equals("identity")) {
+                    assertThat(response.headers().get(HeaderNames.CONTENT_ENCODING).get(), is(encoding));
+                }
+                socket = response.headers().get(CONNECTION_ID).get();
+                var completed = connection.completed.get();
+                try (MultiPart parts = response.as(MultiPart.class)) {
+                    connection.partialBodySent.get(5, TimeUnit.SECONDS);
+                    if (partialRead) {
+                        assertThat(parts.next().inputStream().read(), is((int) 'A'));
+                    }
+                    assertThat(completed.isDone(), is(false));
+                }
+                assertThat("The server still withholds END_STREAM", connection.releasePendingResponse.isDone(), is(false));
+                assertThat("Closing multipart completes the response", completed.isDone(), is(true));
+                assertThat("Cancellation sends a stream reset", observer.outcome.get(5, TimeUnit.SECONDS),
+                           is(StreamOutcome.RESET));
+            }
+            assertThat("Repeated cleanup closes the decorator once", connection.forwardedCloses.get(), is(1));
+            try (var next = connection.client.get("/accepted").request()) {
+                assertThat("The next stream uses the same connection", next.headers().get(CONNECTION_ID).get(), is(socket));
                 assertThat(readParts(next.as(MultiPart.class), Kind.STRING), is((long) PART_LIMIT));
             }
         }
@@ -901,6 +939,7 @@ class MultipartMaterializationLimitTest {
         private final Http2Client client;
         private final AtomicReference<CompletableFuture<WebClientServiceResponse>> completed = new AtomicReference<>();
         private final AtomicReference<CompletableFuture<?>> trailers = new AtomicReference<>();
+        private final CompletableFuture<Void> partialBodySent = new CompletableFuture<>();
         private final CompletableFuture<Void> releasePendingResponse = new CompletableFuture<>();
         private final AtomicInteger entityBytesRead = new AtomicInteger();
         private final AtomicInteger entityEofReads = new AtomicInteger();
@@ -960,6 +999,22 @@ class MultipartMaterializationLimitTest {
                             .get("/streamed", (_, res) -> {
                                 res.headers().set(HeaderNames.CONTENT_TYPE, CONTENT_TYPE);
                                 res.send(multipart(kind, 3 * PART_LIMIT, 31));
+                            })
+                            .get(DRAIN_ON_CLOSE_PATH, (req, res) -> {
+                                res.headers().set(HeaderNames.CONTENT_TYPE, CONTENT_TYPE);
+                                res.headers().set(CONNECTION_ID, req.socketId());
+                                String encoding = req.headers().get(HeaderNames.ACCEPT_ENCODING).get();
+                                byte[] prefix = Arrays.copyOf(multipart(kind, 3 * PART_LIMIT), 2 * PART_LIMIT);
+                                if (!encoding.equals("identity")) {
+                                    res.headers().set(HeaderNames.CONTENT_ENCODING, encoding);
+                                    prefix = encode(prefix, encoding);
+                                }
+                                try (OutputStream output = res.outputStream()) {
+                                    output.write(prefix);
+                                    output.flush();
+                                    partialBodySent.complete(null);
+                                    releasePendingResponse.join();
+                                }
                             })
                             .get("/multipart-trailers", (_, res) -> sendMultipartWithTrailers(res, false))
                             .post("/multipart-trailers", (req, res) -> {
@@ -1108,6 +1163,13 @@ class MultipartMaterializationLimitTest {
                                         @Override
                                         public void close() throws IOException {
                                             forwardedCloses.incrementAndGet();
+                                            if (path.equals(DRAIN_ON_CLOSE_PATH)) {
+                                                try (InputStream delegate = in) {
+                                                    assertThat("Abandonment prevents draining more DATA",
+                                                               delegate.transferTo(OutputStream.nullOutputStream()), is(0L));
+                                                }
+                                                return;
+                                            }
                                             if (http1Fallback) {
                                                 assertThat("Fallback decorator cleanup sees EOF", in.read(), is(-1));
                                             }
