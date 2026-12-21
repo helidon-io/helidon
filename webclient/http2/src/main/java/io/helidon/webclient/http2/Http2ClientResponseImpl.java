@@ -96,9 +96,7 @@ class Http2ClientResponseImpl implements Http2ClientResponse, ClientResponseEnti
         if (decodedInput != null) {
             canProbeEntity = inputStream == decodedInput;
         } else if (stream instanceof Http2ClientStream nativeStream) {
-            // Services can consume the wire body before returning an independent multipart input.
-            InputStream original = nativeStream.responseInputStream();
-            canProbeEntity = inputStream == original || !Http2CallChainBase.canCompleteEntityWithoutReading(original);
+            canProbeEntity = inputStream == nativeStream.responseInputStream();
         }
         this.complete = complete;
         this.closeResponseRunnable = closeResponseRunnable;
@@ -256,9 +254,9 @@ class Http2ClientResponseImpl implements Http2ClientResponse, ClientResponseEnti
             // so estimate can't be less than 1
             byte[] buffer = new byte[estimate > 0 ? estimate : 16];
             // Count origin reads made by the selected entity. Prefetch in a service can precede an independent replacement.
-            long originalBytes = decodedInput == null ? 0 : decodedInput.bytesRead();
+            long originalBytes = canProbeEntity ? 0 : originalBytesRead();
             int read = inputStream.read(buffer);
-            if (decodedInput != null && decodedInput.bytesRead() != originalBytes) {
+            if (!canProbeEntity && originalBytesRead() != originalBytes) {
                 canProbeEntity = true;
             }
             if (read < 1) {
@@ -273,6 +271,13 @@ class Http2ClientResponseImpl implements Http2ClientResponse, ClientResponseEnti
             closeAfterEntityFailure(e);
             throw e;
         }
+    }
+
+    private long originalBytesRead() {
+        if (decodedInput != null) {
+            return decodedInput.bytesRead();
+        }
+        return Http2CallChainBase.bytesRead(stream().responseInputStream());
     }
 
     @Override

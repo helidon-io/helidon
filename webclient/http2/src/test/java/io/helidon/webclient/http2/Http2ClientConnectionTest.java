@@ -16,6 +16,7 @@
 
 package io.helidon.webclient.http2;
 
+import java.io.ByteArrayInputStream;
 import java.io.FilterInputStream;
 import java.io.IOException;
 import java.io.InputStream;
@@ -3497,6 +3498,80 @@ class Http2ClientConnectionTest {
                 connection.close();
             }
         }
+    }
+
+    @ParameterizedTest(name = "independent replacement={0}")
+    @ValueSource(booleans = {false, true})
+    void queuedEndStreamProbesOnlyForwardedMultipartInput(boolean replacement) {
+        try (MockedConnectionTestContext test = new MockedConnectionTestContext()) {
+            test.offerInbound(settingsFrame(1));
+            Http2ClientConnection connection = test.createConnection(false);
+            Http2ClientStream stream = connection.createStream(STREAM_CONFIG);
+            try {
+                stream.writeHeaders(requestHeaders(), true);
+                var headers = Http2Headers.create(WritableHeaders.create()
+                        .set(HeaderNames.CONTENT_TYPE, "multipart/form-data; boundary=boundary")).status(Status.OK_200);
+                var table = Http2Headers.DynamicTable.create(Http2Setting.HEADER_TABLE_SIZE.defaultValue());
+                test.offerInbound(encodedHeaderFrame(stream.streamId(), headers, table, Http2HuffmanEncoder.create()));
+                assertThat(stream.readHeaders().status(), is(Status.OK_200));
+
+                String mime = "--boundary\r\nContent-Disposition: form-data; name=part\r\n\r\nbody\r\n--boundary--\r\n";
+                byte[] payload = mime.getBytes(StandardCharsets.US_ASCII);
+                var body = dataFrame(stream.streamId(), payload, false);
+                assertThat(connection.handle(body.header(), body.data()), is(true));
+                var completed = new CompletableFuture<WebClientServiceResponse>();
+                var callbacks = new AtomicInteger();
+                var closes = new AtomicInteger();
+                try (var response = publicResponse(test, stream, headers, completed,
+                                                   (input, _) -> multipartServiceInput(input, payload, replacement, closes))) {
+                    var copy = response.entity().copy(callbacks::incrementAndGet);
+                    try (MultiPart parts = copy.as(MultiPart.class)) {
+                        assertThat(parts.next().as(String.class), is("body"));
+                        var end = dataFrame(stream.streamId(), BufferData.EMPTY_BYTES, true);
+                        assertThat(connection.handle(end.header(), end.data()), is(true));
+                        assertThat(parts.hasNext(), is(false));
+                        assertThat(completed.isDone(), is(true));
+                        assertThat(copy.consumed(), is(!replacement));
+                    }
+                }
+                assertThat(closes.get(), is(1));
+                assertThat(callbacks.get(), is(replacement ? 0 : 1));
+            } finally {
+                stream.close();
+                connection.close();
+            }
+        }
+    }
+
+    private static InputStream multipartServiceInput(InputStream input,
+                                                     byte[] payload,
+                                                     boolean replacement,
+                                                     AtomicInteger closes) {
+        if (replacement) {
+            try {
+                byte[] prefetched = new byte[payload.length];
+                assertThat(input.readNBytes(prefetched, 0, prefetched.length), is(payload.length));
+                assertThat(prefetched, is(payload));
+            } catch (IOException e) {
+                throw new UncheckedIOException(e);
+            }
+        }
+        return new FilterInputStream(replacement ? new ByteArrayInputStream(payload) : input) {
+            @Override
+            public int read(byte[] bytes, int offset, int length) throws IOException {
+                int read = super.read(bytes, offset, length);
+                if (replacement) {
+                    assertThat("Do not read past the replacement MIME delimiter", read, is(greaterThan(0)));
+                }
+                return read;
+            }
+
+            @Override
+            public void close() throws IOException {
+                closes.incrementAndGet();
+                super.close();
+            }
+        };
     }
 
     @Test

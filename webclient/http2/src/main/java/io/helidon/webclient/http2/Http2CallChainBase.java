@@ -139,6 +139,10 @@ abstract class Http2CallChainBase implements WebClientService.TransportChain {
                 && (requesting.finished || (!requesting.hasPendingPayload() && requesting.stream.entityFullyRead()));
     }
 
+    static long bytesRead(InputStream inputStream) {
+        return inputStream instanceof RequestingInputStream requesting ? requesting.bytesRead : 0;
+    }
+
     static void discardEntity(InputStream inputStream) {
         if (inputStream instanceof RequestingInputStream requesting) {
             requesting.finished = true;
@@ -622,6 +626,7 @@ abstract class Http2CallChainBase implements WebClientService.TransportChain {
 
         private BufferData currentBuffer;
         private boolean finished;
+        private long bytesRead;
 
         RequestingInputStream(Http2ClientStream stream,
                               CompletableFuture<WebClientServiceResponse> whenComplete,
@@ -642,7 +647,11 @@ abstract class Http2CallChainBase implements WebClientService.TransportChain {
             if (finished || currentBuffer == null) {
                 return -1;
             }
-            return currentBuffer.read();
+            int value = currentBuffer.read();
+            if (value >= 0) {
+                bytesRead++;
+            }
+            return value;
         }
 
         @Override
@@ -654,7 +663,11 @@ abstract class Http2CallChainBase implements WebClientService.TransportChain {
             if (finished || currentBuffer == null) {
                 return -1;
             }
-            return currentBuffer.read(b, off, len);
+            int count = currentBuffer.read(b, off, len);
+            if (count > 0) {
+                bytesRead += count;
+            }
+            return count;
         }
 
         private void ensureBuffer(int estimate) {
