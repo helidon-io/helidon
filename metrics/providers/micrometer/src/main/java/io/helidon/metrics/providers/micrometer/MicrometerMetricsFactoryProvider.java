@@ -15,9 +15,9 @@
  */
 package io.helidon.metrics.providers.micrometer;
 
-import java.util.ArrayList;
 import java.util.Collection;
 import java.util.List;
+import java.util.concurrent.CopyOnWriteArrayList;
 
 import io.helidon.config.Config;
 import io.helidon.metrics.api.MetricsConfig;
@@ -34,7 +34,7 @@ import io.micrometer.core.instrument.config.MeterFilter;
  */
 public class MicrometerMetricsFactoryProvider implements MetricsFactoryProvider {
 
-    private final List<MicrometerMetricsFactory> metricsFactories = new ArrayList<>();
+    private final List<MicrometerMetricsFactory> metricsFactories = new CopyOnWriteArrayList<>();
 
     /**
      * Creates a new {@link io.helidon.metrics.api.MetricsFactory} based on Micrometer. Public for service loading.
