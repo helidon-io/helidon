@@ -103,6 +103,34 @@ class HealthObserveProviderRegistryTest {
     }
 
     @Test
+    void explicitConfigForJavaProvidersLeavesApplicationConfigUnresolved() {
+        Config supplied = Config.just(ConfigSources.create(Map.of("details", "true")));
+        var observer = HealthObserver.builder().config(supplied).build();
+        assertThat(observer.all().stream().map(HealthCheck::name).toList(), hasItem("heapMemory"));
+
+        // A lookup of the application config would prevent this late binding.
+        Services.set(Config.class, Config.empty());
+    }
+
+    @Test
+    void individualChecksDoNotRequireProviderConfig() {
+        var manager = ServiceRegistryManager.create(ServiceRegistryConfig.builder()
+                .discoverServicesFromServiceLoader(false)
+                .putContractInstance(HealthCheck.class, healthCheck("individual"))
+                .build());
+        try {
+            Services.registry(manager.registry());
+            var observer = HealthObserver.builder().build();
+            assertThat(observer.all().stream().map(HealthCheck::name).toList(), contains("individual"));
+            var managed = (HealthObserver) new HealthObserveProvider().create(Config.empty(), "test", manager.registry());
+            assertThat(managed.all().stream().map(HealthCheck::name).toList(), contains("individual"));
+            Services.set(Config.class, Config.empty());
+        } finally {
+            manager.shutdown();
+        }
+    }
+
+    @Test
     void directObserverPreservesExplicitConfigForBuiltInChecks() {
         String threshold = HeapMemoryHealthCheck.CONFIG_KEY_THRESHOLD_PERCENT;
         Config supplied = Config.just(ConfigSources.create(Map.of(threshold, "100")));

@@ -18,7 +18,6 @@ package io.helidon.webserver.observe.health;
 
 import java.util.ArrayList;
 import java.util.Arrays;
-import java.util.Collection;
 import java.util.Collections;
 import java.util.IdentityHashMap;
 import java.util.List;
@@ -28,6 +27,7 @@ import java.util.function.Consumer;
 import java.util.function.Supplier;
 import java.util.function.UnaryOperator;
 import java.util.stream.Collectors;
+import java.util.stream.Stream;
 
 import io.helidon.builder.api.RuntimeType;
 import io.helidon.common.Api;
@@ -53,27 +53,24 @@ public class HealthObserver implements Observer, RuntimeType.Api<HealthObserverC
     private final List<HealthCheck> all;
 
     private HealthObserver(HealthObserverConfig config) {
-        this(config,
-             () -> Services.first(Config.class).or(config::config).map(Config::root).orElseGet(Config::empty),
-             () -> loadHealthCheckProviders(config),
-             () -> Services.all(HealthCheck.class));
+        this(config, () -> loadProviderChecks(config), () -> Services.all(HealthCheck.class));
     }
 
     HealthObserver(HealthObserverConfig config,
                    Supplier<Config> rootConfig,
                    Supplier<List<HealthCheckProvider>> healthCheckProviders,
                    Supplier<List<HealthCheck>> healthChecks) {
+        this(config, () -> providerChecks(healthCheckProviders.get(), rootConfig), healthChecks);
+    }
+
+    private HealthObserver(HealthObserverConfig config,
+                           Supplier<Stream<HealthCheck>> providerChecks,
+                           Supplier<List<HealthCheck>> healthChecks) {
         this.config = config;
 
         List<HealthCheck> checks = new ArrayList<>(config.healthChecks());
         if (config.useSystemServices()) {
-            Config configRoot = rootConfig.get();
-            healthCheckProviders.get()
-                    .stream()
-                    .map(provider -> provider.healthChecks(configRoot))
-                    .flatMap(Collection::stream)
-                    .forEach(checks::add);
-
+            providerChecks.get().forEach(checks::add);
             checks.addAll(healthChecks.get());
         }
         // Omit any checks requested to be excluded by name.
@@ -159,12 +156,24 @@ public class HealthObserver implements Observer, RuntimeType.Api<HealthObserverC
         return Collections.unmodifiableList(all);
     }
 
-    private static List<HealthCheckProvider> loadHealthCheckProviders(HealthObserverConfig config) {
+    private static Stream<HealthCheck> providerChecks(List<HealthCheckProvider> providers, Supplier<Config> config) {
+        if (providers.isEmpty()) {
+            return Stream.empty();
+        }
+        Config providerConfig = config.get();
+        return providers.stream().flatMap(provider -> provider.healthChecks(providerConfig).stream());
+    }
+
+    private static Stream<HealthCheck> loadProviderChecks(HealthObserverConfig config) {
         var registry = GlobalServiceRegistry.registry();
         var providers = registry.all(HealthCheckProvider.class);
         if (providers.isEmpty()) {
-            return providers;
+            return Stream.empty();
         }
+        Supplier<Config> rootConfig = () -> registry.first(Config.class)
+                .or(config::config)
+                .map(Config::root)
+                .orElseGet(Config::empty);
 
         // The bridge descriptors resolve to the same singletons. Native factories can supply multiple
         // providers, so keep the full registry result for those.
@@ -173,7 +182,7 @@ public class HealthObserver implements Observer, RuntimeType.Api<HealthObserverC
                 .flatMap(info -> registry.<HealthCheckProvider>get(info).stream())
                 .toList();
         if (bridged.isEmpty()) {
-            return providers;
+            return providerChecks(providers, rootConfig);
         }
 
         // Apply the original exclusions and runtime weights without running discovery a second time.
@@ -182,9 +191,9 @@ public class HealthObserver implements Observer, RuntimeType.Api<HealthObserverC
         bridged.forEach(loader::addService);
         var ordered = loader.build().asList();
         if (bridged.size() == providers.size()) {
-            return withObserverConfig(ordered, config);
+            return providerChecks(ordered, () -> config.config().orElseGet(rootConfig));
         }
-        return mergeProviders(providers, bridged, ordered, config);
+        return providerChecks(mergeProviders(providers, bridged, ordered, config), rootConfig);
     }
 
     private static List<HealthCheckProvider> withObserverConfig(List<HealthCheckProvider> providers,
