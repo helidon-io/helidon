@@ -18,13 +18,21 @@ package io.helidon.webserver.observe.health;
 
 import java.util.List;
 import java.util.Map;
+import java.util.Optional;
+import java.util.Set;
 
+import io.helidon.common.types.ResolvedType;
+import io.helidon.common.types.TypeName;
 import io.helidon.config.Config;
 import io.helidon.config.ConfigSources;
 import io.helidon.health.HealthCheck;
 import io.helidon.health.HealthCheckResponse;
 import io.helidon.health.checks.HeapMemoryHealthCheck;
 import io.helidon.health.spi.HealthCheckProvider;
+import io.helidon.service.registry.FactoryType;
+import io.helidon.service.registry.Lookup;
+import io.helidon.service.registry.Service;
+import io.helidon.service.registry.ServiceDescriptor;
 import io.helidon.service.registry.ServiceRegistryConfig;
 import io.helidon.service.registry.ServiceRegistryManager;
 import io.helidon.service.registry.Services;
@@ -62,6 +70,30 @@ class HealthObserveProviderRegistryTest {
             assertThat(observer.all().stream().map(HealthCheck::name).toList(), contains("owner-provider", "owner-check"));
         } finally {
             owner.shutdown();
+        }
+    }
+
+    @Test
+    void managedObserversUseCurrentFactoryConfig() {
+        var factory = new ConfigFactory();
+        HealthCheckProvider checks = config -> List.of(healthCheck(config.get("check-name").asString().orElseThrow()));
+        var manager = ServiceRegistryManager.create(ServiceRegistryConfig.builder()
+                .discoverServices(false)
+                .discoverServicesFromServiceLoader(false)
+                .addServiceDescriptor(HealthObserveProvider__ServiceDescriptor.INSTANCE)
+                .putServiceInstance(new ConfigFactoryDescriptor(), factory)
+                .putContractInstance(HealthCheckProvider.class, checks)
+                .build());
+        try {
+            var provider = manager.registry().get(HealthObserveProvider.class);
+            var first = (HealthObserver) provider.create(Config.empty(), "first");
+            factory.checkName = "updated";
+            var second = (HealthObserver) provider.create(Config.empty(), "second", manager.registry());
+
+            assertThat(first.all().stream().map(HealthCheck::name).toList(), contains("original"));
+            assertThat(second.all().stream().map(HealthCheck::name).toList(), contains("updated"));
+        } finally {
+            manager.shutdown();
         }
     }
 
@@ -316,5 +348,42 @@ class HealthObserveProviderRegistryTest {
                 return HealthCheckResponse.builder().status(HealthCheckResponse.Status.UP).build();
             }
         };
+    }
+
+    private static class ConfigFactory implements Service.InjectionPointFactory<Config> {
+        private String checkName = "original";
+
+        @Override
+        public Optional<Service.QualifiedInstance<Config>> first(Lookup lookup) {
+            Config config = Config.just(ConfigSources.create(Map.of("check-name", checkName)));
+            return Optional.of(Service.QualifiedInstance.create(config));
+        }
+    }
+
+    private static class ConfigFactoryDescriptor implements ServiceDescriptor<ConfigFactory> {
+        @Override
+        public TypeName serviceType() {
+            return TypeName.create(ConfigFactory.class);
+        }
+
+        @Override
+        public TypeName descriptorType() {
+            return TypeName.create(ConfigFactoryDescriptor.class);
+        }
+
+        @Override
+        public TypeName providedType() {
+            return TypeName.create(Config.class);
+        }
+
+        @Override
+        public Set<ResolvedType> contracts() {
+            return Set.of(ResolvedType.create(Config.class));
+        }
+
+        @Override
+        public FactoryType factoryType() {
+            return FactoryType.INJECTION_POINT;
+        }
     }
 }

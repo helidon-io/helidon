@@ -66,8 +66,9 @@ public class HealthObserveProvider implements ObserveProvider {
     public Observer create(Config config, String name, ServiceRegistry serviceRegistry) {
         Objects.requireNonNull(serviceRegistry);
         // Services can be replaced after this provider is injected and before the observer is created.
+        // A singleton factory can supply a different Config for each observer.
         return new HealthObserver(observerConfig(config, name),
-                                  () -> serviceRegistry.get(Config.class),
+                                  () -> serviceRegistry.supply(Config.class).get(),
                                   () -> serviceRegistry.all(HealthCheckProvider.class),
                                   () -> serviceRegistry.all(HealthCheck.class));
     }
