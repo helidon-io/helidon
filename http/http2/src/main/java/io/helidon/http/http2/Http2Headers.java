@@ -94,6 +94,11 @@ public class Http2Headers {
     private static final String PATH_SLASH = "/";
     private static final String PATH_INDEX = "/index.html";
     private static final int MAX_PORT = 65535;
+    private static final int METHOD_MASK = 1;
+    private static final int SCHEME_MASK = 1 << 1;
+    private static final int AUTHORITY_MASK = 1 << 2;
+    private static final int PATH_MASK = 1 << 3;
+    private static final int STATUS_MASK = 1 << 4;
 
     private final Headers headers;
     private final PseudoHeaders pseudoHeaders;
@@ -581,7 +586,9 @@ public class Http2Headers {
             } else if (status == Status.INTERNAL_SERVER_ERROR_500) {
                 indexed = StaticHeader.STATUS_500;
             }
-            if (indexed == null) {
+            if (pseudoHeaders.neverIndex(STATUS_MASK)) {
+                writeNeverIndexed(huffman, growingBuffer, STATUS_NAME, status.codeText());
+            } else if (indexed == null) {
                 writeHeader(huffman,
                             table,
                             growingBuffer,
@@ -601,7 +608,9 @@ public class Http2Headers {
             } else if (method == Method.POST) {
                 indexed = StaticHeader.METHOD_POST;
             }
-            if (indexed == null) {
+            if (pseudoHeaders.neverIndex(METHOD_MASK)) {
+                writeNeverIndexed(huffman, growingBuffer, METHOD_NAME, method.text());
+            } else if (indexed == null) {
                 writeHeader(huffman, table, growingBuffer, METHOD_NAME, method.text(), true, false);
             } else {
                 writeHeader(growingBuffer, indexed);
@@ -609,7 +618,9 @@ public class Http2Headers {
         }
         if (pseudoHeaders.hasScheme()) {
             String scheme = pseudoHeaders.scheme();
-            if (scheme.equals(HTTP)) {
+            if (pseudoHeaders.neverIndex(SCHEME_MASK)) {
+                writeNeverIndexed(huffman, growingBuffer, SCHEME_NAME, scheme);
+            } else if (scheme.equals(HTTP)) {
                 writeHeader(growingBuffer, StaticHeader.SCHEME_HTTP);
             } else if (scheme.equals(HTTPS)) {
                 writeHeader(growingBuffer, StaticHeader.SCHEME_HTTPS);
@@ -619,7 +630,9 @@ public class Http2Headers {
         }
         if (pseudoHeaders.hasPath()) {
             String path = pseudoHeaders.path();
-            if (path.equals(PATH_SLASH)) {
+            if (pseudoHeaders.neverIndex(PATH_MASK)) {
+                writeNeverIndexed(huffman, growingBuffer, PATH_NAME, path);
+            } else if (path.equals(PATH_SLASH)) {
                 writeHeader(growingBuffer, StaticHeader.PATH_ROOT);
             } else if (path.equals(PATH_INDEX)) {
                 writeHeader(growingBuffer, StaticHeader.PATH_INDEX);
@@ -628,7 +641,11 @@ public class Http2Headers {
             }
         }
         if (pseudoHeaders.hasAuthority()) {
-            writeHeader(huffman, table, growingBuffer, AUTHORITY_NAME, pseudoHeaders.authority, true, false);
+            if (pseudoHeaders.neverIndex(AUTHORITY_MASK)) {
+                writeNeverIndexed(huffman, growingBuffer, AUTHORITY_NAME, pseudoHeaders.authority());
+            } else {
+                writeHeader(huffman, table, growingBuffer, AUTHORITY_NAME, pseudoHeaders.authority, true, false);
+            }
         }
 
         for (Header header : headers) {
@@ -850,14 +867,19 @@ public class Http2Headers {
                 }
                 if (headerName.equals(PATH_NAME)) {
                     validateAndSetPseudoHeader(headerName, pseudoHeaders::hasPath, pseudoHeaders::path, value);
+                    pseudoHeaders.recordIndexing(PATH_MASK, approach.neverIndex);
                 } else if (headerName.equals(AUTHORITY_NAME)) {
                     validateAndSetPseudoHeader(headerName, pseudoHeaders::hasAuthority, pseudoHeaders::authority, value);
+                    pseudoHeaders.recordIndexing(AUTHORITY_MASK, approach.neverIndex);
                 } else if (headerName.equals(METHOD_NAME)) {
                     validateAndSetPseudoHeader(headerName, pseudoHeaders::hasMethod, pseudoHeaders::decodedMethod, value);
+                    pseudoHeaders.recordIndexing(METHOD_MASK, approach.neverIndex);
                 } else if (headerName.equals(SCHEME_NAME)) {
                     validateAndSetPseudoHeader(headerName, pseudoHeaders::hasScheme, pseudoHeaders::scheme, value);
+                    pseudoHeaders.recordIndexing(SCHEME_MASK, approach.neverIndex);
                 } else if (headerName.equals(STATUS_NAME)) {
                     validateAndSetPseudoHeader(headerName, pseudoHeaders::hasStatus, pseudoHeaders::decodedStatus, value);
+                    pseudoHeaders.recordIndexing(STATUS_MASK, approach.neverIndex);
                 }
             } else {
                 if (headerName == null || value == null) {
@@ -936,6 +958,12 @@ public class Http2Headers {
         } else {
             return data.readString(length, charset);
         }
+    }
+
+    private static void writeNeverIndexed(Http2HuffmanEncoder huffman, BufferData buffer, HeaderName name, String value) {
+        // RFC 7541 section 6.2.3 permits an indexed name but requires a literal value.
+        int index = StaticHeader.BY_NAME_NO_VALUE.get(name.lowerCase()).index();
+        new HeaderApproach(false, true, false, true, index).write(huffman, buffer, name, value);
     }
 
     private static void validateAndSetPseudoHeader(HeaderName name,
@@ -1628,6 +1656,7 @@ public class Http2Headers {
         private String scheme;
         private Status status;
         private boolean invalidStatus;
+        private byte neverIndexMask;
         private boolean decodedOnly;
         private int size;
 
@@ -1641,6 +1670,16 @@ public class Http2Headers {
 
         public int size() {
             return size;
+        }
+
+        void recordIndexing(int field, boolean neverIndex) {
+            if (neverIndex) {
+                neverIndexMask |= field;
+            }
+        }
+
+        boolean neverIndex(int field) {
+            return (neverIndexMask & field) != 0;
         }
 
         @Override

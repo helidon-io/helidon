@@ -82,6 +82,63 @@ class Http2HeadersTest {
         }
     }
 
+    @ParameterizedTest
+    @CsvSource({
+            ":method, GET, 12",
+            ":scheme, http, 16",
+            ":path, /, 14",
+            ":path, /resource, 14",
+            ":authority, example.com, 11",
+            ":status, 200, 18",
+            ":status, 299, 18"
+    })
+    void neverIndexedPseudoHeadersRoundTrip(String name, String value, String indexedName) {
+        for (String prefix : new String[] {"10 " + lengthAndValue(name), indexedName}) {
+            Http2Headers decoded = headers(prefix + " " + lengthAndValue(value), DynamicTable.create(4096));
+            DynamicTable outbound = DynamicTable.create(4096);
+            BufferData buffer = BufferData.growing(64);
+
+            decoded.write(outbound, Http2HuffmanEncoder.create(), buffer);
+
+            byte[] encoded = buffer.readBytes();
+            assertThat(name, encoded[0] & 0xf0, is(0x10));
+            assertThat(outbound.currentTableSize(), is(0));
+            assertPseudoHeader(headers(HexFormat.of().formatHex(encoded), DynamicTable.create(4096)), name, value);
+        }
+    }
+
+    @Test
+    void neverIndexedPseudoHeaderWithDynamicName() {
+        DynamicTable inbound = DynamicTable.create(4096);
+        inbound.add(Http2Headers.AUTHORITY_NAME, "first.example");
+        // Never-indexed literal, with the name at dynamic index 62.
+        Http2Headers decoded = headers("1f 2f " + lengthAndValue("second.example"), inbound);
+        DynamicTable outbound = DynamicTable.create(4096);
+        outbound.add(Http2Headers.AUTHORITY_NAME, "second.example");
+        int size = outbound.currentTableSize();
+        BufferData buffer = BufferData.growing(64);
+
+        decoded.write(outbound, Http2HuffmanEncoder.create(), buffer);
+
+        assertThat(buffer.read() & 0xf0, is(0x10));
+        assertThat(outbound.currentTableSize(), is(size));
+    }
+
+    @Test
+    void neverIndexedSchemeDoesNotAffectOtherFields() {
+        Http2Headers decoded = headers("82 16 " + lengthAndValue("http") + " 84 01 " + lengthAndValue("example.com"),
+                                       DynamicTable.create(4096));
+        DynamicTable outbound = DynamicTable.create(4096);
+        BufferData buffer = BufferData.growing(64);
+
+        decoded.write(outbound, Http2HuffmanEncoder.create(), buffer);
+
+        assertThat(buffer.read(), is(0x82));
+        assertThat(buffer.read() & 0xf0, is(0x10));
+        assertThat(outbound.get(62).headerName(), is(Http2Headers.AUTHORITY_NAME));
+        assertThat(outbound.get(62).value(), is("example.com"));
+    }
+
     @Test
     void literalPseudoHeadersRespectValidationAndOrdering() {
         DynamicTable table = DynamicTable.create(Http2Settings.create());
