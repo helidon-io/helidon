@@ -1450,24 +1450,29 @@ final class GenerateAbstractBuilder {
                 method.addContentLine("return 1;");
             }
         } else {
-            if (hasSuper) {
-                method.addContent("return 31 * super.hashCode() + ")
+            List<OptionHandler> ordinaryFields = equalityFields.stream()
+                    .filter(it -> !(it.option().declaredType().isOptional()
+                            && it.typeHandler().type().equals(Types.CHAR_ARRAY)))
+                    .toList();
+            if (ordinaryFields.size() == 1 && isReferenceArray(ordinaryFields.getFirst().option().declaredType())) {
+                // A single reference array binds directly to the varargs parameter.
+                method.addContent(hasSuper ? "return 31 * super.hashCode() + " : "return ")
                         .addContent(Objects.class)
-                        .addContent(".hash(");
+                        .addContent(".hash(")
+                        .addContent(ordinaryFields.getFirst().option().name())
+                        .addContent(")");
             } else {
-                method.addContent("return ")
-                        .addContent(Objects.class)
-                        .addContent(".hash(");
+                if (hasSuper) {
+                    method.addContentLine("int superHash = super.hashCode();");
+                }
+                method.addContentLine("int result = 1;");
+                for (OptionHandler field : ordinaryFields) {
+                    method.addContent("result = 31 * result + ");
+                    fieldHash(method, field.option());
+                    method.addContentLine(";");
+                }
+                method.addContent(hasSuper ? "return 31 * superHash + result" : "return result");
             }
-
-            method.addContent(equalityFields.stream()
-                                      .filter(it -> !(
-                                              it.option().declaredType().isOptional()
-                                                      && it.typeHandler().type().equals(Types.CHAR_ARRAY)))
-                                      .map(OptionHandler::option)
-                                      .map(OptionInfo::name)
-                                      .collect(Collectors.joining(", ")))
-                    .addContent(")");
 
             for (OptionHandler field : equalityFields) {
                 if (field.option().declaredType().isOptional()
@@ -1475,7 +1480,7 @@ final class GenerateAbstractBuilder {
                     // Optional<char[]>
                     method.addContent(" + 31 * ")
                             .addContent(Types.GENERATED_EQUALITY_UTIL)
-                            .addContent(".optionalCharArrayHash(")
+                            .addContent(".optionalCharArrayHash(this.")
                             .addContent(field.option().name())
                             .addContent(")");
                 }
@@ -1484,6 +1489,29 @@ final class GenerateAbstractBuilder {
         }
 
         classBuilder.addMethod(method);
+    }
+
+    private static boolean isReferenceArray(TypeName type) {
+        // The primitive flag describes the innermost element, so int[][] is both primitive and an Object[].
+        return type.array() && (!type.primitive() || type.componentType().map(TypeName::array).orElse(false));
+    }
+
+    private static void fieldHash(Method.Builder method, OptionInfo option) {
+        TypeName type = option.declaredType();
+        String field = "this." + option.name();
+        // A blueprint can shadow both a wrapper name and the java package. Emit the integral and
+        // boolean hash values directly. Keep the JDK's NaN and signed-zero handling for float and double.
+        if (type.array() || !type.primitive()
+                || type.equals(TypeNames.PRIMITIVE_FLOAT) || type.equals(TypeNames.PRIMITIVE_DOUBLE)) {
+            method.addContent(Objects.class)
+                    .addContent(".hashCode(" + field + ")");
+        } else if (type.equals(TypeNames.PRIMITIVE_BOOLEAN)) {
+            method.addContent("(" + field + " ? " + Boolean.hashCode(true) + " : " + Boolean.hashCode(false) + ")");
+        } else if (type.equals(TypeNames.PRIMITIVE_LONG)) {
+            method.addContent("(int) (" + field + " ^ (" + field + " >>> 32))");
+        } else {
+            method.addContent(field);
+        }
     }
 
     private static void toString(InnerClass.Builder classBuilder,
