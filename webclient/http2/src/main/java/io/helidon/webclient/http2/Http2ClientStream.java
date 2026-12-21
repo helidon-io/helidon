@@ -838,15 +838,17 @@ public class Http2ClientStream implements Http2Stream, ReleasableResource {
         return processInbound(buffer.poll(pollTimeout));
     }
 
-    boolean readPendingTrailers(boolean waitForTrailers) {
-        if (!advertisedTrailers) {
+    boolean readPendingTrailers(boolean canWait) {
+        if (!advertisedTrailers && !inboundEndQueued) {
             return false;
         }
         if (remainingContentLength > 0) {
             // A closing MIME boundary can precede HTTP entity bytes such as an epilogue.
             return entityFullyRead();
         }
-        long deadline = System.nanoTime() + timeout.toNanos();
+        // An empty terminal DATA frame can finish the response even without a Trailer header.
+        boolean waitForTrailers = advertisedTrailers && canWait;
+        long deadline = waitForTrailers ? System.nanoTime() + timeout.toNanos() : 0;
         while (expectsEntityData()) {
             Duration remainingTimeout = Duration.ZERO;
             if (waitForTrailers) {
