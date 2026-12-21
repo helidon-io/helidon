@@ -39,7 +39,6 @@ import io.helidon.common.concurrency.limits.AimdLimit;
 import io.helidon.common.concurrency.limits.FixedLimit;
 import io.helidon.common.concurrency.limits.Limit;
 import io.helidon.common.concurrency.limits.LimitAlgorithm;
-import io.helidon.common.concurrency.limits.LimitCancellation;
 import io.helidon.common.concurrency.limits.LimitException;
 import io.helidon.common.socket.HelidonSocket;
 import io.helidon.common.socket.SocketWriter;
@@ -70,6 +69,7 @@ import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.fail;
 import static org.mockito.AdditionalAnswers.delegatesTo;
 import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.Mockito.CALLS_REAL_METHODS;
 import static org.mockito.Mockito.doAnswer;
 import static org.mockito.Mockito.doThrow;
 import static org.mockito.Mockito.mock;
@@ -124,6 +124,48 @@ class WsConnectionTest {
     }
 
     @Test
+    void configuredWriteTimeoutPreservesCustomLimitScopes() throws Exception {
+        var frames = BufferData.growing(32);
+        writeMaskedTextFrame(frames, 0x01, true, "hello");
+        writeMaskedTextFrame(frames, 0x08, true, "");
+        var inbound = new AtomicReference<>(frames.readBytes());
+        ScopedValue<String> scope = ScopedValue.newInstance();
+        List<String> callbacks = new ArrayList<>();
+        WsListener listener = new WsListener() {
+            @Override
+            public void onOpen(WsSession session) {
+                callbacks.add("open:" + scope.orElse("none"));
+            }
+
+            @Override
+            public void onMessage(WsSession session, String text, boolean last) {
+                callbacks.add(text + ":" + scope.orElse("none"));
+            }
+
+            @Override
+            public void onClose(WsSession session, int status, String reason) {
+                callbacks.add("close:" + scope.orElse("none"));
+            }
+        };
+        var connection = createConnection(DataReader.create(() -> inbound.getAndSet(null)),
+                                          new CapturingDataWriter(),
+                                          listener,
+                                          WsConfig.create(),
+                                          WebServer.builder().writeTimeout(Duration.ofSeconds(1)).buildPrototype());
+        Limit limit = mock(Limit.class, CALLS_REAL_METHODS);
+        var delegate = FixedLimit.create();
+        when(limit.tryAcquireOutcome(true)).thenAnswer(_ -> delegate.tryAcquireOutcome(true));
+        doAnswer(invocation -> ScopedValue.where(scope, "run").call(() -> delegate.run(invocation.getArgument(0))))
+                .when(limit).run(any());
+        doAnswer(invocation -> ScopedValue.where(scope, "call").call(() -> delegate.call(invocation.getArgument(0))))
+                .when(limit).call(any());
+
+        connection.handle(limit);
+
+        assertThat(callbacks, is(List.of("open:run", "hello:call", "close:call")));
+    }
+
+    @Test
     void configuredWriteTimeoutIgnoresPermitAcquiredDuringTimeout() {
         BufferData frames = BufferData.growing(32);
         writeMaskedTextFrame(frames, 0x01, true, "queued");
@@ -150,16 +192,18 @@ class WsConnectionTest {
                                                       "key",
                                                       listener,
                                                       WsConfig.create());
-        Limit limit = mock(Limit.class);
+        Limit limit = mock(Limit.class, CALLS_REAL_METHODS);
         LimitAlgorithm.Token openToken = mock(LimitAlgorithm.Token.class);
         LimitAlgorithm.Token frameToken = mock(LimitAlgorithm.Token.class);
         AtomicInteger acquisitions = new AtomicInteger();
-        when(limit.tryAcquireOutcome(any(LimitCancellation.class))).thenAnswer(_ -> {
+        when(limit.tryAcquireOutcome(true)).thenAnswer(_ -> {
             if (acquisitions.getAndIncrement() == 0) {
                 return LimitAlgorithm.Outcome.immediateAcceptance("test", "test", openToken);
             }
             timedOut.set(true);
             connection.onWriteTimeout();
+            // Simulate a custom acquisition that consumes the interrupt but still returns a permit.
+            Thread.interrupted();
             return LimitAlgorithm.Outcome.immediateAcceptance("test", "test", frameToken);
         });
 
@@ -684,9 +728,17 @@ class WsConnectionTest {
                                                  DataWriter dataWriter,
                                                  WsListener listener,
                                                  WsConfig wsConfig) {
+        return createConnection(dataReader, dataWriter, listener, wsConfig, mock(ListenerConfig.class));
+    }
+
+    private static WsConnection createConnection(DataReader dataReader,
+                                                 DataWriter dataWriter,
+                                                 WsListener listener,
+                                                 WsConfig wsConfig,
+                                                 ListenerConfig config) {
         ConnectionContext ctx = mock(ConnectionContext.class);
         ListenerContext listenerContext = mock(ListenerContext.class);
-        when(listenerContext.config()).thenReturn(mock(ListenerConfig.class));
+        when(listenerContext.config()).thenReturn(config);
         when(ctx.listenerContext()).thenReturn(listenerContext);
         when(ctx.dataReader()).thenReturn(dataReader);
         when(ctx.dataWriter()).thenReturn(dataWriter);

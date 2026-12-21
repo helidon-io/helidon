@@ -33,7 +33,6 @@ import io.helidon.common.buffers.BufferData;
 import io.helidon.common.buffers.DataReader;
 import io.helidon.common.concurrency.limits.IgnoreTaskException;
 import io.helidon.common.concurrency.limits.Limit;
-import io.helidon.common.concurrency.limits.LimitAlgorithm;
 import io.helidon.common.concurrency.limits.LimitCancellation;
 import io.helidon.common.concurrency.limits.LimitException;
 import io.helidon.common.socket.SocketContext;
@@ -176,11 +175,10 @@ public class WsConnection implements ServerConnection, WsSession {
                 limit.run(() -> listener.onOpen(this));
             } else {
                 checkWriteTimeout();
-                callWithinLimit(limit, () -> {
+                limit.run(() -> {
                     checkWriteTimeoutBeforeDispatch();
                     listener.onOpen(this);
-                    return null;
-                });
+                }, permitCancellation);
             }
         } catch (LimitException e) {
             checkWriteTimeout();
@@ -399,22 +397,7 @@ public class WsConnection implements ServerConnection, WsSession {
         if (permitCancellation == null) {
             return limit.call(task).result();
         }
-        LimitAlgorithm.Outcome outcome = limit.tryAcquireOutcome(permitCancellation);
-        if (!(outcome instanceof LimitAlgorithm.Outcome.Accepted accepted)) {
-            throw new LimitException("Too many concurrent WebSocket requests", outcome);
-        }
-        LimitAlgorithm.Token token = accepted.token();
-        try {
-            T result = task.call();
-            token.success();
-            return result;
-        } catch (IgnoreTaskException e) {
-            token.ignore();
-            return e.handle();
-        } catch (Throwable e) {
-            token.dropped();
-            throw e;
-        }
+        return limit.call(task, permitCancellation).result();
     }
 
     private boolean processFrame(ClientWsFrame frame) {

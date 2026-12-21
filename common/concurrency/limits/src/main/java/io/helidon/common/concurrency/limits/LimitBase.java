@@ -25,9 +25,15 @@ abstract class LimitBase {
         this.limitExceptionMessage = limitExceptionMessage;
     }
 
-    <T> LimitAlgorithm.Result<T> doCall(Callable<T> callable) throws Exception {
+    LimitAlgorithm.Outcome doRun(Runnable runnable, LimitCancellation cancellation) throws Exception {
+        return doCall(() -> {
+            runnable.run();
+            return null;
+        }, cancellation).outcome();
+    }
 
-        LimitAlgorithm.Outcome outcome = doTryAcquireOutcome(true, null);
+    <T> LimitAlgorithm.Result<T> doCall(Callable<T> callable, LimitCancellation cancellation) throws Exception {
+        LimitAlgorithm.Outcome outcome = doTryAcquireOutcome(true, cancellation);
 
         if (!(outcome instanceof LimitAlgorithm.Outcome.Accepted accepted)) {
             throw new LimitException(limitExceptionMessage, outcome);

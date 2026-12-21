@@ -33,11 +33,14 @@ import io.helidon.service.registry.Services;
 
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.CsvSource;
 import org.junit.jupiter.params.provider.EnumSource;
+import org.junit.jupiter.params.provider.ValueSource;
 
 import static org.hamcrest.CoreMatchers.instanceOf;
 import static org.hamcrest.CoreMatchers.is;
 import static org.hamcrest.MatcherAssert.assertThat;
+import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTimeoutPreemptively;
 
 class LimitCancellationTest {
@@ -219,6 +222,115 @@ class LimitCancellationTest {
         assertThat("Pre-cancelled admission does not interrupt the caller", Thread.interrupted(), is(false));
     }
 
+    @ParameterizedTest
+    @CsvSource({"FIXED, false", "FIXED, true", "THROUGHPUT, false", "THROUGHPUT, true"})
+    void executionCancellationWakesBlockedAdmission(Kind kind, boolean runnable) throws Exception {
+        var semaphore = new WaitingSemaphore();
+        verifyBlockedExecutionCancellation(kind.create(semaphore), semaphore, runnable);
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void defaultExecutionCancellationWakesCustomAdmission(boolean runnable) throws Exception {
+        var semaphore = new WaitingSemaphore();
+        var limit = new LegacyLimit(Kind.FIXED.create(semaphore));
+        verifyBlockedExecutionCancellation(limit, semaphore, runnable);
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void defaultExecutionUnregistersBeforeCallback(boolean runnable) throws Exception {
+        LegacyLimit limit = new LegacyLimit();
+        LimitCancellation cancellation = LimitCancellation.create();
+        AtomicInteger callbacks = new AtomicInteger();
+        try {
+            execute(limit, cancellation, runnable, () -> {
+                cancellation.cancel();
+                assertThat("Cancellation cannot interrupt application work",
+                           Thread.currentThread().isInterrupted(),
+                           is(false));
+                callbacks.incrementAndGet();
+            });
+
+            assertThat(callbacks.get(), is(1));
+            assertThat(limit.acquisitions, is(1));
+        } finally {
+            Thread.interrupted();
+        }
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void defaultExecutionUnregistersAfterRejection(boolean runnable) {
+        LegacyLimit limit = new LegacyLimit();
+        limit.reject = true;
+        LimitCancellation cancellation = LimitCancellation.create();
+        AtomicInteger callbacks = new AtomicInteger();
+        try {
+            assertThrows(LimitException.class, () -> execute(limit, cancellation, runnable, callbacks::incrementAndGet));
+
+            cancellation.cancel();
+
+            assertThat("Rejected execution is unregistered", Thread.currentThread().isInterrupted(), is(false));
+            assertThat(callbacks.get(), is(0));
+            assertThat(limit.acquisitions, is(1));
+        } finally {
+            Thread.interrupted();
+        }
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void cancelledDefaultExecutionSkipsAcquisitionAndCallback(boolean runnable) {
+        LegacyLimit limit = new LegacyLimit();
+        LimitCancellation cancellation = LimitCancellation.create();
+        AtomicInteger callbacks = new AtomicInteger();
+        cancellation.cancel();
+
+        assertThrows(LimitException.class, () -> execute(limit, cancellation, runnable, callbacks::incrementAndGet));
+
+        assertThat(limit.acquisitions, is(0));
+        assertThat(callbacks.get(), is(0));
+        assertThat(Thread.currentThread().isInterrupted(), is(false));
+    }
+
+    private static void verifyBlockedExecutionCancellation(Limit limit, WaitingSemaphore semaphore, boolean runnable)
+            throws Exception {
+        LimitCancellation cancellation = LimitCancellation.create();
+        AtomicInteger callbacks = new AtomicInteger();
+        var execution = new FutureTask<>(() -> assertThrows(LimitException.class,
+                () -> execute(limit, cancellation, runnable, callbacks::incrementAndGet)));
+        Thread waiter = Thread.ofVirtual().start(execution);
+        try {
+            assertThat("Execution reached queued admission",
+                       semaphore.waiting.await(5, TimeUnit.SECONDS),
+                       is(true));
+
+            cancellation.cancel();
+
+            LimitException failure = execution.get(5, TimeUnit.SECONDS);
+            assertThat(failure.outcome().disposition(), is(LimitAlgorithm.Outcome.Disposition.REJECTED));
+            assertThat(failure.outcome().timing(), is(LimitAlgorithm.Outcome.Timing.DEFERRED));
+            assertThat("Cancelled work was not dispatched", callbacks.get(), is(0));
+            assertThat("Cancellation did not create a permit", semaphore.availablePermits(), is(0));
+        } finally {
+            waiter.interrupt();
+            waiter.join(TEST_TIMEOUT);
+        }
+    }
+
+    private static void execute(Limit limit, LimitCancellation cancellation, boolean runnable, Runnable callback)
+            throws Exception {
+        if (runnable) {
+            limit.run(callback, cancellation);
+        } else {
+            limit.call(() -> {
+                callback.run();
+                return null;
+            }, cancellation);
+        }
+    }
+
     private static MeterRegistry meters(Limit limit) {
         MeterRegistry meters = Services.get(MetricsFactory.class).createMeterRegistry(MetricsConfig.create());
         limit.init(Limit.InitializationContext.create("cancellation", List.of(), () -> meters));
@@ -242,9 +354,18 @@ class LimitCancellationTest {
     }
 
     private static final class LegacyLimit implements Limit {
-        private final Limit delegate = FixedLimit.create();
+        private final Limit delegate;
         private int acquisitions;
         private boolean waitRequested;
+        private boolean reject;
+
+        private LegacyLimit() {
+            this(FixedLimit.create());
+        }
+
+        private LegacyLimit(Limit delegate) {
+            this.delegate = delegate;
+        }
 
         @Override
         public Limit copy() {
@@ -265,6 +386,9 @@ class LimitCancellationTest {
         public Outcome tryAcquireOutcome(boolean wait) {
             this.waitRequested = wait;
             acquisitions++;
+            if (reject) {
+                return Outcome.immediateRejection(name(), type());
+            }
             return delegate.tryAcquireOutcome(wait);
         }
     }

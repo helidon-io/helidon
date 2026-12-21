@@ -72,15 +72,22 @@ abstract class SemaphoreLimitBase extends LimitBase implements Limit {
 
     @Override
     public <T> Result<T> call(Callable<T> callable) throws Exception {
-        return doCall(callable);
+        return doCall(callable, null);
+    }
+
+    @Override
+    public <T> Result<T> call(Callable<T> task, LimitCancellation cancellation) throws Exception {
+        return doCall(Objects.requireNonNull(task), Objects.requireNonNull(cancellation));
     }
 
     @Override
     public Outcome run(Runnable runnable) throws Exception {
-        return doCall(() -> {
-            runnable.run();
-            return null;
-        }).outcome();
+        return doRun(runnable, null);
+    }
+
+    @Override
+    public Outcome run(Runnable task, LimitCancellation cancellation) throws Exception {
+        return doRun(Objects.requireNonNull(task), Objects.requireNonNull(cancellation));
     }
 
     @Override

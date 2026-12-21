@@ -19,6 +19,7 @@ package io.helidon.common.concurrency.limits;
 import java.util.List;
 import java.util.Objects;
 import java.util.Optional;
+import java.util.concurrent.Callable;
 import java.util.function.Supplier;
 
 import io.helidon.common.Api;
@@ -33,6 +34,55 @@ import io.helidon.service.registry.Service;
 @Api.Preview
 @Service.Contract
 public interface Limit extends LimitAlgorithm, NamedService {
+    /**
+     * Invoke a runnable as in {@link #run(Runnable)}, allowing cancellation of pending admission.
+     * The default implementation registers the calling thread before invoking {@code run(Runnable)}
+     * and unregisters it before the task starts or when admission fails. If cancellation was already
+     * requested, the default implementation rejects admission immediately. Custom limits must respond
+     * to interruption to cancel a wait. Built-in limits register only when queuing.
+     * Cancellation does not stop admitted work. The task can still run if admission is immediate
+     * or races with cancellation.
+     *
+     * @param task runnable to execute within the limit
+     * @param cancellation cancellation for pending admission
+     * @return the outcome of the limit decision
+     * @throws LimitException if admission is rejected, including when a wait is cancelled
+     * @throws IllegalStateException if another acquisition is already registered with the cancellation
+     * @throws Exception if the task fails
+     */
+    default Outcome run(Runnable task, LimitCancellation cancellation) throws Exception {
+        Objects.requireNonNull(task);
+        try (var registration = Objects.requireNonNull(cancellation).register(this)) {
+            return run(() -> {
+                registration.close();
+                task.run();
+            });
+        }
+    }
+
+    /**
+     * Invoke a callable as in {@link #call(Callable)}, allowing cancellation of pending admission.
+     * The default implementation delegates to {@code call(Callable)} with the same registration
+     * and cancellation behavior as {@link #run(Runnable, LimitCancellation)}.
+     *
+     * @param task callable to execute within the limit
+     * @param cancellation cancellation for pending admission
+     * @param <T> the callable return type
+     * @return the task result and the outcome of the limit decision
+     * @throws LimitException if admission is rejected, including when a wait is cancelled
+     * @throws IllegalStateException if another acquisition is already registered with the cancellation
+     * @throws Exception if the task fails
+     */
+    default <T> Result<T> call(Callable<T> task, LimitCancellation cancellation) throws Exception {
+        Objects.requireNonNull(task);
+        try (var registration = Objects.requireNonNull(cancellation).register(this)) {
+            return call(() -> {
+                registration.close();
+                return task.call();
+            });
+        }
+    }
+
     /**
      * Try to acquire a token, allowing a pending acquisition to be cancelled.
      * Built-in limits register for cancellation only when immediate admission fails and queueing is enabled.

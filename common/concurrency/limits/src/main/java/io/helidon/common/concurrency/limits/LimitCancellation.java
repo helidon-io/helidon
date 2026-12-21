@@ -81,12 +81,38 @@ public final class LimitCancellation {
         }
     }
 
+    Registration register(Limit limit) {
+        if (!register()) {
+            throw new LimitException("Admission cancelled",
+                                     LimitAlgorithm.Outcome.immediateRejection(limit.name(), limit.type()));
+        }
+        return new Registration();
+    }
+
     void unregister() {
         lock.lock();
         try {
             waiter = null;
         } finally {
             lock.unlock();
+        }
+    }
+
+    // Close before dispatch or on failure. A later close must leave subsequent acquisitions alone.
+    final class Registration implements AutoCloseable {
+        private boolean closed;
+
+        @Override
+        public void close() {
+            lock.lock();
+            try {
+                if (!closed) {
+                    closed = true;
+                    waiter = null;
+                }
+            } finally {
+                lock.unlock();
+            }
         }
     }
 }

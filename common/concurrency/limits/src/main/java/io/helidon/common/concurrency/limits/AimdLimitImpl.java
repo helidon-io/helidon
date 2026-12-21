@@ -19,7 +19,6 @@ package io.helidon.common.concurrency.limits;
 import java.io.Serial;
 import java.util.Objects;
 import java.util.Optional;
-import java.util.concurrent.Callable;
 import java.util.concurrent.Semaphore;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.locks.Lock;
@@ -27,7 +26,6 @@ import java.util.concurrent.locks.ReentrantLock;
 import java.util.function.Supplier;
 
 import io.helidon.common.concurrency.limits.LimitAlgorithm.Outcome;
-import io.helidon.common.concurrency.limits.LimitAlgorithm.Result;
 import io.helidon.config.ConfigException;
 
 class AimdLimitImpl extends LimitBase {
@@ -102,17 +100,6 @@ class AimdLimitImpl extends LimitBase {
 
     Outcome tryAcquireOutcome(LimitCancellation cancellation) {
         return doTryAcquireOutcome(true, Objects.requireNonNull(cancellation));
-    }
-
-    Outcome run(Runnable runnable) throws Exception {
-        return call(() -> {
-            runnable.run();
-            return null;
-        }).outcome();
-    }
-
-    <T> Result<T> call(Callable<T> callable) throws Exception {
-        return doCall(callable);
     }
 
     void updateWithSample(long startTime, long endTime, int currentRequests, boolean success) {
