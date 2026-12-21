@@ -30,6 +30,7 @@ import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.Consumer;
+import java.util.function.IntFunction;
 import java.util.function.Predicate;
 import java.util.regex.Pattern;
 
@@ -56,6 +57,7 @@ import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.EnumSource;
 import org.junit.jupiter.params.provider.ValueSource;
 
+import static io.helidon.common.testing.junit5.MatcherWithRetry.assertThatWithRetry;
 import static io.helidon.http.HttpTransportObserver.ConnectionOutcome.LOCAL_CLOSE;
 import static io.helidon.http.HttpTransportObserver.ConnectionOutcome.NORMAL;
 import static io.helidon.http.HttpTransportObserver.ConnectionOutcome.REMOTE_CLOSE;
@@ -814,21 +816,16 @@ class TestHttpTransportMetrics {
         List<ConnectionObservation> secondConnections = new ArrayList<>();
         RemovalBarrier removal = null;
         try {
-            CountDownLatch initialRegistrations = new CountDownLatch(256);
-            registry.onMeterAdded(_ -> initialRegistrations.countDown());
             for (int i = 0; i < 256; i++) {
                 firstConnections.add(first.connectionOpened(SERVER, "retired-" + i, NONE));
             }
-            assertThat("All 256 initial gauge series register",
-                       initialRegistrations.await(TIMEOUT_SECONDS, TimeUnit.SECONDS), is(true));
+            awaitActiveConnections(registry, i -> "retired-" + i);
             assertThat("The initial epoch fills the gauge cache", registry.meters().size(), is(256));
             firstConnections.forEach(connection -> connection.close(NORMAL));
 
             removal = registry.blockNextRemoval("helidon.http.connections.active");
             first.close();
             removal.awaitEntered();
-            CountDownLatch replacementRegistrations = new CountDownLatch(256);
-            registry.onMeterAdded(_ -> replacementRegistrations.countDown());
             second = HttpTransportMetrics.acquire(registry);
             secondConnections.add(second.connectionOpened(SERVER, "retired-0", NONE));
             removal.release();
@@ -837,20 +834,9 @@ class TestHttpTransportMetrics {
             for (int i = 1; i < 256; i++) {
                 secondConnections.add(second.connectionOpened(SERVER, "replacement-" + i, NONE));
             }
-            assertThat("One reused and 255 new gauge series register after successful cleanup",
-                       replacementRegistrations.await(TIMEOUT_SECONDS, TimeUnit.SECONDS), is(true));
+            awaitActiveConnections(registry, i -> i == 0 ? "retired-0" : "replacement-" + i);
             assertThat("Retired IDs do not consume the replacement epoch's gauge capacity",
                        registry.meters().size(), is(256));
-            for (int i = 0; i < 256; i++) {
-                String transport = i == 0 ? "retired-0" : "replacement-" + i;
-                assertThat("The replacement connection is active for " + transport,
-                           gauge(registry,
-                                 "helidon.http.connections.active",
-                                 "role", "server",
-                                 "transport", transport,
-                                 "protocol", "unknown").value().longValue(),
-                           is(1L));
-            }
             secondConnections.forEach(connection -> connection.close(NORMAL));
             closeAndAwait(second);
             assertRegistryEmpty(registry);
@@ -867,6 +853,23 @@ class TestHttpTransportMetrics {
             }
             registry.close();
         }
+    }
+
+    private static void awaitActiveConnections(MeterRegistry registry, IntFunction<String> transportName) {
+        // A meter-added callback can run before the connection count is attached to the gauge.
+        assertThatWithRetry("Each transport should have one active connection", () -> {
+            List<String> mismatches = new ArrayList<>();
+            for (int i = 0; i < 256; i++) {
+                String transport = transportName.apply(i);
+                List<Tag> tags = tags("role", "server", "transport", transport, "protocol", "unknown");
+                Optional<Long> value = registry.gauge("helidon.http.connections.active", tags)
+                        .map(gauge -> gauge.value().longValue());
+                if (!value.equals(Optional.of(1L))) {
+                    mismatches.add(transport + "=" + value.map(String::valueOf).orElse("missing"));
+                }
+            }
+            return mismatches;
+        }, empty(), 500, 10);
     }
 
     private static void assertChildOutcome(TestRegistry registry,
