@@ -41,6 +41,7 @@ import org.mockito.Mockito;
 
 import static org.hamcrest.CoreMatchers.is;
 import static org.hamcrest.CoreMatchers.not;
+import static org.hamcrest.CoreMatchers.nullValue;
 import static org.hamcrest.CoreMatchers.sameInstance;
 import static org.hamcrest.MatcherAssert.assertThat;
 import static org.junit.jupiter.api.Assertions.assertThrows;
@@ -322,6 +323,36 @@ class Http2HeadersTest {
             assertThat(buffer.available(), is(1));
             assertThat(buffer.read(), is(42));
         }
+    }
+
+    @Test
+    void absentStatusReturnsNull() {
+        Http2Headers request = headers(requestHeaders("example.com"), DynamicTable.create(4096));
+        request.validateRequest();
+        assertThat(request.status(), is(nullValue()));
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"abc", "0200", ""})
+    void malformedStatusFailsOnAccessAfterDecoding(String value) {
+        for (String field : new String[] {literalWithIndexedName(8, value), literalWithNewName(":status", value)}) {
+            DynamicTable table = DynamicTable.create(4096);
+            Http2Headers response = headers(field + " " + literalWithNewName("x-proof", "decoded"), table);
+
+            Http2Exception failure = assertThrows(Http2Exception.class, response::status);
+            assertThat(failure.code(), is(Http2ErrorCode.PROTOCOL));
+
+            Http2Headers sibling = headers("88 be", table);
+            assertThat(sibling.status(), is(Status.OK_200));
+            assertThat(sibling.httpHeaders().get(HeaderNames.create("x-proof")).get(), is("decoded"));
+        }
+    }
+
+    @ParameterizedTest
+    @CsvSource({"099, 99", "600, 600"})
+    void numericStatusIsReadableBeforeValidation(String value, int code) {
+        Http2Headers response = headers(literalWithIndexedName(8, value), DynamicTable.create(4096));
+        assertThat(response.status().code(), is(code));
     }
 
     @Test
