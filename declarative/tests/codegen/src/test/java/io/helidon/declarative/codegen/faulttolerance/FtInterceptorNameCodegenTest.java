@@ -81,7 +81,32 @@ class FtInterceptorNameCodegenTest {
     }
 
     @Test
+    void methodNamesDifferingOnlyInCaseAreNumberedBySignature() throws IOException {
+        Path generated = compile("""
+                @Service.Singleton
+                class Catalog {
+                    @Ft.Retry
+                    String readUrl() {
+                        return "a";
+                    }
+
+                    @Ft.Retry
+                    String readURL() {
+                        return "b";
+                    }
+                }
+                """);
+
+        assertThat(Files.readString(generated.resolve("Catalog_readURL__Retry.java")),
+                   containsString("@Service.Named(\"com.example.Catalog.readURL()\")"));
+        assertThat(Files.readString(generated.resolve("Catalog_readUrl__Retry_1.java")),
+                   containsString("@Service.Named(\"com.example.Catalog.readUrl()\")"));
+    }
+
+    @Test
     void methodsWithTheSameTruncatedPrefixAreNumberedBySignature() throws IOException {
+        // Each 界 takes three UTF-8 bytes, so truncation drops the final A or B
+        // and leaves both methods with the same interceptor name prefix.
         String prefix = "read" + "界".repeat(80);
         Path generated = compile("""
                 @Service.Singleton
