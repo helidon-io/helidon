@@ -533,11 +533,20 @@ kubectl get event --field-selector involvedObject.name=${POD_NAME} # <2>
 
 ## Configuration
 
+When `ObserveFeature.builder()` discovers the health observer, put the
+[built-in check keys](#built-in-health-checks) under `observers.health`
+relative to the node you pass to the builder. For example, with
+`.config(config.get("server.features.observe"))`, the full heap memory threshold key is
+`server.features.observe.observers.health.helidon.health.heapMemory.thresholdPercent`.
+
+For a registry-managed health observer, set the same threshold at the root of
+the owning registry’s configuration using `helidon.health.heapMemory.thresholdPercent`.
+
 When you call `HealthObserver.builder().config(config)`, providers discovered
 through Java’s `ServiceLoader`, including the built-in provider, read settings
-from the exact node you pass. Set the [built-in check keys](#built-in-health-checks)
-relative to that node. If you omit `config`, these providers use the application
-registry’s root configuration.
+from the exact node you pass. Set the built-in check keys relative to that node.
+If you omit `config`, these providers use the application registry’s root
+configuration.
 
 Providers registered only in the application registry use its root configuration
 even when you pass a node to the observer builder. If the registry has no
