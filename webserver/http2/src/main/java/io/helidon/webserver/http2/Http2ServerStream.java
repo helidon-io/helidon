@@ -2066,6 +2066,11 @@ class Http2ServerStream extends Http2SubProtocolWriter implements Runnable, Http
                     return OfferResult.BUDGET_EXHAUSTED;
                 }
                 queue.add(new DataFrame(header, data));
+                if ((header.flags() & Http2Flag.END_OF_STREAM) != 0) {
+                    // This frame delivers the end of input. Only control events can follow.
+                    finished = true;
+                    terminalDelivered = true;
+                }
                 releaseReadDemand();
                 dataAvailable.signal();
                 return OfferResult.ACCEPTED;

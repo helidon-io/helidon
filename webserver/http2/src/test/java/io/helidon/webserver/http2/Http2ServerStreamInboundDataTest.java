@@ -18,6 +18,7 @@ package io.helidon.webserver.http2;
 
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.Executors;
+import java.util.concurrent.FutureTask;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicReference;
@@ -34,6 +35,7 @@ import static org.hamcrest.MatcherAssert.assertThat;
 import static org.hamcrest.Matchers.is;
 import static org.hamcrest.Matchers.instanceOf;
 import static org.hamcrest.Matchers.not;
+import static org.hamcrest.Matchers.notNullValue;
 import static org.hamcrest.Matchers.nullValue;
 import static org.hamcrest.Matchers.sameInstance;
 import static org.mockito.Mockito.doAnswer;
@@ -67,6 +69,33 @@ class Http2ServerStreamInboundDataTest {
         order.verify(context).readDemand(true);
         order.verify(context).readDemand(false);
         order.verifyNoMoreInteractions();
+    }
+
+    @Test
+    void finalDataAllowsControlEventsWithoutFurtherReadDemand() throws Exception {
+        var queue = new Http2ServerStream.InboundDataQueue(new InboundDataBudget(1, 1), context);
+        var flags = Http2Flag.DataFlags.create(Http2Flag.END_OF_STREAM);
+        var header = Http2FrameHeader.create(1, Http2FrameTypes.DATA, flags, 1);
+        var data = BufferData.create(new byte[] {1});
+        assertThat(queue.offer(header, data), is(Http2ServerStream.InboundDataQueue.OfferResult.ACCEPTED));
+
+        var frame = (Http2ServerStream.DataFrame) queue.takeEvent();
+        assertThat(frame.header(), sameInstance(header));
+        assertThat(frame.data(), sameInstance(data));
+        queue.complete(frame, () -> { });
+
+        var next = new FutureTask<>(queue::takeEvent);
+        Thread waiter = Thread.ofVirtual().start(next);
+        try {
+            awaitParkedWorker(waiter);
+            queue.requestEvent();
+            var event = next.get(5, TimeUnit.SECONDS);
+            assertThat(event, notNullValue());
+            assertThat(event, not(instanceOf(Http2ServerStream.DataFrame.class)));
+            verifyNoMoreInteractions(context);
+        } finally {
+            queue.abortAndDrain();
+        }
     }
 
     @Test
@@ -252,13 +281,7 @@ class Http2ServerStreamInboundDataTest {
 
         try {
             assertThat(started.await(5, TimeUnit.SECONDS), is(true));
-            long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(5);
-            Thread.State observed = waiter.getState();
-            while (observed != Thread.State.WAITING && observed != Thread.State.TERMINATED && System.nanoTime() < deadline) {
-                Thread.sleep(1);
-                observed = waiter.getState();
-            }
-            assertThat("stream worker parked after end-of-stream", observed, is(Thread.State.WAITING));
+            awaitParkedWorker(waiter);
         } finally {
             assertThat(queue.abortAndDrain(), is(0L));
         }
@@ -318,6 +341,16 @@ class Http2ServerStreamInboundDataTest {
         assertThat(secondResult.get(), nullValue());
         assertThat(budget.availableFrames(), is(2));
         assertThat(budget.availableBytes(), is(20L));
+    }
+
+    private static void awaitParkedWorker(Thread waiter) throws InterruptedException {
+        long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(5);
+        Thread.State observed = waiter.getState();
+        while (observed != Thread.State.WAITING && observed != Thread.State.TERMINATED && System.nanoTime() < deadline) {
+            Thread.sleep(1);
+            observed = waiter.getState();
+        }
+        assertThat("stream worker parked after end-of-stream", observed, is(Thread.State.WAITING));
     }
 
     private Http2FrameHeader header(int length) {
