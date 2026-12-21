@@ -45,6 +45,47 @@ class Http2LoggingFrameListenerTest {
     private static final String LOGGER_NAME = Http2LoggingFrameListener.class.getName() + ".recv";
 
     @Test
+    void logMalformedStatusWithoutThrowing() {
+        // Literal value "abc" with the static :status name.
+        BufferData data = BufferData.create(new byte[] {8, 3, 'a', 'b', 'c'});
+        Http2FrameHeader frame = Http2FrameHeader.create(data.available(),
+                                                        Http2FrameTypes.HEADERS,
+                                                        Http2Flag.HeaderFlags.create(Http2Flag.END_OF_HEADERS),
+                                                        1);
+        Http2Headers headers = Http2Headers.create(null,
+                                                   Http2Headers.DynamicTable.create(4096),
+                                                   Http2HuffmanDecoder.create(),
+                                                   new Http2FrameData(frame, data));
+        SocketContext ctx = mock(SocketContext.class, CALLS_REAL_METHODS);
+        when(ctx.socketId()).thenReturn("server");
+        when(ctx.childSocketId()).thenReturn("connection");
+
+        String prefix = "malformed-status";
+        Logger logger = Logger.getLogger(Http2LoggingFrameListener.class.getName() + "." + prefix);
+        Level previousLevel = logger.getLevel();
+        var previousFilter = logger.getFilter();
+        List<String> messages = new ArrayList<>();
+        try {
+            logger.setFilter(record -> {
+                messages.add(record.getMessage());
+                return false;
+            });
+            Http2LoggingFrameListener listener = Http2LoggingFrameListener.create(HttpLogConfig.create(), prefix);
+            for (Level level : List.of(Level.FINE, Level.FINER)) {
+                logger.setLevel(level);
+                listener.headers(ctx, 1, headers);
+                assertThat(messages.size(), is(1));
+                assertThat(messages.getFirst(), containsString(":status: <invalid>"));
+                assertThat(messages.getFirst(), not(containsString("abc")));
+                messages.clear();
+            }
+        } finally {
+            logger.setFilter(previousFilter);
+            logger.setLevel(previousLevel);
+        }
+    }
+
+    @Test
     void testDebugHeaderLoggingMasksUnsafeValues() {
         Logger logger = Logger.getLogger(LOGGER_NAME);
         Level previousLevel = logger.getLevel();
