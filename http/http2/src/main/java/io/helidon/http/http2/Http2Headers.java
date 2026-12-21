@@ -286,7 +286,9 @@ public class Http2Headers {
     /**
      * Status pseudo header.
      *
-     * @return status or null if none defined
+     * @return status or {@code null} if absent
+     * @throws Http2Exception with code {@link Http2ErrorCode#PROTOCOL} if the decoded {@code :status}
+     *         does not consist of three ASCII digits
      */
     public Status status() {
         return pseudoHeaders.status();
@@ -1910,6 +1912,9 @@ public class Http2Headers {
         }
 
         Status status() {
+            if (invalidStatus) {
+                throw new Http2Exception(Http2ErrorCode.PROTOCOL, "Invalid :status pseudo header");
+            }
             return status;
         }
     }
