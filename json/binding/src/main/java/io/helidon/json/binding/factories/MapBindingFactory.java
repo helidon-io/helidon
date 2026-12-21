@@ -47,26 +47,27 @@ class MapBindingFactory implements JsonBindingFactory<Map<?, ?>> {
 
     @Override
     public JsonDeserializer<Map<?, ?>> createDeserializer(Class<? extends Map<?, ?>> type) {
-        return new MapConverter(type);
+        return new MapConverter(type, true);
     }
 
     @Override
     public JsonDeserializer<Map<?, ?>> createDeserializer(GenericType<? extends Map<?, ?>> type) {
-        return new MapConverter(type.type());
+        return new MapConverter(type.type(), true);
     }
 
     @Override
     public JsonSerializer<Map<?, ?>> createSerializer(GenericType<? extends Map<?, ?>> type) {
-        return new MapConverter(type.type());
+        return new MapConverter(type.type(), false);
     }
 
     @Override
     public JsonSerializer<Map<?, ?>> createSerializer(Class<? extends Map<?, ?>> type) {
-        return new MapConverter(type);
+        return new MapConverter(type, false);
     }
 
     private static final class MapConverter implements JsonConverter<Map<?, ?>> {
 
+        private final boolean deserializing;
         private final GenericType<Map<?, ?>> type;
         private final Type keyType;
         private final Type valueType;
@@ -75,7 +76,8 @@ class MapBindingFactory implements JsonBindingFactory<Map<?, ?>> {
         private JsonSerializer<Object> keySerializer;
         private JsonSerializer<Object> valueSerializer;
 
-        MapConverter(Type type) {
+        MapConverter(Type type, boolean deserializing) {
+            this.deserializing = deserializing;
             this.type = GenericType.create(type);
             if (type instanceof ParameterizedType parameterizedType) {
                 keyType = parameterizedType.getActualTypeArguments()[0];
@@ -153,14 +155,17 @@ class MapBindingFactory implements JsonBindingFactory<Map<?, ?>> {
 
         @Override
         public void configure(JsonBindingConfigurator jsonBindingConfigurator) {
-            keyDeserializer = jsonBindingConfigurator.deserializer(keyType);
-            valueDeserializer = jsonBindingConfigurator.deserializer(valueType);
             keySerializer = jsonBindingConfigurator.serializer(keyType);
             if (!keySerializer.isMapKeySerializer()) {
                 throw new JsonException("Unsupported key serializer: "
                                                 + keySerializer.type());
             }
-            valueSerializer = jsonBindingConfigurator.serializer(valueType);
+            if (deserializing) {
+                keyDeserializer = jsonBindingConfigurator.deserializer(keyType);
+                valueDeserializer = jsonBindingConfigurator.deserializer(valueType);
+            } else {
+                valueSerializer = jsonBindingConfigurator.serializer(valueType);
+            }
         }
     }
 
