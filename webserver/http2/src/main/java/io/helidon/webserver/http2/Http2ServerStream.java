@@ -456,6 +456,10 @@ class Http2ServerStream extends Http2SubProtocolWriter implements Runnable, Http
         }
     }
 
+    private static SocketWriterException writeTimeoutException() {
+        return new SocketWriterException(new SocketTimeoutException("Socket write timed out"));
+    }
+
     private void resetSubProtocol(Http2SubProtocolSelector.SubProtocolHandler handler, Http2RstStream reset) {
         if (handler != null && reset != null) {
             try {
@@ -735,7 +739,9 @@ class Http2ServerStream extends Http2SubProtocolWriter implements Runnable, Http
         boolean connectionFailed = false;
         boolean resetSent = false;
         try {
-            checkWriteTimeout();
+            if (ctx.writeTimedOut()) {
+                throw writeTimeoutException();
+            }
             handle();
             completed = true;
         } catch (SocketWriterException e) {
@@ -1887,15 +1893,9 @@ class Http2ServerStream extends Http2SubProtocolWriter implements Runnable, Http
             if (outcome instanceof LimitAlgorithm.Outcome.Accepted accepted) {
                 accepted.token().ignore();
             }
-            throw new SocketWriterException(new SocketTimeoutException("Socket write timed out"));
+            throw writeTimeoutException();
         }
         return outcome;
-    }
-
-    private void checkWriteTimeout() {
-        if (ctx.writeTimedOut()) {
-            throw new SocketWriterException(new SocketTimeoutException("Socket write timed out"));
-        }
     }
 
     private void handleSubProtocol(Http2SubProtocolSelector.SubProtocolHandler selectedSubProtocol) {
@@ -1927,17 +1927,26 @@ class Http2ServerStream extends Http2SubProtocolWriter implements Runnable, Http
             abortInboundData();
         });
         selectedSubProtocol.onStreamEvent(inboundData::requestEvent);
+        boolean timedOut;
         runnerLock.lock();
         try {
             if (connectionAborted || state == Http2StreamState.CLOSED || subProtocolTerminal) {
                 return;
             }
-            // Claim startup under the same lock as connection abort.
-            subProtocolStarted = true;
+            // Claim either cancellation or startup under the same lock as connection abort.
+            timedOut = ctx.writeTimedOut();
+            if (timedOut) {
+                subProtocolTerminal = true;
+            } else {
+                subProtocolStarted = true;
+            }
         } finally {
             runnerLock.unlock();
         }
-        checkWriteTimeout();
+        if (timedOut) {
+            resetSubProtocol(selectedSubProtocol, new Http2RstStream(Http2ErrorCode.CANCEL));
+            throw writeTimeoutException();
+        }
         if (transportObservation != null) {
             transportObservation.applicationStarted();
         }

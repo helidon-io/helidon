@@ -84,6 +84,7 @@ import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyInt;
 import static org.mockito.Mockito.doAnswer;
 import static org.mockito.Mockito.doThrow;
+import static org.mockito.Mockito.inOrder;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.verify;
@@ -131,8 +132,13 @@ class Http2ServerStreamObservationTest {
                 () -> assertThat(fixture.outcomes(), is(List.of(StreamOutcome.ERROR)))
         );
         verify(handler, never()).init();
+        verify(handler).rstStream(any());
         verify(handler).close();
         verify(handler).streamFinished();
+        var order = inOrder(handler);
+        order.verify(handler).rstStream(new Http2RstStream(Http2ErrorCode.CANCEL));
+        order.verify(handler).close();
+        order.verify(handler).streamFinished();
         verifyNoInteractions(writer);
     }
 
