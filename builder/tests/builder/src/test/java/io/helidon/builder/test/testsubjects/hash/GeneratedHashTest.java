@@ -159,8 +159,12 @@ class GeneratedHashTest {
         var value = OptionalChars.builder().first(first).middle(new char[] {'a', 'b'})
                 .second(second).tail(new char[] {'c'}).build();
         int expected = Objects.hash(first, second)
-                + 31 * GeneratedBuilder.EqualityUtil.optionalCharArrayHash(value.middle())
-                + 31 * GeneratedBuilder.EqualityUtil.optionalCharArrayHash(value.tail());
+                + 31 * GeneratedBuilder.EqualityUtil.optionalCharArrayHash(Optional.of(new char[] {'x', 'b'}))
+                + 31 * GeneratedBuilder.EqualityUtil.optionalCharArrayHash(Optional.of(new char[] {'y'}));
+        second.action = () -> {
+            value.middle().orElseThrow()[0] = 'x';
+            value.tail().orElseThrow()[0] = 'y';
+        };
         calls.clear();
         assertThat(value.hashCode(), is(expected));
         assertThat(calls, is(List.of("first", "second")));
