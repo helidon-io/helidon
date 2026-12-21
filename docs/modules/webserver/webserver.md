@@ -81,6 +81,12 @@ than 30 seconds if each read makes progress within 30 seconds. Set `PT0S` to
 disable the read timeout. WebServer rejects negative durations before binding
 the listener.
 
+HTTP/2 streams share the socket read timeout. While a stream waits for more
+request data, the timeout applies even between complete gRPC messages. If no
+data arrives before the timeout expires, WebServer closes the connection,
+interrupting all streams. Traffic on another stream can keep the connection
+progressing. Use a gRPC deadline to limit the duration of an individual call.
+
 On a quiet keep-alive connection, `idle-connection-timeout` governs the wait
 for the next request. The idle interval starts when the last outstanding
 request finishes. An idle check cannot close a connection while WebServer
