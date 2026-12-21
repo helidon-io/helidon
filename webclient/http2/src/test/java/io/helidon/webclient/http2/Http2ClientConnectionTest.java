@@ -3441,13 +3441,16 @@ class Http2ClientConnectionTest {
         }
     }
 
-    @ParameterizedTest(name = "queued padding={0}, unread payload={1}, END_STREAM={2}, missing bytes={3}")
-    @CsvSource({"0, false, true,", "7, false, true,", "7, true, true,", "7, false, false,",
-                "0, false, true, 0", "7, false, true, 0", "0, false, true, 1", "7, false, true, 1"})
+    @ParameterizedTest(name = "queued padding={0}, unread payload={1}, END_STREAM={2}, declared length={3}")
+    @CsvSource({"0, false, true, ABSENT", "7, false, true, ABSENT", "7, true, true, ABSENT", "7, false, false, ABSENT",
+                "0, false, true, EXACT", "7, false, true, EXACT",
+                "0, false, true, ONE_MORE", "7, false, true, ONE_MORE",
+                "0, false, true, ONE_LESS", "7, false, true, ONE_LESS",
+                "0, false, true, ZERO", "7, false, true, ZERO"})
     void multipartCompletionChecksQueuedDataWithoutAdvertisedTrailers(int padding,
                                                                       boolean unreadPayload,
                                                                       boolean endStream,
-                                                                      Integer missingBytes) {
+                                                                      DeclaredLength length) {
         try (MockedConnectionTestContext test = new MockedConnectionTestContext()) {
             test.offerInbound(settingsFrame(1));
             Http2ClientConnection connection = test.createConnection(false);
@@ -3457,8 +3460,15 @@ class Http2ClientConnectionTest {
                 String mime = "--boundary\r\nContent-Disposition: form-data; name=part\r\n\r\nbody\r\n--boundary--\r\n";
                 byte[] multipart = mime.getBytes(StandardCharsets.US_ASCII);
                 var fields = WritableHeaders.create().set(HeaderNames.CONTENT_TYPE, "multipart/form-data; boundary=boundary");
-                if (missingBytes != null) {
-                    fields.set(HeaderNames.CONTENT_LENGTH, Integer.toString(multipart.length + missingBytes));
+                int declaredLength = switch (length) {
+                case ABSENT -> -1;
+                case EXACT -> multipart.length;
+                case ONE_MORE -> multipart.length + 1;
+                case ONE_LESS -> multipart.length - 1;
+                case ZERO -> 0;
+                };
+                if (declaredLength >= 0) {
+                    fields.set(HeaderNames.CONTENT_LENGTH, Integer.toString(declaredLength));
                 }
                 var headers = Http2Headers.create(fields).status(Status.OK_200);
                 var table = Http2Headers.DynamicTable.create(Http2Setting.HEADER_TABLE_SIZE.defaultValue());
@@ -3471,7 +3481,8 @@ class Http2ClientConnectionTest {
                 assertThat(connection.handle(body.header(), body.data()), is(true));
                 var completed = new CompletableFuture<WebClientServiceResponse>();
                 var callbacks = new AtomicInteger();
-                boolean expectCompletion = endStream && !unreadPayload && (missingBytes == null || missingBytes == 0);
+                boolean expectCompletion = endStream && !unreadPayload
+                        && (length == DeclaredLength.ABSENT || length == DeclaredLength.EXACT);
                 try (var response = publicResponse(test, stream, headers, completed, (input, _) -> input)) {
                     var copy = response.entity().copy(callbacks::incrementAndGet);
                     try (MultiPart parts = copy.as(MultiPart.class)) {
@@ -4662,6 +4673,14 @@ class Http2ClientConnectionTest {
             stream.close();
             connection.close();
         }
+    }
+
+    private enum DeclaredLength {
+        ABSENT,
+        EXACT,
+        ONE_MORE,
+        ONE_LESS,
+        ZERO
     }
 
     @FunctionalInterface

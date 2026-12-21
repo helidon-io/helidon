@@ -74,6 +74,8 @@ public class Http2ClientStream implements Http2Stream, ReleasableResource {
     // Http2Headers.create(...) clones the supplied basis headers, so one shared empty basis is sufficient.
     private static final Http2Headers EMPTY_INBOUND_HEADER_DECODE_BASIS = Http2Headers.create(WritableHeaders.create());
     private static final Runnable NO_END_OBSERVATION = () -> { };
+    // A single DATA frame can overrun a known length by one byte or more, but never by this much.
+    private static final long UNKNOWN_CONTENT_LENGTH = Long.MIN_VALUE;
     private final Http2ClientConnection connection;
     private final Http2Settings serverSettings;
     private final SocketContext ctx;
@@ -118,7 +120,7 @@ public class Http2ClientStream implements Http2Stream, ReleasableResource {
     // Claimed once under inboundStateLock. The owner performs I/O and notifies callbacks outside the lock.
     private InboundCancellation cancellation;
     private CompletableFuture<ClientResponseTrailers> responseTrailers;
-    private long remainingContentLength = -1;
+    private long remainingContentLength = UNKNOWN_CONTENT_LENGTH;
 
     // streamId and buffer can only be created when we are locked in the stream id sequence
     private int streamId;
@@ -313,12 +315,12 @@ public class Http2ClientStream implements Http2Stream, ReleasableResource {
                     ? state
                     : Http2StreamState.checkAndGetState(state, header.type(), false, endOfStream, false);
             ReadState nextReadState = readState.check(endOfStream ? ReadState.END : ReadState.DATA);
-            if (remainingContentLength > 0) {
+            if (remainingContentLength >= 0) {
                 try {
                     remainingContentLength -= dataContentLength(header, data);
                 } catch (Http2Exception _) {
                     // An unreliable byte count must not change how ordinary DATA reads handle padding.
-                    remainingContentLength = -1;
+                    remainingContentLength = UNKNOWN_CONTENT_LENGTH;
                 }
             }
             // Transfer credit ownership before callbacks that may close the stream.
@@ -842,9 +844,9 @@ public class Http2ClientStream implements Http2Stream, ReleasableResource {
         if (!advertisedTrailers && !inboundEndQueued) {
             return false;
         }
-        if (remainingContentLength > 0) {
-            // A closing MIME boundary can precede HTTP entity bytes such as an epilogue.
-            return entityFullyRead();
+        if (remainingContentLength != UNKNOWN_CONTENT_LENGTH && remainingContentLength != 0) {
+            // Framing alone cannot complete a body that is short of or exceeds its declared length.
+            return false;
         }
         // An empty terminal DATA frame can finish the response even without a Trailer header.
         boolean waitForTrailers = advertisedTrailers && canWait;
@@ -1084,10 +1086,9 @@ public class Http2ClientStream implements Http2Stream, ReleasableResource {
         }
         if (hasEntity && !responseNoContent) {
             try {
-                remainingContentLength = headers.httpHeaders().contentLength().orElse(-1);
+                remainingContentLength = headers.httpHeaders().contentLength().orElse(UNKNOWN_CONTENT_LENGTH);
             } catch (IllegalArgumentException _) {
-                // Only a known length can rule out completion while body bytes remain.
-                remainingContentLength = -1;
+                remainingContentLength = UNKNOWN_CONTENT_LENGTH;
             }
         }
         if (endOfStream) {
