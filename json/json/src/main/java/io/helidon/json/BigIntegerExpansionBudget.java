@@ -65,6 +65,22 @@ final class BigIntegerExpansionBudget {
         return expansion != UNLIMITED;
     }
 
+    void chargeExpansion(long requestedExpansion, JsonParser parser, BigIntegerExpansionBudget additionalBudget) {
+        if (requestedExpansion > MAX_EXPANSION) {
+            String message = "BigInteger conversion exceeds the maximum supported decimal expansion of "
+                    + MAX_EXPANSION + " digits";
+            throw parser == null ? new JsonException(message) : parser.createException(message);
+        }
+        int expansion = (int) requestedExpansion;
+        if (!reserve(expansion)
+                || (additionalBudget != null
+                        && !additionalBudget.reserveExcept(expansion, this))) {
+            String message = "BigInteger conversions exceed the maximum supported aggregate decimal expansion of "
+                    + MAX_AGGREGATE_EXPANSION + " digits";
+            throw parser == null ? new JsonException(message) : parser.createException(message);
+        }
+    }
+
     private BigInteger convert(BigDecimal value,
                                JsonParser parser,
                                BigIntegerExpansionBudget additionalBudget) {
@@ -72,21 +88,8 @@ final class BigIntegerExpansionBudget {
         if (value.signum() == 0 || (scale > 0 && value.precision() <= scale)) {
             return BigInteger.ZERO;
         }
-        long requestedExpansion = scale < 0 ? -(long) scale : 0;
-        if (requestedExpansion > MAX_EXPANSION) {
-            String message = "BigInteger conversion exceeds the maximum supported decimal expansion of "
-                    + MAX_EXPANSION + " digits";
-            throw parser == null ? new JsonException(message) : parser.createException(message);
-        }
-        if (requestedExpansion != 0) {
-            int expansion = (int) requestedExpansion;
-            if (!reserve(expansion)
-                    || (additionalBudget != null
-                            && !additionalBudget.reserveExcept(expansion, this))) {
-                String message = "BigInteger conversions exceed the maximum supported aggregate decimal expansion of "
-                        + MAX_AGGREGATE_EXPANSION + " digits";
-                throw parser == null ? new JsonException(message) : parser.createException(message);
-            }
+        if (scale < 0) {
+            chargeExpansion(-(long) scale, parser, additionalBudget);
         }
         return value.toBigInteger();
     }
