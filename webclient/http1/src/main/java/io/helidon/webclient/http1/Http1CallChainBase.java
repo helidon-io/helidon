@@ -218,12 +218,8 @@ abstract class Http1CallChainBase implements WebClientService.TransportChain {
         return wireStream instanceof ChunkedInputStream chunked && chunked.readPendingFinalChunk();
     }
 
-    static EntityReadTrackingStream entityReadTracker(InputStream inputStream) {
-        if (inputStream instanceof CloseOnceInputStream closeOnce
-                && closeOnce.delegate instanceof EntityReadTrackingStream tracker) {
-            return tracker;
-        }
-        return null;
+    static EntityReadTrackingStream trackEntityReads(InputStream inputStream) {
+        return inputStream instanceof CloseOnceInputStream closeOnce ? closeOnce.trackReads() : null;
     }
 
     static void discardEntity(InputStream inputStream) {
@@ -691,9 +687,6 @@ abstract class Http1CallChainBase implements WebClientService.TransportChain {
             }
             if (transportObservation != null) {
                 decodedStream = transportObservation.inputStream(decodedStream);
-            }
-            if (responseHeaders.contains(HeaderNames.TRAILER)) {
-                decodedStream = new EntityReadTrackingStream(decodedStream);
             }
             return new CloseOnceInputStream(decodedStream, chunkedInputStream);
         }
@@ -1277,6 +1270,16 @@ abstract class Http1CallChainBase implements WebClientService.TransportChain {
             if (closed.compareAndSet(false, true)) {
                 delegate.close();
             }
+        }
+
+        private EntityReadTrackingStream trackReads() {
+            // Count reads through the selected service stream, excluding any earlier service prefetch.
+            if (in instanceof EntityReadTrackingStream tracker) {
+                return tracker;
+            }
+            var tracker = new EntityReadTrackingStream(in);
+            in = tracker;
+            return tracker;
         }
 
         private void discard() {

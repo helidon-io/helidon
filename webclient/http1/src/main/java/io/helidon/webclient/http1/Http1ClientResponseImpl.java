@@ -184,8 +184,8 @@ class Http1ClientResponseImpl implements Http1ClientResponse, ClientResponseEnti
             this.hasTrailers = false;
             this.trailerNames = List.of();
         }
-        this.originalEntityStream = hasTrailers && entityLength == ENTITY_LENGTH_CHUNKED
-                && inputStream != wireInputStream ? Http1CallChainBase.entityReadTracker(wireInputStream) : null;
+        this.originalEntityStream = entityLength == ENTITY_LENGTH_CHUNKED && inputStream != wireInputStream
+                ? Http1CallChainBase.trackEntityReads(wireInputStream) : null;
     }
 
     static ClientConnection closeOnRelease(ClientConnection connection) {
@@ -479,7 +479,7 @@ class Http1ClientResponseImpl implements Http1ClientResponse, ClientResponseEnti
         if (Http1CallChainBase.canCompleteEntityWithoutReading(wireInputStream)) {
             return true;
         }
-        if (!hasTrailers || entityLength != ENTITY_LENGTH_CHUNKED) {
+        if (entityLength != ENTITY_LENGTH_CHUNKED) {
             return false;
         }
         // A replacement or fully buffered decorator can finish without reading the original decoded entity.

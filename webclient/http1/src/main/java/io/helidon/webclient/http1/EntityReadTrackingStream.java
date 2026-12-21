@@ -27,7 +27,7 @@ final class EntityReadTrackingStream extends FilterInputStream {
     private long bytesRead;
 
     /**
-     * Wrap the decoded response input before it is exposed to services.
+     * Wrap the decoded response input when a service supplies a different entity stream.
      *
      * @param input decoded response input
      */

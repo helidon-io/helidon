@@ -44,6 +44,7 @@ import java.util.concurrent.Future;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
+import java.util.stream.Stream;
 import java.util.zip.DeflaterOutputStream;
 import java.util.zip.GZIPInputStream;
 import java.util.zip.GZIPOutputStream;
@@ -90,8 +91,9 @@ import io.helidon.webclient.api.WebClientServiceResponse;
 
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.Arguments;
 import org.junit.jupiter.params.provider.CsvSource;
-import org.junit.jupiter.params.provider.EnumSource;
+import org.junit.jupiter.params.provider.MethodSource;
 import org.junit.jupiter.params.provider.ValueSource;
 
 import static io.helidon.common.testing.http.junit5.HttpHeaderMatcher.hasHeader;
@@ -383,6 +385,35 @@ class Http1ClientResponseImplTest {
 
     @ParameterizedTest
     @ValueSource(booleans = {false, true})
+    void fullMultipartIterationReadsSeparateFinalChunkWithoutTrailerHeader(boolean withTrailer) {
+        var reads = new AtomicInteger();
+        String terminal = withTrailer ? "0\r\nX-Test: done\r\n\r\n" : "0\r\n\r\n";
+        var connection = new TestConnection(DataReader.create(() -> switch (reads.getAndIncrement()) {
+            case 0 -> MULTIPART_CHUNK.getBytes(StandardCharsets.US_ASCII);
+            case 1 -> terminal.getBytes(StandardCharsets.US_ASCII);
+            default -> throw new AssertionError("Read past the final chunk");
+        }));
+        try (var response = chunkedResponse(connection,
+                                            multipartHeaders(false),
+                                            Http1ClientProtocolConfig.create(),
+                                            MULTIPART_CONTEXT);
+             MultiPart parts = response.as(MultiPart.class)) {
+            assertThat(parts.next().as(String.class), is("OK"));
+            assertThat("Only the payload chunk has arrived", reads.get(), is(1));
+            assertThat(parts.hasNext(), is(false));
+            if (withTrailer) {
+                assertThat(response.trailers(), hasHeader(HeaderNames.create("X-Test"), "done"));
+            } else {
+                assertThat(response.trailers().size(), is(0));
+            }
+            assertThat("The connection is available for reuse", connection.releaseCount(), is(1));
+            assertThat(connection.closeCount(), is(0));
+            assertThat(reads.get(), is(2));
+        }
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
     void fullMultipartIterationFinishesTrailersBeforeServiceCallbackClosesResponse(boolean split) {
         String trailers = "0\r\nX-Test: value\r\n\r\n";
         var fragments = (split ? List.of(MULTIPART_CHUNK, trailers) : List.of(MULTIPART_CHUNK + trailers)).iterator();
@@ -412,9 +443,10 @@ class Http1ClientResponseImplTest {
         }
     }
 
-    @ParameterizedTest
-    @EnumSource(MultipartBody.class)
-    void fullMultipartIterationReadsTrailersOnlyAfterConsumingWireEntity(MultipartBody body) throws IOException {
+    @ParameterizedTest(name = "{0}, advertised={1}")
+    @MethodSource("multipartBodies")
+    void fullMultipartIterationReadsTrailersOnlyAfterConsumingWireEntity(MultipartBody body, boolean advertised)
+            throws IOException {
         String trailers = "0\r\nX-Test: value\r\n\r\n";
         List<String> fragments = switch (body) {
             case REPLACEMENT -> List.of();
@@ -438,7 +470,7 @@ class Http1ClientResponseImplTest {
         }
         var connection = new TestConnection(reader);
         var serviceRequest = new TestServiceRequest(Method.GET);
-        var wireHeaders = advertisedMultipartTrailers();
+        var wireHeaders = multipartHeaders(advertised);
         var serviceResponse = Http1CallChainBase.createServiceResponse(
                 new Http1ClientImpl(null, Http1ClientConfig.builder().buildPrototype()),
                 serviceRequest,
@@ -559,8 +591,9 @@ class Http1ClientResponseImplTest {
         }
     }
 
-    @Test
-    void fullMultipartIterationRetiresChunkedResponseBeforeReadingNextChunkPayload() {
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void fullMultipartIterationRetiresChunkedResponseBeforeReadingNextChunkPayload(boolean advertised) {
         var reads = new AtomicInteger();
         DataReader reader = DataReader.create(() -> switch (reads.getAndIncrement()) {
             case 0 -> MULTIPART_CHUNK.getBytes(StandardCharsets.US_ASCII);
@@ -569,7 +602,7 @@ class Http1ClientResponseImplTest {
         });
         var connection = new TestConnection(reader);
         try (var response = chunkedResponse(connection,
-                                            advertisedMultipartTrailers(),
+                                            multipartHeaders(advertised),
                                             Http1ClientProtocolConfig.create(),
                                             MULTIPART_CONTEXT);
              MultiPart parts = response.as(MultiPart.class)) {
@@ -1684,10 +1717,21 @@ class Http1ClientResponseImplTest {
                                            observation);
     }
 
+    private static Stream<Arguments> multipartBodies() {
+        return Arrays.stream(MultipartBody.values())
+                .flatMap(body -> Stream.of(Arguments.of(body, false), Arguments.of(body, true)));
+    }
+
     private static ClientResponseHeaders advertisedMultipartTrailers() {
+        return multipartHeaders(true);
+    }
+
+    private static ClientResponseHeaders multipartHeaders(boolean advertised) {
         var headers = WritableHeaders.create();
         headers.add(HeaderValues.TRANSFER_ENCODING_CHUNKED);
-        headers.add(HeaderNames.TRAILER, "X-Test");
+        if (advertised) {
+            headers.add(HeaderNames.TRAILER, "X-Test");
+        }
         headers.add(HeaderNames.CONTENT_TYPE, MULTIPART_CONTENT_TYPE);
         return ClientResponseHeaders.create(headers);
     }

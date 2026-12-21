@@ -27,8 +27,9 @@ import io.helidon.common.GenericType;
  * This type can be used with {@code ReadableEntity#as(Class)}.
  * The built-in multipart reader transfers ownership of its input stream to the returned message and closes
  * it when iteration completes. Use try-with-resources when processing can stop before the last part.
- * When a WebClient response advertises trailers, the final {@link #hasNext()} call can wait for them
- * even after the last part has been read. If the configured read timeout expires, the call fails.
+ * The final {@link #hasNext()} call can wait for trailers advertised by a WebClient response.
+ * For chunked HTTP/1 responses, it can also wait for the final chunk and any trailers even without
+ * a {@code Trailer} header. If the configured read timeout expires, the call fails.
  * Closing the message closes its retained input stream without iterating the remaining parts itself.
  * The stream's close behavior still applies: closing a nested multipart message drains the enclosing part
  * through its boundary, which can read additional input, and leaves the outer message available for further iteration.
