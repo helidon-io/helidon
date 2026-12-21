@@ -20,12 +20,14 @@ import java.io.IOException;
 import java.net.URL;
 import java.net.URLClassLoader;
 import java.util.List;
+import java.util.Map;
 
 import io.helidon.common.HelidonServiceLoader;
 import io.helidon.common.Weight;
 import io.helidon.common.Weighted;
 import io.helidon.common.testing.junit5.RestoreSystemPropertiesExt;
 import io.helidon.config.Config;
+import io.helidon.config.ConfigSources;
 import io.helidon.health.HealthCheck;
 import io.helidon.health.HealthCheckResponse;
 import io.helidon.health.spi.HealthCheckProvider;
@@ -47,30 +49,57 @@ import static org.hamcrest.Matchers.containsInAnyOrder;
 @Testing.Test(perMethod = true)
 class HealthObserverServiceLoaderTest {
     @Test
+    void directObserverPreservesExplicitConfigForJavaProviders() throws IOException {
+        Config root = Config.just(ConfigSources.create(Map.of("provider-label", "registry")));
+        Config supplied = Config.just(ConfigSources.create(Map.of("provider-label", "builder")));
+        var registry = ServiceRegistryConfig.builder()
+                .discoverServices(false)
+                .putContractInstance(Config.class, root)
+                .build();
+
+        var observer = directObserver(registry, HealthObserver.builder().config(supplied));
+        assertThat(heapCheckNames(observer), contains("application-builder", "heapMemory"));
+        assertThat(heapCheckNames(directObserver(registry)), contains("application-registry", "heapMemory"));
+    }
+
+    @Test
+    void directObserverUsesSeparateConfigForJavaAndRegistryProviders() throws IOException {
+        Config root = Config.just(ConfigSources.create(Map.of("provider-label", "registry")));
+        Config supplied = Config.just(ConfigSources.create(Map.of("provider-label", "root",
+                                                                 "health.provider-label", "node")));
+        var registry = withExplicitProvider().putContractInstance(Config.class, root).build();
+
+        var observer = directObserver(registry, HealthObserver.builder().config(supplied.get("health")));
+        assertThat(heapCheckNames(observer), contains("explicit-registry", "application-node", "heapMemory"));
+        assertThat(heapCheckNames(directObserver(registry)),
+                   contains("explicit-registry", "application-registry", "heapMemory"));
+    }
+
+    @Test
     void directObserverExcludesOnlyTheSpecifiedJavaProvider() throws IOException {
         System.setProperty(HelidonServiceLoader.SYSTEM_PROPERTY_EXCLUDE,
                            "io.helidon.health.checks.BuiltInHealthCheckProvider");
 
-        var observer = directObserver(ServiceRegistryConfig.create());
+        var observer = directObserver(ServiceRegistryConfig.builder().discoverServices(false).build());
         assertThat(observer.all().stream().map(HealthCheck::name).toList(), contains("application"));
     }
 
     @Test
     void runtimeWeightDeterminesWhichCheckOwnsThePath() throws IOException {
-        var observer = directObserver(ServiceRegistryConfig.create());
+        var observer = directObserver(ServiceRegistryConfig.builder().discoverServices(false).build());
         assertThat(heapCheckNames(observer), contains("application", "heapMemory"));
     }
 
     @Test
     void runtimeWeightDoesNotReorderAnExplicitProvider() throws IOException {
-        var observer = directObserver(withExplicitProvider());
+        var observer = directObserver(withExplicitProvider().build());
         assertThat(heapCheckNames(observer), contains("explicit", "application", "heapMemory"));
     }
 
     @Test
     void exclusionDoesNotRemoveAnExplicitProviderOfTheSameClass() throws IOException {
         System.setProperty(HelidonServiceLoader.SYSTEM_PROPERTY_EXCLUDE, ApplicationProvider.class.getName());
-        var observer = directObserver(withExplicitProvider());
+        var observer = directObserver(withExplicitProvider().build());
         assertThat(observer.all().stream().map(HealthCheck::name).toList(),
                    containsInAnyOrder("explicit", "heapMemory", "diskSpace", "deadlock"));
     }
@@ -82,14 +111,18 @@ class HealthObserverServiceLoaderTest {
                 .toList();
     }
 
-    private static ServiceRegistryConfig withExplicitProvider() {
+    private static ServiceRegistryConfig.Builder withExplicitProvider() {
         return ServiceRegistryConfig.builder()
                 .discoverServices(false)
-                .putContractInstance(HealthCheckProvider.class, new ApplicationProvider("explicit", 1))
-                .build();
+                .putContractInstance(HealthCheckProvider.class, new ApplicationProvider("explicit", 1));
     }
 
     private static HealthObserver directObserver(ServiceRegistryConfig config) throws IOException {
+        return directObserver(config, HealthObserver.builder());
+    }
+
+    private static HealthObserver directObserver(ServiceRegistryConfig config, HealthObserverConfig.Builder builder)
+            throws IOException {
         // Keep the deliberately failing health check out of other tests in this module.
         var thread = Thread.currentThread();
         var previous = thread.getContextClassLoader();
@@ -99,7 +132,7 @@ class HealthObserverServiceLoaderTest {
             var manager = ServiceRegistryManager.create(config);
             try {
                 Services.registry(manager.registry());
-                return HealthObserver.builder().build();
+                return builder.build();
             } finally {
                 manager.shutdown();
             }
@@ -116,10 +149,11 @@ class HealthObserverServiceLoaderTest {
 
         @Override
         public List<HealthCheck> healthChecks(Config config) {
+            String checkName = config.get("provider-label").asString().map(label -> name + "-" + label).orElse(name);
             return List.of(new HealthCheck() {
                 @Override
                 public String name() {
-                    return name;
+                    return checkName;
                 }
 
                 @Override
