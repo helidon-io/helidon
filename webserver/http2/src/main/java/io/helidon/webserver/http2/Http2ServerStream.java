@@ -456,10 +456,6 @@ class Http2ServerStream extends Http2SubProtocolWriter implements Runnable, Http
         }
     }
 
-    private static SocketWriterException writeTimeoutException() {
-        return new SocketWriterException(new SocketTimeoutException("Socket write timed out"));
-    }
-
     private void resetSubProtocol(Http2SubProtocolSelector.SubProtocolHandler handler, Http2RstStream reset) {
         if (handler != null && reset != null) {
             try {
@@ -1296,6 +1292,10 @@ class Http2ServerStream extends Http2SubProtocolWriter implements Runnable, Http
 
     ConnectionContext connectionContext() {
         return this.ctx;
+    }
+
+    private static SocketWriterException writeTimeoutException() {
+        return new SocketWriterException(new SocketTimeoutException("Socket write timed out"));
     }
 
     private void publishCloseFromLocal() {
