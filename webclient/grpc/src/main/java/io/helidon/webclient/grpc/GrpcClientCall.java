@@ -204,10 +204,11 @@ class GrpcClientCall<ReqT, ResT> extends GrpcBaseClientCall<ReqT, ResT> {
                     }
                     BufferData bufferData = readGrpcFrame();
                     if (bufferData == null) {
+                        if (hasUnreadData()) {
+                            firstDemand.await();
+                        }
                         continue;
                     }
-                    // A message-free response can finish without demand. Only subsequent requests have a timeout.
-                    firstDemand.await();
                     if (enableMetrics()) {
                         bytesRcvd().addAndGet(bufferData.available() - DATA_PREFIX_LENGTH);
                     }
@@ -251,9 +252,8 @@ class GrpcClientCall<ReqT, ResT> extends GrpcBaseClientCall<ReqT, ResT> {
     }
 
     @Override
-    boolean abortPollTimeExpired() {
-        // A poll started before the first request can expire just as demand arrives.
-        return super.abortPollTimeExpired() && firstDemand.getCount() == 0;
+    boolean awaitingFirstDemand() {
+        return firstDemand.getCount() != 0;
     }
 
     @Override

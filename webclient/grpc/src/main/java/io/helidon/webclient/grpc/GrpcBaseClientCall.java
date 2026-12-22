@@ -496,6 +496,11 @@ abstract class GrpcBaseClientCall<ReqT, ResT> extends ClientCall<ReqT, ResT> {
                 data = frameData.data();
             }
 
+            // Read through empty DATA and trailers, but retain at most one nonempty DATA frame before demand.
+            if (data.available() > 0 && awaitingFirstDemand()) {
+                unreadData = data;
+                return null;
+            }
             BufferData frame = deframer.deframe(data);
             if (frame != null) {
                 if (deframer.hasRemainder()) {
@@ -605,8 +610,12 @@ abstract class GrpcBaseClientCall<ReqT, ResT> extends ClientCall<ReqT, ResT> {
         return headers;
     }
 
+    boolean hasUnreadData() {
+        return unreadData != null && unreadData.available() > 0;
+    }
+
     boolean hasResponseData() {
-        return (unreadData != null && unreadData.available() > 0)
+        return hasUnreadData()
                 || (!dataEndReceived && !clientStream().trailers().isDone() && clientStream().hasEntity());
     }
 
@@ -638,8 +647,13 @@ abstract class GrpcBaseClientCall<ReqT, ResT> extends ClientCall<ReqT, ResT> {
         return heartbeatPeriod;
     }
 
+    boolean awaitingFirstDemand() {
+        return false;
+    }
+
     boolean abortPollTimeExpired() {
-        return abortPollTimeExpired;
+        // A poll started before the first request can expire just as demand arrives.
+        return abortPollTimeExpired && !awaitingFirstDemand();
     }
 
     Duration pollWaitTime() {

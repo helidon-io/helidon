@@ -195,7 +195,7 @@ class GrpcClientCallTest {
 
     @ParameterizedTest
     @CsvSource({"UNARY,EMPTY", "UNARY,MESSAGE", "BIDI_STREAMING,MESSAGE",
-                "BIDI_STREAMING,EMPTY", "BIDI_STREAMING,TRAILERS_ONLY"})
+                "BIDI_STREAMING,EMPTY", "BIDI_STREAMING,EMPTY_DATA", "BIDI_STREAMING,TRAILERS_ONLY"})
     void completedResponseStopsBlockedUploadAndPreservesGrpcStatus(MethodDescriptor.MethodType type,
                                                                   UploadResponse response) throws Exception {
         boolean unary = type == MethodDescriptor.MethodType.UNARY;
@@ -248,6 +248,10 @@ class GrpcClientCallTest {
                             0, 15, 'x', '-', 'u', 'p', 'l', 'o', 'a', 'd', '-', 'r', 'e', 's', 'u', 'l', 't',
                             7, 's', 't', 'o', 'p', 'p', 'e', 'd'};
                     var output = new BufferedOutputStream(socket.getOutputStream());
+                    if (response == UploadResponse.EMPTY_DATA) {
+                        Http2FrameHeader.create(0, Http2FrameTypes.DATA, Http2Flag.DataFlags.create(0), streamId)
+                                .write().writeTo(output);
+                    }
                     byte[] headers = response == UploadResponse.TRAILERS_ONLY
                             ? responseHeaders(200, "application/grpc") : new byte[0];
                     Http2FrameHeader.create(headers.length + trailers.length, Http2FrameTypes.HEADERS,
@@ -752,7 +756,7 @@ class GrpcClientCallTest {
     }
 
     private enum UploadResponse {
-        MESSAGE, EMPTY, TRAILERS_ONLY
+        MESSAGE, EMPTY, EMPTY_DATA, TRAILERS_ONLY
     }
 
     private static final class FailingGoAwayConnection implements ClientConnection {
