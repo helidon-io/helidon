@@ -21,6 +21,7 @@ import java.util.concurrent.Semaphore;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 
+import io.helidon.common.concurrency.limits.LimitAlgorithm.Outcome;
 import io.helidon.metrics.api.MeterRegistry;
 import io.helidon.metrics.api.MetricsFactory;
 import io.helidon.metrics.api.Tag;
@@ -142,10 +143,11 @@ class SemaphoreMetrics {
         rttTimer.record(delta, TimeUnit.NANOSECONDS);
     }
 
-    void updateWaitTime(long startWait, long endWait) {
-        if (queueWaitTimer == null) {
-            return;
+    void recordQueuedOutcome(Outcome outcome) {
+        if (outcome.disposition() == Outcome.Disposition.REJECTED) {
+            rejectedRequests.incrementAndGet();
+        } else if (queueWaitTimer != null && outcome instanceof Outcome.Deferred queued) {
+            queueWaitTimer.record(queued.waitEndNanoTime() - queued.waitStartNanoTime(), TimeUnit.NANOSECONDS);
         }
-        queueWaitTimer.record(endWait - startWait, TimeUnit.NANOSECONDS);
     }
 }

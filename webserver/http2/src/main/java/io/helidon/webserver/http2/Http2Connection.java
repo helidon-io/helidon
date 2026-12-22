@@ -219,6 +219,9 @@ public class Http2Connection implements ServerConnection, InterruptableTask<Void
 
     @Override
     public void handle(Limit limit) throws InterruptedException {
+        if (ctx.writeTimedOut()) {
+            onWriteTimeout();
+        }
         try {
             if (transportObservation != null) {
                 transportObservation.protocolSelected();
@@ -369,6 +372,11 @@ public class Http2Connection implements ServerConnection, InterruptableTask<Void
     @Override
     public Duration idleTime() {
         return Duration.between(lastRequestTimestamp, DateTime.timestamp());
+    }
+
+    @Override
+    public void onWriteTimeout() {
+        flowControl.connectionClosed();
     }
 
     @Override
@@ -857,8 +865,7 @@ public class Http2Connection implements ServerConnection, InterruptableTask<Void
             stream.requestLimit(limit);
             stream.headers(upgradeHeaders, !hasEntity);
             upgradeHeaders = null;
-            ctx.executor()
-                    .submit(new StreamRunnable(streams, stream, Thread.currentThread()));
+            submitStream(stream);
         }
     }
 
@@ -1132,8 +1139,14 @@ public class Http2Connection implements ServerConnection, InterruptableTask<Void
 
         this.lastRequestTimestamp = DateTime.timestamp();
         // we now have all information needed to execute
-        ctx.executor()
-                .submit(new StreamRunnable(streams, stream, Thread.currentThread()));
+        submitStream(stream);
+    }
+
+    private void submitStream(Http2ServerStream stream) {
+        if (ctx.writeTimedOut()) {
+            throw new CloseConnectionException("Socket write timed out");
+        }
+        ctx.executor().submit(new StreamRunnable(streams, stream, Thread.currentThread()));
     }
 
     private boolean validateRequestTrailers(Http2Headers headers,

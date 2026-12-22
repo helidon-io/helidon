@@ -16,6 +16,7 @@
 
 package io.helidon.common.concurrency.limits;
 
+import java.util.Objects;
 import java.util.concurrent.Callable;
 import java.util.function.Consumer;
 
@@ -108,18 +109,32 @@ public class AimdLimit implements LimitAlgorithm, Limit, RuntimeType.Api<AimdLim
 
     @Override
     public <T> Result<T> call(Callable<T> callable) throws Exception {
-        return aimdLimitImpl.call(callable);
+        return aimdLimitImpl.doCall(callable, null);
     }
 
     @Override
-    public Outcome run(Runnable runnable)
-            throws Exception {
-        return aimdLimitImpl.run(runnable);
+    public <T> Result<T> call(Callable<T> task, LimitCancellation cancellation) throws Exception {
+        return aimdLimitImpl.doCall(Objects.requireNonNull(task), Objects.requireNonNull(cancellation));
+    }
+
+    @Override
+    public Outcome run(Runnable runnable) throws Exception {
+        return aimdLimitImpl.doRun(runnable, null);
+    }
+
+    @Override
+    public Outcome run(Runnable task, LimitCancellation cancellation) throws Exception {
+        return aimdLimitImpl.doRun(Objects.requireNonNull(task), Objects.requireNonNull(cancellation));
     }
 
     @Override
     public Outcome tryAcquireOutcome(boolean wait) {
         return aimdLimitImpl.tryAcquireOutcome(wait);
+    }
+
+    @Override
+    public Outcome tryAcquireOutcome(LimitCancellation cancellation) {
+        return aimdLimitImpl.tryAcquireOutcome(cancellation);
     }
 
     @Override

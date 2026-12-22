@@ -23,6 +23,7 @@ import java.io.UncheckedIOException;
 import java.lang.invoke.MethodHandles;
 import java.lang.invoke.VarHandle;
 import java.net.SocketException;
+import java.net.SocketTimeoutException;
 import java.util.ArrayDeque;
 import java.util.List;
 import java.util.Objects;
@@ -734,6 +735,9 @@ class Http2ServerStream extends Http2SubProtocolWriter implements Runnable, Http
         boolean connectionFailed = false;
         boolean resetSent = false;
         try {
+            if (ctx.writeTimedOut()) {
+                throw writeTimeoutException();
+            }
             handle();
             completed = true;
         } catch (SocketWriterException e) {
@@ -1290,6 +1294,10 @@ class Http2ServerStream extends Http2SubProtocolWriter implements Runnable, Http
         return this.ctx;
     }
 
+    private static SocketWriterException writeTimeoutException() {
+        return new SocketWriterException(new SocketTimeoutException("Socket write timed out"));
+    }
+
     private void publishCloseFromLocal() {
         // The terminal fragment is complete before this callback. Retire its native outbound lifetime even when
         // the remote side remains open, and before observation callbacks can delay or fail stream cleanup.
@@ -1700,7 +1708,7 @@ class Http2ServerStream extends Http2SubProtocolWriter implements Runnable, Http
             } else {
                 decoder = ContentDecoder.NO_OP;
             }
-            LimitAlgorithm.Outcome outcome = requestLimit.tryAcquireOutcome(true);
+            LimitAlgorithm.Outcome outcome = acquireRequestPermit();
             Http2ServerRequest request = Http2ServerRequest.create(ctx,
                                                                    routing.security(),
                                                                    prologue,
@@ -1879,6 +1887,17 @@ class Http2ServerStream extends Http2SubProtocolWriter implements Runnable, Http
         }
     }
 
+    private LimitAlgorithm.Outcome acquireRequestPermit() {
+        LimitAlgorithm.Outcome outcome = requestLimit.tryAcquireOutcome(true);
+        if (ctx.writeTimedOut()) {
+            if (outcome instanceof LimitAlgorithm.Outcome.Accepted accepted) {
+                accepted.token().ignore();
+            }
+            throw writeTimeoutException();
+        }
+        return outcome;
+    }
+
     private void handleSubProtocol(Http2SubProtocolSelector.SubProtocolHandler selectedSubProtocol) {
         boolean closed;
         Http2RstStream pendingReset;
@@ -1908,15 +1927,25 @@ class Http2ServerStream extends Http2SubProtocolWriter implements Runnable, Http
             abortInboundData();
         });
         selectedSubProtocol.onStreamEvent(inboundData::requestEvent);
+        boolean timedOut;
         runnerLock.lock();
         try {
             if (connectionAborted || state == Http2StreamState.CLOSED || subProtocolTerminal) {
                 return;
             }
-            // Claim startup under the same lock as connection abort.
-            subProtocolStarted = true;
+            // Claim either cancellation or startup under the same lock as connection abort.
+            timedOut = ctx.writeTimedOut();
+            if (timedOut) {
+                subProtocolTerminal = true;
+            } else {
+                subProtocolStarted = true;
+            }
         } finally {
             runnerLock.unlock();
+        }
+        if (timedOut) {
+            resetSubProtocol(selectedSubProtocol, new Http2RstStream(Http2ErrorCode.CANCEL));
+            throw writeTimeoutException();
         }
         if (transportObservation != null) {
             transportObservation.applicationStarted();

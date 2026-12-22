@@ -21,6 +21,7 @@ import java.util.concurrent.Semaphore;
 import java.util.concurrent.TimeUnit;
 import java.util.function.Supplier;
 
+import io.helidon.common.concurrency.limits.LimitAlgorithm.Outcome;
 import io.helidon.common.concurrency.limits.LimitAlgorithm.Token;
 
 class LimitHandlers {
@@ -33,7 +34,9 @@ class LimitHandlers {
     }
 
     interface LimiterHandler extends SemaphoreLimit {
-        Optional<Token> tryAcquireToken(boolean wait);
+        Optional<Token> tryAcquireToken();
+
+        Outcome awaitOutcome(String originName, String type, Supplier<Long> clock, LimitCancellation cancellation);
     }
 
     static class NoOpSemaphoreHandler implements LimiterHandler {
@@ -52,8 +55,13 @@ class LimitHandlers {
         };
 
         @Override
-        public Optional<Token> tryAcquireToken(boolean wait) {
+        public Optional<Token> tryAcquireToken() {
             return Optional.of(TOKEN);
+        }
+
+        @Override
+        public Outcome awaitOutcome(String originName, String type, Supplier<Long> clock, LimitCancellation cancellation) {
+            return Outcome.immediateAcceptance(originName, type, TOKEN);
         }
 
         @Override
@@ -92,21 +100,52 @@ class LimitHandlers {
         }
 
         @Override
-        public Optional<Token> tryAcquireToken(boolean wait) {
-            if (queueLength > 0 && semaphore.getQueueLength() >= queueLength) {
-                // this is an estimate - we do not promise to be precise here
+        public Optional<Token> tryAcquireToken() {
+            if (queueFull()) {
                 return Optional.empty();
             }
+            beforeAcquire.ifPresent(Runnable::run);
+            return semaphore.tryAcquire() ? Optional.of(tokenSupplier.get()) : Optional.empty();
+        }
 
+        @Override
+        public Outcome awaitOutcome(String originName, String type, Supplier<Long> clock, LimitCancellation cancellation) {
+            boolean queueFull = queueFull();
+            boolean registerWait = !queueFull && cancellation != null;
+            if (registerWait && !cancellation.register()) {
+                return Outcome.immediateRejection(originName, type);
+            }
+            long startWait;
+            Optional<Token> token;
             try {
-                return wait ? tryAcquireWithWait() : tryAcquireWithoutWait();
+                startWait = clock.get();
+                token = queueFull ? Optional.empty() : tryAcquireWithWait();
+            } finally {
+                if (registerWait) {
+                    cancellation.unregister();
+                }
+            }
+            long endWait = clock.get();
+            return token.isPresent()
+                    ? Outcome.deferredAcceptance(originName, type, token.get(), startWait, endWait)
+                    : Outcome.deferredRejection(originName, type, startWait, endWait);
+        }
+
+        private boolean queueFull() {
+            // The semaphore queue length is an estimate.
+            return queueLength > 0 && semaphore.getQueueLength() >= queueLength;
+        }
+
+        private Optional<Token> tryAcquireWithWait() {
+            try {
+                return awaitToken();
             } catch (InterruptedException e) {
                 Thread.currentThread().interrupt();
                 return Optional.empty();
             }
         }
 
-        private Optional<Token> tryAcquireWithWait() throws InterruptedException {
+        private Optional<Token> awaitToken() throws InterruptedException {
             long remainingWaitMillis = timeoutMillis;
             long waitMillis = maxWaitMillis > 0 ? Math.min(maxWaitMillis, timeoutMillis) : timeoutMillis;
             do {
@@ -125,11 +164,6 @@ class LimitHandlers {
                 }
             }
             return Optional.empty();
-        }
-
-        private Optional<Token> tryAcquireWithoutWait() {
-            beforeAcquire.ifPresent(Runnable::run);
-            return semaphore.tryAcquire() ? Optional.of(tokenSupplier.get()) : Optional.empty();
         }
 
         @Override
