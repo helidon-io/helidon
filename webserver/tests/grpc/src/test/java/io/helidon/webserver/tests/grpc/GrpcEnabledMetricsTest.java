@@ -61,11 +61,12 @@ class GrpcEnabledMetricsTest extends GrpcBaseMetricsTest {
 
             Optional<Timer> timer = meterRegistry.timer(CALL_DURATION, List.of(tag, okTag));
             assertThat(timer.isPresent(), is(true));
-            assertThatWithRetry("gRPC call duration metric for " + tag, timer.get()::count, is(20L));
 
             Optional<DistributionSummary> sentSummary = meterRegistry.summary(SENT_MESSAGE_SIZE, List.of(tag, okTag));
             assertThat(sentSummary.isPresent(), is(true));
-            assertThatWithRetry("gRPC sent message size metric for " + tag, sentSummary.get()::count, is(20L));
+            assertThatWithRetry("gRPC duration and sent message size counts for " + tag,
+                                () -> List.of(timer.get().count(), sentSummary.get().count()),
+                                is(List.of(20L, 20L)));
             assertThat(sentSummary.get().max(), greaterThan(0.0));
 
             Optional<DistributionSummary> receivedSummary = meterRegistry.summary(RCVD_MESSAGE_SIZE, List.of(tag, okTag));
