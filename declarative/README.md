@@ -515,6 +515,10 @@ Configuration override for annotation values is currently not supported.
 
 ### Implementation
 
+When methods in the same processing round produce the same interceptor name, including after truncation, Helidon sorts
+them by fully qualified signature. The first keeps the base name (for example, `Catalog_value__Retry`). Subsequent names
+receive a numeric suffix (`Catalog_value__Retry_1`, `Catalog_value__Retry_2`, and so on). Earlier rounds keep their indexes.
+
 #### Fallback
 
 An element interceptor class `ClassName_methodName__Fallback` is generated for each `@Ft.Fallback` annotated method.
