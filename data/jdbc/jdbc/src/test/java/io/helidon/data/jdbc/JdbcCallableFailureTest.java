@@ -25,10 +25,12 @@ import java.sql.ResultSet;
 import java.sql.ResultSetMetaData;
 import java.sql.SQLException;
 import java.sql.SQLFeatureNotSupportedException;
+import java.sql.Statement;
 import java.time.LocalDate;
 import java.util.Calendar;
 import java.util.List;
 import java.util.Objects;
+import java.util.Optional;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicReference;
 
@@ -58,6 +60,92 @@ import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
 class JdbcCallableFailureTest {
+
+    /**
+     * An application wrapper cannot replace a retained row failure or create a cause cycle.
+     */
+    @Test
+    void retainsReadFailureWhenMapperWrapsIt() throws Exception {
+        for (boolean transactional : List.of(false, true)) {
+            for (boolean cursor : List.of(false, true)) {
+                String description = "transactional=" + transactional + ", cursor=" + cursor;
+                try (Fixture fixture = new Fixture(cursor, transactional)) {
+                    when(fixture.result.wasNull()).thenReturn(true);
+                    AtomicReference<DataException> retained = new AtomicReference<>();
+                    DataException observed = assertThrows(DataException.class, () -> fixture.call().consume(result -> {
+                        if (cursor) {
+                            result.skipRemainingResults();
+                        }
+                        fixture.rows(result, row -> {
+                            DataException original = assertThrows(DataException.class,
+                                                                  () -> row.get(1, Integer.class), description);
+                            retained.set(original);
+                            throw new IllegalStateException("The application wrapped the read failure.", original);
+                        }).one();
+                    }), description);
+                    assertThat(description, observed, sameInstance(retained.get()));
+                    assertThat(description, observed.getSuppressed().length, is(0));
+                    fixture.complete(true, description);
+                }
+            }
+        }
+    }
+
+    /**
+     * Byte read failures remain fatal when the callback catches them and the transaction must roll back.
+     */
+    @Test
+    void retainsCaughtByteReadFailures() throws Exception {
+        for (boolean transactional : List.of(false, true)) {
+            for (boolean retrievalFailure : List.of(false, true)) {
+                String description = "transactional=" + transactional + ", retrieval failure=" + retrievalFailure;
+                try (Fixture fixture = new Fixture(false, transactional)) {
+                    when(fixture.callable.getMoreResults(Statement.CLOSE_CURRENT_RESULT)).thenReturn(false);
+                    if (retrievalFailure) {
+                        when(fixture.callable.getObject(1)).thenThrow(new SQLException("tinyint-driver-canary", "22003", 123));
+                    } else {
+                        when(fixture.callable.getObject(1)).thenReturn(256);
+                    }
+                    AtomicReference<DataException> retained = new AtomicReference<>();
+                    DataException observed = assertThrows(DataException.class,
+                            () -> fixture.statement("{call routine(?)}").call().out("value", 1, JDBCType.TINYINT)
+                                    .consume(result -> {
+                                        result.skipRemainingResults();
+                                        retained.set(assertThrows(DataException.class,
+                                                () -> result.get("value", Byte.class), description));
+                                        assertThrows(IllegalStateException.class, result::next, description);
+                                    }), description);
+                    assertThat(description, observed, sameInstance(retained.get()));
+                    assertThat(description, render(observed), not(containsString("tinyint-driver-canary")));
+                    verify(fixture.callable, times(1).description(description)).getObject(1);
+                    fixture.complete(true, description);
+                }
+            }
+        }
+    }
+
+    /**
+     * Optional SQL NULL byte outputs allow the participating transaction to commit.
+     */
+    @Test
+    void commitsNullByteOutput() throws Exception {
+        for (boolean snapshot : List.of(false, true)) {
+            String description = "snapshot=" + snapshot;
+            try (Fixture fixture = new Fixture(false, true)) {
+                when(fixture.callable.getObject(1)).thenReturn(null);
+                when(fixture.callable.wasNull()).thenReturn(true);
+                JdbcClient.Call call = fixture.statement("{call routine(?)}").call().out("value", 1, JDBCType.TINYINT);
+                Optional<Byte> actual = snapshot ? call.outputs().optional("value", Byte.class) : call.map(result -> {
+                    result.skipRemainingResults();
+                    return result.optional("value", Byte.class);
+                });
+                assertThat(description, actual, is(Optional.empty()));
+                verify(fixture.callable, times(1).description(description)).getObject(1);
+                fixture.complete(false, description);
+            }
+        }
+    }
+
     @Test
     void retainsDiscardFailures() throws Exception {
         for (boolean transactional : List.of(false, true)) {

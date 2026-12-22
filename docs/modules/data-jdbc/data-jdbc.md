@@ -274,9 +274,11 @@ It excludes SQL text, bound values, credentials, and driver messages that could
 reveal application data.
 
 Outside a local transaction, a runtime exception raised by an application
-`JdbcClient.RowMapper` passes through unchanged. Inside a managed local
-transaction, the transaction provider can report a `TxException` and retain the
-mapper exception as its cause.
+`JdbcClient.RowMapper` passes through unchanged unless callable processing has already
+retained an earlier failure. Callable terminals report the retained failure even when
+the mapper catches it and throws an application exception that wraps it. Fatal errors
+retain precedence. Inside a managed local transaction, the transaction provider can
+report a `TxException` and retain the selected failure as its cause.
 
 Data JDBC does not promote JDBC warnings to exceptions. Applications that need
 to monitor warnings can use facilities provided by the database or driver.

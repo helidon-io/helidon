@@ -51,8 +51,9 @@ public final class Jdbc {
      */
     public enum ExecutionType {
         /**
-         * Allows code generation to infer query or update behavior from the method
-         * signature and its JDBC annotations.
+         * Allows code generation to infer query, update, or callable behavior from
+         * the method signature and its JDBC annotations. Output declarations select
+         * callable execution. SQL text alone does not select callable execution.
          */
         AUTO,
 

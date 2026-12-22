@@ -153,14 +153,15 @@ final class JdbcCallResult implements JdbcClient.CallResult {
             throw new IllegalArgumentException("The output requires a supported scalar class.");
         }
         return process(() -> {
+            Class<?> target = JdbcScalarAccess.normalized(type);
             Object value = JdbcExceptionTranslator.invoke("reading a callable scalar output", () -> {
                 int index = output.index();
-                Class<?> target = JdbcScalarAccess.normalized(type);
                 Object scalar;
                 if (target == Boolean.class) {
                     scalar = statement.getBoolean(index);
                 } else if (target == Byte.class) {
-                    scalar = statement.getByte(index);
+                    // Object retrieval preserves TINYINT values without requiring a SMALLINT getter or narrowing first.
+                    scalar = output.type() == JDBCType.TINYINT ? statement.getObject(index) : statement.getShort(index);
                 } else if (target == Short.class) {
                     scalar = statement.getShort(index);
                 } else if (target == Integer.class) {
@@ -227,6 +228,24 @@ final class JdbcCallResult implements JdbcClient.CallResult {
                 }
                 return statement.wasNull() ? null : scalar;
             });
+            if (target == Byte.class && value != null) {
+                // Validate outside the driver boundary so this remains a provider mapping failure.
+                if (value instanceof BigDecimal number) {
+                    try {
+                        value = number.byteValueExact();
+                    } catch (ArithmeticException _) {
+                        throw new DataException("The callable output cannot be represented as a byte.");
+                    }
+                } else if (value instanceof Byte || value instanceof Short || value instanceof Integer || value instanceof Long) {
+                    long number = ((Number) value).longValue();
+                    if (number < Byte.MIN_VALUE || number > Byte.MAX_VALUE) {
+                        throw new DataException("The callable output is outside the byte range.");
+                    }
+                    value = (byte) number;
+                } else {
+                    throw new DataException("The callable output cannot be represented as a byte.");
+                }
+            }
             retrieved(output);
             @SuppressWarnings("unchecked")
             T detached = (T) value;

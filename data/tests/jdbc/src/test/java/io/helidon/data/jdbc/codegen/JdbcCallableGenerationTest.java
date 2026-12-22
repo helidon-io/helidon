@@ -17,16 +17,24 @@ package io.helidon.data.jdbc.codegen;
 
 import java.io.IOException;
 import java.io.Writer;
+import java.net.URL;
+import java.net.URLClassLoader;
 import java.nio.file.Files;
+import java.sql.CallableStatement;
+import java.sql.Connection;
+import java.sql.JDBCType;
+import java.sql.SQLException;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Set;
+import java.util.function.IntSupplier;
 import java.util.stream.IntStream;
 
 import javax.annotation.processing.AbstractProcessor;
 import javax.annotation.processing.RoundEnvironment;
 import javax.lang.model.SourceVersion;
 import javax.lang.model.element.TypeElement;
+import javax.sql.DataSource;
 
 import io.helidon.builder.api.RuntimeType;
 import io.helidon.codegen.apt.AptProcessor;
@@ -50,8 +58,115 @@ import static org.hamcrest.CoreMatchers.is;
 import static org.hamcrest.MatcherAssert.assertThat;
 import static org.hamcrest.text.StringContainsInOrder.stringContainsInOrder;
 import static org.junit.jupiter.api.Assertions.assertAll;
+import static org.mockito.ArgumentMatchers.anyString;
+import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.times;
+import static org.mockito.Mockito.verify;
+import static org.mockito.Mockito.when;
 
 class JdbcCallableGenerationTest {
+
+    /**
+     * A sibling application type must not replace a scalar class used by a generated callable method.
+     */
+    @Test
+    void resolvesScalarClassesDespiteSiblingTypes() throws Exception {
+        for (boolean configured : List.of(false, true)) {
+            String sql = configured ? "${application.call:{? = call read_value()}}" : "{? = call read_value()}";
+            TestCompiler.Result result = compiler().addSource("example/Repository.java", """
+                    package example;
+                    import io.helidon.data.Data;
+                    import io.helidon.data.jdbc.Jdbc;
+                    import java.sql.JDBCType;
+                    class Integer { }
+                    class Byte { }
+                    interface Names { Object java = new Object(); }
+                    @Data.Repository @Data.Provider("jdbc")
+                    public interface Repository extends Names {
+                        @Jdbc.Statement("%1$s") @Jdbc.OutParameter
+                        int scalar();
+                        @Jdbc.Statement("%1$s") @Jdbc.OutParameter
+                        java.lang.Integer boxed();
+                        @Jdbc.Statement("%1$s") @Jdbc.OutParameter
+                        java.util.Optional<java.lang.Integer> optional();
+                        @Jdbc.Statement("%1$s") @Jdbc.OutParameter
+                        byte tiny();
+                        @Jdbc.Statement("{call bundle(:count, :rows)}")
+                        @Jdbc.OutParameter("count")
+                        @Jdbc.OutParameter(value = "rows", type = JDBCType.REF_CURSOR)
+                        Outputs aggregate();
+                        @Jdbc.Statement("{? = call read_cursor()}")
+                        @Jdbc.OutParameter(type = JDBCType.REF_CURSOR)
+                        int cursor();
+                        @Jdbc.Statement("SELECT 1")
+                        @Jdbc.Execution(Jdbc.ExecutionType.QUERY)
+                        int ordinary();
+                        record Outputs(int count, java.util.List<java.lang.Integer> rows) { }
+                    }
+                    """.formatted(sql)).addSource("example/Driver.java", """
+                    package example;
+                    import io.helidon.config.Config;
+                    import io.helidon.data.jdbc.JdbcClient;
+                    public final class Driver implements java.util.function.IntSupplier {
+                        private final Repository repository;
+                        public Driver(JdbcClient client) {
+                            repository = new Repository__Jdbc(client%1$s);
+                        }
+                        public int getAsInt() {
+                            return repository.scalar() + repository.boxed() + repository.optional().orElseThrow()
+                                    + repository.tiny();
+                        }
+                    }
+                    """.formatted(configured ? ", Config.empty()" : "")).build().compile();
+            String description = "configured=" + configured;
+            assertThat(description + ": " + result.diagnostics(), result.success(), is(true));
+            DataSource source = mock(DataSource.class);
+            Connection connection = mock(Connection.class);
+            CallableStatement statement = mock(CallableStatement.class);
+            when(source.getConnection()).thenReturn(connection);
+            when(connection.getAutoCommit()).thenReturn(true);
+            when(connection.prepareCall(anyString())).thenReturn(statement);
+            when(statement.getLargeUpdateCount()).thenReturn(-1L);
+            when(statement.getInt(1)).thenReturn(42);
+            when(statement.getObject(1)).thenReturn(7);
+            when(statement.getShort(1)).thenThrow(new SQLException("The SMALLINT getter must not run."));
+            JdbcClient client = JdbcClient.create(builder -> builder.dataSource(source));
+            try (URLClassLoader loader = new URLClassLoader(new URL[] {result.classOutput().toUri().toURL()},
+                                                           getClass().getClassLoader())) {
+                IntSupplier driver = loader.loadClass("example.Driver").asSubclass(IntSupplier.class)
+                        .getConstructor(JdbcClient.class).newInstance(client);
+                assertThat(description, driver.getAsInt(), is(133));
+            }
+            verify(statement, times(3).description(description)).registerOutParameter(1, JDBCType.INTEGER.getVendorTypeNumber());
+            verify(statement, times(1).description(description)).registerOutParameter(1, JDBCType.TINYINT.getVendorTypeNumber());
+            verify(source, times(4).description(description)).getConnection();
+            verify(statement, times(4).description(description)).close();
+            verify(connection, times(4).description(description)).close();
+        }
+        for (boolean cursor : List.of(false, true)) {
+            TestCompiler.Result result = compiler().addSource("example/Repository.java", """
+                    package example;
+                    import io.helidon.data.Data;
+                    import io.helidon.data.jdbc.Jdbc;
+                    import java.sql.JDBCType;
+                    class Integer { }
+                    class Byte { }
+                    @Data.Repository @Data.Provider("jdbc")
+                    public interface Repository {
+                        @Jdbc.Statement("%1$s")
+                        %2$s
+                        Row value();
+                        @Jdbc.Statement("SELECT VALUE, TINY FROM ITEMS")
+                        Row ordinary();
+                        record Row(int value, byte tiny) { }
+                    }
+                    """.formatted(cursor ? "{? = call read_cursor()}" : "{call read_rows()}",
+                                  cursor ? "@Jdbc.OutParameter(type = JDBCType.REF_CURSOR)"
+                                          : "@Jdbc.Execution(Jdbc.ExecutionType.CALL)")).build().compile();
+            assertThat("record cursor=" + cursor + ": " + result.diagnostics(), result.success(), is(true));
+        }
+    }
+
     @Test
     void rejectsInvalidOutputMarkerNames() {
         TestCompiler.Result result = compile("""

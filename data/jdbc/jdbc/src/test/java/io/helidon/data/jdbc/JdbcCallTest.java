@@ -680,8 +680,6 @@ class JdbcCallTest {
                 Map.entry(JDBCType.LONGVARBINARY, new byte[] {0, 1, (byte) 255}),
                 Map.entry(JDBCType.DATE, date), Map.entry(JDBCType.TIME, time), Map.entry(JDBCType.TIMESTAMP, timestamp));
         when(statement.getBoolean(1)).thenReturn(true);
-        when(statement.getByte(1)).thenReturn((byte) 1);
-        when(statement.getShort(1)).thenReturn((short) 2);
         when(statement.getInt(1)).thenReturn(3);
         when(statement.getLong(1)).thenReturn(4L);
         when(statement.getFloat(1)).thenReturn(1.5F);
@@ -696,6 +694,11 @@ class JdbcCallTest {
         when(statement.getTimestamp(1)).thenReturn(Timestamp.valueOf(timestamp));
         when(statement.getTimestamp(eq(1), any(Calendar.class))).thenReturn(Timestamp.from(timestamp.toInstant(ZoneOffset.UTC)));
         for (Map.Entry<JDBCType, Object> entry : samples.entrySet()) {
+            if (entry.getValue() instanceof Byte number) {
+                when(statement.getObject(1)).thenReturn(number.intValue());
+            } else if (entry.getValue() instanceof Short number) {
+                when(statement.getShort(1)).thenReturn(number);
+            }
             clearInvocations(statement);
             JdbcClient.OutParameters result = client.create("{call routine(?)}").call()
                     .out("value", 1, entry.getKey()).outputs();
@@ -707,6 +710,7 @@ class JdbcCallTest {
             }
         }
         when(statement.wasNull()).thenReturn(true);
+        when(statement.getObject(1)).thenReturn(null);
         when(statement.getBigDecimal(1)).thenReturn(null);
         when(statement.getString(1)).thenReturn(null);
         when(statement.getNString(1)).thenReturn(null);
@@ -728,6 +732,97 @@ class JdbcCallTest {
                          entry.getKey() + " rejects an unregistered output name.");
             if (entry.getValue() instanceof String) {
                 verifyCharacterGetter(entry.getKey(), entry.getKey() + " SQL NULL");
+            }
+        }
+    }
+
+    /**
+     * TINYINT objects map to bytes without requiring a SMALLINT getter or losing SQL NULL.
+     */
+    @Test
+    void readsTinyintObjects() throws Exception {
+        for (Number input : new Number[] {null, (byte) -128, (short) 0, 7, 127L, new BigDecimal("7.000")}) {
+            for (boolean snapshot : List.of(false, true)) {
+                setup();
+                String description = "input=" + input + ", type=" + (input == null ? "NULL" : input.getClass().getSimpleName())
+                        + ", snapshot=" + snapshot;
+                when(statement.getObject(1)).thenReturn(input);
+                when(statement.getShort(1)).thenThrow(new SQLException("The SMALLINT getter must not run."));
+                when(statement.getByte(1)).thenThrow(new SQLException("The narrowing getter must not run."));
+                when(statement.wasNull()).thenReturn(input == null);
+                JdbcClient.Call call = client.create("{? = call routine()}").call().returns(JDBCType.TINYINT);
+                Optional<Byte> actual = snapshot ? call.outputs().optional("return", Byte.class)
+                        : call.map(result -> result.optional("return", byte.class));
+                assertThat(description, actual, is(input == null ? Optional.empty() : Optional.of(input.byteValue())));
+                verify(statement, times(1).description(description)).getObject(1);
+                verify(statement, never().description(description)).getShort(1);
+                verify(statement, never().description(description)).getByte(1);
+                verify(statement, times(1).description(description)).execute();
+                verify(statement, times(1).description(description)).close();
+                verify(connection, times(1).description(description)).close();
+            }
+        }
+    }
+
+    /**
+     * TINYINT conversion and retrieval failures remain sanitized and close the operation resources.
+     */
+    @Test
+    void rejectsInvalidTinyintObjects() throws Exception {
+        for (Object input : new Object[] {-129, 128L, 256, 4_294_967_303L, new BigDecimal("7.5"),
+                                         new BigDecimal("1E+40"), 7.0D, "tinyint-private-canary",
+                                         new SQLException("tinyint-private-canary", "22003", 123)}) {
+            for (boolean snapshot : List.of(false, true)) {
+                setup();
+                String description = "input=" + input + ", type=" + input.getClass().getSimpleName() + ", snapshot=" + snapshot;
+                if (input instanceof SQLException failure) {
+                    when(statement.getObject(1)).thenThrow(failure);
+                } else {
+                    when(statement.getObject(1)).thenReturn(input);
+                }
+                JdbcClient.Call call = client.create("{? = call routine()}").call().returns(JDBCType.TINYINT);
+                Supplier<Optional<Byte>> read = snapshot ? () -> call.outputs().optional("return", Byte.class)
+                        : () -> call.map(result -> result.optional("return", Byte.class));
+                DataException failure = assertThrows(DataException.class, read::get, description);
+                StringWriter diagnostic = new StringWriter();
+                failure.printStackTrace(new PrintWriter(diagnostic));
+                assertThat(description, diagnostic.toString(), not(containsString("tinyint-private-canary")));
+                verify(statement, times(1).description(description)).getObject(1);
+                verify(statement, never().description(description)).getShort(1);
+                verify(statement, never().description(description)).getByte(1);
+                verify(statement, times(1).description(description)).execute();
+                verify(statement, times(1).description(description)).close();
+                verify(connection, times(1).description(description)).close();
+            }
+        }
+    }
+
+    /**
+     * Byte outputs reject values outside their range before a driver can silently narrow them.
+     */
+    @Test
+    void checksByteOutputRange() throws Exception {
+        for (Short input : new Short[] {null, -129, -128, 0, 127, 128, 256}) {
+            for (boolean snapshot : List.of(false, true)) {
+                setup();
+                when(statement.getByte(1)).thenReturn(input == null ? 0 : input.byteValue());
+                when(statement.getObject(1)).thenReturn(input == null ? null : input.intValue());
+                when(statement.getShort(1)).thenReturn(input == null ? 0 : input);
+                when(statement.wasNull()).thenReturn(input == null);
+                JDBCType registration = snapshot ? JDBCType.TINYINT : JDBCType.SMALLINT;
+                String description = "input=" + input + ", snapshot=" + snapshot + ", registration=" + registration;
+                JdbcClient.Call call = client.create("{? = call routine()}").call().out("return", 1, registration);
+                Supplier<Optional<Byte>> read = snapshot ? () -> call.outputs().optional("return", Byte.class)
+                        : () -> call.map(result -> result.optional("return", byte.class));
+                if (input != null && (input < Byte.MIN_VALUE || input > Byte.MAX_VALUE)) {
+                    DataException failure = assertThrows(DataException.class, read::get, description);
+                    assertThat(description, failure.getMessage(), not(containsString(input.toString())));
+                } else {
+                    assertThat(description, read.get(), is(input == null ? Optional.empty() : Optional.of(input.byteValue())));
+                }
+                verify(statement, times(1).description(description)).execute();
+                verify(statement, times(1).description(description)).close();
+                verify(connection, times(1).description(description)).close();
             }
         }
     }

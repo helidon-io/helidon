@@ -698,9 +698,14 @@ configured for that function profile; `callIfNoReturn` sends the same call form 
 procedure. These are driver connection settings. See the
 [pgJDBC routine guide](https://jdbc.postgresql.org/documentation/callproc/).
 
+PostgreSQL JDBC 42.7.15 can retrieve and cache the entire callable refcursor result
+before application traversal begins. A small fetch size does not bound driver memory
+use on this path. This differs from ordinary query cursor fetching. See the
+[pgJDBC refcursor limitation](https://jdbc.postgresql.org/documentation/callproc/#from-a-function-returning-a-refcursor).
+
 Helidon reads callable `LocalDate` outputs using a UTC calendar and extracts the
 date fields in UTC. This avoids dependence on the JVM default time zone where the
-driver honors the calendar during retrieval. PostgreSQL JDBC 42.7.14 converts DATE
+driver honors the calendar during retrieval. PostgreSQL JDBC 42.7.15 converts DATE
 outputs during execution using the JVM default time zone. A date on a calendar day
 skipped by that zone can become the following day before Helidon reads it. Subsequent
 retrieval with a UTC calendar cannot recover the original date. This affects both
@@ -713,7 +718,7 @@ fields using the calendar supplied for retrieval and keeps the fractional second
 This preserves the local fields when the driver honors the calendar and the date
 and time can be represented as a `LocalDateTime`.
 
-PostgreSQL JDBC 42.7.14 converts callable `TIMESTAMP WITHOUT TIME ZONE` outputs
+PostgreSQL JDBC 42.7.15 converts callable `TIMESTAMP WITHOUT TIME ZONE` outputs
 using the JVM default time zone during execution. For example, a timestamp of
 `2025-03-09 02:30` becomes `03:30` when the JVM uses `America/New_York`, where
 that local time falls in a daylight saving gap. The original local fields are
@@ -722,7 +727,12 @@ and generated `LocalDateTime` outputs. For a PostgreSQL function that can be
 invoked in a SELECT, use the query API with `LocalDateTime` result mapping to
 preserve the original fields.
 
-PostgreSQL JDBC 42.7.14 rejects callable TIME output retrieval as `LocalTime`
+For the PostgreSQL routines in the integration matrix, `NCHAR`, `NVARCHAR`, and
+`LONGNVARCHAR` output registrations fail during execution with SQLSTATE `42821`.
+Use a registration that matches the SQL character type returned by the routine.
+National character output support remains driver dependent.
+
+PostgreSQL JDBC 42.7.15 rejects callable TIME output retrieval as `LocalTime`
 with SQLSTATE `22023`, including when the output is SQL NULL. Oracle JDBC
 23.26.1.0.0 returns whole seconds when it reads a TIMESTAMP output registered as
 TIME. If the routine returns TIMESTAMP and fractional seconds matter, register

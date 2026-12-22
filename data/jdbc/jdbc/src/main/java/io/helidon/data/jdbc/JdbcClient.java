@@ -768,7 +768,8 @@ public interface JdbcClient extends RuntimeType.Api<JdbcClientConfig> {
      * <p>
      * The stage accepts exactly one terminal invocation and is not safe for
      * concurrent use. An exception from an application mapper is propagated
-     * unchanged.
+     * unchanged unless callable processing has already retained an earlier failure.
+     * Callable failure handling also gives fatal errors precedence.
      *
      * @param <T> mapped type
      */

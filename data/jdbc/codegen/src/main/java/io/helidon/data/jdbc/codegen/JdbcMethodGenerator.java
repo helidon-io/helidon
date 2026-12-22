@@ -21,6 +21,7 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import java.util.function.Consumer;
 import java.util.function.Supplier;
 
 import io.helidon.codegen.CodegenContext;
@@ -156,6 +157,21 @@ final class JdbcMethodGenerator {
                     }
                 }
             }
+        }
+        if (plans.stream().anyMatch(plan -> plan.callable() != null)) {
+            Set<String> inspected = new HashSet<>();
+            Consumer<TypeName> reserve = type -> JdbcGeneratedSupport.visitTypeReferences(type, reference -> {
+                if (reference.packageName().equals("java.lang") && JdbcScalarTypes.isScalar(reference)
+                        && inspected.add(reference.className())) {
+                    TypeName sibling = TypeName.builder(reference).packageName(className.packageName()).build();
+                    if (roundContext.typeInfo(sibling).isPresent()) {
+                        // A sibling type takes precedence over an implicit java.lang import in generated source.
+                        classModel.reserveTypeName(reference.className());
+                    }
+                }
+            });
+            reserve.accept(TypeNames.STRING);
+            mappingPlans.forEach(plan -> JdbcGeneratedSupport.visitPlanTypes(plan, reserve));
         }
         List<MapperDependency> mapperDependencies = mapperDependencies(mappingPlans, classModel);
         if (bindParameterMethodName != null) {

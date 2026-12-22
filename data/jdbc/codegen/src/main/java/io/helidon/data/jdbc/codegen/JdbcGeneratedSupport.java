@@ -272,7 +272,13 @@ record JdbcGeneratedSupport(TypeName nullChecks,
         }
     }
 
-    private static void visitPlanTypes(JdbcMethodPlan plan, Consumer<TypeName> consumer) {
+    /**
+     * Visits the declared and mapped types used by a repository method.
+     *
+     * @param plan The plan supplies the referenced types.
+     * @param consumer The consumer receives each type.
+     */
+    static void visitPlanTypes(JdbcMethodPlan plan, Consumer<TypeName> consumer) {
         TypedElementInfo method = plan.method();
         consumer.accept(method.typeName());
         method.throwsChecked().forEach(consumer);
@@ -281,12 +287,19 @@ record JdbcGeneratedSupport(TypeName nullChecks,
         if (plan.mappingKind() != JdbcMethodPlan.MappingKind.NONE) {
             consumer.accept(plan.mappedType());
         }
+        plan.recordComponents().forEach(component -> consumer.accept(component.typeName()));
         if (plan.callable() != null) {
             plan.callable().components().forEach(output -> consumer.accept(output.valueType()));
         }
     }
 
-    private static void visitTypeReferences(TypeName type, Consumer<TypeName> consumer) {
+    /**
+     * Visits concrete type references, including generic arguments and bounds.
+     *
+     * @param type The type supplies nested references.
+     * @param consumer The consumer receives each concrete reference.
+     */
+    static void visitTypeReferences(TypeName type, Consumer<TypeName> consumer) {
         if (!type.generic() && !type.wildcard()) {
             consumer.accept(type.boxed());
         }

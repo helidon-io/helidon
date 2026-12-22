@@ -337,6 +337,22 @@ public interface CallableRoutineRepository extends InferredCallableParent<Intege
     @Jdbc.OutParameter(type = JDBCType.TINYINT)
     JdbcClient.OutParameters snapshotTinyint(int nullMode);
 
+    @Jdbc.Statement("{? = call sp_byte_value(:input)}")
+    @Jdbc.OutParameter
+    byte byteValue(Short input);
+
+    @Jdbc.Statement("{? = call sp_byte_value(:input)}")
+    @Jdbc.OutParameter
+    Byte boxedByteValue(Short input);
+
+    @Jdbc.Statement("${application.calls.byte:{? = call sp_byte_value(:input)}}")
+    @Jdbc.OutParameter
+    Optional<Byte> optionalByteValue(Short input);
+
+    @Jdbc.Statement("{? = call sp_byte_value(:input)}")
+    @Jdbc.OutParameter(type = JDBCType.TINYINT)
+    JdbcClient.OutParameters byteSnapshot(Short input);
+
     @Jdbc.Statement("{? = call sp_snap_smallint(:nullMode)}")
     @Jdbc.OutParameter(type = JDBCType.SMALLINT)
     JdbcClient.OutParameters snapshotSmallint(int nullMode);
