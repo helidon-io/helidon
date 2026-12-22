@@ -237,7 +237,17 @@ class Http1CallOutputStreamChain extends Http1CallChainBase {
             budget = Math.clamp(readTimeout.toMillis(), 1, budget);
         }
         // Bound the entire head, including interim responses, even on transports without a socket read timeout.
-        var guard = DeadlineGuard.create(Duration.ofMillis(budget), connection::closeResource);
+        var observation = transportObservation();
+        var guard = DeadlineGuard.create(Duration.ofMillis(budget), () -> {
+            try {
+                // Closing the transport also ends any open stream observation.
+                if (observation != null) {
+                    observation.fail(new SocketTimeoutException("Timed out reading the upload rejection"));
+                }
+            } finally {
+                connection.closeResource();
+            }
+        });
         ResponseHead head;
         try {
             head = readResponseHead(connection, reader);

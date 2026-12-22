@@ -47,6 +47,7 @@ import java.util.concurrent.ArrayBlockingQueue;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CompletionException;
 import java.util.concurrent.CompletionStage;
+import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
@@ -82,6 +83,13 @@ import io.helidon.http.HeaderValues;
 import io.helidon.http.Headers;
 import io.helidon.http.Http1HeadersParser;
 import io.helidon.http.HttpLogConfig;
+import io.helidon.http.HttpTransportObserver;
+import io.helidon.http.HttpTransportObserver.ConnectionObservation;
+import io.helidon.http.HttpTransportObserver.ConnectionOutcome;
+import io.helidon.http.HttpTransportObserver.Direction;
+import io.helidon.http.HttpTransportObserver.HandshakeObservation;
+import io.helidon.http.HttpTransportObserver.Initiator;
+import io.helidon.http.HttpTransportObserver.StreamObservation;
 import io.helidon.http.Method;
 import io.helidon.http.Status;
 import io.helidon.http.WritableHeaders;
@@ -102,6 +110,7 @@ import io.helidon.webclient.api.ClientUri;
 import io.helidon.webclient.api.HttpClientConfig;
 import io.helidon.webclient.api.HttpClientRequest;
 import io.helidon.webclient.api.HttpClientResponse;
+import io.helidon.webclient.api.HttpTransportObserverSupport.ConnectionObservationContext;
 import io.helidon.webclient.api.Proxy;
 import io.helidon.webclient.api.WebClient;
 import io.helidon.webclient.api.WebClientServiceResponse;
@@ -1608,6 +1617,7 @@ class Http1ClientTest {
             assertThat(response.entity().as(String.class), is("stop"));
             assertThat(connection.timeout, is(Duration.ofSeconds(3)));
         }
+        assertThat(connection.events, is(List.of("stream:COMPLETED", "close")));
         assertThat(connection.closeCount(), is(1));
         assertThat(connection.releaseCount(), is(0));
     }
@@ -1648,6 +1658,7 @@ class Http1ClientTest {
 
         assertThat(failure, sameInstance(connection.writeFailure));
         assertThat(connection.closed.getCount(), is(0L));
+        assertThat(connection.events, is(List.of("connection:TIMEOUT", "stream:ERROR", "close")));
         assertThat(connection.releaseCount(), is(0));
     }
 
@@ -2462,7 +2473,9 @@ class Http1ClientTest {
         }
     }
 
-    private static final class FailedUploadConnection extends FakeHttp1ClientConnection {
+    private static final class FailedUploadConnection extends FakeHttp1ClientConnection
+            implements ConnectionObservationContext {
+        private final List<String> events = new CopyOnWriteArrayList<>();
         private final CountDownLatch closed = new CountDownLatch(1);
         private final UncheckedIOException writeFailure = new UncheckedIOException(new IOException("Upload stopped"));
         private final DataReader reader;
@@ -2507,8 +2520,45 @@ class Http1ClientTest {
 
         @Override
         public void closeResource() {
+            if (closed.getCount() != 0) {
+                events.add("close");
+            }
             super.closeResource();
             closed.countDown();
+        }
+
+        @Override
+        public void httpTransportObserver(HttpTransportObserver observer) {
+            throw new AssertionError("The supplied connection already has an observer");
+        }
+
+        @Override
+        public ConnectionObservation httpTransportObservation() {
+            return new ConnectionObservation() {
+                @Override
+                public HandshakeObservation handshakeStarted() {
+                    throw new AssertionError("Unexpected TLS handshake");
+                }
+
+                @Override
+                public void protocolSelected(String protocol) {
+                }
+
+                @Override
+                public StreamObservation streamOpened(Direction direction, Initiator initiator) {
+                    return outcome -> events.add("stream:" + outcome);
+                }
+
+                @Override
+                public void close(ConnectionOutcome outcome) {
+                    throw new AssertionError("The transport owns connection closure");
+                }
+            };
+        }
+
+        @Override
+        public void httpTransportOutcome(ConnectionOutcome outcome) {
+            events.add("connection:" + outcome);
         }
 
         @Override
