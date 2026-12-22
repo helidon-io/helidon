@@ -16,9 +16,15 @@
 
 package io.helidon.declarative.codegen.faulttolerance;
 
+import java.nio.charset.StandardCharsets;
+import java.text.Normalizer;
+import java.util.ArrayList;
+import java.util.Comparator;
+import java.util.HashMap;
 import java.util.HashSet;
 import java.util.Iterator;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
 
@@ -40,9 +46,13 @@ import static io.helidon.declarative.codegen.DeclarativeTypes.SINGLETON_ANNOTATI
 import static io.helidon.service.codegen.ServiceCodegenTypes.SERVICE_ANNOTATION_NAMED;
 
 abstract class FtHandler {
+    // Leave room for the annotation, overload index, service descriptor and file extension.
+    private static final int MAX_PREFIX_BYTES = 200;
+
     private final RegistryCodegenContext ctx;
     private final TypeName annotation;
     private final TypeName generator;
+    private final Map<String, Integer> indexes = new HashMap<>();
 
     FtHandler(RegistryCodegenContext ctx,
               TypeName annotation) {
@@ -51,10 +61,10 @@ abstract class FtHandler {
         this.generator = TypeName.create(getClass());
     }
 
-    void process(RegistryRoundContext roundCtx, Map<TypeName, TypeInfo> types) {
-        int index = 0;
+    void process(RegistryRoundContext roundCtx) {
+        Map<String, List<Target>> targetsByBaseName = new HashMap<>();
         Set<String> generatedTargets = new HashSet<>();
-        for (TypeInfo enclosingType : types.values()) {
+        for (TypeInfo enclosingType : roundCtx.types()) {
             if (enclosingType.kind() == ElementKind.INTERFACE) {
                 continue;
             }
@@ -68,7 +78,26 @@ abstract class FtHandler {
                     continue;
                 }
 
-                var generatedType = generatedTypeName(enclosingType.typeName(), element, index);
+                TypeName typeName = enclosingType.typeName();
+                String baseName = generatedBaseName(typeName, element);
+                String key = fileNameKey(typeName.packageName() + "." + baseName);
+                targetsByBaseName.computeIfAbsent(key, _ -> new ArrayList<>(1))
+                        .add(new Target(enclosingType, element, target, baseName));
+            }
+        }
+
+        for (var group : targetsByBaseName.entrySet()) {
+            List<Target> targets = group.getValue();
+            if (targets.size() > 1) {
+                targets.sort(Comparator.comparing(Target::qualifiedSignature));
+            }
+
+            // Colliding base names share the same sequence across rounds.
+            int index = indexes.getOrDefault(group.getKey(), 0);
+            for (Target target : targets) {
+                TypeInfo enclosingType = target.enclosingType();
+                TypedElementInfo element = target.element();
+                var generatedType = generatedTypeName(enclosingType.typeName(), target.baseName(), index);
                 process(roundCtx,
                         enclosingType,
                         element,
@@ -79,6 +108,7 @@ abstract class FtHandler {
                                      generatedType));
                 index++;
             }
+            indexes.put(group.getKey(), index);
         }
     }
 
@@ -147,6 +177,25 @@ abstract class FtHandler {
         }
     }
 
+    private static String fileNameKey(String name) {
+        // On some file systems, Java names that differ only in case or Unicode composition map to the same file.
+        // Normalize only the key so these names share an index sequence and keep their original spelling.
+        return Normalizer.normalize(name, Normalizer.Form.NFD).toLowerCase(Locale.ROOT).toUpperCase(Locale.ROOT);
+    }
+
+    private static String truncatePrefix(String prefix) {
+        byte[] bytes = prefix.getBytes(StandardCharsets.UTF_8);
+        if (bytes.length <= MAX_PREFIX_BYTES) {
+            return prefix;
+        }
+        // Back up to a code point boundary if the first excluded byte is a UTF-8 continuation byte.
+        int end = MAX_PREFIX_BYTES;
+        while ((bytes[end] & 0xC0) == 0x80) {
+            end--;
+        }
+        return new String(bytes, 0, end, StandardCharsets.UTF_8);
+    }
+
     private void throwableSet(Field.Builder field, List<TypeName> listOfThrowables) {
         field.addContent(Set.class)
                 .addContent(".of(");
@@ -193,12 +242,18 @@ abstract class FtHandler {
                 .fqName() + "." + element.signature().text();
     }
 
-    private TypeName generatedTypeName(TypeName typeName, TypedElementInfo element, int index) {
+    private String generatedBaseName(TypeName typeName, TypedElementInfo element) {
+        String prefix = typeName.classNameWithEnclosingNames().replace('.', '_') + "_" + element.elementName();
+        return truncatePrefix(prefix) + "__" + annotation.className();
+    }
+
+    private TypeName generatedTypeName(TypeName typeName, String baseName, int index) {
         return TypeName.builder()
                 .packageName(typeName.packageName())
-                .className(typeName.classNameWithEnclosingNames().replace('.', '_') + "_"
-                                   + element.elementName() + (index == 0 ? "" : "_" + index)
-                                   + "__" + annotation.className())
+                .className(index == 0 ? baseName : baseName + "_" + index)
                 .build();
+    }
+
+    private record Target(TypeInfo enclosingType, TypedElementInfo element, String qualifiedSignature, String baseName) {
     }
 }
