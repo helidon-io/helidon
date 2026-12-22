@@ -831,16 +831,17 @@ public class UnixDomainSocketTest {
                 }
             });
             try (RawHttp1Server server = new RawHttp1Server(listener, accepted, serving)) {
-                assertResponse(client.get().address(address).path("/test").request(String.class), "First");
-                firstResponseReleased.countDown();
+                try {
+                    assertResponse(client.get().address(address).path("/test").request(String.class), "First");
+                } finally {
+                    firstResponseReleased.countDown();
+                }
                 assertThat("Server should invalidate the connection after the response returns to the pool",
                            firstConnectionInvalidated.await(5, TimeUnit.SECONDS), is(true));
                 assertThat("Client channel should still be locally open", firstChannel.get().isOpen(), is(true));
                 assertResponse(client.get().address(address).path("/test").request(String.class), "Second");
                 assertThat("Closed connection should be replaced", connectCount.get(), is(2));
                 server.await();
-            } finally {
-                firstResponseReleased.countDown();
             }
         } finally {
             client.closeResource();
