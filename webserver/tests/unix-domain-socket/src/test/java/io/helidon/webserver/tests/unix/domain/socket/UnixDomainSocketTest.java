@@ -633,7 +633,6 @@ public class UnixDomainSocketTest {
         UnixDomainSocketAddress address = UnixDomainSocketAddress.of(path);
         CountDownLatch firstConnectionClosed = new CountDownLatch(1);
         AtomicInteger connectCount = new AtomicInteger();
-        RawHttp1Server server = rawTlsHttp1Server(address, firstConnectionClosed);
         Http1Client http1Client = Http1Client.builder()
                 .shareConnectionCache(false)
                 .baseUri(LOGICAL_BASE_URI)
@@ -649,7 +648,7 @@ public class UnixDomainSocketTest {
                     }
                 })
                 .build();
-        try {
+        try (RawHttp1Server server = rawTlsHttp1Server(address, firstConnectionClosed)) {
             assertResponse(http1Client.get()
                                    .address(address)
                                    .path("/test")
@@ -668,7 +667,6 @@ public class UnixDomainSocketTest {
             server.await();
         } finally {
             http1Client.closeResource();
-            server.close();
             Files.deleteIfExists(path);
         }
     }
@@ -970,12 +968,14 @@ public class UnixDomainSocketTest {
                                      AtomicReference<SocketChannel> accepted,
                                      CompletableFuture<Void> future) implements AutoCloseable {
         void await() throws Exception {
-            future.get(5, TimeUnit.SECONDS);
+            // Only wait here. close() reports the server failure once, even if a client failure skips this wait.
+            future.exceptionally(_ -> null).get(5, TimeUnit.SECONDS);
         }
 
         @Override
         public void close() throws Exception {
             if (future.isDone()) {
+                future.get();
                 return;
             }
             channel.close();
@@ -984,7 +984,7 @@ public class UnixDomainSocketTest {
                 acceptedChannel.close();
             }
             try {
-                await();
+                future.get(5, TimeUnit.SECONDS);
             } catch (ExecutionException e) {
                 if (!closedByTest(e)) {
                     throw e;
