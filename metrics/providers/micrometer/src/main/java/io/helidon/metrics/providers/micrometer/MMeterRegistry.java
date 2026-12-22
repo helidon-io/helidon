@@ -1,5 +1,5 @@
 /*
- * Copyright (c) 2023, 2025 Oracle and/or its affiliates.
+ * Copyright (c) 2023, 2026 Oracle and/or its affiliates.
  *
  * Licensed under the Apache License, Version 2.0 (the "License");
  * you may not use this file except in compliance with the License.
@@ -26,6 +26,7 @@ import java.util.Optional;
 import java.util.Set;
 import java.util.StringJoiner;
 import java.util.concurrent.CopyOnWriteArrayList;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.locks.Lock;
 import java.util.concurrent.locks.ReadWriteLock;
 import java.util.concurrent.locks.ReentrantLock;
@@ -50,6 +51,7 @@ import io.micrometer.core.instrument.Meter;
 import io.micrometer.core.instrument.MeterRegistry;
 import io.micrometer.core.instrument.Timer;
 import io.micrometer.core.instrument.composite.CompositeMeterRegistry;
+import io.micrometer.core.instrument.noop.NoopMeter;
 import io.micrometer.core.instrument.search.Search;
 import io.micrometer.prometheus.PrometheusMeterRegistry;
 
@@ -111,12 +113,18 @@ class MMeterRegistry implements io.helidon.metrics.api.MeterRegistry {
      */
     private final Map<Meter, MMeter> meters = new HashMap<>();
 
-    private final Map<String, Map<io.helidon.metrics.api.Meter.Id, MMeter.Builder<?, ?, ?, ?>>> buildersByPromMeterId =
-            new HashMap<>();
+    // Per-thread pending Helidon registrations/removals on this registry so native calls can run without holding lock.
+    // Guarded by active counters so non-originating virtual threads avoid allocating a ThreadLocalMap on callbacks.
+    private final AtomicInteger activePendingRegistrations = new AtomicInteger();
+    private final ThreadLocal<PendingRegistration> pendingRegistrations = new ThreadLocal<>();
+    private final AtomicInteger activePendingRemovals = new AtomicInteger();
+    private final ThreadLocal<PendingRemoval> pendingRemovals = new ThreadLocal<>();
     private final Map<String, Set<io.helidon.metrics.api.Meter>> scopeMembership = new HashMap<>();
 
     private final Map<io.helidon.metrics.api.Meter.Id, MMeter<?>> metersById = new HashMap<>();
     private final ReadWriteLock lock = new ReentrantReadWriteLock();
+    // Guarded by lock.writeLock(); incremented on every removal/clear to prevent stale fallback re-insertion.
+    private long removeVersion;
 
     private MMeterRegistry(io.micrometer.core.instrument.MeterRegistry delegate,
                            MicrometerMetricsFactory metricsFactory,
@@ -230,13 +238,20 @@ class MMeterRegistry implements io.helidon.metrics.api.MeterRegistry {
 
     @Override
     public void close() {
+        List<io.helidon.metrics.api.Meter> metersToRemove;
         lock.writeLock().lock();
         try {
             onAddListeners.clear();
             onRemoveListeners.clear();
-            List.copyOf(meters.values()).forEach(this::remove);
+            metersToRemove = List.copyOf(meters.values());
+        } finally {
+            lock.writeLock().unlock();
+        }
+        metersToRemove.forEach(this::remove);
+        lock.writeLock().lock();
+        try {
+            removeVersion++;
             meters.clear();
-            buildersByPromMeterId.clear();
             scopeMembership.clear();
             metersById.clear();
         } finally {
@@ -319,32 +334,34 @@ class MMeterRegistry implements io.helidon.metrics.api.MeterRegistry {
                                                                       String name,
                                                                       Iterable<io.helidon.metrics.api.Tag> tags) {
 
+        Search search = delegate().find(name)
+                .tags(MTag.tags(tags));
+        Meter match = search.meter();
+
+        if (match == null) {
+            return Optional.empty();
+        }
+
+        io.helidon.metrics.api.Meter neutralMeter;
         lock.readLock().lock();
         try {
-            Search search = delegate().find(name)
-                    .tags(MTag.tags(tags));
-            Meter match = search.meter();
-
-            if (match == null) {
-                return Optional.empty();
-            }
-            io.helidon.metrics.api.Meter neutralMeter = meters.get(match);
-            if (neutralMeter == null) {
-                LOGGER.log(Level.WARNING, String.format("Found no Helidon counterpart for Micrometer meter %s %s",
-                                                        name,
-                                                        Util.list(tags)));
-                return Optional.empty();
-            }
-            if (mClass.isInstance(neutralMeter)) {
-                return Optional.of(mClass.cast(neutralMeter));
-            }
-            throw new IllegalArgumentException(
-                    String.format("Matching meter is of type %s but %s was requested",
-                                  match.getClass().getName(),
-                                  mClass.getName()));
+            neutralMeter = meters.get(match);
         } finally {
             lock.readLock().unlock();
         }
+        if (neutralMeter == null) {
+            LOGGER.log(Level.WARNING, String.format("Found no Helidon counterpart for Micrometer meter %s %s",
+                                                    name,
+                                                    Util.list(tags)));
+            return Optional.empty();
+        }
+        if (mClass.isInstance(neutralMeter)) {
+            return Optional.of(mClass.cast(neutralMeter));
+        }
+        throw new IllegalArgumentException(
+                String.format("Matching meter is of type %s but %s was requested",
+                              match.getClass().getName(),
+                              mClass.getName()));
     }
 
     @Override
@@ -421,7 +438,7 @@ class MMeterRegistry implements io.helidon.metrics.api.MeterRegistry {
         lock.writeLock().lock();
 
         try {
-            buildersByPromMeterId.clear();
+            removeVersion++;
             meters.clear();
             onAddListeners.clear();
             onRemoveListeners.clear();
@@ -475,44 +492,32 @@ class MMeterRegistry implements io.helidon.metrics.api.MeterRegistry {
     <HM extends MMeter<M>, M extends Meter, B, HB extends MMeter.Builder<B, M, HB, HM>> void onMeterAdded(M addedMeter) {
 
         /*
-        We are not guaranteed that one of our own update operations--which would already hold the write lock--is triggering
-        this callback from Micrometer. A developer might be using the Micrometer API directly, for example. So acquire the lock
-        in any case.
+        Micrometer invokes this callback synchronously on the registering thread while holding its internal meterMapLock.
+        Because Helidon never holds this registry's lock while calling into Micrometer's registration/removal methods,
+        acquiring the write lock here establishes a strict native -> wrapper lock ordering.
          */
-
+        MMeter<M> mMeter;
         lock.writeLock().lock();
         try {
             /*
-            If we originated this callback by invoking the delegate registry, then there should be a builder
-            waiting for us to use. If the meter was created in some other way, then there will be no builder and
-            we will create the MMeter from the meter passed to us by Micrometer..
+            If this thread originated the callback by invoking this registry's getOrCreate, there will be a matching
+            pending registration on this thread's stack. Otherwise, the meter was registered through another wrapper
+            or directly via Micrometer, so we wrap it from the native meter.
              */
-
             io.helidon.metrics.api.Meter.Id neutralIdForAddedMeter = neutralIdWithoutSystemTags(addedMeter.getId());
 
-            /*
-             We do not have an explicit scope so get the scope from the tags of the new meter if we can.
-             */
-            Optional<String> scope = SystemTagsManager.instance()
-                    .effectiveScope(Optional.empty(), neutralIdForAddedMeter.tags());
-
-            /*
-             See if there is any "pending builder" that we already created in getOrCreate and use it to create this new meter.
-             */
-            Map<io.helidon.metrics.api.Meter.Id, MMeter.Builder<?, ?, ?, ?>> buildersInScope =
-                    buildersByPromMeterId.get(scope.orElse(""));
-            MMeter<M> mMeter;
-
+            PendingRegistration pending = findPendingRegistration(neutralIdForAddedMeter);
             MMeter.Builder<B, M, HB, HM> builder = null;
-            if (buildersInScope != null) {
-                builder = (MMeter.Builder<B, M, HB, HM>) buildersInScope.get(neutralIdForAddedMeter);
+            if (pending != null) {
+                pending.consumed = true;
+                builder = (MMeter.Builder<B, M, HB, HM>) pending.builder;
             }
 
             /*
              Figure out the real scope: prefer what is in the builder (if we even have a builder), if none then use a scope from
              the tags in the added meter, and lastly use the default from configuration.
              */
-            scope = chooseScope(addedMeter, builder != null ? builder.scope() : Optional.empty());
+            Optional<String> scope = chooseScope(addedMeter, builder != null ? builder.scope() : Optional.empty());
 
             io.helidon.metrics.api.Meter.Id id;
 
@@ -531,30 +536,26 @@ class MMeterRegistry implements io.helidon.metrics.api.MeterRegistry {
 
             recordNewMeter(id, mMeter, addedMeter, scope);
 
-            /*
-             Signal to getOrCreate that in fact a new delegate meter was created (because we are in this method at all).
-             */
-            if (buildersInScope != null) {
-                buildersInScope.remove(id);
+            if (pending != null) {
+                pending.addedMeter = mMeter;
             }
-
-            onAddListeners.forEach(listener -> {
-                listener.accept(mMeter);
-            });
-
         } finally {
             lock.writeLock().unlock();
         }
+
+        onAddListeners.forEach(listener -> listener.accept(mMeter));
     }
 
     void onMeterRemoved(Meter removedMeter) {
         /*
          See locking comment with onMeterAdded.
          */
+        MMeter<?> removedHelidonMeter;
         lock.writeLock().lock();
 
         try {
-            MMeter<?> removedHelidonMeter = meters.remove(removedMeter);
+            removeVersion++;
+            removedHelidonMeter = meters.remove(removedMeter);
             if (removedHelidonMeter == null) {
                 LOGGER.log(Level.WARNING, "No matching neutral meter for implementation meter " + removedMeter.getId());
             } else {
@@ -562,6 +563,10 @@ class MMeterRegistry implements io.helidon.metrics.api.MeterRegistry {
             }
         } finally {
             lock.writeLock().unlock();
+        }
+        if (removedHelidonMeter != null) {
+            recordPendingRemoval(removedMeter, removedHelidonMeter);
+            notifyRemoveListeners(removedHelidonMeter);
         }
     }
 
@@ -636,16 +641,58 @@ class MMeterRegistry implements io.helidon.metrics.api.MeterRegistry {
                                                               io.helidon.metrics.api.Meter.Id id) {
         MMeter<?> foundMeter = metersById.get(id);
         if (foundMeter != null) {
-            if (!mBuilder.meterType().isInstance(foundMeter)) {
-                throw new IllegalArgumentException("Attempt to get or create a meter of type "
-                                                           + mBuilder.meterType().getName()
-                                                           + " when an existing meter " + id
-                                                           + " has an incompatible type " + foundMeter.getClass()
-                        .getName());
-            }
-            return (HM) foundMeter;
+            return verifyMeterType(mBuilder, id, foundMeter);
         }
         return null;
+    }
+
+    @SuppressWarnings("unchecked")
+    private <M extends Meter,
+            HB extends MMeter.Builder<?, M, HB, HM>,
+            HM extends MMeter<M>> HM verifyMeterType(MMeter.Builder<?, M, HB, HM> mBuilder,
+                                                     io.helidon.metrics.api.Meter.Id id,
+                                                     MMeter<?> foundMeter) {
+        if (!mBuilder.meterType().isInstance(foundMeter)) {
+            throw new IllegalArgumentException("Attempt to get or create a meter of type "
+                                                       + mBuilder.meterType().getName()
+                                                       + " when an existing meter " + id
+                                                       + " has an incompatible type " + foundMeter.getClass()
+                    .getName());
+        }
+        return (HM) foundMeter;
+    }
+
+    private PendingRegistration findPendingRegistration(io.helidon.metrics.api.Meter.Id id) {
+        if (activePendingRegistrations.get() == 0) {
+            return null;
+        }
+        for (PendingRegistration current = pendingRegistrations.get(); current != null; current = current.previous) {
+            if (!current.consumed && current.id.equals(id)) {
+                return current;
+            }
+        }
+        return null;
+    }
+
+    private void recordPendingRemoval(Meter removedNativeMeter, MMeter<?> removedHelidonMeter) {
+        if (activePendingRemovals.get() == 0) {
+            return;
+        }
+        for (PendingRemoval current = pendingRemovals.get(); current != null; current = current.previous) {
+            if (current.removedMeter == null && current.targetId.equals(removedNativeMeter.getId())) {
+                current.removedNativeMeter = removedNativeMeter;
+                current.removedMeter = removedHelidonMeter;
+                return;
+            }
+        }
+    }
+
+    private boolean isPresentInDelegate(Meter meter) {
+        return delegate().find(meter.getId().getName())
+                .tags(meter.getId().getTags())
+                .meters()
+                .stream()
+                .anyMatch(candidate -> candidate == meter);
     }
 
     private static io.micrometer.core.instrument.MeterRegistry ensurePrometheusRegistryIsPresent(
@@ -692,55 +739,79 @@ class MMeterRegistry implements io.helidon.metrics.api.MeterRegistry {
         }
 
         /*
-         Effectively, "promote" our lock from read (which we acquired a few lines above) to write. Because ReentrantReadWriteLock
-         does not actually support promoting, we have to release the read lock (which we did just above), acquire the write
-         lock, and recheck what we checked earlier while we had the read lock.
+         Do not hold this registry's lock across native Micrometer registration. Micrometer acquires its internal
+         meterMapLock and synchronously notifies all Helidon wrappers via onMeterAdded, which acquires each wrapper's
+         write lock. Keeping the wrapper lock released here guarantees a single lock order (native -> wrapper).
          */
+        M lastMeter = null;
+        for (int attempt = 0; attempt < MAX_REGISTRATION_RETRIES; attempt++) {
+            PendingRegistration previous = activePendingRegistrations.get() > 0 ? pendingRegistrations.get() : null;
+            PendingRegistration current = new PendingRegistration(id, mBuilder, previous);
+            activePendingRegistrations.incrementAndGet();
+            pendingRegistrations.set(current);
+            M meter;
+            try {
+                meter = registration.apply(delegate());
+            } finally {
+                if (previous == null) {
+                    pendingRegistrations.remove();
+                } else {
+                    pendingRegistrations.set(previous);
+                }
+                activePendingRegistrations.decrementAndGet();
+            }
+            lastMeter = meter;
 
-        lock.writeLock().lock();
-
-        try {
-            io.helidon.metrics.api.Meter previouslyRegisteredMeter = meterIfRegistered(mBuilder, id);
-            if (previouslyRegisteredMeter != null) {
-                return previouslyRegisteredMeter;
+            if (current.addedMeter != null) {
+                return verifyMeterType(mBuilder, id, current.addedMeter);
             }
 
-            Map<io.helidon.metrics.api.Meter.Id, MMeter.Builder<?, ?, ?, ?>> pendingBuildersInScope =
-                    buildersByPromMeterId.computeIfAbsent(effectiveScope.orElse(""),
-                                                          k -> new HashMap<>());
-            MMeter.Builder<?, ?, ?, ?> previousBuilderWithId = pendingBuildersInScope.put(id, mBuilder);
-            if (previousBuilderWithId != null) {
-                LOGGER.log(Level.WARNING,
-                           "Unexpected overwrite of existing pending builder " + previousBuilderWithId
-                           + " during creation of new meter " + mBuilder);
+            long snapshotRemoveVersion;
+            lock.readLock().lock();
+            try {
+                MMeter<?> existing = meters.get(meter);
+                if (existing != null) {
+                    return verifyMeterType(mBuilder, id, existing);
+                }
+                snapshotRemoveVersion = removeVersion;
+            } finally {
+                lock.readLock().unlock();
             }
 
-            M meter = registration.apply(delegate());
+            if (meter instanceof NoopMeter) {
+                return verifyMeterType(mBuilder, id, wrapMeter(id, meter, mBuilder.scope()));
+            }
 
-            /*
-             Normally, the on-add listener will have removed the pending builder in scope, but do so here again if the listener
-             did not run--if the meter already exists in the Micrometer meter registry, for example.
-             */
-            pendingBuildersInScope.remove(id);
+            // If the returned native meter is no longer in Micrometer, it was removed concurrently; retry cleanly
+            // instead of recording a stale wrapper into metersById.
+            if (!isPresentInDelegate(meter)) {
+                continue;
+            }
 
-            HM result = (HM) meters.get(meter);
-            if (result == null) {
+            lock.writeLock().lock();
+            try {
+                MMeter<?> existing = meters.get(meter);
+                if (existing != null) {
+                    return verifyMeterType(mBuilder, id, existing);
+                }
+                if (removeVersion != snapshotRemoveVersion) {
+                    continue;
+                }
                 /*
-                Our on-add listener never ran, so the delegate registry must have found a pre-existing meter when we asked it
-                but we have no record of that meter being linked to one of ours. This is surprising, but go ahead and wrap
-                the pre-existing meter with a neutral Helidon meter and go on.
+                Our on-add listener never ran, so the delegate registry must have found a pre-existing meter when we
+                asked it, or this wrapper observes a standalone delegate. Wrap the pre-existing meter and record it.
                 */
-
                 LOGGER.log(Level.WARNING,
-                           "Unexpected discovery of unknown previously-created meter; creating wrapper for " + meter.getId());
-                result = wrapMeter(id, meter, mBuilder.scope());
+                           "Unexpected discovery of unknown previously-created meter; creating wrapper for "
+                                   + meter.getId());
+                HM result = wrapMeter(id, meter, mBuilder.scope());
                 recordNewMeter(id, result, meter, effectiveScope);
+                return verifyMeterType(mBuilder, id, result);
+            } finally {
+                lock.writeLock().unlock();
             }
-
-            return result;
-        } finally {
-            lock.writeLock().unlock();
         }
+        return verifyMeterType(mBuilder, id, wrapMeter(id, lastMeter, mBuilder.scope()));
     }
 
     private <M extends Meter,
@@ -828,31 +899,64 @@ class MMeterRegistry implements io.helidon.metrics.api.MeterRegistry {
 
         Iterable<io.helidon.metrics.api.Tag> tags = SystemTagsManager.instance().withScopeTag(id.tags(), scope);
 
-        lock.writeLock().lock();
-
-        try {
-            Meter nativeMeter = delegate.find(id.name())
-                    .tags(MTag.tags(tags))
-                    .meter();
-
-            if (nativeMeter != null) {
-                MMeter<?> result = meters.get(nativeMeter);
-                delegate.remove(nativeMeter);
-                onRemoveListeners.forEach(listener -> {
-                    try {
-                        listener.accept(result);
-                    } catch (Exception ex) {
-                        LOGGER.log(Level.WARNING,
-                                   "Error invoking onRemoveListener " + listener.getClass().getName() + "; continuing",
-                                   ex);
-                    }
-                });
-                return Optional.of(result);
-            }
+        Meter nativeMeter = delegate.find(id.name())
+                .tags(MTag.tags(tags))
+                .meter();
+        if (nativeMeter == null) {
             return Optional.empty();
+        }
+
+        MMeter<?> result;
+        lock.readLock().lock();
+        try {
+            result = meters.get(nativeMeter);
+        } finally {
+            lock.readLock().unlock();
+        }
+
+        /*
+         Do not hold this registry's lock across delegate.remove: Micrometer acquires meterMapLock and synchronously
+         notifies all Helidon wrappers via onMeterRemoved, which acquires each wrapper's write lock.
+         */
+        PendingRemoval previous = activePendingRemovals.get() > 0 ? pendingRemovals.get() : null;
+        PendingRemoval current = new PendingRemoval(nativeMeter.getId(), previous);
+        activePendingRemovals.incrementAndGet();
+        pendingRemovals.set(current);
+        Meter removed;
+        try {
+            removed = delegate.remove(nativeMeter);
+        } finally {
+            if (previous == null) {
+                pendingRemovals.remove();
+            } else {
+                pendingRemovals.set(previous);
+            }
+            activePendingRemovals.decrementAndGet();
+        }
+        if (removed == null) {
+            return Optional.empty();
+        }
+
+        if (current.removedMeter != null && current.removedNativeMeter == removed) {
+            return Optional.of(current.removedMeter);
+        }
+
+        MMeter<?> remaining;
+        lock.writeLock().lock();
+        try {
+            removeVersion++;
+            remaining = meters.remove(removed);
+            if (remaining != null) {
+                recordRemove(remaining);
+            }
         } finally {
             lock.writeLock().unlock();
         }
+        if (remaining != null) {
+            notifyRemoveListeners(remaining);
+            return Optional.of(remaining);
+        }
+        return removed == nativeMeter ? Optional.ofNullable(result) : Optional.empty();
     }
 
     private io.helidon.metrics.api.Meter.Id neutralIdWithoutSystemTags(Meter.Id micrometerId) {
@@ -880,6 +984,10 @@ class MMeterRegistry implements io.helidon.metrics.api.MeterRegistry {
                 scopeMembers.remove(removedHelidonMeter);
             }
         });
+        return removedHelidonMeter;
+    }
+
+    private void notifyRemoveListeners(MMeter<?> removedHelidonMeter) {
         onRemoveListeners.forEach(listener -> {
             try {
                 listener.accept(removedHelidonMeter);
@@ -889,7 +997,36 @@ class MMeterRegistry implements io.helidon.metrics.api.MeterRegistry {
                            ex);
             }
         });
-        return removedHelidonMeter;
+    }
+
+    private static final int MAX_REGISTRATION_RETRIES = 16;
+
+    private static final class PendingRegistration {
+        private final io.helidon.metrics.api.Meter.Id id;
+        private final MMeter.Builder<?, ?, ?, ?> builder;
+        private final PendingRegistration previous;
+        private boolean consumed;
+        private MMeter<?> addedMeter;
+
+        private PendingRegistration(io.helidon.metrics.api.Meter.Id id,
+                                    MMeter.Builder<?, ?, ?, ?> builder,
+                                    PendingRegistration previous) {
+            this.id = id;
+            this.builder = builder;
+            this.previous = previous;
+        }
+    }
+
+    private static final class PendingRemoval {
+        private final Meter.Id targetId;
+        private final PendingRemoval previous;
+        private Meter removedNativeMeter;
+        private MMeter<?> removedMeter;
+
+        private PendingRemoval(Meter.Id targetId, PendingRemoval previous) {
+            this.targetId = targetId;
+            this.previous = previous;
+        }
     }
 
     static class Builder<B extends Builder<B, R>, R extends MMeterRegistry>
