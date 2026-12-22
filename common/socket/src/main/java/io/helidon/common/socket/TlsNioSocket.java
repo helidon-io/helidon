@@ -279,7 +279,7 @@ public final class TlsNioSocket extends NioSocket {
     }
 
     @Override
-    public byte[] get() {
+    public byte[] readBytes(boolean idleWait) {
         try {
             idle = false;
             if (!peerAppDataReady) {
@@ -287,7 +287,7 @@ public final class TlsNioSocket extends NioSocket {
             }
 
             while (peerAppData.position() == 0) {
-                SSLEngineResult result = receiveAndUnwrap();
+                SSLEngineResult result = receiveAndUnwrap(idleWait);
                 SSLEngineResult.Status status = result.getStatus();
 
                 if (status == SSLEngineResult.Status.CLOSED) {
@@ -495,7 +495,7 @@ public final class TlsNioSocket extends NioSocket {
         }
     }
 
-    private SSLEngineResult receiveAndUnwrap() throws SSLException {
+    private SSLEngineResult receiveAndUnwrap(boolean idleWait) throws SSLException {
         SSLEngineResult result;
         SSLEngineResult.Status status;
         if (closed || inboundClosed) {
@@ -521,7 +521,8 @@ public final class TlsNioSocket extends NioSocket {
         do {
             if (needData) {
                 do {
-                    x = read(peerNetData);
+                    // A partial record is already in progress, even across a protocol message boundary.
+                    x = read(peerNetData, idleWait && peerNetData.position() == 0);
                 } while (x == 0);
                 if (x == -1) {
                     if (engine.getUseClientMode()) {
@@ -621,7 +622,7 @@ public final class TlsNioSocket extends NioSocket {
                     break;
                 case NEED_UNWRAP:
                     peerAppData.clear();
-                    result = receiveAndUnwrap();
+                    result = receiveAndUnwrap(false);
                     break;
                 default:
                     throw new IllegalStateException("Unexpected status: " + status);

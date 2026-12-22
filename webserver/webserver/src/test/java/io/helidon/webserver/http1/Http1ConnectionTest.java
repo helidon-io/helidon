@@ -20,6 +20,8 @@ import java.io.UncheckedIOException;
 import java.net.SocketException;
 import java.net.SocketTimeoutException;
 import java.nio.charset.StandardCharsets;
+import java.time.Duration;
+import java.util.ArrayDeque;
 import java.util.Map;
 import java.util.Optional;
 import java.util.concurrent.CountDownLatch;
@@ -89,6 +91,8 @@ import static org.junit.jupiter.api.Assertions.assertAll;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.eq;
+import static org.mockito.Mockito.doAnswer;
+import static org.mockito.Mockito.doCallRealMethod;
 import static org.mockito.Mockito.doReturn;
 import static org.mockito.Mockito.doThrow;
 import static org.mockito.Mockito.mock;
@@ -297,6 +301,44 @@ class Http1ConnectionTest {
                                                           () -> connection.handle(FixedLimit.create()));
 
         assertThat(exception.getCause(), instanceOf(DataReader.InsufficientDataAvailableException.class));
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void idleSweepAndNextRequestAdmission(boolean sweepBeforeAdmission) throws InterruptedException {
+        var input = new ArrayDeque<byte[]>();
+        input.add("GET / HTTP/1.1\r\nHost: localhost\r\n\r\n".getBytes(StandardCharsets.US_ASCII));
+        var handled = new AtomicInteger();
+        var router = Router.builder()
+                .addRouting(HttpRouting.builder().get("/", (_, res) -> {
+                    res.status(Status.NO_CONTENT_204).send();
+                    handled.incrementAndGet();
+                }))
+                .build();
+        ConnectionContext ctx = connectionContext(DataReader.create(input::poll), mock(DataWriter.class),
+                                                  DirectHandlers.create(), router, ConnectionObservation.noop());
+        var connection = new Http1Connection(ctx, Http1Config.create(), Map.of());
+        assertThat("first request is outside the idle interval",
+                   claimIdle(connection), is(false));
+        doAnswer(invocation -> {
+            assertThat("first request completed before the idle wait", handled.get(), is(1));
+            input.add(CONNECTION_CLOSE_REQUEST);
+            if (sweepBeforeAdmission) {
+                assertThat("sweep can claim the idle connection before the protocol receives data",
+                           claimIdle(connection), is(true));
+            }
+            invocation.callRealMethod();
+            assertThat("idle read consumed the next request", input.isEmpty(), is(true));
+            if (!sweepBeforeAdmission) {
+                assertThat("sweep cannot claim the connection once the protocol receives data",
+                           claimIdle(connection), is(false));
+            }
+            return null;
+        }).when(ctx).awaitNextMessage();
+
+        connection.handle(FixedLimit.create());
+
+        assertThat("requests handled on the connection", handled.get(), is(sweepBeforeAdmission ? 1 : 2));
     }
 
     @Test
@@ -757,12 +799,22 @@ class Http1ConnectionTest {
         when(ctx.listenerContext()).thenReturn(listenerContext);
         when(ctx.dataWriter()).thenReturn(dataWriter);
         when(ctx.dataReader()).thenReturn(dataReader);
+        doCallRealMethod().when(ctx).awaitNextMessage();
         when(ctx.router()).thenReturn(router);
         when(ctx.remotePeer()).thenReturn(peerInfo);
         when(ctx.localPeer()).thenReturn(peerInfo);
         when(((ConnectionObservationContext) ctx).httpTransportObservation()).thenReturn(connectionObservation);
 
         return ctx;
+    }
+
+    private static boolean claimIdle(Http1Connection connection) {
+        // A zero timeout expires once the monotonic clock advances past completion.
+        long now = System.nanoTime();
+        while (System.nanoTime() == now) {
+            Thread.onSpinWait();
+        }
+        return connection.tryClaimIdleTimeout(Duration.ZERO, () -> true);
     }
 
     private static String rejectedRequest(String method,

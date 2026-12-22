@@ -21,7 +21,10 @@ import java.util.HashMap;
 import java.util.Map;
 import java.util.Queue;
 import java.util.concurrent.ConcurrentLinkedQueue;
+import java.util.concurrent.ExecutorService;
 import java.util.concurrent.atomic.AtomicInteger;
+
+import io.helidon.webserver.ConnectionActivity;
 
 /**
  * HTTP/2 streams bound to single connection.
@@ -32,6 +35,7 @@ final class Http2ConnectionStreams implements Http2ConcurrentConnectionStreams {
     private final Map<Integer, Http2Connection.StreamContext> streams = new HashMap<>(1000);
     private final Queue<Integer> forRemoval = new ConcurrentLinkedQueue<>();
     private final AtomicInteger activeStreams = new AtomicInteger();
+    private final ConnectionActivity activity = ConnectionActivity.create();
     private volatile boolean closed;
 
     @Override
@@ -57,6 +61,7 @@ final class Http2ConnectionStreams implements Http2ConcurrentConnectionStreams {
     void activate(int streamId) {
         Http2Connection.StreamContext ctx = streams.get(streamId);
         if (!closed && ctx != null && ctx.stream().activateCount()) {
+            activity.start();
             activeStreams.incrementAndGet();
         }
     }
@@ -65,12 +70,34 @@ final class Http2ConnectionStreams implements Http2ConcurrentConnectionStreams {
     public void deactivate(Http2ServerStream stream) {
         if (stream.deactivateCount()) {
             activeStreams.decrementAndGet();
+            activity.finish();
         }
     }
 
     boolean isActive(int streamId) {
         Http2Connection.StreamContext ctx = streams.get(streamId);
         return !closed && ctx != null && ctx.stream().countedActive();
+    }
+
+    ConnectionActivity activity() {
+        return activity;
+    }
+
+    void submit(ExecutorService executor, Runnable handler) {
+        // A reset or a completed response can release the stream while its application task still runs.
+        activity.start();
+        try {
+            executor.submit(() -> {
+                try {
+                    handler.run();
+                } finally {
+                    activity.finish();
+                }
+            });
+        } catch (RuntimeException | Error e) {
+            activity.finish();
+            throw e;
+        }
     }
 
     Http2Connection.StreamContext get(int streamId) {

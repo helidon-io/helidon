@@ -62,7 +62,7 @@ Socket options
 <td>
 <code>PT30S</code>
 </td>
-<td>Socket read timeout</td>
+<td>Maximum wait for a socket read, including WebServer's first read on an accepted connection (zero disables the timeout and WebServer rejects negative durations)</td>
 </tr>
 <tr>
 <td>

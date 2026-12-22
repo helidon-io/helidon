@@ -218,7 +218,7 @@ Configuration of a server listener (server socket)
 <td>
 <code>PT5M</code>
 </td>
-<td>How long should we wait before closing a connection that has no traffic on it</td>
+<td>How long a connection must remain idle after its last outstanding request finishes before the listener may close it during an idle check</td>
 </tr>
 <tr>
 <td>

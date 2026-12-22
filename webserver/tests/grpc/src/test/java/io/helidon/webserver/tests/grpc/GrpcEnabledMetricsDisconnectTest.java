@@ -346,6 +346,16 @@ class GrpcEnabledMetricsDisconnectTest {
         }
 
         @Override
+        public void awaitNextMessage() {
+            delegate.awaitNextMessage();
+        }
+
+        @Override
+        public void readDemand(boolean waiting) {
+            delegate.readDemand(waiting);
+        }
+
+        @Override
         public Router router() {
             return delegate.router();
         }

@@ -16,8 +16,12 @@
 
 package io.helidon.webserver;
 
+import java.io.BufferedReader;
+import java.io.IOException;
+import java.io.InputStreamReader;
 import java.net.InetAddress;
 import java.net.Socket;
+import java.nio.charset.StandardCharsets;
 import java.time.Duration;
 import java.util.List;
 import java.util.Set;
@@ -33,14 +37,21 @@ import java.util.function.BooleanSupplier;
 
 import io.helidon.common.buffers.BufferData;
 import io.helidon.common.context.Context;
+import io.helidon.http.DateTime;
+import io.helidon.http.Status;
 import io.helidon.http.encoding.ContentEncodingContext;
 import io.helidon.http.media.MediaContext;
 import io.helidon.webserver.http.DirectHandlers;
+import io.helidon.webserver.http.HttpRouting;
+import io.helidon.webserver.http1.Http1Config;
+import io.helidon.webserver.http1.Http1ConnectionListener;
+import io.helidon.webserver.http1.Http1ConnectionSelector;
 import io.helidon.webserver.spi.ServerConnection;
 import io.helidon.webserver.spi.ServerConnectionSelector;
 
 import org.junit.jupiter.api.Test;
 
+import static org.hamcrest.CoreMatchers.containsString;
 import static org.hamcrest.CoreMatchers.is;
 import static org.hamcrest.CoreMatchers.notNullValue;
 import static org.hamcrest.CoreMatchers.nullValue;
@@ -50,6 +61,109 @@ import static org.mockito.Mockito.doAnswer;
 import static org.mockito.Mockito.mock;
 
 class ServerListenerIdleTimeoutTest {
+    @Test
+    void activeRequestSurvivesIdleSweep() throws Exception {
+        var timer = new RecordingTimer();
+        var entered = new CountDownLatch(1);
+        var release = new CountDownLatch(1);
+        var router = Router.builder()
+                .addRouting(HttpRouting.builder()
+                                    .get("/first", (_, res) -> {
+                                        entered.countDown();
+                                        if (!release.await(10, TimeUnit.SECONDS)) {
+                                            throw new IllegalStateException("Handler was not released");
+                                        }
+                                        res.send("first response");
+                                    })
+                                    .get("/next", (_, res) -> res.send("second response")))
+                .build();
+        var config = WebServerConfig.builder()
+                .from(listenerConfig())
+                .idleConnectionTimeout(Duration.ofMillis(1))
+                .buildPrototype();
+        var listener = newServerListener(timer, config, router);
+        try {
+            listener.start();
+            TimerTask sweep = timer.awaitTask(0);
+            try (var socket = new Socket(InetAddress.getLoopbackAddress(), listener.port())) {
+                socket.setSoTimeout(5000);
+                String requests = "GET /first HTTP/1.1\r\nHost: localhost\r\n\r\n"
+                        + "GET /next HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n";
+                socket.getOutputStream().write(requests.getBytes(StandardCharsets.US_ASCII));
+                assertThat("first request reached its handler", entered.await(5, TimeUnit.SECONDS), is(true));
+                var started = DateTime.timestamp();
+                waitFor(Duration.ofSeconds(5), () -> DateTime.timestamp().isAfter(started), "HTTP clock did not advance");
+                sweep.run();
+                release.countDown();
+                String responses = new String(socket.getInputStream().readAllBytes(), StandardCharsets.US_ASCII);
+                assertThat(responses, containsString("first response"));
+                assertThat("second request on the same connection", responses, containsString("second response"));
+            }
+        } finally {
+            release.countDown();
+            listener.stop();
+            timer.cancel();
+        }
+    }
+
+    @Test
+    void receiveListenerSurvivesIdleSweep() throws Exception {
+        var timer = new RecordingTimer();
+        var holdNextRead = new AtomicBoolean();
+        var entered = new CountDownLatch(1);
+        var release = new CountDownLatch(1);
+        var receiveListener = new Http1ConnectionListener() {
+            @Override
+            public void data(ConnectionContext ctx, byte[] bytes, int position, int length) {
+                if (holdNextRead.compareAndSet(true, false)) {
+                    entered.countDown();
+                    try {
+                        assertThat("receive listener was released", release.await(10, TimeUnit.SECONDS), is(true));
+                    } catch (InterruptedException e) {
+                        Thread.currentThread().interrupt();
+                        throw new AssertionError("Idle sweep interrupted the receive listener", e);
+                    }
+                }
+            }
+        };
+        var selector = Http1ConnectionSelector.builder()
+                .config(Http1Config.builder().addReceiveListener(receiveListener).build())
+                .build();
+        var timeout = Duration.ofMillis(1);
+        var config = WebServerConfig.builder()
+                .from(listenerConfig(selector))
+                .idleConnectionTimeout(timeout)
+                .buildPrototype();
+        var router = Router.builder()
+                .addRouting(HttpRouting.builder().get("/", (_, res) -> res.status(Status.NO_CONTENT_204).send()))
+                .build();
+        var listener = newServerListener(timer, config, router);
+        try {
+            listener.start();
+            TimerTask sweep = timer.awaitTask(0);
+            try (var socket = new Socket(InetAddress.getLoopbackAddress(), listener.port())) {
+                socket.setSoTimeout(5000);
+                var input = new BufferedReader(new InputStreamReader(socket.getInputStream(), StandardCharsets.US_ASCII));
+                byte[] request = "GET / HTTP/1.1\r\nHost: localhost\r\n\r\n".getBytes(StandardCharsets.US_ASCII);
+                socket.getOutputStream().write(request);
+                assertNoContentResponse(input);
+                holdNextRead.set(true);
+                socket.getOutputStream().write(request);
+                assertThat("second request reached the receive listener", entered.await(5, TimeUnit.SECONDS), is(true));
+                long started = System.nanoTime();
+                waitFor(Duration.ofSeconds(5), () -> System.nanoTime() - started > timeout.toNanos(),
+                        "Idle timeout interval did not elapse");
+                sweep.run();
+                release.countDown();
+                assertNoContentResponse(input);
+            }
+        } finally {
+            release.countDown();
+            listener.stop();
+            timer.cancel();
+        }
+    }
+
     @Test
     void idleTimeoutTaskStartsAndStopsWithListener() throws Exception {
         RecordingTimer timer = new RecordingTimer();
@@ -340,6 +454,15 @@ class ServerListenerIdleTimeoutTest {
         }
     }
 
+    private static void assertNoContentResponse(BufferedReader input) throws IOException {
+        assertThat("HTTP response on the keep-alive connection", input.readLine(), is("HTTP/1.1 204 No Content"));
+        String header;
+        do {
+            header = input.readLine();
+            assertThat("complete response headers", header, notNullValue());
+        } while (!header.isEmpty());
+    }
+
     private static ServerListener newServerListener(RecordingTimer timer) throws Exception {
         WebServerConfig config = listenerConfig(null);
 
@@ -353,9 +476,15 @@ class ServerListenerIdleTimeoutTest {
     }
 
     private static ServerListener newServerListener(RecordingTimer timer, WebServerConfig config) throws Exception {
+        return newServerListener(timer, config, Router.empty());
+    }
+
+    private static ServerListener newServerListener(RecordingTimer timer,
+                                                   WebServerConfig config,
+                                                   Router router) throws Exception {
         return new ServerListener(WebServer.DEFAULT_SOCKET_NAME,
                                   config,
-                                  Router.empty(),
+                                  router,
                                   Context.builder()
                                           .id("idle-timeout-lifecycle-test")
                                           .build(),

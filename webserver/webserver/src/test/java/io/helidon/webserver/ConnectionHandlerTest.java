@@ -18,19 +18,23 @@ package io.helidon.webserver;
 import java.io.IOException;
 import java.io.UncheckedIOException;
 import java.net.InetSocketAddress;
+import java.net.Socket;
 import java.net.SocketException;
 import java.net.SocketTimeoutException;
+import java.nio.ByteBuffer;
+import java.nio.channels.AsynchronousCloseException;
+import java.nio.channels.Channels;
 import java.nio.channels.ServerSocketChannel;
 import java.nio.channels.SocketChannel;
 import java.nio.channels.spi.SelectorProvider;
 import java.nio.charset.StandardCharsets;
 import java.time.Duration;
-import java.util.Arrays;
 import java.util.List;
 import java.util.Optional;
 import java.util.Set;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.logging.Handler;
@@ -43,8 +47,7 @@ import io.helidon.common.buffers.DataReader;
 import io.helidon.common.concurrency.limits.Limit;
 import io.helidon.common.concurrency.limits.LimitAlgorithm;
 import io.helidon.common.configurable.AllowList;
-import io.helidon.common.socket.NioSocket;
-import io.helidon.common.socket.PlainSocket;
+import io.helidon.common.socket.SocketOptions;
 import io.helidon.common.socket.SocketWriterException;
 import io.helidon.common.tls.Tls;
 import io.helidon.http.HttpException;
@@ -72,6 +75,8 @@ import static org.mockito.Mockito.CALLS_REAL_METHODS;
 import static org.mockito.Mockito.doAnswer;
 import static org.mockito.Mockito.doThrow;
 import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.never;
+import static org.mockito.Mockito.spy;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 import static org.mockito.Mockito.withSettings;
@@ -273,9 +278,102 @@ class ConnectionHandlerTest {
 
     @ParameterizedTest
     @ValueSource(booleans = {true, false})
-    void abortSocketClosesChannelAndPreservesTransportOutcome(boolean useNio) throws Exception {
+    void forcedCloseDuringIdleSweepPreservesWinningOutcome(boolean shutdownFirst) throws Exception {
+        var handling = new CountDownLatch(1);
+        var finishHandling = new CountDownLatch(1);
+        var checkingIdle = new CountDownLatch(1);
+        var finishCheck = new CountDownLatch(1);
+        var connection = mock(ServerConnection.class, CALLS_REAL_METHODS);
+        doAnswer(_ -> {
+            handling.countDown();
+            finishHandling.await();
+            return null;
+        }).when(connection).handle(any());
+        doAnswer(_ -> {
+            checkingIdle.countDown();
+            finishCheck.await();
+            return Duration.ofMinutes(1);
+        }).when(connection).idleTime();
+        doAnswer(_ -> {
+            finishHandling.countDown();
+            return null;
+        }).when(connection).close(true);
+        var selector = mock(ServerConnectionSelector.class);
+        when(selector.connection(any())).thenReturn(connection);
+        var config = ListenerConfig.builder().useNio(true).build();
+        var context = mock(ListenerContext.class);
+        when(context.config()).thenReturn(config);
+        var tls = Tls.builder().enabled(false).build();
+        var observation = mock(ConnectionObservation.class);
+        try (var listener = ServerSocketChannel.open().bind(new InetSocketAddress("127.0.0.1", 0));
+             var client = SocketChannel.open(listener.getLocalAddress());
+             var socket = listener.accept();
+             var executor = Executors.newVirtualThreadPerTaskExecutor()) {
+            var handler = new ConnectionHandler(context, Optional.empty(), mock(LimitAlgorithm.Token.class), mock(Limit.class),
+                                                ConnectionProviders.create(List.of(selector)), socket, "server", Router.empty(),
+                                                tls, VirtualHostRegistry.create("server", config, tls), observation, _ -> { });
+            try {
+                var reader = executor.submit(handler::run);
+                assertThat("provider started handling", handling.await(5, TimeUnit.SECONDS), is(true));
+                var sweep = executor.submit(() -> handler.closeIfIdle(Duration.ofSeconds(1)));
+                assertThat("provider entered idle check", checkingIdle.await(5, TimeUnit.SECONDS), is(true));
+                if (!shutdownFirst) {
+                    finishCheck.countDown();
+                    sweep.get(5, TimeUnit.SECONDS);
+                    verify(connection).close(false);
+                }
+                var shutdown = executor.submit(() -> handler.close(true));
+                shutdown.get(5, TimeUnit.SECONDS);
+                reader.get(5, TimeUnit.SECONDS);
+                verify(connection).close(true);
+                verify(observation).close(shutdownFirst ? ConnectionOutcome.LOCAL_CLOSE : ConnectionOutcome.TIMEOUT);
+                if (shutdownFirst) {
+                    finishCheck.countDown();
+                    sweep.get(5, TimeUnit.SECONDS);
+                    verify(connection, never()).close(false);
+                }
+            } finally {
+                finishCheck.countDown();
+                finishHandling.countDown();
+            }
+        }
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {true, false})
+    void abortSocketUnblocksPendingReadAndPreservesTransportOutcome(boolean useNio) throws Exception {
+        try (var channel = spy(BlockingReadChannel.class)) {
+            var peer = new InetSocketAddress("127.0.0.1", 12345);
+            var socket = mock(Socket.class);
+            when(channel.getRemoteAddress()).thenReturn(peer);
+            when(channel.socket()).thenReturn(socket);
+            when(socket.getRemoteSocketAddress()).thenReturn(peer);
+            when(socket.getInputStream()).thenReturn(Channels.newInputStream(channel));
+
+            assertAbortSocket(useNio, channel, new ReadingConnectionSelector(), channel.reading);
+            assertThat("channel close released the read", channel.readReleasedByClose, is(true));
+        }
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {true, false})
+    void abortSocketClosesLoopbackChannel(boolean useNio) throws Exception {
+        try (var listener = ServerSocketChannel.open().bind(new InetSocketAddress("127.0.0.1", 0));
+             var client = SocketChannel.open(listener.getLocalAddress());
+             var accepted = listener.accept()) {
+            var selector = new ReadingConnectionSelector();
+            // Only the controlled transport can signal entry into read. Here we verify physical closure.
+            assertAbortSocket(useNio, accepted, selector, selector.handling);
+        }
+    }
+
+    private static void assertAbortSocket(boolean useNio,
+                                          SocketChannel channel,
+                                          ReadingConnectionSelector selector,
+                                          CountDownLatch ready) throws Exception {
         ListenerConfig listenerConfig = ListenerConfig.builder()
                 .useNio(useNio)
+                .connectionOptions(options -> options.readTimeout(Duration.ZERO))
                 .writeQueueLength(1)
                 .build();
         ListenerContext listenerContext = mock(ListenerContext.class);
@@ -283,69 +381,36 @@ class ConnectionHandlerTest {
         Tls tls = Tls.builder().enabled(false).build();
         VirtualHostRegistry virtualHosts = VirtualHostRegistry.create("server", listenerConfig, tls);
         ConnectionObservation observation = mock(ConnectionObservation.class);
-        CountDownLatch readFinished = new CountDownLatch(1);
         AtomicReference<ConnectionHandler> removed = new AtomicReference<>();
+        var handler = new ConnectionHandler(listenerContext,
+                                            Optional.empty(),
+                                            mock(LimitAlgorithm.Token.class),
+                                            mock(Limit.class),
+                                            ConnectionProviders.create(List.of(selector)),
+                                            channel,
+                                            "server",
+                                            Router.empty(),
+                                            tls,
+                                            virtualHosts,
+                                            observation,
+                                            removed::set);
+        Thread thread = Thread.ofPlatform().start(handler::run);
+        try {
+            assertThat("handler ready for abort", ready.await(10, TimeUnit.SECONDS), is(true));
+            assertThat("channel open before abort", channel.isOpen(), is(true));
 
-        try (ServerSocketChannel listener = ServerSocketChannel.open()) {
-            listener.bind(new InetSocketAddress("127.0.0.1", 0));
-            try (SocketChannel client = SocketChannel.open(listener.getLocalAddress());
-                 SocketChannel accepted = listener.accept()) {
-                ConnectionHandler handler = new ConnectionHandler(listenerContext,
-                                                                  Optional.empty(),
-                                                                  mock(LimitAlgorithm.Token.class),
-                                                                  mock(Limit.class),
-                                                                  ConnectionProviders.create(List.of(
-                                                                          new ReadingConnectionSelector(readFinished))),
-                                                                  accepted,
-                                                                  "server",
-                                                                  Router.empty(),
-                                                                  tls,
-                                                                  virtualHosts,
-                                                                  observation,
-                                                                  removed::set);
-                // A platform thread also exercises the legacy socket path without relying on interruption.
-                Thread thread = Thread.ofPlatform().start(handler::run);
-                try {
-                    awaitSocketRead(thread, useNio);
-                    assertThat("in-progress socket read has not completed", readFinished.getCount(), is(1L));
-                    assertThat(accepted.isOpen(), is(true));
+            handler.abortSocket();
 
-                    handler.abortSocket();
-
-                    assertThat("abort closes the physical channel", accepted.isOpen(), is(false));
-                    thread.join(TimeUnit.SECONDS.toMillis(5));
-                    assertThat("socket read and handler cleanup finish after abort", thread.isAlive(), is(false));
-                    verify(observation).close(ConnectionOutcome.REMOTE_CLOSE);
-                    assertThat(removed.get(), sameInstance(handler));
-                } finally {
-                    handler.abortSocket();
-                    client.close();
-                    thread.join(TimeUnit.SECONDS.toMillis(5));
-                    assertThat("handler thread must be stopped", thread.isAlive(), is(false));
-                }
-            }
+            assertThat("abort closes the channel", channel.isOpen(), is(false));
+            thread.join(TimeUnit.SECONDS.toMillis(5));
+            assertThat("read and handler cleanup finish after abort", thread.isAlive(), is(false));
+            verify(observation).close(ConnectionOutcome.REMOTE_CLOSE);
+            assertThat(removed.get(), sameInstance(handler));
+        } finally {
+            channel.close();
+            thread.join(TimeUnit.SECONDS.toMillis(5));
+            assertThat("handler thread must be stopped", thread.isAlive(), is(false));
         }
-    }
-
-    private static void awaitSocketRead(Thread thread, boolean useNio) throws InterruptedException {
-        String socketClass = (useNio ? NioSocket.class : PlainSocket.class).getName();
-        long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(10);
-        StackTraceElement[] stack;
-        do {
-            stack = thread.getStackTrace();
-            boolean socketRead = Arrays.stream(stack)
-                    .anyMatch(frame -> frame.getClassName().equals(socketClass) && frame.getMethodName().equals("get"));
-            boolean nativeRead = Arrays.stream(stack)
-                    .anyMatch(frame -> frame.isNativeMethod()
-                            && (frame.getMethodName().startsWith("read") || frame.getMethodName().startsWith("poll")));
-            // No peer bytes, EOF, or interruption can end this read before abortSocket closes the channel.
-            // Observe entry into the actual socket read, rather than a latch before its invocation.
-            if (socketRead && nativeRead) {
-                return;
-            }
-            TimeUnit.MILLISECONDS.sleep(1);
-        } while (thread.isAlive() && System.nanoTime() < deadline);
-        throw new AssertionError("Handler did not enter the socket read: " + Arrays.toString(stack));
     }
 
     private static void assertConnectionFailureLevel(Exception failure,
@@ -353,6 +418,7 @@ class ConnectionHandlerTest {
                                                      ConnectionOutcome expectedOutcome) throws Exception {
         ListenerConfig listenerConfig = mock(ListenerConfig.class);
         when(listenerConfig.useNio()).thenReturn(true);
+        when(listenerConfig.connectionOptions()).thenReturn(SocketOptions.create());
         ListenerContext listenerContext = mock(ListenerContext.class, CALLS_REAL_METHODS);
         when(listenerContext.config()).thenReturn(listenerConfig);
         SocketChannel socket = mock(SocketChannel.class);
@@ -413,6 +479,7 @@ class ConnectionHandlerTest {
                                              ConnectionOutcome outcome) throws Exception {
         ListenerConfig listenerConfig = mock(ListenerConfig.class);
         when(listenerConfig.useNio()).thenReturn(true);
+        when(listenerConfig.connectionOptions()).thenReturn(SocketOptions.create());
         ListenerContext listenerContext = mock(ListenerContext.class, CALLS_REAL_METHODS);
         when(listenerContext.config()).thenReturn(listenerConfig);
         doAnswer(invocation -> {
@@ -459,7 +526,37 @@ class ConnectionHandlerTest {
         }
     }
 
-    private record ReadingConnectionSelector(CountDownLatch readFinished) implements ServerConnectionSelector {
+    private abstract static class BlockingReadChannel extends SocketChannel {
+        private final CountDownLatch reading = new CountDownLatch(1);
+        private final CountDownLatch closed = new CountDownLatch(1);
+        private boolean readReleasedByClose;
+
+        BlockingReadChannel() {
+            super(SelectorProvider.provider());
+        }
+
+        @Override
+        public int read(ByteBuffer buffer) throws IOException {
+            reading.countDown();
+            try {
+                closed.await();
+                readReleasedByClose = true;
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+                throw new IOException(e);
+            }
+            throw new AsynchronousCloseException();
+        }
+
+        @Override
+        protected void implCloseSelectableChannel() {
+            closed.countDown();
+        }
+    }
+
+    private static final class ReadingConnectionSelector implements ServerConnectionSelector {
+        private final CountDownLatch handling = new CountDownLatch(1);
+
         @Override
         public int bytesToIdentifyConnection() {
             return 0;
@@ -484,11 +581,8 @@ class ConnectionHandlerTest {
                         throw new IllegalStateException("Connection does not support transport observation");
                     }
                     observedContext.httpTransportOutcome(ConnectionOutcome.REMOTE_CLOSE);
-                    try {
-                        ctx.dataReader().ensureAvailable();
-                    } finally {
-                        readFinished.countDown();
-                    }
+                    handling.countDown();
+                    ctx.dataReader().ensureAvailable();
                 }
 
                 @Override

@@ -118,6 +118,7 @@ class ConnectionHandler implements InterruptableTask<Void>, ConnectionContext, C
     private boolean closeInterrupt;
     private boolean handlingStarted;
     private DataReader reader;
+    private boolean awaitingNextMessage;
     private SocketWriter writer;
     private ProxyProtocolData proxyProtocolData;
     private SniContext sniContext;
@@ -186,17 +187,16 @@ class ConnectionHandler implements InterruptableTask<Void>, ConnectionContext, C
                 }
             } finally {
                 try {
+                    ConnectionOutcome outcome;
+                    closeLock.lock();
+                    try {
+                        closeRequested = true;
+                        outcome = httpTransportOutcome == null ? ConnectionOutcome.NORMAL : httpTransportOutcome;
+                        httpTransportOutcome = outcome;
+                    } finally {
+                        closeLock.unlock();
+                    }
                     if (httpTransportObserved) {
-                        ConnectionOutcome outcome;
-                        closeLock.lock();
-                        try {
-                            if (httpTransportOutcome == null) {
-                                httpTransportOutcome = ConnectionOutcome.NORMAL;
-                            }
-                            outcome = httpTransportOutcome;
-                        } finally {
-                            closeLock.unlock();
-                        }
                         httpTransportObservation.close(outcome);
                     }
                 } catch (RuntimeException failure) {
@@ -251,6 +251,21 @@ class ConnectionHandler implements InterruptableTask<Void>, ConnectionContext, C
     @Override
     public DataReader dataReader() {
         return reader;
+    }
+
+    @Override
+    public void awaitNextMessage() {
+        awaitingNextMessage = true;
+        try {
+            reader.ensureAvailable();
+        } finally {
+            awaitingNextMessage = false;
+        }
+    }
+
+    @Override
+    public void readDemand(boolean waiting) {
+        helidonSocket.readDemand(waiting);
     }
 
     @Override
@@ -319,10 +334,24 @@ class ConnectionHandler implements InterruptableTask<Void>, ConnectionContext, C
         } finally {
             closeLock.unlock();
         }
-        if (localConnection != null && localConnection.idleTime().compareTo(timeout) > 0) {
-            // this should be a graceful shutdown, in case a request is received in parallel, we want to handle
-            // it, and yes, then it would be closed (and it must not accept another request)
-            close(false, ConnectionOutcome.TIMEOUT);
+        if (localConnection.tryClaimIdleTimeout(timeout, this::requestIdleClose)) {
+            localConnection.close(false);
+        }
+    }
+
+    private boolean requestIdleClose() {
+        closeLock.lock();
+        try {
+            if (closeRequested) {
+                return false;
+            }
+            closeRequested = true;
+            if (httpTransportObserved && httpTransportOutcome == null) {
+                httpTransportOutcome = ConnectionOutcome.TIMEOUT;
+            }
+            return true;
+        } finally {
+            closeLock.unlock();
         }
     }
 
@@ -399,7 +428,7 @@ class ConnectionHandler implements InterruptableTask<Void>, ConnectionContext, C
 
             ProxyProtocolHandler handler = new ProxyProtocolHandler(socket, channelId);
             try {
-                proxyProtocolData = handler.get();
+                proxyProtocolData = handler.read(listenerConfig.connectionOptions().readTimeout());
             } catch (RuntimeException e) {
                 httpTransportOutcome(isTimeout(e) ? ConnectionOutcome.TIMEOUT : ConnectionOutcome.ERROR);
                 if (LOGGER.isLoggable(TRACE)) {
@@ -550,12 +579,14 @@ class ConnectionHandler implements InterruptableTask<Void>, ConnectionContext, C
 
     private HelidonSocket createSocket(Tls tls, SocketChannel socket, String channelId) throws IOException {
         if (listenerConfig.useNio() || socket.getLocalAddress() instanceof UnixDomainSocketAddress) {
-            return createNioSocket(tls, socket, channelId);
+            NioSocket nioSocket = createNioSocket(tls, socket, channelId);
+            nioSocket.readTimeout(listenerConfig.connectionOptions().readTimeout());
+            return nioSocket;
         }
         return createByteSocket(tls, socket, channelId);
     }
 
-    private HelidonSocket createNioSocket(Tls tls, SocketChannel channel, String channelId) throws IOException {
+    private NioSocket createNioSocket(Tls tls, SocketChannel channel, String channelId) throws IOException {
         if (tls.enabled()) {
             ByteBuffer replayBuffer = null;
             Tls selectedTls = tls;
@@ -638,38 +669,39 @@ class ConnectionHandler implements InterruptableTask<Void>, ConnectionContext, C
         }
     }
 
-    private HelidonSocket createByteSocket(Tls tls, SocketChannel channel, String channelId) throws IOException {
+    private PlainSocket createByteSocket(Tls tls, SocketChannel channel, String channelId) throws IOException {
+        Duration timeout = listenerConfig.connectionOptions().readTimeout();
         if (tls.enabled()) {
             if (listenerTls.virtualHostsEnabled()) {
                 throw new IllegalStateException("Listener virtual hosts require NIO TLS");
             }
-            SSLSocket sslSocket = (SSLSocket) tls.sslContext()
-                    .getSocketFactory()
-                    .createSocket(channel.socket(), null, false);
-            SSLParameters parameters = tls.sslParameters();
-            if (parameters.getSignatureSchemes() == null) {
-                // Preserve the provider's server policy when the listener leaves signature schemes unset.
-                parameters.setSignatureSchemes(sslSocket.getSSLParameters().getSignatureSchemes());
-            }
-            parameters.setEndpointIdentificationAlgorithm("");
-            sslSocket.setSSLParameters(parameters);
-            sslSocket.setHandshakeApplicationProtocolSelector(
-                    (sslEngine, list) -> {
-                        for (String protocolId : list) {
-                            if (connectionProviders.supportedApplicationProtocols()
-                                    .contains(protocolId)) {
-                                return protocolId;
-                            }
-                        }
-                        return null;
-                    });
-            sslSocket.startHandshake();
+            TlsSocket socket = TlsSocket.server(channel, tls.sslContext().getSocketFactory(),
+                                                sslSocket -> configureTlsSocket(tls, sslSocket),
+                                                channelId, serverChannelId, timeout);
             if (httpTransportObserved) {
                 completeHandshake(HandshakeOutcome.SUCCESS);
             }
-            return TlsSocket.server(sslSocket, channelId, serverChannelId);
+            return socket;
         }
-        return PlainSocket.server(channel.socket(), channelId, serverChannelId);
+        return PlainSocket.server(channel, channelId, serverChannelId, timeout);
+    }
+
+    private void configureTlsSocket(Tls tls, SSLSocket socket) {
+        SSLParameters parameters = tls.sslParameters();
+        if (parameters.getSignatureSchemes() == null) {
+            // Preserve the provider's server policy when the listener leaves signature schemes unset.
+            parameters.setSignatureSchemes(socket.getSSLParameters().getSignatureSchemes());
+        }
+        parameters.setEndpointIdentificationAlgorithm("");
+        socket.setSSLParameters(parameters);
+        socket.setHandshakeApplicationProtocolSelector((_, protocols) -> {
+            for (String protocol : protocols) {
+                if (connectionProviders.supportedApplicationProtocols().contains(protocol)) {
+                    return protocol;
+                }
+            }
+            return null;
+        });
     }
 
     private ServerConnection identifyConnection() {
@@ -795,7 +827,7 @@ class ConnectionHandler implements InterruptableTask<Void>, ConnectionContext, C
         @Override
         public byte[] get() {
             try {
-                return helidonSocket.get();
+                return helidonSocket.readBytes(awaitingNextMessage);
             } catch (UncheckedIOException e) {
                 completeHandshakeFailure(e);
                 throw new ServerConnectionException("Failed to get data from socket", e);

@@ -108,6 +108,11 @@ abstract class SocketTransportBinding implements TransportBinding {
         this.idleConnectionTimer = Objects.requireNonNull(idleConnectionTimer, "idleConnectionTimer");
         this.configuredAddress = Objects.requireNonNull(configuredAddress, "configuredAddress");
         this.connectionOptions = listenerConfig.connectionOptions();
+        Duration readTimeout = connectionOptions.readTimeout();
+        if (readTimeout.isNegative()) {
+            throw new IllegalArgumentException("Listener " + socketName + " has connection-options.read-timeout="
+                                                       + readTimeout + ", which must be zero or positive");
+        }
         ProtocolConfigs protocols = ProtocolConfigs.create(listenerConfig.protocols()
                                                                    .stream()
                                                                    .filter(config -> supportsTransportBinding(type, config))

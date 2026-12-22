@@ -3342,6 +3342,11 @@ class GrpcProtocolHandlerTest {
         }
 
         @Override
+        public void readDemand(boolean waiting) {
+            throw new UnsupportedOperationException("Unused");
+        }
+
+        @Override
         public boolean isConnected() {
             return true;
         }

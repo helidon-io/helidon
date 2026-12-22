@@ -46,6 +46,43 @@ public interface HelidonSocket extends SocketContext, Supplier<byte[]> {
     boolean isConnected();
 
     /**
+     * Read application bytes from the socket.
+     * On an accepted connection, the socket read timeout applies to the first read and to reads needed to
+     * complete a message. Between messages, the reader can wait for the next message without a read timeout
+     * unless a protocol has registered a wait for input using {@link #readDemand(boolean)}.
+     * Once a TLS record starts, the read timeout applies to reads needed to complete the record.
+     * <p>
+     * The default implementation ignores {@code idleWait} and delegates to {@link #get()}.
+     *
+     * @param idleWait {@code true} when waiting for the next message on an established connection,
+     *                 {@code false} for an ordinary read
+     * @return the bytes read, or {@code null} at end of stream
+     */
+    @Api.Internal
+    default byte[] readBytes(boolean idleWait) {
+        return get();
+    }
+
+    /**
+     * Tell the socket when a protocol starts or stops waiting for bytes from the peer.
+     * For example, an HTTP/2 stream may need more request body data while the connection reader
+     * is already waiting for the next frame in {@code readBytes(true)}.
+     * Registering the first wait starts the configured read timeout on that pending read.
+     * <p>
+     * Each call to {@code readDemand(true)} registers one wait. Pair it with one call to
+     * {@code readDemand(false)} when the data arrives or the wait is cancelled.
+     * While any wait remains, the read timeout also applies to subsequent reads between messages.
+     * Releasing the last wait lets the reader wait for the next message without a read timeout.
+     * <p>
+     * This method does not read any bytes. The default implementation does nothing.
+     *
+     * @param waiting {@code true} to register one wait, {@code false} to release one wait
+     */
+    @Api.Internal
+    default void readDemand(boolean waiting) {
+    }
+
+    /**
      * Write teh buffer to the underlying socket. This method blocks until all bytes are written.
      *
      * @param buffer buffer to write
