@@ -81,13 +81,20 @@ Change `threads` to `4` and the result file name for the shared-writer run. The 
 measures batch capture before connection acquisition. Each invocation holds the complete set of captured bindings until
 it returns. Trial setup prepares application buffers and named SQL metadata.
 
-| Method | Workload |
-| --- | --- |
-| `indexedBinary` | Repeats the same binary input at multiple indexed markers within each item. |
-| `namedBinary` | Binds one binary input to repeated named markers. |
-| `indexedScalar` | Repeats an immutable string as a scalar control. |
-| `indexedMutatingBinary` | Mutates the final byte of the same array before each indexed bind. |
-| `indexedIndependentBinary` | Uses a distinct array for each indexed binary marker. |
+| Method | Implementation | Workload |
+| --- | --- | --- |
+| `productionIndexedBinary` | Production bindings | Repeats the same binary input at multiple indexed markers within each item. |
+| `productionNamedBinary` | Production bindings | Binds one binary input to repeated named markers. |
+| `indexedBinary` | Legacy control | Repeats the same binary input at multiple indexed markers within each item. |
+| `namedBinary` | Legacy control | Binds one binary input to repeated named markers. |
+| `indexedScalar` | Legacy control | Repeats an immutable string as a scalar control. |
+| `indexedMutatingBinary` | Legacy control | Mutates the final byte of the same array before each indexed bind. |
+| `indexedIndependentBinary` | Legacy control | Uses a distinct array for each indexed binary marker. |
+
+The production methods create fresh runtime snapshot state for every invocation and fresh bindings for each row.
+Their inputs use distinct arrays across rows, so the binary comparison exercises reuse within a row. The legacy
+methods preserve the benchmark-local binding implementation as comparison controls. Production methods include
+capture-state overhead, so differences from the legacy controls do not isolate cloning costs alone.
 
 Each item also binds a scalar identifier. The following parameters control the captured inputs:
 
@@ -108,29 +115,33 @@ mvn -ntp -f tests/benchmark/jmh/pom.xml -DskipTests=false \
 JDBC_BATCH_CLASSPATH="tests/benchmark/jmh/target/classes:$(cat tests/benchmark/jmh/target/jdbc-batch-capture-classpath)"
 ```
 
-Run all five methods with the default input parameters, one thread, two forks, a fixed 256 MiB heap, and the GC profiler:
+Run all seven methods with the default input parameters, one thread, three forks, a fixed 256 MiB heap, and the GC profiler:
 
 ```shell
 java -cp "$JDBC_BATCH_CLASSPATH" org.openjdk.jmh.Main \
-    '^io\.helidon\.data\.jdbc\.JdbcBatchCaptureJmhBenchmark\.(indexedBinary|namedBinary|indexedScalar|indexedMutatingBinary|indexedIndependentBinary)$' \
-    -t 1 -f 2 -wi 3 -w 1s -i 5 -r 1s -jvmArgs '-Xms256m -Xmx256m' \
+    '^io\.helidon\.data\.jdbc\.JdbcBatchCaptureJmhBenchmark\.(productionIndexedBinary|productionNamedBinary|indexedBinary|namedBinary|indexedScalar|indexedMutatingBinary|indexedIndependentBinary)$' \
+    -t 1 -f 3 -wi 5 -w 1s -i 5 -r 1s -jvmArgs '-Xms256m -Xmx256m' \
     -prof gc -rf json -rff tests/benchmark/jmh/target/jdbc-batch-capture.json
 ```
 
-Override inputs with options such as `-p rowCount=1,32,128`. To check that the harness runs, select only `indexedBinary`
-and use `-p rowCount=1 -p repetitions=1 -p payloadBytes=64 -f 1 -wi 1 -w 100ms -i 1 -r 100ms`.
+Override inputs with options such as `-p rowCount=1,32,128`. To check that the production workloads run, select only
+`productionIndexedBinary` and `productionNamedBinary` and use
+`-p rowCount=1 -p repetitions=8 -p payloadBytes=64 -f 1 -wi 1 -w 100ms -i 1 -r 100ms`.
 Use full runs for performance comparisons. These within-row controls have smaller inputs and separate settings.
 Use the cross-row procedure below to validate snapshot reuse across rows.
 
 For comparisons, use identical benchmark source, JDKs, JVM settings, parameters, forks, and iteration settings across
 revisions. Rebuild and install the JDBC runtime in each checkout before building its benchmark. Save each revision's JSON
-under a separate result name and compare matching configurations, including the scalar, mutation, and distinct array
-controls. The legacy baseline file, reset option, and automatic regression checks described elsewhere in this README do
-not apply to these direct JMH runs.
+under a separate result name. Use the production methods to compare runtime revisions and the legacy methods as
+controls. Both runtime revisions must support the final harness. Changes confined to production snapshot reuse will
+not appear in the legacy controls. The legacy baseline file, reset option, and automatic regression checks described
+elsewhere in this README do not apply to these direct JMH runs.
 
 JMH reports average microseconds per capture. The GC profiler's `gc.alloc.rate.norm` reports bytes allocated per capture.
-Divide either number by `rowCount` for the cost per item. The benchmark ends at capture, so it excludes submission sizing,
-JDBC execution, driver buffering, and transaction completion. Use separate measurements for retained or peak heap usage.
+For non-empty inputs, divide either number by `rowCount` for the cost per item. Report empty inputs per invocation.
+These direct binding measurements include binding creation, capture, completion, and expiry. They preallocate the row
+list and exclude public-terminal staging, generated adaptation, submission sizing, JDBC execution, driver buffering,
+and transaction completion. Use separate measurements for retained or peak heap usage.
 
 ### Binary inputs reused across rows
 

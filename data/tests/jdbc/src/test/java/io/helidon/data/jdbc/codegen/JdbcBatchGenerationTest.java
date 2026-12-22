@@ -25,6 +25,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 import java.util.concurrent.TimeUnit;
+import java.util.stream.IntStream;
 
 import io.helidon.builder.api.RuntimeType;
 import io.helidon.codegen.apt.AptProcessor;
@@ -115,6 +116,39 @@ class JdbcBatchGenerationTest {
                 }
             }
             """;
+
+    @Test
+    void compilesWideBatches() {
+        String parameters = String.join(", ", IntStream.range(0, 128)
+                .mapToObj(index -> "Iterator<String> source" + index).toList());
+        String sql = "INSERT INTO T VALUES (" + "?, ".repeat(127) + "?)";
+        for (boolean configured : List.of(false, true)) {
+            for (String collision : List.of("none", "map", "prefix", "method")) {
+                String inherited = switch (collision) {
+                    case "map" -> "record IdentityHashMap(int id) { }";
+                    case "prefix" -> "interface java { }";
+                    default -> "";
+                };
+                String statement = configured ? "${app.wide:" + sql + "}" : sql;
+                TestCompiler.Result result = compile("BatchRepository.java", """
+                        package example;
+                        import java.util.Iterator;
+                        import io.helidon.data.Data;
+                        import io.helidon.data.jdbc.Jdbc;
+                        import io.helidon.data.jdbc.JdbcClient;
+                        interface Parent { %s }
+                        @Data.Repository @Data.Provider("jdbc")
+                        interface BatchRepository extends Parent {
+                            @Jdbc.Statement("%s")
+                            %sJdbcClient.BatchResult insert(%s);
+                        }
+                        """.formatted(inherited, statement, collision.equals("method") ? "<IdentityHashMap> " : "", parameters));
+                assertThat("The 128-source batch must compile with configured=" + configured + " and name case=" + collision
+                                   + ".\n" + result.diagnostics(),
+                           result.success(), is(true));
+            }
+        }
+    }
 
     @Test
     void rejectsUnavailableNamesInLiteralBatchContracts() throws IOException {

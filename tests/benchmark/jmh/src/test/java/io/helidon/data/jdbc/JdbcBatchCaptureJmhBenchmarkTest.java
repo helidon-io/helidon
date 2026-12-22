@@ -34,8 +34,97 @@ import static org.hamcrest.CoreMatchers.not;
 import static org.hamcrest.CoreMatchers.sameInstance;
 import static org.hamcrest.MatcherAssert.assertThat;
 import static org.hamcrest.Matchers.greaterThan;
+import static org.junit.jupiter.api.Assertions.assertThrows;
 
 class JdbcBatchCaptureJmhBenchmarkTest {
+    @ParameterizedTest
+    @CsvSource({"0,64,8", "1,0,1", "1,0,8", "1,1,8", "1,64,1", "3,64,8", "32,65536,8"})
+    void productionCaptureRetainsRepeatedMarkers(int rowCount, int payloadBytes, int repetitions) {
+        for (boolean named : List.of(false, true)) {
+            var input = new JdbcBatchCaptureJmhBenchmark.CaptureState();
+            input.rowCount = rowCount;
+            input.payloadBytes = payloadBytes;
+            input.repetitions = repetitions;
+            input.setup();
+            var benchmark = new JdbcBatchCaptureJmhBenchmark();
+            String scenario = "named=" + named + ", rows=" + rowCount + ", bytes=" + payloadBytes
+                    + ", repetitions=" + repetitions;
+            List<?> first = productionRows(benchmark, input, named);
+            List<?> second = productionRows(benchmark, input, named);
+            // The existing mutation control changes the prepared application buffers between captures.
+            benchmark.indexedMutatingBinary(input);
+            List<?> changed = productionRows(benchmark, input, named);
+            assertThat(scenario + " must retain the first capture.", first.size(), is(rowCount));
+            assertThat(scenario + " must repeat a complete capture.", second.size(), is(rowCount));
+            assertThat(scenario + " must capture changed inputs.", changed.size(), is(rowCount));
+            for (int row = 0; row < rowCount; row++) {
+                String phase = scenario + ", row=" + row;
+                JdbcOperation.Bind[] original = (JdbcOperation.Bind[]) first.get(row);
+                JdbcOperation.Bind[] repeated = (JdbcOperation.Bind[]) second.get(row);
+                JdbcOperation.Bind[] mutated = (JdbcOperation.Bind[]) changed.get(row);
+                assertThat(phase + " must retain all physical positions.", original.length, is(repetitions + 1));
+                assertThat(phase + " must repeat all physical positions.", repeated.length, is(repetitions + 1));
+                assertThat(phase + " must capture all changed positions.", mutated.length, is(repetitions + 1));
+                assertThat(phase + " must retain its identifier.", original[0].value(), is(row));
+                assertThat(phase + " must repeat its identifier.", repeated[0].value(), is(row));
+                assertThat(phase + " must retain its changed input identifier.", mutated[0].value(), is(row));
+                byte[] expected = new byte[payloadBytes];
+                if (payloadBytes > 0) {
+                    expected[payloadBytes - 1] = (byte) repetitions;
+                }
+                for (int marker = 1; marker <= repetitions; marker++) {
+                    String binding = phase + ", marker=" + marker;
+                    assertThat(binding + " must preserve the first captured value.",
+                               (byte[]) original[marker].value(), is(new byte[payloadBytes]));
+                    assertThat(binding + " must preserve the second capture.",
+                               (byte[]) repeated[marker].value(), is(new byte[payloadBytes]));
+                    assertThat(binding + " must capture the changed value.", (byte[]) mutated[marker].value(), is(expected));
+                    assertThat(binding + " must reuse the unchanged row snapshot.",
+                               original[marker].value(), sameInstance(original[1].value()));
+                    assertThat(binding + " must keep captures independent.",
+                               repeated[marker].value(), not(sameInstance(original[marker].value())));
+                }
+                if (row > 0) {
+                    assertThat(phase + " must keep distinct row inputs independent.", original[1].value(),
+                               not(sameInstance(((JdbcOperation.Bind[]) first.get(row - 1))[1].value())));
+                }
+            }
+        }
+    }
+
+    @Test
+    void productionCapturePreservesRestoredValues() {
+        for (boolean named : List.of(false, true)) {
+            var input = new JdbcBatchCaptureJmhBenchmark.CaptureState();
+            input.rowCount = 1;
+            input.payloadBytes = 1;
+            input.repetitions = 8;
+            input.setup();
+            var benchmark = new JdbcBatchCaptureJmhBenchmark();
+            JdbcOperation.Bind[] original = (JdbcOperation.Bind[]) productionRows(benchmark, input, named).getFirst();
+            benchmark.indexedMutatingBinary(input);
+            JdbcOperation.Bind[] changed = (JdbcOperation.Bind[]) productionRows(benchmark, input, named).getFirst();
+            // Thirty-two groups of eight increments restore the single application byte to zero.
+            for (int invocation = 1; invocation < 32; invocation++) {
+                benchmark.indexedMutatingBinary(input);
+            }
+            JdbcOperation.Bind[] restored = (JdbcOperation.Bind[]) productionRows(benchmark, input, named).getFirst();
+            String scenario = "Restored input with named=" + named + ".";
+            assertThat(scenario + " The original capture remains stable.", (byte[]) original[1].value(), is(new byte[] {0}));
+            assertThat(scenario + " The changed capture remains stable.", (byte[]) changed[1].value(), is(new byte[] {8}));
+            assertThat(scenario + " The restored value is captured again.", (byte[]) restored[1].value(), is(new byte[] {0}));
+            assertThat(scenario + " Captures remain independent after restoration.",
+                       restored[1].value(), not(sameInstance(original[1].value())));
+        }
+    }
+
+    @Test
+    void productionCaptureRejectsNullState() {
+        var benchmark = new JdbcBatchCaptureJmhBenchmark();
+        assertThrows(NullPointerException.class, () -> benchmark.productionIndexedBinary(null), "Indexed capture.");
+        assertThrows(NullPointerException.class, () -> benchmark.productionNamedBinary(null), "Named capture.");
+    }
+
     @Test
     void heapCheckpointsPublishThePidBeforeCaptureContinues(@TempDir Path control) throws Exception {
         ExecutorService executor = Executors.newSingleThreadExecutor();
@@ -184,5 +273,10 @@ class JdbcBatchCaptureJmhBenchmarkTest {
                    benchmark.generatedCapturePhase(input, phase), is(expected));
         assertThat(scenario + " must reach the acquisition checkpoint once.", phase.captures, is(1L));
         assertThat(scenario + " must record elapsed capture time.", phase.captureNanos, greaterThan(0L));
+    }
+
+    private static List<?> productionRows(JdbcBatchCaptureJmhBenchmark benchmark,
+                                          JdbcBatchCaptureJmhBenchmark.CaptureState input, boolean named) {
+        return (List<?>) (named ? benchmark.productionNamedBinary(input) : benchmark.productionIndexedBinary(input));
     }
 }

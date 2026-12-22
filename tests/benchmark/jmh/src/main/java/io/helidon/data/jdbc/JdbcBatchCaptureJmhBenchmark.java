@@ -117,7 +117,7 @@ public class JdbcBatchCaptureJmhBenchmark {
     }
 
     /**
-     * Captures physical markers as generated literal repositories do.
+     * Captures repeated indexed binary markers with the legacy binding control.
      *
      * @param input The state supplies the payloads and marker counts.
      * @return The list retains every captured row.
@@ -143,7 +143,7 @@ public class JdbcBatchCaptureJmhBenchmark {
     }
 
     /**
-     * Captures one named binary input that fans out to repeated physical markers.
+     * Captures repeated named binary markers with the legacy binding control.
      *
      * @param input The state supplies the payloads and marker counts.
      * @return The list retains every captured row.
@@ -166,7 +166,62 @@ public class JdbcBatchCaptureJmhBenchmark {
     }
 
     /**
-     * Binds the same immutable string at each payload position.
+     * Captures repeated indexed binary markers with the production binding implementation.
+     *
+     * @param input The state supplies the payloads and marker counts.
+     * @return The list retains every captured row.
+     * @throws NullPointerException The capture state is null.
+     */
+    @Benchmark
+    public Object productionIndexedBinary(CaptureState input) {
+        Objects.requireNonNull(input, "The capture state must not be null.");
+        List<JdbcOperation.Bind[]> rows = new ArrayList<>(input.rowCount);
+        // Match runtime ownership with fresh snapshot state shared only by rows in this capture.
+        var snapshots = new JdbcBatchBindings.CaptureSnapshots(input.repetitions + 1);
+        for (int row = 0; row < input.rowCount; row++) {
+            JdbcBatchBindings bindings = new JdbcBatchBindings(input.repetitions + 1, null, snapshots);
+            try {
+                bindings.bind(1, row);
+                for (int marker = 2; marker <= input.repetitions + 1; marker++) {
+                    bindings.bind(marker, input.payloads[row]);
+                }
+                rows.add(bindings.complete());
+            } finally {
+                // Expire the row view while the returned rows retain their detached values.
+                bindings.close();
+            }
+        }
+        return rows;
+    }
+
+    /**
+     * Captures repeated named binary markers with the production binding implementation.
+     *
+     * @param input The state supplies the payloads and marker counts.
+     * @return The list retains every captured row.
+     * @throws NullPointerException The capture state is null.
+     */
+    @Benchmark
+    public Object productionNamedBinary(CaptureState input) {
+        Objects.requireNonNull(input, "The capture state must not be null.");
+        List<JdbcOperation.Bind[]> rows = new ArrayList<>(input.rowCount);
+        // Keep capture state local to this invocation, as the public batch terminal does.
+        var snapshots = new JdbcBatchBindings.CaptureSnapshots(input.repetitions + 1);
+        for (int row = 0; row < input.rowCount; row++) {
+            JdbcBatchBindings bindings = new JdbcBatchBindings(input.repetitions + 1, input.configured, snapshots);
+            try {
+                // One logical payload bind exercises production fan-out to every named marker.
+                bindings.bind("id", row).bind("payload", input.payloads[row]);
+                rows.add(bindings.complete());
+            } finally {
+                bindings.close();
+            }
+        }
+        return rows;
+    }
+
+    /**
+     * Binds the same immutable string at each payload position with the legacy control.
      *
      * @param input The state supplies the payloads and marker counts.
      * @return The list retains every captured row.
@@ -192,7 +247,7 @@ public class JdbcBatchCaptureJmhBenchmark {
     }
 
     /**
-     * Reuses the same array, changing its last byte before each bind when the array is nonempty.
+     * Mutates the final byte of each non-empty input before every indexed bind with the legacy control.
      *
      * @param input The state supplies the payloads and marker counts.
      * @return The list retains every captured row.
@@ -222,7 +277,7 @@ public class JdbcBatchCaptureJmhBenchmark {
     }
 
     /**
-     * Captures distinct binary inputs that cannot share snapshots by identity.
+     * Captures distinct binary inputs with the legacy binding control.
      *
      * @param input The state supplies independent payloads for each marker.
      * @return The list retains every captured row.

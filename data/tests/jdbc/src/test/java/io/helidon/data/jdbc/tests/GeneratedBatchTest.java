@@ -261,6 +261,164 @@ class GeneratedBatchTest {
     }
 
     @Test
+    void wideSourcesRejectSharedNonemptyCursors() {
+        for (boolean configured : List.of(false, true)) {
+            for (int length : List.of(1, 2, 3, 4)) {
+                for (List<Integer> pair : List.of(List.of(2, 3), List.of(0, 1), List.of(0, 3))) {
+                    String scenario = "Four sources with configured=" + configured + ", length=" + length + ", aliases=" + pair;
+                    DataSource source = mock(DataSource.class, scenario);
+                    JdbcClient client = JdbcClient.builder().dataSource(source).build();
+                    List<IdentityCursor<String>> cursors = new ArrayList<>();
+                    List<Iterable<String>> inputs = new ArrayList<>();
+                    for (int index = 0; index < 4; index++) {
+                        IdentityCursor<String> cursor = new IdentityCursor<>(Collections.nCopies(length, "value"));
+                        cursors.add(cursor);
+                        inputs.add(() -> cursor);
+                    }
+                    inputs.set(pair.getLast(), inputs.get(pair.getFirst()));
+                    IllegalArgumentException failure = assertThrows(IllegalArgumentException.class,
+                            () -> fourSources(configured, client, inputs), scenario);
+                    assertThat(scenario, failure.getMessage(),
+                               is("Nonempty batch sources must use independent iterators."));
+                    for (int index = 0; index < cursors.size(); index++) {
+                        assertThat(scenario + " Source " + index + " must remain unconsumed.",
+                                   cursors.get(index).advances, is(0));
+                        assertThat(scenario + " Source " + index + " remains caller owned.", cursors.get(index).closes, is(0));
+                    }
+                    verifyNoInteractions(source);
+                }
+            }
+        }
+    }
+
+    @Test
+    void wideSourcesAcceptSharedExhaustedCursors() {
+        for (boolean configured : List.of(false, true)) {
+            String scenario = "Four exhausted cursors with configured=" + configured + ".";
+            DataSource source = mock(DataSource.class, scenario);
+            JdbcClient client = JdbcClient.builder().dataSource(source).build();
+            IdentityCursor<String> empty = new IdentityCursor<>(List.of());
+            Iterable<String> alias = () -> empty;
+            JdbcClient.BatchResult result = fourSources(configured, client, List.of(alias, alias, alias, alias));
+            assertThat(scenario, result.entries(), is(List.of()));
+            assertThat(scenario, result.totalUpdateCount(), is(OptionalLong.of(0)));
+            IdentityCursor<String> nonempty = new IdentityCursor<>(List.of("value"));
+            IllegalArgumentException failure = assertThrows(IllegalArgumentException.class,
+                    () -> fourSources(configured, client, List.of(alias, () -> nonempty, alias, alias)),
+                    scenario + " Unequal lengths must still fail.");
+            assertThat(scenario, failure.getMessage(), is("Batch sources must have equal lengths."));
+            assertThat(scenario + " The nonempty source remains unconsumed.", nonempty.advances, is(0));
+            assertThat(scenario + " The empty source remains unconsumed.", empty.advances, is(0));
+            assertThat(scenario + " The empty source remains caller owned.", empty.closes, is(0));
+            assertThat(scenario + " The nonempty source remains caller owned.", nonempty.closes, is(0));
+            verifyNoInteractions(source);
+        }
+    }
+
+    @Test
+    void wideSourcesOpenBeforeProbingDuplicates() {
+        for (boolean configured : List.of(false, true)) {
+            for (String phase : List.of("opening", "null cursor", "duplicate probe")) {
+                String scenario = "Four sources with configured=" + configured + " and failure during " + phase + ".";
+                DataSource source = mock(DataSource.class, scenario);
+                JdbcClient client = JdbcClient.builder().dataSource(source).build();
+                IdentityCursor<String> cursor = new IdentityCursor<>(List.of("value"));
+                IllegalStateException opening = new IllegalStateException("The final source failed to open.");
+                IllegalStateException probing = new IllegalStateException("The duplicate probe failed.");
+                cursor.probeFailure = probing;
+                Iterable<String> alias = () -> cursor;
+                Iterable<String> last = switch (phase) {
+                    case "opening" -> () -> {
+                        throw opening;
+                    };
+                    case "null cursor" -> () -> null;
+                    default -> List.of("independent");
+                };
+                if (phase.equals("null cursor")) {
+                    NullPointerException failure = assertThrows(NullPointerException.class,
+                            () -> fourSources(configured, client, List.of(alias, alias, alias, last)), scenario);
+                    assertThat(scenario, failure.getMessage(), is("The batch iterator must not be null."));
+                } else {
+                    IllegalStateException failure = assertThrows(IllegalStateException.class,
+                            () -> fourSources(configured, client, List.of(alias, alias, alias, last)), scenario);
+                    assertThat(scenario, failure, sameInstance(phase.equals("opening") ? opening : probing));
+                }
+                assertThat(scenario + " Duplicate probing follows all source openings.",
+                           cursor.probes, is(phase.equals("duplicate probe") ? 1 : 0));
+                assertThat(scenario + " No items are consumed.", cursor.advances, is(0));
+                assertThat(scenario + " Sources remain caller owned.", cursor.closes, is(0));
+                verifyNoInteractions(source);
+            }
+        }
+    }
+
+    @Test
+    void wideSourcesPreserveIndependentCursorsAndBindings() throws SQLException {
+        for (boolean configured : List.of(false, true)) {
+            String scenario = "Four independent sources with configured=" + configured + ".";
+            DataSource source = mock(DataSource.class);
+            Connection connection = mock(Connection.class);
+            PreparedStatement statement = mock(PreparedStatement.class, scenario);
+            List<String> values = List.of("one", "two");
+            List<IdentityCursor<String>> cursors = new ArrayList<>();
+            List<Iterable<String>> inputs = new ArrayList<>();
+            for (int index = 0; index < 4; index++) {
+                IdentityCursor<String> cursor = new IdentityCursor<>(values);
+                cursors.add(cursor);
+                inputs.add(() -> cursor);
+            }
+            when(source.getConnection()).thenAnswer(_ -> {
+                for (int index = 0; index < cursors.size(); index++) {
+                    assertThat(scenario + " Source " + index + " is captured before acquisition.",
+                               cursors.get(index).advances, is(2));
+                }
+                return connection;
+            });
+            when(connection.getAutoCommit()).thenReturn(true);
+            when(connection.prepareStatement(anyString())).thenReturn(statement);
+            when(statement.executeLargeBatch()).thenReturn(new long[] {1, 1});
+            JdbcClient client = JdbcClient.builder().dataSource(source).build();
+            assertThat(scenario, fourSources(configured, client, inputs).totalUpdateCount(), is(OptionalLong.of(2)));
+            assertThat(scenario + " A collection may supply independent cursors.",
+                       fourSources(configured, client, List.of(values, values, values, values)).totalUpdateCount(),
+                       is(OptionalLong.of(2)));
+            for (int position = 1; position <= 4; position++) {
+                verify(statement, times(2).description(scenario)).setString(position, "one");
+                verify(statement, times(2).description(scenario)).setString(position, "two");
+            }
+            for (int index = 0; index < cursors.size(); index++) {
+                assertThat(scenario + " Source " + index + " remains caller owned.", cursors.get(index).closes, is(0));
+            }
+            JdbcClient.BatchResult mixed = configured
+                    ? new BatchCollisionRepository_Configured__Jdbc(client, Config.empty()).mixedCursors(
+                            new int[] {7, 8}, Arrays.asList("name", null), Arrays.asList(11L, null).iterator(),
+                            new String[] {"first", "second"})
+                    : new BatchCollisionRepository_Literal__Jdbc(client).mixedCursors(
+                            new int[] {7, 8}, Arrays.asList("name", null), Arrays.asList(11L, null).iterator(),
+                            new String[] {"first", "second"});
+            assertThat(scenario + " Mixed element types remain aligned.", mixed.totalUpdateCount(), is(OptionalLong.of(2)));
+            InOrder order = inOrder(statement);
+            order.verify(statement).setInt(1, 7);
+            order.verify(statement).setString(2, "name");
+            order.verify(statement).setLong(3, 11L);
+            order.verify(statement).setString(4, "first");
+            order.verify(statement).addBatch();
+            order.verify(statement).setInt(1, 8);
+            order.verify(statement).setNull(2, Types.VARCHAR);
+            order.verify(statement).setNull(3, Types.BIGINT);
+            order.verify(statement).setString(4, "second");
+            order.verify(statement).addBatch();
+            order.verify(statement).executeLargeBatch();
+            order.verify(statement).close();
+            verify(statement, times(3).description(scenario)).close();
+            verify(connection, times(3).description(scenario)).close();
+            verify(connection, never().description(scenario)).commit();
+            verify(connection, never().description(scenario)).rollback();
+            verify(connection, never().description(scenario)).setAutoCommit(any(boolean.class));
+        }
+    }
+
+    @Test
     void adapterTypeNamesPreserveOriginalBindingsAndInheritedAliases() throws SQLException {
         for (String variant : List.of("literal-original", "configured-original", "literal-alias", "configured-alias")) {
             boolean configured = variant.startsWith("configured");
@@ -1118,6 +1276,14 @@ class GeneratedBatchTest {
         verify(statement, times(2)).clearBatch();
     }
 
+    private static JdbcClient.BatchResult fourSources(boolean configured, JdbcClient client, List<Iterable<String>> sources) {
+        return configured
+                ? new BatchCollisionRepository_Configured__Jdbc(client, Config.empty())
+                        .fourCursors(sources.get(0), sources.get(1), sources.get(2), sources.get(3))
+                : new BatchCollisionRepository_Literal__Jdbc(client)
+                        .fourCursors(sources.get(0), sources.get(1), sources.get(2), sources.get(3));
+    }
+
     private static void assertConfidential(String scenario, Throwable failure) {
         assertThat(scenario + " must omit confidential driver details.", failure.toString(), not(containsString("CANARY")));
         if (failure.getCause() != null) {
@@ -1125,6 +1291,48 @@ class GeneratedBatchTest {
         }
         for (Throwable suppressed : failure.getSuppressed()) {
             assertConfidential(scenario, suppressed);
+        }
+    }
+
+    private static final class IdentityCursor<T> implements Iterator<T>, AutoCloseable {
+        private final Iterator<T> delegate;
+        private int advances;
+        private int probes;
+        private int closes;
+        private RuntimeException probeFailure;
+
+        private IdentityCursor(List<T> values) {
+            delegate = values.iterator();
+        }
+
+        @Override
+        public boolean hasNext() {
+            probes++;
+            if (probeFailure != null) {
+                throw probeFailure;
+            }
+            return delegate.hasNext();
+        }
+
+        @Override
+        public T next() {
+            advances++;
+            return delegate.next();
+        }
+
+        @Override
+        public void close() {
+            closes++;
+        }
+
+        @Override
+        public boolean equals(Object other) {
+            throw new AssertionError("Cursor equality must not be called, including self comparison: " + (other == this) + ".");
+        }
+
+        @Override
+        public int hashCode() {
+            throw new AssertionError("Cursor hashing must not be called.");
         }
     }
 

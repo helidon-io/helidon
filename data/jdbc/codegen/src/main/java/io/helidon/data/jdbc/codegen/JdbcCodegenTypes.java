@@ -15,6 +15,7 @@
  */
 package io.helidon.data.jdbc.codegen;
 
+import java.util.IdentityHashMap;
 import java.util.Iterator;
 import java.util.List;
 import java.util.NoSuchElementException;
@@ -52,6 +53,7 @@ final class JdbcCodegenTypes {
     static final TypeName JDBC_TYPE = TypeName.create("java.sql.JDBCType");
     static final TypeName ITERABLE = TypeName.create(Iterable.class);
     static final TypeName ITERATOR = TypeName.create(Iterator.class);
+    static final TypeName IDENTITY_HASH_MAP = TypeName.create(IdentityHashMap.class);
     static final TypeName INT_STREAM = TypeName.create(IntStream.class);
     static final TypeName OBJECTS = TypeName.create(Objects.class);
     static final TypeName ILLEGAL_ARGUMENT_EXCEPTION = TypeName.create(IllegalArgumentException.class);

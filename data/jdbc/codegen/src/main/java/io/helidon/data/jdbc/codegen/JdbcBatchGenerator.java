@@ -35,6 +35,7 @@ final class JdbcBatchGenerator {
             TypeNames.OBJECT,
             JdbcCodegenTypes.ITERABLE,
             JdbcCodegenTypes.ITERATOR,
+            JdbcCodegenTypes.IDENTITY_HASH_MAP,
             JdbcCodegenTypes.ILLEGAL_ARGUMENT_EXCEPTION,
             JdbcCodegenTypes.NO_SUCH_ELEMENT_EXCEPTION,
             JdbcCodegenTypes.JDBC_CLIENT);
@@ -104,15 +105,15 @@ final class JdbcBatchGenerator {
                         .addContentLine(", \"The batch iterator must not be null.\");");
             }
         }
-        for (int first = 0; first < iterators.size(); first++) {
-            for (int second = first + 1; second < iterators.size(); second++) {
-                method.addContentLine("// Shared exhausted cursors remain valid.").addContent("if ((");
-                addTypeReference(method, TypeNames.OBJECT, typeParameterNames)
-                        .addContent(") " + iterators.get(first) + " == " + iterators.get(second)
-                                            + " && " + iterators.get(first) + ".hasNext()) {\n")
-                        .addContent("throw new ").addContent(JdbcCodegenTypes.ILLEGAL_ARGUMENT_EXCEPTION)
-                        .addContentLine("(\"Nonempty batch sources must use independent iterators.\");\n}");
+        if (iterators.size() < 4) {
+            for (int first = 0; first < iterators.size(); first++) {
+                for (int second = first + 1; second < iterators.size(); second++) {
+                    generateCursorValidation(method, List.of(iterators.get(first), iterators.get(second)),
+                                             names, typeParameterNames);
+                }
             }
+        } else {
+            generateCursorValidation(method, iterators, names, typeParameterNames);
         }
         method.addContent("return new ");
         addTypeReference(method, JdbcCodegenTypes.ITERATOR, typeParameterNames).addContent("<");
@@ -197,6 +198,46 @@ final class JdbcBatchGenerator {
             }
         }
         method.decreaseContentPadding().addContentLine("});");
+    }
+
+    private static void generateCursorValidation(Method.Builder method, List<String> iterators,
+                                                 Set<String> names, Set<String> typeParameterNames) {
+        // The caller opens every source before sharing checks so a later opening failure takes precedence.
+        // For two or three sources, emit direct comparisons instead of allocating a validation table.
+        if (iterators.size() == 2) {
+            method.addContentLine("// Shared exhausted cursors remain valid.")
+                    .addContentLine("// Reject a shared non-empty cursor before consuming any items.")
+                    .addContent("if ((");
+            addTypeReference(method, TypeNames.OBJECT, typeParameterNames)
+                    .addContent(") " + iterators.getFirst() + " == " + iterators.getLast()
+                                        + " && " + iterators.getFirst() + ".hasNext()) {\n")
+                    .addContent("throw new ").addContent(JdbcCodegenTypes.ILLEGAL_ARGUMENT_EXCEPTION)
+                    .addContentLine("(\"Nonempty batch sources must use independent iterators.\");")
+                    .addContentLine("}");
+        } else {
+            String sourceCursors = unique(names, "sourceCursors");
+            String seen = unique(names, "seen");
+            String cursor = unique(names, "cursor");
+            method.addContentLine("// Use one loop to avoid generating a separate guard for every pair of sources.");
+            addTypeReference(method, JdbcCodegenTypes.ITERATOR, typeParameterNames)
+                    .addContentLine("<?>[] " + sourceCursors + " = {" + String.join(", ", iterators) + "};")
+                    .addContentLine("// Compare identities without calling application equals() or hashCode() methods.")
+                    .addContent("var " + seen + " = new ");
+            addTypeReference(method, JdbcCodegenTypes.IDENTITY_HASH_MAP, typeParameterNames).addContent("<");
+            addTypeReference(method, JdbcCodegenTypes.ITERATOR, typeParameterNames).addContent("<?>, ");
+            addTypeReference(method, JdbcCodegenTypes.ITERATOR, typeParameterNames)
+                    .addContentLine("<?>>(" + sourceCursors + ".length);")
+                    .addContent("for (");
+            addTypeReference(method, JdbcCodegenTypes.ITERATOR, typeParameterNames)
+                    .addContentLine("<?> " + cursor + " : " + sourceCursors + ") {")
+                    .addContentLine("// Store the non-null cursor as the marker so put() can identify a previous occurrence.")
+                    .addContentLine("// Shared exhausted cursors remain valid.")
+                    .addContentLine("if (" + seen + ".put(" + cursor + ", " + cursor + ") != null && " + cursor + ".hasNext()) {")
+                    .addContent("throw new ").addContent(JdbcCodegenTypes.ILLEGAL_ARGUMENT_EXCEPTION)
+                    .addContentLine("(\"Nonempty batch sources must use independent iterators.\");")
+                    .addContentLine("}")
+                    .addContentLine("}");
+        }
     }
 
     private static Method.Builder addTypeReference(Method.Builder method, TypeName type, Set<String> typeParameterNames) {

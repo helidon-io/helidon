@@ -97,6 +97,13 @@ final class BatchCollisionRepository {
         @Jdbc.Statement("INSERT INTO T VALUES (:first, :second, :third)")
         JdbcClient.BatchResult threeCursors(Iterable<String> first, Iterator<String> second, Iterable<String> third);
 
+        @Jdbc.Statement("INSERT INTO T VALUES (:sourceCursors, :seen, :cursor, :fourth)")
+        JdbcClient.BatchResult fourCursors(Iterable<String> sourceCursors, Iterable<String> seen,
+                                          Iterable<String> cursor, Iterable<String> fourth);
+
+        @Jdbc.Statement("INSERT INTO T VALUES (:ids, :names, :counts, :labels)")
+        JdbcClient.BatchResult mixedCursors(int[] ids, Iterable<String> names, Iterator<Long> counts, String[] labels);
+
         // These parameter names exercise collisions with generated Java names.
         @SuppressWarnings("checkstyle:ParameterName")
         @Jdbc.Statement("INSERT INTO T VALUES (:Objects, :JDBCType)")
@@ -178,6 +185,13 @@ final class BatchCollisionRepository {
 
         @Jdbc.Statement("${app.three-cursors:INSERT INTO T VALUES (:first, :second, :third)}")
         JdbcClient.BatchResult threeCursors(Iterable<String> first, Iterator<String> second, Iterable<String> third);
+
+        @Jdbc.Statement("${app.four-cursors:INSERT INTO T VALUES (:sourceCursors, :seen, :cursor, :fourth)}")
+        JdbcClient.BatchResult fourCursors(Iterable<String> sourceCursors, Iterable<String> seen,
+                                          Iterable<String> cursor, Iterable<String> fourth);
+
+        @Jdbc.Statement("${app.mixed-cursors:INSERT INTO T VALUES (:ids, :names, :counts, :labels)}")
+        JdbcClient.BatchResult mixedCursors(int[] ids, Iterable<String> names, Iterator<Long> counts, String[] labels);
 
         // These parameter names exercise collisions with generated Java names.
         @SuppressWarnings("checkstyle:ParameterName")
