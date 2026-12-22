@@ -80,12 +80,31 @@ as a String. The result looks like this:
 }
 ```
 
+### Parsing and Embedding Schemas
+
+`Schema.parse` accepts object-form schemas. It preserves an explicit dialect,
+definitions and keywords without a single `type`. A document without a
+`$schema` declaration uses Draft 2020-12. Boolean schemas are supported inside
+a document. `generateNoKeywords()` and `generateObjectNoKeywords()` omit only
+the outer `$schema` and `$id`.
+
+A builder can add an anonymous constraint such as `{"minLength":1}` as a
+property. A standalone schema with a local reference such as
+`{"$defs":{"label":{"type":"string"}},"$ref":"#/$defs/label"}` needs its own
+absolute `$id` to keep that reference local when embedded. For example, adding
+`"$id":"https://example.org/schemas/label"` gives the child its own reference
+base. An embedded resource can also declare its own supported dialect.
+`addSchema` checks Draft 7 and Draft 2020-12 and throws `JsonSchemaException`
+when it cannot preserve the resource context, including dynamic references and
+keywords with unknown embedding behavior. Use unique resource identifiers
+throughout the completed document.
+
 ### Declarative Schema Creation
 
 The declarative approach lets you define JSON Schema through annotations in a
 [`JsonSchema`][jsonschema] class. At compile time, the
 `helidon-json-schema-codegen` generator processes these annotations and produces
-a class containing the schema definition. This approach keeps your schema
+a provider class and a UTF-8 JSON resource in the same package. This approach keeps your schema
 definitions close to your data model and ensures schemas are generated
 automatically without manual coding.
 
@@ -122,9 +141,12 @@ In addition, the following section must be added to the `build` of the Maven
 </plugins>
 ```
 
-Once compiled, the class with the following name will be generated
-`ExampleSchema__JsonSchema`. This class contains the String format of the schema
-and is automatically discovered via ServiceRegistry. Because of that, it is
+Compilation writes `ExampleSchema__JsonSchema.class` and
+`ExampleSchema__JsonSchema.json` into the model package in the compiler class
+output. The generated provider loads the resource relative to `ExampleSchema.class`.
+A standard Maven JAR includes both files. When filtering or shading a JAR, keep
+the companion JSON resource in the same package as the model.
+The service registry discovers the provider automatically, so it is
 possible to inject the [`Schema`][schema] with the
 [`@Service.Named`][service-named] and desired class (such as
 `ExampleSchema.class`) as a value.
@@ -150,6 +172,21 @@ class SchemaLookup {
     }
 }
 ```
+
+### Collection and Array Items
+
+For a declared list or set, the generator infers an item schema from the element
+type and its upper bounds. An unknown element type leaves the items unconstrained.
+A collection with a known element type constrains each element to its inferred
+representation. Java reference arrays also allow JSON null at each nullable array position.
+Primitive array elements retain their primitive JSON type. JSON-P values use
+their JSON representation, including arrays for `jakarta.json.JsonArray`.
+
+Items declared as `Number`, `BigInteger`, or `BigDecimal` can exceed the
+magnitude or precision of an IEEE 754 double. JSON-B 3.0 section 3.16 specifies
+a string representation for such values. Their inferred item schemas accept
+numbers and strings with JSON number syntax. The string constraint checks
+syntax only. For a custom serialization policy, supply the corresponding schema.
 
 ### Enum and Date/Time Properties
 
