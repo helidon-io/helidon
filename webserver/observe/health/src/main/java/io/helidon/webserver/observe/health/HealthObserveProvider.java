@@ -34,11 +34,19 @@ import io.helidon.webserver.observe.spi.Observer;
 @Service.Singleton
 @Api.Internal
 public class HealthObserveProvider implements ObserveProvider {
+    private final ServiceRegistry owner;
+
     /**
      * Required public constructor for {@link java.util.ServiceLoader}.
      */
     @Api.Internal
     public HealthObserveProvider() {
+        this.owner = null;
+    }
+
+    @Service.Inject
+    HealthObserveProvider(ServiceRegistry owner) {
+        this.owner = owner;
     }
 
     @Override
@@ -48,24 +56,27 @@ public class HealthObserveProvider implements ObserveProvider {
 
     @Override
     public Observer create(Config config, String name) {
-        return HealthObserverConfig.builder()
-                .config(config)
-                .name(name)
-                .build();
+        if (owner == null) {
+            return HealthObserver.create(observerConfig(config, name));
+        }
+        return create(config, name, owner);
     }
 
     @Override
     public Observer create(Config config, String name, ServiceRegistry serviceRegistry) {
-        Objects.requireNonNull(config);
-        Objects.requireNonNull(name);
         Objects.requireNonNull(serviceRegistry);
-        var observerConfig = HealthObserverConfig.builder()
-                .config(config)
-                .name(name)
+        // Services can be replaced after this provider is injected and before the observer is created.
+        // A singleton factory can supply a different Config for each observer.
+        return new HealthObserver(observerConfig(config, name),
+                                  () -> serviceRegistry.supply(Config.class).get(),
+                                  () -> serviceRegistry.all(HealthCheckProvider.class),
+                                  () -> serviceRegistry.all(HealthCheck.class));
+    }
+
+    private static HealthObserverConfig observerConfig(Config config, String name) {
+        return HealthObserverConfig.builder()
+                .config(Objects.requireNonNull(config))
+                .name(Objects.requireNonNull(name))
                 .buildPrototype();
-        return new HealthObserver(observerConfig,
-                                  serviceRegistry.supply(Config.class),
-                                  serviceRegistry.supplyAll(HealthCheckProvider.class),
-                                  serviceRegistry.supplyAll(HealthCheck.class));
     }
 }

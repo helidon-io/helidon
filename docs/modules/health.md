@@ -289,11 +289,10 @@ executed after receiving the request. With details disabled, HTTP `GET`
 responses have no payload. HTTP `HEAD` requests always return only the status
 with no payload.
 
-If you add the Helidon health dependency to your `pom.xml` file, Helidon
-automatically registers the `HelidonObserver` service and responds to the
-default `/observe/health` endpoint. Further, if you add the built-in health
-checks dependency, Helidon automatically finds them and adds those checks to the
-`HealthObserver`.
+By default, `HealthObserver` exposes health checks at `/observe/health`.
+With the `helidon-health-checks` dependency, the observer also includes the
+built-in checks when the service registry discovers their provider through
+Java’s `ServiceLoader`.
 
 Below are parts of health responses which include the custom health check added
 in the earlier example code. This first response shows the health output within
@@ -364,7 +363,7 @@ statuses:
 <th>Built-in health check</th>
 <th>Health check name</th>
 <th>Javadoc</th>
-<th>Config properties (within <code>server.features.observe.observers.health</code>)</th>
+<th>Configuration key</th>
 <th>Default config value</th>
 </tr>
 </thead>
@@ -397,15 +396,13 @@ statuses:
 </tbody>
 </table>
 
-Simply adding the built-in health check dependency is sufficient to register all
-the built-in health checks automatically. If you want to use only some of the
-built-in checks in your application, you can disable automatic discovery of the
-built-in health checks and register only the ones you want.
+When you build a `HealthObserver` directly, it uses the application service
+registry. To register the built-in checks automatically, add the
+`helidon-health-checks` dependency and keep Java `ServiceLoader` discovery
+enabled in that registry. Discovery is enabled by default.
 
-The following code adds only selected built-in health checks to your
-application:
-
-Adding selected built-in health checks:
+To select individual checks, call `useSystemServices(false)` and add the
+checks you want explicitly.
 
 <!--@mdc ::code-callout -->
 ```java
@@ -421,7 +418,7 @@ WebServer server = WebServer.builder()
     .build()
     .start();
 ```
-1. Disables automatic registration of the built-in health checks.
+1. Disables discovery of health check providers and individual checks for this observer.
 2. Adds the specific built-in check(s) you want.
 3. Adds a custom check (in a previously-prepared variable `hc`).
 <!--@mdc :: -->
@@ -536,13 +533,42 @@ kubectl get event --field-selector involvedObject.name=${POD_NAME} # <2>
 
 ## Configuration
 
-Built-in health checks can be configured using the config property keys
-described in this [table](#built-in-health-checks).
+When `ObserveFeature.builder()` discovers the health observer, put the
+[built-in check keys](#built-in-health-checks) under `observers.health`
+relative to the node you pass to the builder. For example, with
+`.config(config.get("server.features.observe"))`, the full heap memory threshold key is
+`server.features.observe.observers.health.helidon.health.heapMemory.thresholdPercent`.
+
+For a registry-managed health observer, set the same threshold at the root of
+the owning registry’s configuration using `helidon.health.heapMemory.thresholdPercent`.
+
+When you call `HealthObserver.builder().config(config)`, providers discovered
+through Java’s `ServiceLoader`, including the built-in provider, read settings
+from the exact node you pass. Set the built-in check keys relative to that node.
+If you omit `config`, these providers use the application registry’s root
+configuration.
+
+Providers registered only in the application registry use its root configuration
+even when you pass a node to the observer builder. If the registry has no
+`Config` service, they use the root of the supplied configuration, or an empty
+configuration if you supplied none.
 
 Further, you can suppress one or more health checks by setting the configuration
 item `server.features.observe.observers.health.exclude` to a comma-separated
 list of the health check names you want to exclude. The same table lists the
 name names for the built-in health checks.
+
+### Checks with the same path
+
+If several checks return the same `HealthCheck.path()`, the individual check
+endpoint uses the first matching check. The aggregate endpoint still runs all
+the checks.
+
+A directly built `HealthObserver` orders Java `ServiceLoader` providers by
+runtime weight, highest first. Providers with equal weights follow the service
+registry’s order, which can differ from Java’s discovery order. If two such
+providers supply checks for the same path, give the preferred provider a
+higher weight using `Weighted.weight()` or `@Weight`.
 
 ## Examples
 
