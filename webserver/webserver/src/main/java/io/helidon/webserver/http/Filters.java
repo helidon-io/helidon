@@ -30,6 +30,7 @@ import io.helidon.http.Status;
 import io.helidon.webserver.ConnectionContext;
 import io.helidon.webserver.ServerLifecycle;
 import io.helidon.webserver.WebServer;
+import io.helidon.webserver.http.RoutingResponse.HandlerOutcome;
 
 /**
  * Handler of HTTP filters.
@@ -85,17 +86,23 @@ public final class Filters implements ServerLifecycle {
     public void filter(ConnectionContext ctx, RoutingRequest request, RoutingResponse response, Callable<Void> routingExecutor) {
         if (noFilters) {
             errorHandlers.runWithErrorHandling(ctx, request, response, routingExecutor);
+            response.handlerReturned(HandlerOutcome.RESPONSE_HANDLED);
             return;
         }
 
-        FilterChain chain = new FilterChainImpl(ctx, errorHandlers, filters, request, response, routingExecutor);
+        var chain = new FilterChainImpl(ctx, errorHandlers, filters, request, response, routingExecutor);
         request.path(new FilterRoutedPath(request.prologue().uriPath()));
-        errorHandlers.runWithErrorHandling(ctx, request, response, () -> executeFilters(chain));
-    }
-
-    private Void executeFilters(FilterChain chain) {
-        chain.proceed();
-        return null;
+        try {
+            chain.proceed();
+            if (response.hasEntity()) {
+                response.commit();
+            }
+        } catch (Throwable e) {
+            if (e == chain.errorHandlingFailure) {
+                throw e;
+            }
+            errorHandlers.handleFailure(ctx, request, response, e);
+        }
     }
 
     private static final class FilterChainImpl implements FilterChain {
@@ -105,6 +112,7 @@ public final class Filters implements ServerLifecycle {
         private final Callable<Void> routingExecutor;
         private final RoutingRequest request;
         private final RoutingResponse response;
+        private Throwable errorHandlingFailure;
 
         private FilterChainImpl(ConnectionContext ctx,
                                 ErrorHandlers errorHandlers,
@@ -129,8 +137,26 @@ public final class Filters implements ServerLifecycle {
                 var filter = filters.next();
 
                 FilterProceeder proceeder = new FilterProceeder(this);
-                filter.filter(proceeder, request, response);
-                if (!proceeder.proceeded && !response.isSent()) {
+                try {
+                    filter.filter(proceeder, request, response);
+                } catch (HttpException e) {
+                    // Only dispatch exceptions thrown by this filter. Its downstream chain has its own error handling.
+                    if (e == proceeder.failure) {
+                        throw e;
+                    }
+                    try {
+                        errorHandlers.handleFailure(ctx, request, response, e);
+                        response.handlerReturned(HandlerOutcome.FILTER_ERROR_HANDLED);
+                    } catch (Throwable failure) {
+                        errorHandlingFailure = failure;
+                        throw failure;
+                    }
+                    return;
+                }
+                if (proceeder.proceeded) {
+                    return;
+                }
+                if (!response.isSent()) {
                     ctx.log(LOGGER,
                             System.Logger.Level.WARNING,
                             "A filter neither called proceed() on the filter chain, nor sent a response, nor threw an "
@@ -141,7 +167,12 @@ public final class Filters implements ServerLifecycle {
                                             Status.INTERNAL_SERVER_ERROR_500);
                 }
             } else {
-                errorHandlers.runWithErrorHandling(ctx, request, response, routingExecutor);
+                try {
+                    errorHandlers.runWithErrorHandling(ctx, request, response, routingExecutor);
+                } catch (Throwable failure) {
+                    errorHandlingFailure = failure;
+                    throw failure;
+                }
                 if (!response.isSent()) {
                     // intentionally not using InternalServerException, as we do not have a cause
                     throw new HttpException("Routing finished but response was not sent. Helidon WebServer does not support "
@@ -149,12 +180,14 @@ public final class Filters implements ServerLifecycle {
                                             Status.INTERNAL_SERVER_ERROR_500);
                 }
             }
+            response.handlerReturned(HandlerOutcome.RESPONSE_HANDLED);
         }
     }
 
     private static class FilterProceeder implements FilterChain {
         private final FilterChain realChain;
         private boolean proceeded;
+        private HttpException failure;
 
         FilterProceeder(FilterChain realChain) {
             this.realChain = realChain;
@@ -163,7 +196,12 @@ public final class Filters implements ServerLifecycle {
         @Override
         public void proceed() {
             proceeded = true;
-            realChain.proceed();
+            try {
+                realChain.proceed();
+            } catch (HttpException e) {
+                failure = e;
+                throw e;
+            }
         }
     }
 

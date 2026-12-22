@@ -80,9 +80,35 @@ class OpenTelemetryTracingSemanticConventionsProviderTest {
     }
 
     @Test
+    void handledServerErrorRetainsStatusAndExceptionType() {
+        var request = request(Method.GET, new IllegalStateException("Request failed"));
+        var span = exportSpan(request, Status.SERVICE_UNAVAILABLE_503, null);
+
+        assertAll(
+                () -> assertThat("HTTP status", span.getAttributes().get(AttributeKey.longKey("http.response.status_code")),
+                                 is(503L)),
+                () -> assertThat("Error type", span.getAttributes().get(AttributeKey.stringKey("error.type")),
+                                 is(IllegalStateException.class.getName())),
+                () -> assertThat("Span status", span.getStatus().getStatusCode(), is(StatusCode.ERROR)),
+                () -> assertThat("Exception events", span.getEvents(), hasSize(0)));
+    }
+
+    @Test
+    void handledClientErrorRetainsStatusWithoutExceptionType() {
+        var request = request(Method.GET, new IllegalStateException("Mapped to a client error"));
+        var span = exportSpan(request, Status.NOT_FOUND_404, null);
+
+        assertAll(
+                () -> assertThat("HTTP status", span.getAttributes().get(AttributeKey.longKey("http.response.status_code")),
+                                 is(404L)),
+                () -> assertThat("Error type", span.getAttributes().get(AttributeKey.stringKey("error.type")), nullValue()),
+                () -> assertThat("Span status", span.getStatus().getStatusCode(), is(StatusCode.UNSET)));
+    }
+
+    @Test
     void exportsNumericPortAndPreservesExceptionAttributes() {
         var failure = new IllegalStateException("Request failed");
-        var span = exportSpan(Status.SERVICE_UNAVAILABLE_503, failure);
+        var span = exportSpan(request(), Status.SERVICE_UNAVAILABLE_503, failure);
 
         assertAll(
                 () -> assertThat("Server port", span.getAttributes().get(AttributeKey.longKey("server.port")), is(8080L)),
@@ -121,7 +147,7 @@ class OpenTelemetryTracingSemanticConventionsProviderTest {
     @Test
     void unknownMethodUsesOtherAndPreservesOriginal() {
         for (String method : new String[] {"get", "GeT", "CUSTOM"}) {
-            var request = request(Method.create(method));
+            var request = request(Method.create(method), null);
             TracingSemanticConventions conventions = new OpenTelemetryTracingSemanticConventionsProvider()
                     .create(SpanTracingConfig.ENABLED, "", request, null);
             var spanBuilder = new RecordingSpanBuilder();
@@ -136,10 +162,10 @@ class OpenTelemetryTracingSemanticConventionsProviderTest {
     }
 
     private static RoutingRequest request() {
-        return request(Method.GET);
+        return request(Method.GET, null);
     }
 
-    private static RoutingRequest request(Method requestMethod) {
+    private static RoutingRequest request(Method requestMethod, Throwable lastException) {
         var uriInfo = UriInfo.builder()
                 .scheme("http")
                 .host("helidon.example")
@@ -161,6 +187,7 @@ class OpenTelemetryTracingSemanticConventionsProviderTest {
                 case "headers" -> headers;
                 case "localPeer" -> peerInfo;
                 case "matchingPattern" -> Optional.of("/greet");
+                case "lastException" -> Optional.ofNullable(lastException);
                 default -> throw new UnsupportedOperationException(method.getName());
                 });
     }
@@ -195,7 +222,7 @@ class OpenTelemetryTracingSemanticConventionsProviderTest {
     }
 
     private static void assertResponseAttributes(Status status) {
-        var span = exportSpan(status, null);
+        var span = exportSpan(request(), status, null);
         var attributes = span.getAttributes();
 
         assertAll(
@@ -213,7 +240,7 @@ class OpenTelemetryTracingSemanticConventionsProviderTest {
                 () -> assertThat("Error type", attributes.get(AttributeKey.stringKey("error.type")), nullValue()));
     }
 
-    private static SpanData exportSpan(Status status, Exception failure) {
+    private static SpanData exportSpan(RoutingRequest request, Status status, Exception failure) {
         var exporter = new RecordingSpanExporter();
         try (var tracerProvider = SdkTracerProvider.builder()
                 .addSpanProcessor(SimpleSpanProcessor.create(exporter))
@@ -228,7 +255,7 @@ class OpenTelemetryTracingSemanticConventionsProviderTest {
                     default -> throw new UnsupportedOperationException(method.getName());
                     });
             var conventions = new OpenTelemetryTracingSemanticConventionsProvider()
-                    .create(SpanTracingConfig.ENABLED, "", request(), response);
+                    .create(SpanTracingConfig.ENABLED, "", request, response);
             var span = tracer.spanBuilder(conventions.spanName()).update(conventions::beforeStart).start();
             if (failure == null) {
                 conventions.beforeEnd(span);

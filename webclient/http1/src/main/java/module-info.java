@@ -27,6 +27,7 @@ import io.helidon.common.features.api.HelidonFlavor;
 module io.helidon.webclient.http1 {
 
     requires io.helidon.common;
+    requires io.helidon.common.task;
     requires io.helidon.builder.api; // @Builder - interfaces are a runtime dependency
 
     requires static io.helidon.common.features.api;

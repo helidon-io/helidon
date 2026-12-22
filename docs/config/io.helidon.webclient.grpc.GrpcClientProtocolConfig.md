@@ -39,7 +39,7 @@ Configuration of a gRPC client
 <td>
 <code>PT1S</code>
 </td>
-<td>When data has been received from the server but not yet requested by the client (i.e., listener), the implementation will wait for this duration before signaling an error</td>
+<td>How long a streaming call waits for demand when a response message after the first is ready for delivery</td>
 </tr>
 <tr>
 <td>
@@ -51,7 +51,7 @@ Configuration of a gRPC client
 <td>
 <code>false</code>
 </td>
-<td>Whether to continue retrying after a poll wait timeout expired or not</td>
+<td>Whether to abort the call when a poll times out, except for streaming polls that start before the client requests its first response message</td>
 </tr>
 <tr>
 <td>

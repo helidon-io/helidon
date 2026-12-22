@@ -200,6 +200,40 @@ class GrpcBaseClientCallTest {
     }
 
     @Test
+    void streamingCallWaitsForDemandBeforeAssemblingFirstMessage() {
+        GrpcClient client = grpcClient();
+        // The payload alone exceeds the default HTTP/2 stream window of 65,535 bytes.
+        String fragment = "a".repeat(16_384);
+        String message = fragment.repeat(4);
+        var stream = new ScriptedGrpcClientStream((GrpcClientImpl) client,
+                                                   dataFrame(BufferData.create(grpcPrefix(message.length()))),
+                                                   dataFrame(BufferData.create(fragment)),
+                                                   dataFrame(BufferData.create(fragment)),
+                                                   dataFrame(BufferData.create(fragment)),
+                                                   dataFrame(BufferData.create(fragment), true));
+        var call = new GrpcClientCall<String, String>((GrpcChannel) client.channel(),
+                                                      stringDescriptor(MethodDescriptor.MethodType.BIDI_STREAMING),
+                                                      CallOptions.DEFAULT) {
+            @Override
+            GrpcClientStream clientStream() {
+                return stream;
+            }
+        };
+
+        BufferData beforeDemand = call.readGrpcFrame();
+        assertThat("only the first DATA frame should be read before demand", stream.readCount(), is(1));
+        assertThat(beforeDemand, nullValue());
+        call.request(0);
+        assertThat(call.readGrpcFrame(), nullValue());
+        assertThat("zero demand must leave the first frame pending", stream.readCount(), is(1));
+
+        call.request(1);
+        assertThat(call.toResponse(call.readGrpcFrame()), is(message));
+        assertThat(stream.readCount(), is(5));
+        assertThat(call.hasResponseData(), is(false));
+    }
+
+    @Test
     void clientCallRejectsIncompleteFrameAfterRemoteClose() {
         byte[] message = grpcData("one").readBytes();
         BufferData partialPrefix = BufferData.create(Arrays.copyOfRange(message, 0, 2));
@@ -573,13 +607,13 @@ class GrpcBaseClientCallTest {
     }
 
     private static final class ScriptedGrpcClientStream extends GrpcClientStream {
-        private final Http2FrameData data;
+        private final Http2FrameData[] frames;
         private final CompletableFuture<Headers> trailers = new CompletableFuture<>();
         private final AtomicInteger readCount = new AtomicInteger();
         private Http2StreamState streamState = Http2StreamState.OPEN;
 
-        private ScriptedGrpcClientStream(GrpcClientImpl client, Http2FrameData data) {
-            this((Http2ClientImpl) client.http2Client(), data);
+        private ScriptedGrpcClientStream(GrpcClientImpl client, Http2FrameData... frames) {
+            this((Http2ClientImpl) client.http2Client(), frames);
         }
 
         private ScriptedGrpcClientStream(GrpcClientImpl client, Http2FrameData data, Headers trailers) {
@@ -587,7 +621,7 @@ class GrpcBaseClientCallTest {
             this.trailers.complete(trailers);
         }
 
-        private ScriptedGrpcClientStream(Http2ClientImpl http2Client, Http2FrameData data) {
+        private ScriptedGrpcClientStream(Http2ClientImpl http2Client, Http2FrameData... frames) {
             super(null,
                   Http2Settings.create(),
                   null,
@@ -610,24 +644,24 @@ class GrpcBaseClientCallTest {
                   http2Client.prototype(),
                   LockingStreamIdSequence.create(),
                   http2Client);
-            this.data = data;
+            this.frames = frames;
         }
 
         @Override
         public Http2FrameData readOne(Duration pollTimeout) {
-            return switch (readCount.incrementAndGet()) {
-            case 1 -> {
+            int index = readCount.getAndIncrement();
+            if (index < frames.length) {
+                Http2FrameData data = frames[index];
                 if (data.header().flags(Http2FrameTypes.DATA).endOfStream()) {
                     streamState = Http2StreamState.HALF_CLOSED_REMOTE;
                 }
-                yield data;
+                return data;
             }
-            case 2, 3 -> {
-                streamState = Http2StreamState.HALF_CLOSED_REMOTE;
-                yield null;
+            if (index >= frames.length + 2) {
+                throw new AssertionError("Unexpected extra stream read");
             }
-            default -> throw new AssertionError("Unexpected extra stream read");
-            };
+            streamState = Http2StreamState.HALF_CLOSED_REMOTE;
+            return null;
         }
 
         @Override

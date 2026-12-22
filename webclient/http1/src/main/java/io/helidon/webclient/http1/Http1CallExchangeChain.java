@@ -129,7 +129,7 @@ final class Http1CallExchangeChain extends Http1CallChainBase {
             try {
                 while (head == null) {
                     statusRead = false;
-                    Status status = readResponseStatus(exchangeConnection, exchangeConnection.reader(), false);
+                    Status status = readContinueStatus(exchangeConnection, exchangeConnection.reader());
                     statusRead = true;
                     var responseHeaders = readResponseHeaders(exchangeConnection, exchangeConnection.reader());
                     if (!isPreContinueInterimResponse(status)) {

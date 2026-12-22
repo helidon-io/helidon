@@ -820,7 +820,9 @@ class ConnectionStreamTest {
 
     private static final class NoOpResetTracker implements Http2ServerStream.LocallyResetStreamTracker {
         @Override
-        public void add(int streamId, Http2ServerStream.LocallyResetStreamState streamState) {
+        public void add(int streamId,
+                        Http2ServerStream.LocallyResetStreamState streamState,
+                        Http2ServerStream.ResetReason reason) {
         }
 
         @Override

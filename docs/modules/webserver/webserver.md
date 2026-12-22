@@ -737,6 +737,13 @@ Each `Handler` has two parameters. `ServerRequest` and `ServerResponse`.
   headers and entity.
 - Response provides an ability to set response code, headers, and entity.
 
+An HTTP/2 handler can send its response before reading the entire request body.
+For an ordinary route response, the client can finish the upload, subject to
+the listener's payload limit. If a filter throws an HTTP exception or the
+listener rejects the request at its concurrency limit, WebServer asks the
+client to stop an unfinished upload once routing finishes and the error
+response has been sent. Other streams can continue using the connection.
+
 Status and headers configured on `ServerResponse` are mutable response metadata.
 Configure them before calling `send()` or `outputStream()` when they should
 apply to the response emitted by the route. Once configured, this metadata
@@ -1069,8 +1076,29 @@ As with the standard handlers, the error handler must either
   });
   ```
 
-Exceptions thrown from error handlers are not error handled, and will end up in
-an `InternalServerError`.
+An error handler may throw an `HttpException` to map the original failure to a different
+HTTP status and response headers. This handler returns 404 and preserves the original
+`ForbiddenException` as the cause of the replacement:
+
+```java
+routing.error(ForbiddenException.class, (req, res, original) -> {
+    throw new NotFoundException("Not found", original);
+});
+```
+
+WebServer applies default error handling to the replacement without invoking
+another registered error handler. In this example, the direct handler
+receives an empty string by default.
+With `error-handling.include-entity` enabled, it receives `"Not found"`.
+
+If the error handler throws a `BadRequestException`, WebServer delegates the
+400 response to the transport. An enclosing filter's `finally` block can run
+before the transport writes the response. With `error-handling.include-entity`
+disabled, the HTTP/1.1 and HTTP/2 direct handlers receive `null` as the message.
+
+Rethrowing the original exception uses default error handling for that
+exception. A `CloseConnectionException` propagates
+to the transport. Other exceptions from the error handler fall back to the original failure.
 
 ### Default Error Handling
 

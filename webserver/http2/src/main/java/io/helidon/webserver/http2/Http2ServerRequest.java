@@ -74,6 +74,7 @@ class Http2ServerRequest implements RoutingRequest {
     private RoutedPath path;
     private WritableHeaders<?> writable;
     private Context context;
+    private Throwable lastException;
     // preparation for continue support in HTTP/2
     private boolean continueSent;
     private boolean streamFilterRegistered;
@@ -235,6 +236,16 @@ class Http2ServerRequest implements RoutingRequest {
     public RoutingRequest prologue(HttpPrologue newPrologue) {
         this.prologue = newPrologue;
         return this;
+    }
+
+    @Override
+    public Optional<Throwable> lastException() {
+        return Optional.ofNullable(lastException);
+    }
+
+    @Override
+    public void lastException(Throwable exception) {
+        this.lastException = exception;
     }
 
     @Override

@@ -95,11 +95,10 @@ The CORS feature works as follows:
 - it registers a filter that handles both pre-flight `OPTIONS` requests and
   regular requests, the ordering is handled through its weight - by default it
   is always executed before routing and filters registered in routing
-- it registers a low weight route for `OPTIONS` method, to ensure we return a
-  non-`404` response for pre-flight requests
-- if a pre-flight request comes to the webserver, the filter will check CORS
-  against the configured path configurations, and configure the correct response
-  headers
+- when a configured path permits a pre-flight request, the filter sends `200 OK`
+  with the CORS response headers before invoking application filters or routes
+- when no path configuration matches a pre-flight request, routing can handle it.
+  The feature registers a low-weight `OPTIONS` route as a fallback
 - if a request comes to the webserver that is not pre-flight, and it is a CORS
   request, the filter will validate the request can be executed, and adds
   appropriate headers to the response, OR it terminates the request as forbidden

@@ -1275,8 +1275,10 @@ public class Http2ClientConnection {
             validateKnownAbandonedClientStream(streamId, Http2FrameType.RST_STREAM);
             logDroppedFrame(Http2FrameType.RST_STREAM, streamId);
         } else {
-            stream.remoteReset(rstStream.errorCode());
-            stream.rstStream(rstStream);
+            if (!stream.stopRequestAfterCompletedResponse(rstStream.errorCode())) {
+                stream.remoteReset(rstStream.errorCode());
+                stream.rstStream(rstStream);
+            }
         }
     }
 

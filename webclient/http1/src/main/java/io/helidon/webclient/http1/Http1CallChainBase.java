@@ -477,47 +477,35 @@ abstract class Http1CallChainBase implements WebClientService.TransportChain {
     }
 
     ResponseHead readResponseHead(ClientConnection connection, DataReader reader) {
-        return readResponseHead(connection, reader, Http1CallChainBase::isInterimResponse);
-    }
-
-    ResponseHead readResponseHead(ClientConnection connection, DataReader reader, Predicate<Status> skippedResponse) {
-        return readResponseHead(connection, reader, skippedResponse, true);
+        return readResponseHead(connection, reader, _ -> true);
     }
 
     ResponseHead readResponseHead(ClientConnection connection,
                                   DataReader reader,
-                                  Predicate<Status> skippedResponse,
-                                  boolean closeOnReadFailure) {
+                                  Predicate<RuntimeException> closeOnStatusFailure) {
         while (true) {
-            Status responseStatus = readResponseStatus(connection, reader, closeOnReadFailure);
+            Status responseStatus = readResponseStatus(connection, reader, closeOnStatusFailure);
             ClientResponseHeaders responseHeaders = readResponseHeaders(connection, reader);
 
-            if (!skippedResponse.test(responseStatus)) {
+            if (!isInterimResponse(responseStatus)) {
                 return new ResponseHead(responseStatus, responseHeaders);
             }
         }
     }
 
-    Status readResponseStatus(ClientConnection connection, DataReader reader, boolean closeOnReadFailure) {
-        Status responseStatus;
-        try {
-            responseStatus = Http1StatusParser.readStatus(reader, protocolConfig.maxStatusLineLength());
-        } catch (RuntimeException e) {
-            if (closeOnReadFailure || !(e instanceof UncheckedIOException)) {
-                if (transportObservation != null) {
-                    transportObservation.fail(e);
-                }
-                // A connection cannot be reused after a malformed status or a normal response read failure.
-                try {
-                    connection.closeResource();
-                } catch (Exception ex) {
-                    e.addSuppressed(ex);
-                }
-            }
-            throw e;
+    Status readContinueStatus(ClientConnection connection, DataReader reader) {
+        return readResponseStatus(connection, reader, failure -> !(failure instanceof UncheckedIOException));
+    }
+
+    void failAndClose(ClientConnection connection, RuntimeException failure) {
+        if (transportObservation != null) {
+            transportObservation.fail(failure);
         }
-        recvListener.status(connection.helidonSocket(), responseStatus);
-        return responseStatus;
+        try {
+            connection.closeResource();
+        } catch (Exception ex) {
+            failure.addSuppressed(ex);
+        }
     }
 
     ClientResponseHeaders readResponseHeaders(ClientConnection connection, DataReader reader) {
@@ -711,6 +699,22 @@ abstract class Http1CallChainBase implements WebClientService.TransportChain {
         String rawFragment = fragment.rawValue();
         int fragmentLength = requestTarget.endsWith(rawFragment) ? rawFragment.length() : fragment.value().length();
         return requestTarget.substring(0, requestTarget.length() - fragmentLength - 1);
+    }
+
+    private Status readResponseStatus(ClientConnection connection,
+                                      DataReader reader,
+                                      Predicate<RuntimeException> closeOnStatusFailure) {
+        Status responseStatus;
+        try {
+            responseStatus = Http1StatusParser.readStatus(reader, protocolConfig.maxStatusLineLength());
+        } catch (RuntimeException e) {
+            if (closeOnStatusFailure.test(e)) {
+                failAndClose(connection, e);
+            }
+            throw e;
+        }
+        recvListener.status(connection.helidonSocket(), responseStatus);
+        return responseStatus;
     }
 
     private WebClientProtocolResponse takeProtocolResponse() {

@@ -47,6 +47,8 @@ import java.util.concurrent.ArrayBlockingQueue;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CompletionException;
 import java.util.concurrent.CompletionStage;
+import java.util.concurrent.CopyOnWriteArrayList;
+import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
@@ -69,6 +71,7 @@ import io.helidon.common.buffers.DataWriter;
 import io.helidon.common.socket.HelidonSocket;
 import io.helidon.common.socket.PeerInfo;
 import io.helidon.common.socket.SocketContext;
+import io.helidon.common.socket.SocketWriter;
 import io.helidon.config.Config;
 import io.helidon.config.ConfigSources;
 import io.helidon.http.ClientRequestHeaders;
@@ -80,6 +83,13 @@ import io.helidon.http.HeaderValues;
 import io.helidon.http.Headers;
 import io.helidon.http.Http1HeadersParser;
 import io.helidon.http.HttpLogConfig;
+import io.helidon.http.HttpTransportObserver;
+import io.helidon.http.HttpTransportObserver.ConnectionObservation;
+import io.helidon.http.HttpTransportObserver.ConnectionOutcome;
+import io.helidon.http.HttpTransportObserver.Direction;
+import io.helidon.http.HttpTransportObserver.HandshakeObservation;
+import io.helidon.http.HttpTransportObserver.Initiator;
+import io.helidon.http.HttpTransportObserver.StreamObservation;
 import io.helidon.http.Method;
 import io.helidon.http.Status;
 import io.helidon.http.WritableHeaders;
@@ -100,6 +110,7 @@ import io.helidon.webclient.api.ClientUri;
 import io.helidon.webclient.api.HttpClientConfig;
 import io.helidon.webclient.api.HttpClientRequest;
 import io.helidon.webclient.api.HttpClientResponse;
+import io.helidon.webclient.api.HttpTransportObserverSupport.ConnectionObservationContext;
 import io.helidon.webclient.api.Proxy;
 import io.helidon.webclient.api.WebClient;
 import io.helidon.webclient.api.WebClientServiceResponse;
@@ -1574,6 +1585,130 @@ class Http1ClientTest {
         assertThat(response.entity().as(String.class), is("OK"));
     }
 
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void uploadFailureAfterContinueReturnsBufferedRejection(boolean fixedLength) {
+        var connection = new FailedUploadConnection("HTTP/1.1 100 Continue\r\n\r\n"
+                                                           + "HTTP/1.1 413 Content Too Large\r\nContent-Length: 4\r\n\r\nstop");
+        Http1ClientRequest request = connection.upload();
+        if (fixedLength) {
+            request.header(HeaderNames.CONTENT_LENGTH, "16384");
+        }
+        try (var response = request.outputStream(output -> {
+            try (output) {
+                output.write(new byte[16384]);
+            }
+        })) {
+            assertThat(response.status().code(), is(413));
+            assertThat(response.entity().as(String.class), is("stop"));
+        }
+        assertThat(connection.closeCount(), is(1));
+        assertThat(connection.releaseCount(), is(0));
+    }
+
+    @Test
+    void uploadFailureAfterContinueReturnsSplitRejectionOnClose() {
+        var connection = new FailedUploadConnection("HTTP/1.1 100 Continue\r\n\r\n",
+                                                    "HTTP/1.1 103 Early Hints\r\n\r\nHTTP/1.1 503 Service Unavailable\r\n",
+                                                    "Content-Length: 4\r\n\r\nstop");
+        var request = connection.upload().readTimeout(Duration.ofSeconds(3));
+        try (var response = request.outputStream(OutputStream::close)) {
+            assertThat(response.status(), is(Status.SERVICE_UNAVAILABLE_503));
+            assertThat(response.entity().as(String.class), is("stop"));
+            assertThat(connection.timeout, is(Duration.ofSeconds(3)));
+        }
+        assertThat(connection.events, is(List.of("stream:COMPLETED", "close")));
+        assertThat(connection.closeCount(), is(1));
+        assertThat(connection.releaseCount(), is(0));
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"", "HTTP/1.1 403 Forbidden\r\n", "HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n",
+                            "HTTP/1.1 307 Temporary Redirect\r\nLocation: /retry\r\nContent-Length: 0\r\n\r\n"})
+    void uploadFailureAfterContinuePreservesWriteFailureWithoutRejection(String response) {
+        var connection = new FailedUploadConnection("HTTP/1.1 100 Continue\r\n\r\n" + response);
+        var failure = assertThrows(UncheckedIOException.class,
+                                   () -> connection.upload().outputStream(output -> output.write(1)));
+        assertThat(failure, sameInstance(connection.writeFailure));
+        assertThat(connection.releaseCount(), is(0));
+    }
+
+    @Test
+    void uploadFailureAfterContinuePreservesHandlerFailure() {
+        var connection = new FailedUploadConnection("HTTP/1.1 100 Continue\r\n\r\n"
+                                                           + "HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\n\r\n");
+        var handlerFailure = new UncheckedIOException(new IOException("Cannot read upload source"));
+        var failure = assertThrows(UncheckedIOException.class, () -> connection.upload().outputStream(output -> {
+            try (output) {
+                throw handlerFailure;
+            }
+        }));
+        assertThat(failure, sameInstance(handlerFailure));
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"", "HTTP/1.1 503 Service Unavailable\r\nContent-Length: "})
+    void uploadFailureAfterContinueStopsBlockedReadWithoutSocketTimeout(String partialHead) {
+        var connection = new FailedUploadConnection("HTTP/1.1 100 Continue\r\n\r\n" + partialHead);
+        connection.waitForClose = true;
+        // The recovery cap must expire before the test's safety timeout even with a long Continue timeout.
+        var request = connection.upload().readContinueTimeout(Duration.ofSeconds(30)).readTimeout(Duration.ZERO);
+
+        var failure = assertThrows(UncheckedIOException.class, () -> request.outputStream(OutputStream::close));
+
+        assertThat(failure, sameInstance(connection.writeFailure));
+        assertThat(connection.closed.getCount(), is(0L));
+        assertThat(connection.events, is(List.of("connection:TIMEOUT", "stream:ERROR", "close")));
+        assertThat(connection.releaseCount(), is(0));
+    }
+
+    @Test
+    void uploadFailureAfterContinueReportsReadFailureBeforeClose() {
+        var connection = new FailedUploadConnection("HTTP/1.1 100 Continue\r\n\r\n");
+        connection.readFailure = new UncheckedIOException(new IOException("Response read failed"));
+
+        var failure = assertThrows(UncheckedIOException.class,
+                                   () -> connection.upload().outputStream(OutputStream::close));
+
+        assertThat(failure, sameInstance(connection.writeFailure));
+        assertThat(failure.getSuppressed().length, is(1));
+        assertThat(failure.getSuppressed()[0], sameInstance(connection.readFailure));
+        assertThat(connection.events, is(List.of("connection:ERROR", "stream:ERROR", "close")));
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void uploadFailureAfterContinueDeadlineWinsConcurrentRead(boolean readFails) throws InterruptedException {
+        var connection = new FailedUploadConnection("HTTP/1.1 100 Continue\r\n\r\n",
+                                                    "HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\n\r\n");
+        connection.finishReadAtDeadline = true;
+        if (readFails) {
+            connection.readFailure = new UncheckedIOException(new IOException("Concurrent read failed"));
+        }
+        var request = connection.upload().readContinueTimeout(Duration.ofMillis(100)).readTimeout(Duration.ZERO);
+
+        var failure = assertThrows(UncheckedIOException.class, () -> request.outputStream(OutputStream::close));
+
+        assertThat(failure, sameInstance(connection.writeFailure));
+        assertThat(failure.getSuppressed().length, is(1));
+        Throwable timeout = failure.getSuppressed()[0];
+        assertThat(timeout.getCause(), instanceOf(SocketTimeoutException.class));
+        assertThat(timeout.getSuppressed().length, is(readFails ? 1 : 0));
+        if (readFails) {
+            assertThat(timeout.getSuppressed()[0], sameInstance(connection.readFailure));
+        }
+        assertThat(connection.events.contains("stream:ERROR"), is(true));
+        assertThat(connection.closed.await(5, TimeUnit.SECONDS), is(true));
+        assertThat(connection.events, is(List.of("connection:TIMEOUT", "stream:ERROR", "close")));
+    }
+
+    @Test
+    void continueTimeoutDoesNotEnableUploadRecovery() {
+        var connection = new FailedUploadConnection("", "HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\n\r\n");
+        var failure = assertThrows(UncheckedIOException.class, () -> connection.upload().outputStream(OutputStream::close));
+        assertThat(failure, sameInstance(connection.writeFailure));
+    }
+
     @Test
     void testExpectContinueHeaderTimeoutFailsRequest() {
         String rawContinueResponse = "HTTP/1.1 417 Expectation Failed\r\n";
@@ -2375,6 +2510,138 @@ class Http1ClientTest {
         @Override
         public ContentEncoder encoder() {
             return ContentEncoder.NO_OP;
+        }
+    }
+
+    private static final class FailedUploadConnection extends FakeHttp1ClientConnection
+            implements ConnectionObservationContext {
+        private final List<String> events = new CopyOnWriteArrayList<>();
+        private final CountDownLatch closed = new CountDownLatch(1);
+        private final CountDownLatch reportingTimeout = new CountDownLatch(1);
+        private final CountDownLatch readFinishing = new CountDownLatch(1);
+        private final UncheckedIOException writeFailure = new UncheckedIOException(new IOException("Upload stopped"));
+        private final DataReader reader;
+        private final DataWriter writer = SocketWriter.create(new FakeSocket() {
+            private int writes;
+
+            @Override
+            public void write(BufferData buffer) {
+                if (++writes == 2) {
+                    writeFailed = true;
+                    throw writeFailure;
+                }
+                if (writes > 2) {
+                    throw new UncheckedIOException(new IOException("Connection already closed"));
+                }
+                buffer.skip(buffer.available());
+            }
+        });
+
+        private Duration timeout;
+        private boolean waitForClose;
+        private boolean writeFailed;
+        private boolean finishReadAtDeadline;
+        private UncheckedIOException readFailure;
+
+        private FailedUploadConnection(String... chunks) {
+            var responses = List.of(chunks).iterator();
+            reader = DataReader.create(() -> {
+                if (writeFailed) {
+                    if (finishReadAtDeadline) {
+                        // Finish independently while timeout publication is in progress, without waiting for close.
+                        await("deadline must start reporting before the read finishes", reportingTimeout);
+                        readFinishing.countDown();
+                    }
+                    if (readFailure != null) {
+                        throw readFailure;
+                    }
+                }
+                if (!responses.hasNext() && waitForClose) {
+                    // Unix-domain sockets ignore readTimeout. Only closing the connection wakes this read.
+                    await("blocked recovery read must be cancelled", closed);
+                    throw new UncheckedIOException(new IOException("Connection closed"));
+                }
+                String chunk = responses.hasNext() ? responses.next() : "";
+                if (chunk.isEmpty()) {
+                    throw new UncheckedIOException(new SocketTimeoutException("Response timed out"));
+                }
+                return chunk.getBytes(StandardCharsets.US_ASCII);
+            });
+        }
+
+        @Override
+        public void closeResource() {
+            if (closed.getCount() != 0) {
+                events.add("close");
+            }
+            super.closeResource();
+            closed.countDown();
+        }
+
+        @Override
+        public void httpTransportObserver(HttpTransportObserver observer) {
+            throw new AssertionError("The supplied connection already has an observer");
+        }
+
+        @Override
+        public ConnectionObservation httpTransportObservation() {
+            return new ConnectionObservation() {
+                @Override
+                public HandshakeObservation handshakeStarted() {
+                    throw new AssertionError("Unexpected TLS handshake");
+                }
+
+                @Override
+                public void protocolSelected(String protocol) {
+                }
+
+                @Override
+                public StreamObservation streamOpened(Direction direction, Initiator initiator) {
+                    return outcome -> events.add("stream:" + outcome);
+                }
+
+                @Override
+                public void close(ConnectionOutcome outcome) {
+                    throw new AssertionError("The transport owns connection closure");
+                }
+            };
+        }
+
+        @Override
+        public void httpTransportOutcome(ConnectionOutcome outcome) {
+            if (outcome == ConnectionOutcome.TIMEOUT && finishReadAtDeadline) {
+                reportingTimeout.countDown();
+                await("reader must resume while the timeout is being reported", readFinishing);
+            }
+            events.add("connection:" + outcome);
+        }
+
+        @Override
+        public void readTimeout(Duration timeout) {
+            this.timeout = timeout;
+        }
+
+        @Override
+        public DataReader reader() {
+            return reader;
+        }
+
+        @Override
+        public DataWriter writer() {
+            return writer;
+        }
+
+        private static void await(String reason, CountDownLatch latch) {
+            try {
+                assertThat(reason, latch.await(5, TimeUnit.SECONDS), is(true));
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+                throw new AssertionError(e);
+            }
+        }
+
+        private Http1ClientRequest upload() {
+            return client.post("http://localhost:" + dummyPort + "/upload").connection(this).sendExpectContinue(true);
         }
     }
 

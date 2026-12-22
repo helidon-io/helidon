@@ -312,10 +312,17 @@ interface HttpClientConfigBlueprint extends HttpConfigBaseBlueprint {
     Optional<WebClientCookieManager> cookieManager();
 
     /**
-     * Socket 100-Continue read timeout. Default is 1 second.
-     * This read timeout is used when 100-Continue is sent by the client, before it sends an entity.
+     * How long to wait for a response to Expect: 100-continue and, for HTTP/1.1 output stream uploads,
+     * for a rejection after a transport failure.
+     * The default is one second. The first wait occurs before the client sends the request body.
+     * <p>
+     * The second wait applies only if a transport write or close fails after the server sends {@code 100 Continue}.
+     * The client waits for the final response headers for at most one second, subject to a shorter nonzero
+     * read timeout and a minimum of one millisecond. It returns a 4xx or 5xx response received in time
+     * or propagates the original failure.
      *
-     * @return read 100-Continue timeout duration
+     * @return the configured timeout
+     * @see io.helidon.webclient.api.ClientRequest#readContinueTimeout(java.time.Duration)
      */
     @Option.Configured
     @Option.Default("PT1S")

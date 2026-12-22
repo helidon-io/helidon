@@ -29,6 +29,7 @@ import io.helidon.http.http2.Http2Headers;
 import io.helidon.http.media.EntityWriter;
 import io.helidon.webclient.api.ClientUri;
 import io.helidon.webclient.api.HttpClientResponse;
+import io.helidon.webclient.api.RequestBodyStoppedException;
 import io.helidon.webclient.api.WebClientServiceRequest;
 import io.helidon.webclient.api.WebClientServiceResponse;
 
@@ -100,7 +101,7 @@ class Http2CallEntityChain extends Http2CallChainBase {
         if (entityBytes.length != 0) {
             try {
                 stream.writeData(BufferData.create(entityBytes), true);
-            } catch (Http2UploadResetException _) {
+            } catch (RequestBodyStoppedException _) {
                 // The peer stopped the upload after completing its response; return that response below.
             }
         }

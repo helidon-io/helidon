@@ -35,6 +35,7 @@ import io.helidon.webclient.api.ClientRequest;
 import io.helidon.webclient.api.ClientUri;
 import io.helidon.webclient.api.HttpClientConfig;
 import io.helidon.webclient.api.HttpClientResponse;
+import io.helidon.webclient.api.RequestBodyStoppedException;
 import io.helidon.webclient.api.WebClientServiceRequest;
 import io.helidon.webclient.api.WebClientServiceResponse;
 
@@ -90,7 +91,6 @@ class Http2CallOutputStreamChain extends Http2CallChainBase {
     protected WebClientServiceResponse doProceed(WebClientServiceRequest serviceRequest,
                                                  ClientRequestHeaders headers,
                                                  Http2ClientStream stream) {
-        boolean interrupted = false;
         ClientOutputStream outputStream = new ClientOutputStream(client,
                                                                  this,
                                                                  stream,
@@ -102,18 +102,17 @@ class Http2CallOutputStreamChain extends Http2CallChainBase {
                                                                  whenComplete());
         try {
             streamHandler.handle(outputStream);
+        } catch (RequestBodyStoppedException e) {
+            // A handler may also produce content using another request.
+            if (e != outputStream.stopped) {
+                throw e;
+            }
         } catch (IOException e) {
             throw new UncheckedIOException(e);
-        } catch (OutputStreamInterruptedException e) {
-            interrupted = true;
-        } catch (Http2UploadResetException _) {
-            // The output stream is closed, and the peer's completed response is available below.
         }
 
-        if (interrupted || outputStream.interrupted()) {
-            //If cos is marked as interrupted, we know that our interrupted exception has been thrown, but
-            //it was intercepted by the user OutputStreamHandler and not rethrown.
-            //This is a fallback mechanism to correctly handle such a situations.
+        if (outputStream.hasResponse()) {
+            // The handler may have caught the signal after we received an early response.
             redirectedResponse = outputStream.response;
             stream(outputStream.stream);
             WebClientServiceResponse serviceResponse = outputStream.serviceResponse();
@@ -326,7 +325,7 @@ class Http2CallOutputStreamChain extends Http2CallChainBase {
         private boolean hasEntity;
         private boolean noData = true;
         private boolean closed;
-        private boolean interrupted;
+        private RequestBodyStoppedException stopped;
         private int numberOfRedirects = 0;
         private final Http2ClientImpl client;
         private Http2ClientStream stream;
@@ -365,8 +364,8 @@ class Http2CallOutputStreamChain extends Http2CallChainBase {
 
         @Override
         public void write(byte[] b, int off, int len) throws IOException {
-            if (interrupted) {
-                //If this OS was interrupted, it becomes NOOP.
+            checkUploadStopped();
+            if (hasResponse()) {
                 return;
             } else if (closed) {
                 throw new IOException("Output stream already closed");
@@ -389,14 +388,14 @@ class Http2CallOutputStreamChain extends Http2CallChainBase {
 
         @Override
         public void close() throws IOException {
-            if (closed || interrupted) {
+            if (closed) {
                 return;
             }
             this.closed = true;
             if (noData) {
                 sendHeader();
             }
-            stream.writeData(TERMINATING, true);
+            writeData(TERMINATING, true);
             super.close();
         }
 
@@ -411,8 +410,8 @@ class Http2CallOutputStreamChain extends Http2CallChainBase {
             return closed;
         }
 
-        boolean interrupted() {
-            return interrupted;
+        boolean hasResponse() {
+            return response != null || serviceResponse != null;
         }
 
         boolean hasEntity() {
@@ -430,12 +429,32 @@ class Http2CallOutputStreamChain extends Http2CallChainBase {
                                               + ", but you are writing additional " + (bytesWritten - contentLength) + " "
                                               + "bytes");
             }
+            writeData(buffer, false);
+            checkUploadStopped();
+        }
+
+        private void writeData(BufferData buffer, boolean endOfStream) {
             try {
-                stream.writeData(buffer, false);
-            } catch (Http2UploadResetException e) {
+                stream.writeData(buffer, endOfStream);
+            } catch (RequestBodyStoppedException e) {
                 closed = true;
+                stopped = e;
                 throw e;
             }
+        }
+
+        private void checkUploadStopped() {
+            if (stream.requestStopped()) {
+                throw stopUpload();
+            }
+        }
+
+        private RequestBodyStoppedException stopUpload() {
+            if (stopped == null) {
+                closed = true;
+                stopped = RequestBodyStoppedException.create();
+            }
+            return stopped;
         }
 
         private void sendHeader() {
@@ -466,16 +485,13 @@ class Http2CallOutputStreamChain extends Http2CallChainBase {
                         checkRedirectHeaders(responseHeaders);
                         redirect(responseStatus, responseHeaders.httpHeaders());
                     } else {
-                        //OS changed its state to interrupted, that means other usage of this OS will result in NOOP actions.
-                        this.interrupted = true;
                         this.serviceResponse = createServiceResponse(request,
                                                                      clientConfig,
                                                                      stream,
                                                                      whenComplete,
                                                                      responseHeaders.status(),
                                                                      clientResponseHeaders);
-                        //we are not sending anything by this OS, we need to interrupt it.
-                        throw new OutputStreamInterruptedException();
+                        throw stopUpload();
                     }
                 }
             }
@@ -543,16 +559,8 @@ class Http2CallOutputStreamChain extends Http2CallChainBase {
                             redirectedUri = response.headers().get(HeaderNames.LOCATION).get();
                         }
                     } else {
-                        if (!sendEntity || sendEmptyEntity) {
-                            //OS changed its state to interrupted, that means other usage of this OS will result in NOOP actions.
-                            this.interrupted = true;
-                            this.response = response;
-                            //we are not sending anything by this OS, we need to interrupt it.
-                            throw new OutputStreamInterruptedException();
-                        }
-                        this.interrupted = true;
                         this.response = response;
-                        throw new OutputStreamInterruptedException();
+                        throw stopUpload();
                     }
                 } catch (StreamTimeoutException ignored) {
                     // We assume this is a timeout exception; if the socket got closed, the next read will throw the
@@ -565,8 +573,5 @@ class Http2CallOutputStreamChain extends Http2CallChainBase {
             }
             throw RedirectionProcessor.maxRedirectsReached(originalRequest.maxRedirects());
         }
-
     }
-
-
 }

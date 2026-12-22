@@ -74,7 +74,6 @@ import org.junit.jupiter.params.provider.ValueSource;
 
 import static org.hamcrest.MatcherAssert.assertThat;
 import static org.hamcrest.Matchers.hasSize;
-import static org.hamcrest.Matchers.instanceOf;
 import static org.hamcrest.Matchers.is;
 import static org.hamcrest.Matchers.not;
 import static org.hamcrest.Matchers.nullValue;
@@ -177,7 +176,7 @@ class Http2ClientWindowUpdateTest {
             Thread siblingWriter = Thread.ofVirtual().unstarted(heldWrite);
             BlockedWrite blockedWrite = test.writer.blockNextWrite(false);
             try {
-                awaitNativeCreditWait(uploader, stream.flowControl().outbound());
+                awaitNativeCreditWait(uploader, test.connection.flowControl().outbound());
                 siblingWriter.start();
                 assertThat(blockedWrite.entered.await(WAIT_TIMEOUT.toMillis(), TimeUnit.MILLISECONDS), is(true));
 
@@ -1591,9 +1590,7 @@ class Http2ClientWindowUpdateTest {
 
                 // The sibling response proves the peer RST was processed before either reader below runs.
                 assertThat(sibling.readHeaders(WAIT_TIMEOUT).status(), is(Status.OK_200));
-                Http2Exception uploadFailure = assertThrows(Http2Exception.class,
-                        () -> stream.writeData(BufferData.create("late upload"), true));
-                assertThat(uploadFailure, not(instanceOf(Http2UploadResetException.class)));
+                assertThrows(Http2Exception.class, () -> stream.writeData(BufferData.create("late upload"), true));
                 assertCompleteResponseWithTrailers(stream);
                 assertThat(blockedWrite.releaseWrite.getCount(), is(1L));
                 assertThat(heldWrite.isDone(), is(false));
@@ -2136,7 +2133,7 @@ class Http2ClientWindowUpdateTest {
                                   data);
     }
 
-    private static void awaitNativeCreditWait(Thread thread, FlowControl.Outbound outbound) throws InterruptedException {
+    static void awaitNativeCreditWait(Thread thread, WindowSize.Outbound outbound) throws InterruptedException {
         long deadline = System.nanoTime() + WAIT_TIMEOUT.toNanos();
         do {
             Thread.State state = thread.getState();
@@ -2153,7 +2150,7 @@ class Http2ClientWindowUpdateTest {
         throw new AssertionError("Upload did not enter native flow-control credit wait: " + thread.getState());
     }
 
-    private static void awaitBlocked(Thread thread) throws InterruptedException {
+    static void awaitBlocked(Thread thread) throws InterruptedException {
         long deadline = System.nanoTime() + WAIT_TIMEOUT.toNanos();
         Thread.State observedState = thread.getState();
         while (observedState != Thread.State.TIMED_WAITING

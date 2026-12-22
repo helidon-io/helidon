@@ -83,7 +83,6 @@ import org.junit.jupiter.params.provider.ValueSource;
 
 import static org.hamcrest.MatcherAssert.assertThat;
 import static org.hamcrest.Matchers.hasSize;
-import static org.hamcrest.Matchers.instanceOf;
 import static org.hamcrest.Matchers.is;
 import static org.hamcrest.Matchers.not;
 import static org.hamcrest.Matchers.nullValue;
@@ -215,6 +214,37 @@ class Http2ClientPeerResetTest {
         }
     }
 
+    @Test
+    void noErrorResetFailsPendingTrailersForIncompleteResponse() {
+        try (Fixture fixture = new Fixture()) {
+            Http2ClientStream stream = fixture.openStream();
+            fixture.queueResponseBeforeTrailers(stream);
+            CompletableFuture<Headers> trailers = stream.trailers();
+
+            fixture.receiveReset(stream, Http2ErrorCode.NO_ERROR);
+
+            Http2Exception bodyFailure = assertThrows(Http2Exception.class, () -> stream.readOne(WAIT_TIMEOUT));
+            assertThat(bodyFailure.code(), is(Http2ErrorCode.NO_ERROR));
+            ExecutionException trailersFailure = assertThrows(ExecutionException.class,
+                    () -> trailers.get(WAIT_TIMEOUT.toMillis(), TimeUnit.MILLISECONDS));
+            assertThat(trailersFailure.getCause(), sameInstance(bodyFailure));
+        }
+    }
+
+    @Test
+    void noErrorResetPreservesQueuedTrailersForCompleteResponse() throws Exception {
+        try (Fixture fixture = new Fixture()) {
+            Http2ClientStream stream = fixture.openStream();
+            fixture.queueResponseWithTrailers(stream);
+
+            fixture.receiveReset(stream, Http2ErrorCode.NO_ERROR);
+
+            assertBody(stream, "queued response");
+            Headers trailers = stream.trailers().get(WAIT_TIMEOUT.toMillis(), TimeUnit.MILLISECONDS);
+            assertThat(trailers.get(HeaderNames.create("x-check")).get(), is("done"));
+        }
+    }
+
     @ParameterizedTest
     @EnumSource(value = Http2ErrorCode.class, names = {"CANCEL", "REFUSED_STREAM"})
     void peerErrorResetFailsQueuedTrailersAfterRequestEnd(Http2ErrorCode errorCode) throws Exception {
@@ -331,7 +361,7 @@ class Http2ClientPeerResetTest {
     @ParameterizedTest
     @CsvSource({"true,NO_ERROR,false", "false,NO_ERROR,false", "true,CANCEL,false", "false,CANCEL,false",
                 "true,NO_ERROR,true", "false,NO_ERROR,true", "true,CANCEL,true", "false,CANCEL,true"})
-    void completedResponseBeforeFirstUploadDataPreservesOnlyNoErrorReset(boolean headersOnly,
+    void completedResponseBeforeFirstUploadDataPreservesCompatibleReset(boolean headersOnly,
                                                                          Http2ErrorCode errorCode,
                                                                          boolean outputStream) throws Exception {
         try (Fixture fixture = new Fixture();
@@ -346,7 +376,8 @@ class Http2ClientPeerResetTest {
                  assertThat(stream.streamState(), is(Http2StreamState.CLOSED));
                  fixture.writes.clear();
              })) {
-            if (errorCode == Http2ErrorCode.NO_ERROR) {
+            boolean preserveResponse = errorCode == Http2ErrorCode.NO_ERROR || headersOnly;
+            if (preserveResponse) {
                 WebClientServiceResponse response = call.proceed();
                 assertThat(response.status(), is(Status.UNSUPPORTED_MEDIA_TYPE_415));
                 if (headersOnly) {
@@ -360,7 +391,7 @@ class Http2ClientPeerResetTest {
                 assertThrows(Http2Exception.class, call::proceed);
             }
             assertThat(fixture.outcomes.getFirst(),
-                       is(List.of(errorCode == Http2ErrorCode.NO_ERROR ? StreamOutcome.COMPLETED : StreamOutcome.RESET)));
+                       is(List.of(preserveResponse ? StreamOutcome.COMPLETED : StreamOutcome.RESET)));
             fixture.assertNoTargetDataOrReset(call.stream);
         }
     }
@@ -399,8 +430,7 @@ class Http2ClientPeerResetTest {
                  fixture.receiveReset(stream, Http2ErrorCode.NO_ERROR);
                  fixture.writes.clear();
              })) {
-            Http2Exception failure = assertThrows(Http2Exception.class, call::proceed);
-            assertThat(failure, not(instanceOf(Http2UploadResetException.class)));
+            assertThrows(Http2Exception.class, call::proceed);
             fixture.assertNoTargetDataOrReset(call.stream);
         }
     }
@@ -532,7 +562,7 @@ class Http2ClientPeerResetTest {
             FutureTask<WebClientServiceResponse> upload = new FutureTask<>(call::proceed);
             Thread uploadThread = Thread.ofVirtual().start(upload);
             try {
-                await(fixture.creditWaitEntered);
+                Http2ClientWindowUpdateTest.awaitNativeCreditWait(uploadThread, fixture.connection.flowControl().outbound());
                 fixture.queueResponseWithTrailers(call.stream);
                 fixture.receiveReset(call.stream, Http2ErrorCode.NO_ERROR);
                 WebClientServiceResponse response = upload.get(WAIT_TIMEOUT.toMillis(), TimeUnit.MILLISECONDS);
@@ -725,12 +755,16 @@ class Http2ClientPeerResetTest {
             receive(new Http2RstStream(errorCode).toFrameData(null, stream.streamId(), Http2Flag.NoFlags.create()));
         }
 
-        private void queueResponseWithTrailers(Http2ClientStream stream) {
+        private void queueResponseBeforeTrailers(Http2ClientStream stream) {
             WritableHeaders<?> headers = WritableHeaders.create();
             headers.set(HeaderNames.TRAILER, "x-check");
             receive(headersFrame(stream.streamId(), Http2Headers.create(headers).status(Status.OK_200), false));
             assertThat(stream.readHeaders(WAIT_TIMEOUT).status(), is(Status.OK_200));
             receive(dataFrame(stream.streamId(), "queued response", false));
+        }
+
+        private void queueResponseWithTrailers(Http2ClientStream stream) {
+            queueResponseBeforeTrailers(stream);
             WritableHeaders<?> trailers = WritableHeaders.create();
             trailers.set(HeaderNames.create("x-check"), "done");
             receive(headersFrame(stream.streamId(), Http2Headers.create(trailers), true));

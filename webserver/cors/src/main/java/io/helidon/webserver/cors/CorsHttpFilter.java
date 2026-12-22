@@ -17,8 +17,6 @@
 package io.helidon.webserver.cors;
 
 import io.helidon.http.Method;
-import io.helidon.http.NotFoundException;
-import io.helidon.http.Status;
 import io.helidon.webserver.http.Filter;
 import io.helidon.webserver.http.FilterChain;
 import io.helidon.webserver.http.RoutingRequest;
@@ -35,36 +33,18 @@ class CorsHttpFilter implements Filter {
 
     @Override
     public void filter(FilterChain chain, RoutingRequest req, RoutingResponse res) {
-        if (req.prologue().method() == Method.OPTIONS) {
-            optionsMethod(chain, req, res);
-        } else {
-            nonOptionsMethod(chain, req, res);
+        boolean proceed = req.prologue().method() == Method.OPTIONS
+                ? validator.checkOptions(req, res)
+                : validator.checkNonOptions(req, res);
+        if (proceed) {
+            chain.proceed();
+        } else if (res.hasEntity()) {
+            res.commit();
         }
     }
 
     @Override
     public String toString() {
         return "CORS filter for " + socketName;
-    }
-
-    private void nonOptionsMethod(FilterChain chain, RoutingRequest req, RoutingResponse res) {
-        if (validator.checkNonOptions(req, res)) {
-            chain.proceed();
-        }
-    }
-
-    private void optionsMethod(FilterChain chain, RoutingRequest req, RoutingResponse res) {
-        if (validator.checkOptions(req, res)) {
-            try {
-                chain.proceed();
-            } catch (NotFoundException ignored) {
-                // assume user code (such as filter) has thrown this - ignore, as this still means we should return pre-flight
-                // in case of a pre-flight check that is not served by any endpoint, we must send the response to options request
-                if (CorsValidator.isPreflight(req)) {
-                    res.status(Status.OK_200)
-                            .send();
-                }
-            }
-        }
     }
 }

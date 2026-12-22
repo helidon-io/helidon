@@ -63,11 +63,12 @@ interface GrpcClientProtocolConfigBlueprint extends ProtocolConfig {
     Duration pollWaitTime();
 
     /**
-     * Whether to continue retrying after a poll wait timeout expired or not. If a read
-     * operation timeouts out and this flag is set to {@code false}, the event is logged
-     * and the client will retry. Otherwise, an exception is thrown.
+     * Whether to abort the call when a poll times out, except for streaming polls that start before
+     * the client requests its first response message.
+     * The client retries those polls even if it calls {@link io.grpc.ClientCall#request(int) request(n)}
+     * with {@code n > 0} during the poll. By default, the client retries all timed-out polls.
      *
-     * @return abort timeout flag
+     * @return whether a poll timeout can abort the call
      */
     @Option.Configured
     @Option.Default("false")
@@ -96,15 +97,13 @@ interface GrpcClientProtocolConfigBlueprint extends ProtocolConfig {
     int initBufferSize();
 
     /**
-     * When data has been received from the server but not yet requested by the client
-     * (i.e., listener), the implementation will wait for this duration before signaling
-     * an error. If data is requested and more data is still in the queue, this time
-     * wait restarts until the next request is received. If duration expires, a
-     * status of {@link io.grpc.Status#CANCELLED} is reported in the call to
+     * How long a streaming call waits for demand when a response message after the first is ready for delivery.
+     * This timeout does not apply while waiting for the first {@link io.grpc.ClientCall#request(int) request(n)}
+     * with {@code n > 0}.
+     * If the timeout expires, the client reports {@link io.grpc.Status#CANCELLED} to
      * {@link io.grpc.ClientCall.Listener#onClose(io.grpc.Status, io.grpc.Metadata)}.
      *
-     * @return duration to wait for the next data request from listener
-     * @see io.grpc.ClientCall#request(int)
+     * @return how long to wait for each subsequent request
      */
     @Option.Configured
     @Option.Default("PT1S")

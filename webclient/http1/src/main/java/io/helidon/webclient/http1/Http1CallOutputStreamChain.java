@@ -21,6 +21,7 @@ import java.io.OutputStream;
 import java.io.UncheckedIOException;
 import java.net.SocketTimeoutException;
 import java.nio.charset.StandardCharsets;
+import java.time.Duration;
 import java.util.Objects;
 import java.util.concurrent.CompletableFuture;
 import java.util.function.Supplier;
@@ -31,6 +32,7 @@ import io.helidon.common.buffers.DataReader;
 import io.helidon.common.buffers.DataWriter;
 import io.helidon.common.context.Contexts;
 import io.helidon.common.socket.SocketContext;
+import io.helidon.common.task.DeadlineGuard;
 import io.helidon.common.uri.UriFragment;
 import io.helidon.http.ClientRequestHeaders;
 import io.helidon.http.ClientResponseHeaders;
@@ -46,6 +48,8 @@ import io.helidon.webclient.api.WebClientServiceRequest;
 import io.helidon.webclient.api.WebClientServiceResponse;
 
 class Http1CallOutputStreamChain extends Http1CallChainBase {
+    private static final long MAX_REJECTION_WAIT_MILLIS = 1000;
+
     private final Http1ClientImpl http1Client;
     private final CompletableFuture<WebClientServiceRequest> whenSent;
     private final ClientRequest.OutputStreamHandler osHandler;
@@ -54,6 +58,7 @@ class Http1CallOutputStreamChain extends Http1CallChainBase {
 
     private boolean hasEntity;
     private boolean handlerInvoked;
+    private boolean rejectionTimedOut;
 
     Http1CallOutputStreamChain(Http1ClientImpl http1Client,
                                Http1ClientRequestImpl clientRequest,
@@ -79,6 +84,7 @@ class Http1CallOutputStreamChain extends Http1CallChainBase {
                                        BufferData writeBuffer) {
 
         handlerInvoked = false;
+        rejectionTimedOut = false;
         hasEntity = false;
         boolean expectAllowed = connection.allowExpectContinue()
                 && originalRequest().sendExpectContinue().orElse(http1Client.clientConfig().sendExpectContinue());
@@ -118,15 +124,9 @@ class Http1CallOutputStreamChain extends Http1CallChainBase {
             cos.sendPrologueAndHeader();
             ResponseHead responseHead = awaitContinue(connection, reader, writer);
             if (responseHead != null && responseHead.status().code() != Status.CONTINUE_100.code()) {
-                captureProtocolResponse(connection, responseHead.status(), responseHead.headers());
-                return createServiceResponse(http1Client,
-                                             serviceRequest,
-                                             Http1ClientResponseImpl.closeOnRelease(connection),
-                                             responseHead.status(),
-                                             responseHead.headers(),
-                                             whenComplete(),
-                                             transportObservation());
+                return earlyResponse(connection, serviceRequest, responseHead);
             }
+            cos.trackUploadFailure = responseHead != null && entityWriter == null;
         }
 
         handlerInvoked = true;
@@ -136,11 +136,39 @@ class Http1CallOutputStreamChain extends Http1CallChainBase {
             } else {
                 entityWriter.writeTo(cos);
             }
+            if (cos.writeFailure != null) {
+                throw cos.writeFailure;
+            }
+        } catch (UncheckedIOException e) {
+            // The producer can also throw an I/O failure while reading its source.
+            if (e != cos.writeFailure) {
+                throw e;
+            }
+            try {
+                ResponseHead head = readRejection(connection, reader);
+                Status.Family family = head.status().family();
+                if (family == Status.Family.CLIENT_ERROR || family == Status.Family.SERVER_ERROR) {
+                    return earlyResponse(connection, serviceRequest, head);
+                }
+            } catch (RuntimeException failure) {
+                if (failure != e) {
+                    e.addSuppressed(failure);
+                }
+            }
+            throw e;
         } catch (IOException e) {
             throw new UncheckedIOException(e);
         }
 
         return completeResponse(connection, serviceRequest, reader, cos);
+    }
+
+    @Override
+    void closeConnectionOnFailure(ClientConnection failedConnection) {
+        // The deadline action owns transport closure even if the reader finishes independently.
+        if (!rejectionTimedOut) {
+            super.closeConnectionOnFailure(failedConnection);
+        }
     }
 
     boolean hasEntity() {
@@ -199,6 +227,65 @@ class Http1CallOutputStreamChain extends Http1CallChainBase {
                                      transportObservation());
     }
 
+    private WebClientServiceResponse earlyResponse(ClientConnection connection,
+                                                   WebClientServiceRequest serviceRequest,
+                                                   ResponseHead head) {
+        captureProtocolResponse(connection, head.status(), head.headers());
+        return createServiceResponse(http1Client,
+                                     serviceRequest,
+                                     Http1ClientResponseImpl.closeOnRelease(connection),
+                                     head.status(),
+                                     head.headers(),
+                                     whenComplete(),
+                                     transportObservation());
+    }
+
+    private ResponseHead readRejection(ClientConnection connection, DataReader reader) {
+        Duration readTimeout = originalRequest().readTimeout();
+        long budget = Math.clamp(originalRequest().readContinueTimeout().toMillis(), 1, MAX_REJECTION_WAIT_MILLIS);
+        if (!readTimeout.isZero()) {
+            budget = Math.clamp(readTimeout.toMillis(), 1, budget);
+        }
+        // Bound the entire head, including interim responses, even on transports without a socket read timeout.
+        var observation = transportObservation();
+        var timeoutReported = new CompletableFuture<SocketTimeoutException>();
+        var guard = DeadlineGuard.create(Duration.ofMillis(budget), () -> {
+            var timeout = new SocketTimeoutException("Timed out reading the upload rejection");
+            try {
+                if (observation != null) {
+                    observation.fail(timeout);
+                }
+            } finally {
+                timeoutReported.complete(timeout);
+                connection.closeResource();
+            }
+        });
+        ResponseHead head = null;
+        RuntimeException readFailure = null;
+        try {
+            // Defer all failure handling until close decides whether the read or the deadline won.
+            head = readResponseHead(connection, reader, _ -> false);
+        } catch (RuntimeException e) {
+            readFailure = e;
+        } finally {
+            guard.close();
+        }
+        if (guard.timedOut()) {
+            rejectionTimedOut = true;
+            // The guard marks itself timed out before it runs the action. Wait only for observation, not socket close.
+            var failure = new UncheckedIOException(timeoutReported.join());
+            if (readFailure != null) {
+                failure.addSuppressed(readFailure);
+            }
+            throw failure;
+        }
+        if (readFailure != null) {
+            failAndClose(connection, readFailure);
+            throw readFailure;
+        }
+        return head;
+    }
+
     private ResponseHead awaitContinue(ClientConnection connection, DataReader reader, DataWriter writer) {
         try {
             writer.flush();
@@ -206,7 +293,7 @@ class Http1CallOutputStreamChain extends Http1CallChainBase {
             while (true) {
                 boolean statusRead = false;
                 try {
-                    Status responseStatus = readResponseStatus(connection, reader, false);
+                    Status responseStatus = readContinueStatus(connection, reader);
                     statusRead = true;
                     ClientResponseHeaders responseHeaders = readResponseHeaders(connection, reader);
                     if (!isPreContinueInterimResponse(responseStatus)) {
@@ -221,14 +308,7 @@ class Http1CallOutputStreamChain extends Http1CallChainBase {
                 }
             }
         } catch (UncheckedIOException e) {
-            if (transportObservation() != null) {
-                transportObservation().fail(e);
-            }
-            try {
-                connection.closeResource();
-            } catch (Exception ex) {
-                e.addSuppressed(ex);
-            }
+            failAndClose(connection, e);
             throw e;
         } finally {
             if (connection.isConnected()) {
@@ -302,6 +382,8 @@ class Http1CallOutputStreamChain extends Http1CallChainBase {
         private boolean noData = true;
         private boolean closed;
         private boolean headersSent;
+        private boolean trackUploadFailure;
+        private UncheckedIOException writeFailure;
 
         private ClientConnectionOutputStream(Http1CallOutputStreamChain callChain,
                                              ClientConnection connection,
@@ -336,7 +418,7 @@ class Http1CallOutputStreamChain extends Http1CallChainBase {
 
         @Override
         public void write(byte[] b, int off, int len) throws IOException {
-            if (closed) {
+            if (closed || writeFailure != null) {
                 throw new IOException("Output stream already closed");
             }
             if (len == 0) {
@@ -385,6 +467,9 @@ class Http1CallOutputStreamChain extends Http1CallChainBase {
                 return;
             }
             this.closed = true;
+            if (writeFailure != null) {
+                return;
+            }
             if (chunked) {
                 if (firstPacket != null) {
                     sendFirstChunk();
@@ -395,7 +480,7 @@ class Http1CallOutputStreamChain extends Http1CallChainBase {
 
                 sendListener.data(ctx, terminating);
 
-                writer.write(terminating);
+                writeBody(terminating);
             } else if (contentLength > 0) {
                 if (contentLength != bytesWritten) {
                     throw new IOException("Content length is set to " + contentLength
@@ -414,7 +499,14 @@ class Http1CallOutputStreamChain extends Http1CallChainBase {
                     writeContent(firstPacket);
                 }
             }
-            writer.close();
+            try {
+                writer.close();
+            } catch (UncheckedIOException e) {
+                if (trackUploadFailure) {
+                    writeFailure = e;
+                }
+                throw e;
+            }
             super.close();
         }
 
@@ -439,7 +531,7 @@ class Http1CallOutputStreamChain extends Http1CallChainBase {
             toWrite.write(Bytes.LF_BYTE);
 
             sendListener.data(ctx, toWrite);
-            writer.write(toWrite);
+            writeBody(toWrite);
         }
 
         private void writeContent(BufferData buffer) throws IOException {
@@ -451,7 +543,18 @@ class Http1CallOutputStreamChain extends Http1CallChainBase {
             }
 
             sendListener.data(ctx, buffer);
-            writer.write(buffer);
+            writeBody(buffer);
+        }
+
+        private void writeBody(BufferData buffer) {
+            try {
+                writer.write(buffer);
+            } catch (UncheckedIOException e) {
+                if (trackUploadFailure) {
+                    writeFailure = e;
+                }
+                throw e;
+            }
         }
 
         private void sendPrologueAndHeader() {
