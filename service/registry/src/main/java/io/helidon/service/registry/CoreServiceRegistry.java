@@ -26,6 +26,7 @@ import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
 import java.util.TreeSet;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.locks.Lock;
@@ -92,6 +93,7 @@ class CoreServiceRegistry implements ServiceRegistry, Scopes {
     // runtime fields (to obtain actual service instances)
     // service descriptor to its manager
     private final Map<ServiceInfo, ServiceManager<?>> servicesByDescriptor = new IdentityHashMap<>();
+    private final Set<ServiceInfo> replacedProviders = ConcurrentHashMap.newKeySet();
     private final ActivationRequest activationRequest;
 
     private final Bindings bindings;
@@ -249,7 +251,7 @@ class CoreServiceRegistry implements ServiceRegistry, Scopes {
     @Override
     public <T> Optional<T> get(ServiceInfo serviceInfo) {
         ServiceManager<?> serviceManager = servicesByDescriptor.get(serviceInfo);
-        if (serviceManager == null) {
+        if (serviceManager == null || isReplacedProvider(serviceInfo)) {
             return Optional.empty();
         }
         return (Optional<T>) new ServiceSupplies.ServiceSupplyOptional<>(Lookup.EMPTY, List.of(serviceManager(serviceInfo)))
@@ -442,6 +444,9 @@ class CoreServiceRegistry implements ServiceRegistry, Scopes {
                     .filter(lookup::matches)
                     .sorted(SERVICE_INFO_COMPARATOR)
                     .forEach(result::add);
+            if (!replacedProviders.isEmpty()) {
+                result.removeIf(this::isReplacedProvider);
+            }
             traceLookup(lookup, "from full table scan", result);
 
             if (result.isEmpty() && !lookup.qualifiers().isEmpty()) {
@@ -734,6 +739,27 @@ class CoreServiceRegistry implements ServiceRegistry, Scopes {
                                                                        provider,
                                                                        true,
                                                                        () -> activator));
+
+            // A JPMS factory can return the contract itself. Keep managers for in-flight lookups
+            // but prevent new lookups from activating the replaced siblings.
+            var registrations = servicesByContract.getOrDefault(contractType, List.of());
+            boolean replaced = false;
+            for (var registration : registrations) {
+                if (registration instanceof ServiceLoader__ServiceDescriptor sl
+                        && ServiceLoader__ServiceDescriptor.registrationOrder(sl) != 0
+                        && sl.serviceType().equals(contractType.type())) {
+                    replaced = true;
+                    if (sl != serviceInfo && sl.providerInterface().equals(contractType.type())) {
+                        replacedProviders.add(sl);
+                    }
+                }
+            }
+            if (replaced) {
+                servicesByContract.put(contractType, List.of(serviceInfo));
+            }
+        }
+        if (cacheEnabled) {
+            cache.clear();
         }
         // reset bindings, as build-time binding would ignore instances explicitly set
         bindings.forgetContract(contractType);
@@ -851,6 +877,10 @@ class CoreServiceRegistry implements ServiceRegistry, Scopes {
     void ensureInjectionPlans() {
         servicesByDescriptor.values()
                 .forEach(ServiceManager::ensureBindingPlan);
+    }
+
+    private boolean isReplacedProvider(ServiceInfo info) {
+        return info instanceof ServiceLoader__ServiceDescriptor && replacedProviders.contains(info);
     }
 
     private <T> void setContract(ResolvedType contractType,

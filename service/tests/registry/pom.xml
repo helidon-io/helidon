@@ -31,7 +31,8 @@
     <name>Helidon Service Tests Registry</name>
 
     <properties>
-        <helidon.services.skip>false</helidon.services.skip>
+        <!-- JPMS factory methods cannot be registered as class path providers. -->
+        <helidon.services.skip>true</helidon.services.skip>
     </properties>
 
     <dependencies>
@@ -68,6 +69,18 @@
 
     <build>
         <plugins>
+            <plugin>
+                <groupId>org.apache.maven.plugins</groupId>
+                <artifactId>maven-surefire-plugin</artifactId>
+                <configuration>
+                    <!-- Static provider methods require named modules. -->
+                    <useModulePath>true</useModulePath>
+                    <!-- The patched test module has separate main and test metadata manifests. -->
+                    <systemPropertyVariables>
+                        <io.helidon.metadata.mode>SCANNING</io.helidon.metadata.mode>
+                    </systemPropertyVariables>
+                </configuration>
+            </plugin>
             <plugin>
                 <groupId>org.apache.maven.plugins</groupId>
                 <artifactId>maven-compiler-plugin</artifactId>
