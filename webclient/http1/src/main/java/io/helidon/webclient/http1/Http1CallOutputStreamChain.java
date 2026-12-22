@@ -58,6 +58,7 @@ class Http1CallOutputStreamChain extends Http1CallChainBase {
 
     private boolean hasEntity;
     private boolean handlerInvoked;
+    private boolean rejectionTimedOut;
 
     Http1CallOutputStreamChain(Http1ClientImpl http1Client,
                                Http1ClientRequestImpl clientRequest,
@@ -83,6 +84,7 @@ class Http1CallOutputStreamChain extends Http1CallChainBase {
                                        BufferData writeBuffer) {
 
         handlerInvoked = false;
+        rejectionTimedOut = false;
         hasEntity = false;
         boolean expectAllowed = connection.allowExpectContinue()
                 && originalRequest().sendExpectContinue().orElse(http1Client.clientConfig().sendExpectContinue());
@@ -159,6 +161,14 @@ class Http1CallOutputStreamChain extends Http1CallChainBase {
         }
 
         return completeResponse(connection, serviceRequest, reader, cos);
+    }
+
+    @Override
+    void closeConnectionOnFailure(ClientConnection failedConnection) {
+        // The deadline action owns transport closure even if the reader finishes independently.
+        if (!rejectionTimedOut) {
+            super.closeConnectionOnFailure(failedConnection);
+        }
     }
 
     boolean hasEntity() {
@@ -238,24 +248,40 @@ class Http1CallOutputStreamChain extends Http1CallChainBase {
         }
         // Bound the entire head, including interim responses, even on transports without a socket read timeout.
         var observation = transportObservation();
+        var timeoutReported = new CompletableFuture<SocketTimeoutException>();
         var guard = DeadlineGuard.create(Duration.ofMillis(budget), () -> {
+            var timeout = new SocketTimeoutException("Timed out reading the upload rejection");
             try {
-                // Closing the transport also ends any open stream observation.
                 if (observation != null) {
-                    observation.fail(new SocketTimeoutException("Timed out reading the upload rejection"));
+                    observation.fail(timeout);
                 }
             } finally {
+                timeoutReported.complete(timeout);
                 connection.closeResource();
             }
         });
-        ResponseHead head;
+        ResponseHead head = null;
+        RuntimeException readFailure = null;
         try {
-            head = readResponseHead(connection, reader);
+            // Defer all failure handling until close decides whether the read or the deadline won.
+            head = readResponseHead(connection, reader, _ -> false);
+        } catch (RuntimeException e) {
+            readFailure = e;
         } finally {
             guard.close();
         }
         if (guard.timedOut()) {
-            throw new UncheckedIOException(new SocketTimeoutException("Timed out reading the upload rejection"));
+            rejectionTimedOut = true;
+            // The guard marks itself timed out before it runs the action. Wait only for observation, not socket close.
+            var failure = new UncheckedIOException(timeoutReported.join());
+            if (readFailure != null) {
+                failure.addSuppressed(readFailure);
+            }
+            throw failure;
+        }
+        if (readFailure != null) {
+            failAndClose(connection, readFailure);
+            throw readFailure;
         }
         return head;
     }
@@ -267,7 +293,7 @@ class Http1CallOutputStreamChain extends Http1CallChainBase {
             while (true) {
                 boolean statusRead = false;
                 try {
-                    Status responseStatus = readResponseStatus(connection, reader, false);
+                    Status responseStatus = readContinueStatus(connection, reader);
                     statusRead = true;
                     ClientResponseHeaders responseHeaders = readResponseHeaders(connection, reader);
                     if (!isPreContinueInterimResponse(responseStatus)) {
@@ -282,14 +308,7 @@ class Http1CallOutputStreamChain extends Http1CallChainBase {
                 }
             }
         } catch (UncheckedIOException e) {
-            if (transportObservation() != null) {
-                transportObservation().fail(e);
-            }
-            try {
-                connection.closeResource();
-            } catch (Exception ex) {
-                e.addSuppressed(ex);
-            }
+            failAndClose(connection, e);
             throw e;
         } finally {
             if (connection.isConnected()) {
