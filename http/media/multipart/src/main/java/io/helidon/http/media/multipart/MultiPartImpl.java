@@ -60,7 +60,7 @@ class MultiPartImpl extends MultiPart {
             try {
                 int r = stream.read(readBuffer);
                 if (r == -1) {
-                    closeStream();
+                    closeStream(false);
                     return null;
                 }
                 return Arrays.copyOf(readBuffer, r);
@@ -106,7 +106,7 @@ class MultiPartImpl extends MultiPart {
     @Override
     public void close() {
         try {
-            finish();
+            finish(false);
         } catch (IOException e) {
             throw new UncheckedIOException("Failed to close multipart message", e);
         }
@@ -126,7 +126,7 @@ class MultiPartImpl extends MultiPart {
         }
         int newLine = dataReader.findNewLine(maxNewLine);
         if (newLine == maxNewLine) {
-            finish();
+            finish(false);
             return false;
         }
 
@@ -140,27 +140,36 @@ class MultiPartImpl extends MultiPart {
             next = new ReadablePartNoLength(context, headers, dataReader, index++, boundary, endBoundary, readerContext);
             return true;
         }
-        finish();
+        boolean closingBoundaryRead = probablyBoundary.equals(endBoundary);
+        if (closingBoundaryRead) {
+            // Discard the delimiter's CRLF and any buffered epilogue without reading more input.
+            dataReader.skip(dataReader.available());
+        }
+        finish(closingBoundaryRead);
         return false;
     }
 
-    private void finish() throws IOException {
+    private void finish(boolean closingBoundaryRead) throws IOException {
         finished = true;
         next = null;
         inProgress = null;
-        closeStream();
+        closeStream(closingBoundaryRead);
     }
 
-    private void closeStream() throws IOException {
+    private void closeStream(boolean closingBoundaryRead) throws IOException {
         if (!streamClosed) {
             streamClosed = true;
-            stream.close();
+            try (InputStream input = stream) {
+                if (readerContext != null) {
+                    readerContext.streamClosing(input, closingBoundaryRead);
+                }
+            }
         }
     }
 
     private void finishOnFailure(Throwable failure) {
         try {
-            finish();
+            finish(false);
         } catch (IOException | RuntimeException | Error e) {
             failure.addSuppressed(e);
         }

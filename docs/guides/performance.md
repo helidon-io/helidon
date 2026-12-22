@@ -105,6 +105,11 @@ outer multipart entity available for further iteration. Closing an individual
 part's stream likewise finishes only that part. Transport-specific request or
 response cleanup still applies.
 
+After the last part has been read, the final `hasNext()` call can wait for
+trailers advertised by a WebClient response. For chunked HTTP/1 responses,
+it can also wait for the final chunk and any trailers even without a
+`Trailer` header. If the configured read timeout expires, the call fails.
+
 Compatibility note: the previous default of `max-buffered-entity-size` was
 `64 KB` and covered only explicit `ReadableEntity.buffer()` calls. The new
 `1 MiB` default (1,048,576 bytes) allows

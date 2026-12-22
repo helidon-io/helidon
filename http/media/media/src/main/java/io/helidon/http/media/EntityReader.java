@@ -94,16 +94,24 @@ public interface EntityReader<T> {
     }
 
     /**
-     * Read a client response entity with its policy for nested entity conversions.
+     * Read a client response entity with its reader context.
+     * The supplied stream already has the appropriate limits applied.
      * Readers that return nested entities can retain {@code context} and use it for each nested conversion.
-     * The supplied stream already has the appropriate limits applied; the context is for nested streams.
+     * <p>
+     * A streaming reader or its lazy entity may call
+     * {@link EntityReaderContext#streamClosing(InputStream, boolean) context.streamClosing(stream, completed)}
+     * before closing the supplied stream, even for a top-level response. Pass {@code false} when stopping early
+     * or after a failure. Without this notification, closing a chunked HTTP/1 response at a chunk boundary
+     * can wait for the next chunk header and any trailers, subject to the configured read timeout.
+     * The reader or lazy entity remains responsible for closing the stream as described by {@link #streaming()}.
+     * <p>
      * The default implementation delegates to {@link #read(GenericType, InputStream, Headers, Headers)}.
      *
      * @param type entity type
      * @param stream stream to read
      * @param requestHeaders request headers
      * @param responseHeaders response headers
-     * @param context reading policy inherited by nested entities
+     * @param context context for nested conversions and optional notification before closing the stream
      * @return converted entity
      */
     default T read(GenericType<T> type,
