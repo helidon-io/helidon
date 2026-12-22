@@ -98,7 +98,7 @@ public interface RoutingResponse extends ServerResponse {
      * Return true if the underlying response buffers and headers can be reset and a new response can be sent.
      *
      * @return {@code true} if reset was successful and a new response can be created instead of the existing one,
-     *         {@code false} if reset failed and status and headers (and maybe entity bytes) were already sent
+     *         {@code false} if the response cannot be replaced, such as after publication or a terminal failure
      */
     boolean reset();
 
@@ -117,7 +117,7 @@ public interface RoutingResponse extends ServerResponse {
      * This method calls {@link #reset()} by default.
      *
      * @return {@code true} if reset was successful and a new response can be created instead of the existing one,
-     *         {@code false} if reset failed and status and headers (and maybe entity bytes) were already sent
+     *         {@code false} if the response cannot be replaced, such as after publication or a terminal failure
      */
     default boolean resetStream() {
         return reset();
@@ -139,7 +139,7 @@ public interface RoutingResponse extends ServerResponse {
      * {@link #resetStream()}.
      *
      * @return {@code true} if reset was successful and a new entity can be created instead of the existing one,
-     *         {@code false} if reset failed and status and headers (and maybe entity bytes) were already sent
+     *         {@code false} if the entity cannot be replaced, such as after publication or a terminal failure
      */
     @Api.Internal
     default boolean resetEntity() {

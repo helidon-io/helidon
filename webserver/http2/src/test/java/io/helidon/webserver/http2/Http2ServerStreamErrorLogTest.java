@@ -19,16 +19,19 @@ package io.helidon.webserver.http2;
 import java.util.List;
 import java.util.Optional;
 
+import io.helidon.common.concurrency.limits.FixedLimit;
 import io.helidon.http.DirectHandler;
 import io.helidon.http.HttpPrologue;
 import io.helidon.http.Method;
 import io.helidon.http.RequestException;
 import io.helidon.http.Status;
 import io.helidon.http.WritableHeaders;
+import io.helidon.http.encoding.ContentEncodingContext;
 import io.helidon.http.http2.ConnectionFlowControl;
 import io.helidon.http.http2.FlowControl;
 import io.helidon.http.http2.Http2Flag;
 import io.helidon.http.http2.Http2FrameData;
+import io.helidon.http.http2.Http2FrameTypes;
 import io.helidon.http.http2.Http2Headers;
 import io.helidon.http.http2.Http2Settings;
 import io.helidon.http.http2.Http2StreamState;
@@ -42,12 +45,16 @@ import io.helidon.webserver.http.HttpRouting;
 import io.helidon.webserver.http2.spi.Http2SubProtocolSelector;
 import io.helidon.webserver.http2.spi.SubProtocolResult;
 
+import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.CsvSource;
 
 import static org.hamcrest.MatcherAssert.assertThat;
 import static org.hamcrest.Matchers.is;
 import static org.hamcrest.Matchers.nullValue;
+import static org.hamcrest.Matchers.sameInstance;
+import static org.junit.jupiter.api.Assertions.assertAll;
+import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyString;
 import static org.mockito.ArgumentMatchers.eq;
@@ -83,49 +90,13 @@ class Http2ServerStreamErrorLogTest {
                                                    .errorHandling(errors -> errors.logAllMessages(logAllMessages))
                                                    .build());
         when(listener.directHandlers()).thenReturn(DirectHandlers.create());
-        ConnectionContext context = mock(ConnectionContext.class);
-        when(context.listenerContext()).thenReturn(listener);
-        when(context.router()).thenReturn(Router.empty());
-        when(context.sniContext()).thenReturn(Optional.empty());
-
         Http2SubProtocolSelector.SubProtocolHandler handler = mock(Http2SubProtocolSelector.SubProtocolHandler.class);
         when(handler.streamState()).thenReturn(Http2StreamState.OPEN);
         doThrow(exception).when(handler).init();
         Http2SubProtocolSelector selector = (_, _, _, _, _, _, _, _, _, _) -> new SubProtocolResult(true, handler);
-        Http2Config config = Http2Config.builder().initialWindowSize(8192).build();
-        ConnectionFlowControl flowControl = ConnectionFlowControl.serverBuilder((_, _) -> { })
-                .initialWindowSize(config.initialWindowSize())
-                .maxFrameSize(config.maxFrameSize())
-                .build();
         RecordingWriter writer = new RecordingWriter();
         Http2ConnectionStreams streams = new Http2ConnectionStreams();
-        Http2ServerStream stream = new Http2ServerStream(context,
-                                                        streams,
-                                                        new Http2StreamAdmissionGate(),
-                                                        mock(Http2ServerStream.LocallyResetStreamTracker.class),
-                                                        HttpRouting.empty(),
-                                                        config,
-                                                        List.of(selector),
-                                                        STREAM_ID,
-                                                        Http2Settings.builder().build(),
-                                                        Http2Settings.builder().build(),
-                                                        writer,
-                                                        flowControl,
-                                                        new InboundDataBudget(1, 8192),
-                                                        new Http2ConnectionChecks(config, mock(Http2Connection.class)));
-        streams.put(new Http2Connection.StreamContext(STREAM_ID, 8192, stream));
-        stream.prologue(HttpPrologue.create(Http2Connection.FULL_PROTOCOL,
-                                            Http2Connection.PROTOCOL,
-                                            Http2Connection.PROTOCOL_VERSION,
-                                            Method.GET,
-                                            "/",
-                                            true));
-        WritableHeaders<?> requestHeaders = WritableHeaders.create();
-        requestHeaders.add(Http2Headers.METHOD_NAME, Method.GET.text());
-        requestHeaders.add(Http2Headers.PATH_NAME, "/");
-        requestHeaders.add(Http2Headers.SCHEME_NAME, "https");
-        requestHeaders.add(Http2Headers.AUTHORITY_NAME, "example.com");
-        stream.headers(Http2Headers.create(requestHeaders), true);
+        Http2ServerStream stream = stream(listener, HttpRouting.empty(), List.of(selector), streams, writer);
 
         stream.run();
         streams.doMaintenance();
@@ -152,6 +123,77 @@ class Http2ServerStreamErrorLogTest {
         assertThat("a completed request body needs no reset", writer.otherFrameWrites, is(0));
         assertThat(stream.streamState(), is(Http2StreamState.CLOSED));
         assertThat("rejected stream must be removed", streams.get(STREAM_ID), nullValue());
+    }
+
+    @Test
+    void fallbackWhenSentFailureDoesNotResetCompletedHttp2Stream() {
+        var failure = new IllegalArgumentException("Synthetic callback failure after sending the fallback");
+        var listener = mock(ListenerContext.class);
+        when(listener.config()).thenReturn(ListenerConfig.create());
+        when(listener.directHandlers()).thenReturn(DirectHandlers.create());
+        when(listener.contentEncodingContext()).thenReturn(ContentEncodingContext.create());
+        var routing = HttpRouting.builder().get("/", (_, response) -> {
+            response.whenSent(() -> {
+                throw failure;
+            });
+            throw new IllegalStateException("Synthetic application failure");
+        }).build();
+        var writer = new RecordingWriter();
+        var streams = new Http2ConnectionStreams();
+        var stream = stream(listener, routing, List.of(), streams, writer);
+        stream.requestLimit(FixedLimit.create());
+
+        assertAll(
+                () -> assertThat(assertThrows(IllegalArgumentException.class, stream::run), sameInstance(failure)),
+                () -> assertThat(writer.headerWrites, is(1)),
+                () -> assertThat(writer.headers.status(), is(Status.INTERNAL_SERVER_ERROR_500)),
+                () -> assertThat(writer.dataFrame.header().flags(Http2FrameTypes.DATA).endOfStream(), is(true)),
+                () -> assertThat("A completed stream needs no reset", writer.otherFrameWrites, is(0)),
+                () -> assertThat(stream.streamState(), is(Http2StreamState.CLOSED)));
+    }
+
+    private static Http2ServerStream stream(ListenerContext listener,
+                                            HttpRouting routing,
+                                            List<Http2SubProtocolSelector> selectors,
+                                            Http2ConnectionStreams streams,
+                                            RecordingWriter writer) {
+        ConnectionContext context = mock(ConnectionContext.class);
+        when(context.listenerContext()).thenReturn(listener);
+        when(context.router()).thenReturn(Router.empty());
+        when(context.sniContext()).thenReturn(Optional.empty());
+        Http2Config config = Http2Config.builder().initialWindowSize(8192).build();
+        ConnectionFlowControl flowControl = ConnectionFlowControl.serverBuilder((_, _) -> { })
+                .initialWindowSize(config.initialWindowSize())
+                .maxFrameSize(config.maxFrameSize())
+                .build();
+        Http2ServerStream stream = new Http2ServerStream(context,
+                                                        streams,
+                                                        new Http2StreamAdmissionGate(),
+                                                        mock(Http2ServerStream.LocallyResetStreamTracker.class),
+                                                        routing,
+                                                        config,
+                                                        selectors,
+                                                        STREAM_ID,
+                                                        Http2Settings.builder().build(),
+                                                        Http2Settings.builder().build(),
+                                                        writer,
+                                                        flowControl,
+                                                        new InboundDataBudget(1, 8192),
+                                                        new Http2ConnectionChecks(config, mock(Http2Connection.class)));
+        streams.put(new Http2Connection.StreamContext(STREAM_ID, 8192, stream));
+        stream.prologue(HttpPrologue.create(Http2Connection.FULL_PROTOCOL,
+                                            Http2Connection.PROTOCOL,
+                                            Http2Connection.PROTOCOL_VERSION,
+                                            Method.GET,
+                                            "/",
+                                            true));
+        WritableHeaders<?> requestHeaders = WritableHeaders.create();
+        requestHeaders.add(Http2Headers.METHOD_NAME, Method.GET.text());
+        requestHeaders.add(Http2Headers.PATH_NAME, "/");
+        requestHeaders.add(Http2Headers.SCHEME_NAME, "https");
+        requestHeaders.add(Http2Headers.AUTHORITY_NAME, "example.com");
+        stream.headers(Http2Headers.create(requestHeaders), true);
+        return stream;
     }
 
     private static final class RecordingWriter implements Http2StreamWriter {

@@ -46,6 +46,7 @@ import io.helidon.http.Status;
 import io.helidon.http.WritableHeaders;
 import io.helidon.http.media.EntityWriter;
 import io.helidon.http.media.MediaContext;
+import io.helidon.webserver.CloseConnectionException;
 import io.helidon.webserver.ConnectionContext;
 import io.helidon.webserver.ServerConnectionException;
 import io.helidon.webserver.http.ServerResponseBase;
@@ -151,8 +152,9 @@ class Http1ServerResponse extends ServerResponseBase<Http1ServerResponse> implem
 
     @Override
     public Http1ServerResponse status(Status status) {
-        if (outputStream != null && outputStream.totalBytesWritten() > 0) {
-            throw new IllegalStateException("Cannot set response status after response was already sent.");
+        if (!canReplaceStream()) {
+            throw new IllegalStateException("Cannot set response status after the response was already sent"
+                                                    + " or a terminal stream failure occurred.");
         }
         // set internal state
         super.status(status);
@@ -215,10 +217,9 @@ class Http1ServerResponse extends ServerResponseBase<Http1ServerResponse> implem
             int entityPosition = bytes == entity ? position : 0;
             int entityLength = noEntityResponse ? 0 : bytes == entity ? length : entity.length;
             BufferData bufferData = responseBuffer(entity, entityPosition, entityLength, headRequest);
-            bytesWritten = bufferData.available();
             isSent = true;
             request.reset();
-            writeResponse(dataWriter, bufferData, "Failed to write response");
+            bytesWritten = writeResponse(dataWriter, bufferData, "Failed to write response");
             afterSend();
         } else {
             // automatic encoders are skipped for an empty entity, but an explicit encoder still applies
@@ -292,15 +293,16 @@ class Http1ServerResponse extends ServerResponseBase<Http1ServerResponse> implem
 
         BufferData responseBuffer = BufferData.growing(256);
         nonEntityBytes(headers, Status.SWITCHING_PROTOCOLS_101, responseBuffer, true, validateHeaders);
-        bytesWritten = responseBuffer.available();
         isSent = true;
         request.reset();
         sendListener.data(ctx, responseBuffer);
+        int size = responseBuffer.available();
         try {
             dataWriter.writeNow(responseBuffer);
-        } catch (SocketWriterException | UncheckedIOException e) {
+        } catch (RuntimeException | Error e) {
             throw new ServerConnectionException("Failed to write switching protocols response", e);
         }
+        bytesWritten = size;
         afterSend();
     }
 
@@ -329,7 +331,7 @@ class Http1ServerResponse extends ServerResponseBase<Http1ServerResponse> implem
 
     @Override
     public boolean reset() {
-        if (isSent || outputStream != null && outputStream.totalBytesWritten() > 0) {
+        if (!canReset()) {
             return false;
         }
         headers.clear();
@@ -342,7 +344,7 @@ class Http1ServerResponse extends ServerResponseBase<Http1ServerResponse> implem
 
     @Override
     public boolean resetStream() {
-        if (isSent || outputStream != null && outputStream.totalBytesWritten() > 0) {
+        if (!canReset()) {
             return false;
         }
         streamingEntity = false;
@@ -459,12 +461,24 @@ class Http1ServerResponse extends ServerResponseBase<Http1ServerResponse> implem
         }
     }
 
-    private static void writeResponse(DataWriter dataWriter, BufferData bufferData, String message) {
+    private static int writeResponse(DataWriter dataWriter, BufferData bufferData, String message) {
+        int size = bufferData.available();
         try {
             dataWriter.write(bufferData);
-        } catch (SocketWriterException | UncheckedIOException e) {
+        } catch (RuntimeException | Error e) {
+            // The writer can make partial progress or queue the buffer before throwing.
             throw new ServerConnectionException(message, e);
         }
+        return size;
+    }
+
+    private boolean canReset() {
+        return !isSent && canReplaceStream();
+    }
+
+    private boolean canReplaceStream() {
+        return outputStream == null
+                || (outputStream.totalBytesWritten() == 0 && !(outputStream.writeFailure instanceof CloseConnectionException));
     }
 
     private BufferData responseBuffer(byte[] bytes, int position, int length, boolean headRequest) {
@@ -894,8 +908,7 @@ class Http1ServerResponse extends ServerResponseBase<Http1ServerResponse> implem
             BufferData bufferData = BufferData.growing(256);
             nonEntityBytes(headers, usedStatus, bufferData, keepAlive, validateHeaders);
             sendListener.data(ctx, bufferData);
-            responseBytesTotal += bufferData.available();
-            writeResponse(dataWriter, bufferData, "Failed to write response");
+            responseBytesTotal += writeResponse(dataWriter, bufferData, "Failed to write response");
             headResponseSent = true;
         }
 
@@ -962,8 +975,7 @@ class Http1ServerResponse extends ServerResponseBase<Http1ServerResponse> implem
                     sendListener.data(ctx, buffer);
                     // write single buffer headers and payload part
                     growing.write(buffer);
-                    responseBytesTotal += growing.available();
-                    writeResponse(dataWriter, growing, "Failed to write response");
+                    responseBytesTotal += writeResponse(dataWriter, growing, "Failed to write response");
                 } else {
                     // if not chunked, always write
                     writeContent(buffer);
@@ -1025,8 +1037,7 @@ class Http1ServerResponse extends ServerResponseBase<Http1ServerResponse> implem
             }
 
             sendListener.data(ctx, bufferData);
-            responseBytesTotal += bufferData.available();
-            writeResponse(dataWriter, bufferData, "Failed to write response");
+            responseBytesTotal += writeResponse(dataWriter, bufferData, "Failed to write response");
         }
 
         private void sendHeadersAndPrepare() {
@@ -1053,8 +1064,7 @@ class Http1ServerResponse extends ServerResponseBase<Http1ServerResponse> implem
             BufferData bufferData = BufferData.growing(256);
             nonEntityBytes(headers, usedStatus, bufferData, keepAlive, validateHeaders);
             sendListener.data(ctx, bufferData);
-            responseBytesTotal += bufferData.available();
-            writeResponse(dataWriter, bufferData, "Failed to write response headers");
+            responseBytesTotal += writeResponse(dataWriter, bufferData, "Failed to write response headers");
         }
 
         private void sendHeadResponse(boolean completeRepresentation) {
@@ -1080,8 +1090,7 @@ class Http1ServerResponse extends ServerResponseBase<Http1ServerResponse> implem
             BufferData bufferData = BufferData.growing(256);
             nonEntityBytes(headers, usedStatus, bufferData, keepAlive, validateHeaders);
             sendListener.data(ctx, bufferData);
-            responseBytesTotal += bufferData.available();
-            writeResponse(dataWriter, bufferData, "Failed to write response");
+            responseBytesTotal += writeResponse(dataWriter, bufferData, "Failed to write response");
             headResponseSent = true;
             responseSentRunnable.run();
         }
@@ -1110,8 +1119,7 @@ class Http1ServerResponse extends ServerResponseBase<Http1ServerResponse> implem
                 toWrite.write('\n');
 
                 sendListener.data(ctx, toWrite);
-                responseBytesTotal += toWrite.available();
-                writeResponse(dataWriter, toWrite, "Failed to write chunked response data");
+                responseBytesTotal += writeResponse(dataWriter, toWrite, "Failed to write chunked response data");
             }
         }
 
@@ -1129,8 +1137,7 @@ class Http1ServerResponse extends ServerResponseBase<Http1ServerResponse> implem
             // The writer may queue data after this method returns. It must not retain the caller's reusable array.
             BufferData ownedBuffer = buffer.copy();
             sendListener.data(ctx, ownedBuffer);
-            responseBytesTotal += ownedBuffer.available();
-            writeResponse(dataWriter, ownedBuffer, "Failed to write response content");
+            responseBytesTotal += writeResponse(dataWriter, ownedBuffer, "Failed to write response content");
         }
     }
 
@@ -1246,6 +1253,9 @@ class Http1ServerResponse extends ServerResponseBase<Http1ServerResponse> implem
                         new ServerConnectionException("Failed to close server output stream", e);
                 failedWrite(failure);
                 throw failure;
+            } catch (RuntimeException e) {
+                failedWrite(e);
+                throw e;
             }
         }
 
@@ -1306,11 +1316,19 @@ class Http1ServerResponse extends ServerResponseBase<Http1ServerResponse> implem
         }
 
         void flushHeaders() {
+            if (writeFailure != null) {
+                throw writeFailure;
+            }
             try {
                 flush();
                 closingDelegate.flushHeaders();
             } catch (IOException | UncheckedIOException e) {
-                throw new ServerConnectionException("Failed to flush server response headers", e);
+                var failure = new ServerConnectionException("Failed to flush server response headers", e);
+                failedWrite(failure);
+                throw failure;
+            } catch (RuntimeException e) {
+                failedWrite(e);
+                throw e;
             }
         }
     }

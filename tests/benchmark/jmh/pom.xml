@@ -325,6 +325,7 @@
                             <excludes combine.self="override">
                                 <exclude>**/*$*</exclude>
                             </excludes>
+                            <reuseForks>false</reuseForks>
                         </configuration>
                     </plugin>
                 </plugins>

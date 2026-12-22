@@ -19,6 +19,7 @@ package io.helidon.webserver.http;
 import java.nio.charset.StandardCharsets;
 import java.util.Map;
 import java.util.Optional;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.logging.Level;
 import java.util.logging.Logger;
 import java.util.stream.Stream;
@@ -31,8 +32,10 @@ import io.helidon.http.DirectHandler;
 import io.helidon.http.HttpPrologue;
 import io.helidon.http.Method;
 import io.helidon.http.RequestException;
+import io.helidon.http.ServerRequestHeaders;
 import io.helidon.http.ServerResponseHeaders;
 import io.helidon.http.Status;
+import io.helidon.http.WritableHeaders;
 import io.helidon.http.encoding.ContentEncodingContext;
 import io.helidon.http.media.ReadableEntityBase;
 import io.helidon.webserver.CloseConnectionException;
@@ -213,6 +216,38 @@ class ErrorHandlersTest {
         } catch (CloseConnectionException e) {
             assertThat(e.getCause(), instanceOf(OtherException.class));
         }
+    }
+
+    @Test
+    void failedFallbackRunsOnceAfterRegisteredHandlerDeclines() {
+        var failure = new IllegalArgumentException("Synthetic failure before writing the fallback");
+        var attempts = new AtomicInteger();
+        var directHandlers = DirectHandlers.builder()
+                .addHandler(DirectHandler.EventType.INTERNAL_ERROR, (_, _, _, _, _) -> {
+                    attempts.incrementAndGet();
+                    throw failure;
+                })
+                .build();
+        var listener = mock(ListenerContext.class);
+        when(listener.directHandlers()).thenReturn(directHandlers);
+        when(listener.config()).thenReturn(ListenerConfig.builder().build());
+        when(listener.contentEncodingContext()).thenReturn(ContentEncodingContext.create());
+        var ctx = mock(ConnectionContext.class);
+        when(ctx.listenerContext()).thenReturn(listener);
+        var request = mock(RoutingRequest.class);
+        when(request.prologue()).thenReturn(HttpPrologue.create("HTTP/1.1", "HTTP", "1.1", Method.GET, "/", true));
+        when(request.headers()).thenReturn(ServerRequestHeaders.create(WritableHeaders.create()));
+        when(request.content()).thenReturn(ReadableEntityBase.empty());
+        var response = mock(RoutingResponse.class);
+        when(response.resetEntity()).thenReturn(true);
+        var handlers = ErrorHandlers.create(Map.of(OtherException.class, (_, _, _) -> { }));
+
+        var thrown = assertThrows(IllegalArgumentException.class, () -> handlers.runWithErrorHandling(ctx, request, response, () -> {
+            throw new OtherException();
+        }));
+
+        assertThat(thrown, sameInstance(failure));
+        assertThat(attempts.get(), is(1));
     }
 
     @ParameterizedTest

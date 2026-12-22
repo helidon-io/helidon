@@ -86,3 +86,4 @@ docs/modules/config/images
 
 # Baseline results for regression tests
 jmh-baseline.json
+http1-response-write-jmh-baseline.json
