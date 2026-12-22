@@ -248,10 +248,10 @@ Helidon invokes the mapper once for each physical row and does not combine rows
 into an object graph. The mapper returns a value that is independent of the
 JDBC row and its resources.
 
-Outside a local transaction, a runtime exception raised by the mapper passes
-through the `JdbcClient` terminal method unchanged. Inside a managed local
-transaction, the transaction provider can report a `TxException` with the
-mapper exception as its cause.
+For ordinary query mapping outside a local transaction, a runtime exception
+raised by the mapper passes through the `JdbcClient` terminal method unchanged.
+Inside a managed local transaction, the transaction provider can report a
+`TxException` with the mapper exception as its cause.
 
 ### Result Cardinality
 

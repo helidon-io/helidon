@@ -465,9 +465,12 @@ row or its JDBC resources.
 
 A singleton repository can call its mapper concurrently, so the mapper needs
 to be stateless or otherwise safe for concurrent calls. Outside a local
-transaction, a runtime exception raised by the mapper passes through unchanged.
-Inside a managed local transaction, the transaction provider can report a
-`TxException` with the mapper exception as its cause.
+transaction, a runtime exception raised by the mapper passes through unchanged
+unless callable processing has already retained an earlier failure. Callable
+terminals report the retained failure even when the mapper catches it and throws
+an application exception that wraps it. Fatal errors retain precedence. Inside a
+managed local transaction, the transaction provider can report a `TxException`
+with the selected failure as its cause.
 
 ## Return Generated Keys
 

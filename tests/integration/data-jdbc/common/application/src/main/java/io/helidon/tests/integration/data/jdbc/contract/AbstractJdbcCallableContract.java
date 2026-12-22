@@ -1261,83 +1261,6 @@ public abstract class AbstractJdbcCallableContract extends AbstractJdbcCallableB
     }
 
     /**
-     * An optional scalar accepts SQL NULL without retaining a failure or preventing commit.
-     */
-    @Test
-    protected void nullableScalarCursorCommitsAndPreservesFailureBoundaries() {
-        if (vendor().equals("mysql")) {
-            assertThrows(DataException.class, () -> client.create("{? = call sp_add(?)}").bind(2, 3).call()
-                    .returns(JDBCType.REF_CURSOR).consume(result -> {
-                        result.skipRemainingResults();
-                        result.cursor("return", row -> row.optional(1, Integer.class)).optional();
-                    }));
-            return;
-        }
-        Tx.transaction(Tx.Type.REQUIRED, () -> {
-            client.create("INSERT INTO TX_MATRIX (DATA_VALUE) VALUES (?)").bind(1, "nullable-cursor").execute();
-            for (int input : new int[] {0, 1, 3}) {
-                Optional<Integer> expected = input == 1 ? Optional.of(42) : Optional.empty();
-                if (generated()) {
-                    CallableRoutineRepository repository = manager.registry().get(CallableRoutineRepository.class);
-                    assertThat(repository.cursorOptional(input), is(expected));
-                    assertThat(repository.configuredCursorOptional(input), is(expected));
-                    if (vendor().equals("oracle")) {
-                        assertThat(repository.aggregateNullableCursor(input),
-                                   is(new CallableRoutineRepository.NullableBundle(expected, input + 1)));
-                    }
-                } else {
-                    Optional<Integer> value = client.create("{? = call sp_cursor(?)}").bind(2, input).call()
-                            .returns(JDBCType.REF_CURSOR).map(result -> {
-                                result.skipRemainingResults();
-                                return result.cursor("return", row -> row.optional(1, Integer.class))
-                                        .optional().flatMap(row -> row);
-                            });
-                    assertThat(value, is(expected));
-                }
-            }
-            return null;
-        });
-        assertThat(client.create("SELECT COUNT(*) FROM TX_MATRIX WHERE DATA_VALUE = ?").bind(1, "nullable-cursor")
-                           .map(Integer.class).one(), is(1));
-
-        for (int input : new int[] {-1, 3, 4}) {
-            Class<? extends RuntimeException> failureType = switch (input) {
-            case -1 -> IllegalArgumentException.class;
-            case 4 -> NonUniqueResultException.class;
-            default -> DataException.class;
-            };
-            assertThrows(TxException.class, () -> Tx.transaction(Tx.Type.REQUIRED, () -> {
-                client.create("INSERT INTO TX_MATRIX (DATA_VALUE) VALUES (?)").bind(1, "rejected-cursor").execute();
-                if (generated()) {
-                    CallableRoutineRepository repository = manager.registry().get(CallableRoutineRepository.class);
-                    if (input == 3) {
-                        assertThrows(DataException.class, () -> repository.cursorOne(input));
-                        assertThrows(DataException.class, () -> repository.customCursorOptional(input));
-                    } else {
-                        assertThrows(failureType, () -> repository.cursorOptional(input));
-                        assertThrows(failureType, () -> repository.configuredCursorOptional(input));
-                    }
-                } else {
-                    assertThrows(failureType, () -> client.create("{? = call sp_cursor(?)}").bind(2, input).call()
-                            .returns(JDBCType.REF_CURSOR).consume(result -> {
-                                result.skipRemainingResults();
-                                if (input == 3) {
-                                    result.cursor("return", row -> row.get(1, Integer.class)).optional();
-                                } else {
-                                    result.cursor("return", row -> row.optional(1, Integer.class)).optional();
-                                }
-                            }));
-                }
-                assertThat(client.create("SELECT COUNT(*) FROM TX_MATRIX WHERE DATA_VALUE = ?").bind(1, "rejected-cursor")
-                                   .map(Integer.class).one(), is(1));
-                return null;
-            }));
-            assertThat(client.create("SELECT COUNT(*) FROM TX_MATRIX WHERE DATA_VALUE = ?").bind(1, "rejected-cursor")
-                               .map(Integer.class).one(), is(0));
-        }
-    }
-
-    /**
      * The first mapper error survives a later callback error and forces rollback even when the terminal is caught.
      */
     @Test
@@ -1467,6 +1390,7 @@ public abstract class AbstractJdbcCallableContract extends AbstractJdbcCallableB
     protected void caughtMaterializedMetadataFailureRollsBackAndReleasesPool() throws Exception {
         try (CallableFailureFixture fixture = new CallableFailureFixture(connectionConfig)) {
             for (boolean physicalName : new boolean[] {false, true}) {
+                String description = "vendor=" + vendor() + ", generated=" + generated() + ", physicalName=" + physicalName;
                 AtomicReference<IllegalStateException> first = new AtomicReference<>();
                 assertThrows(TxException.class, () -> fixture.transactions().transaction(Tx.Type.REQUIRED, () -> {
                     fixture.client().create("INSERT INTO TX_MATRIX (DATA_VALUE) VALUES (?)").bind(1, "metadata-error").execute();
@@ -1476,22 +1400,30 @@ public abstract class AbstractJdbcCallableContract extends AbstractJdbcCallableB
                                 Objects.requireNonNull(result, "The callable result must not be null.");
                                 JdbcClient.Rows<Integer> rows = callRows(result, row -> {
                                     Objects.requireNonNull(row, "The current row must not be null.");
-                                    assertThrows(IllegalArgumentException.class, () -> row.get(" ", Integer.class));
-                                    first.set(assertThrows(IllegalStateException.class, () -> row.get("VALUE", Integer.class)));
-                                    assertThrows(IllegalStateException.class, () -> row.get(1, Integer.class));
+                                    assertThrows(IllegalArgumentException.class, () -> row.get(" ", Integer.class),
+                                                 description + ", blank label validation");
+                                    first.set(assertThrows(IllegalStateException.class, () -> row.get("VALUE", Integer.class),
+                                                           description + ", metadata lookup"));
+                                    assertThrows(IllegalStateException.class, () -> row.get(1, Integer.class),
+                                                 description + ", subsequent row access");
                                     return 7;
                                 });
-                                assertThat(assertThrows(IllegalStateException.class, rows::list), sameInstance(first.get()));
-                                assertThrows(IllegalStateException.class, result::resultKind);
-                            }));
-                    assertThat(observed, sameInstance(first.get()));
-                    assertThat(fixture.client().create("SELECT COUNT(*) FROM TX_MATRIX WHERE DATA_VALUE = ?")
-                            .bind(1, "metadata-error").map(Integer.class).one(), is(1));
+                                assertThat(description + ", retained rows failure",
+                                           assertThrows(IllegalStateException.class, rows::list,
+                                                        description + ", rows terminal"), sameInstance(first.get()));
+                                assertThrows(IllegalStateException.class, result::resultKind,
+                                             description + ", subsequent result access");
+                            }), description + ", callable terminal");
+                    assertThat(description + ", retained terminal failure", observed, sameInstance(first.get()));
+                    assertThat(description + ", before rollback",
+                               fixture.client().create("SELECT COUNT(*) FROM TX_MATRIX WHERE DATA_VALUE = ?")
+                                       .bind(1, "metadata-error").map(Integer.class).one(), is(1));
                     return null;
-                }));
-                assertThat(fixture.activeConnections(), is(0));
-                assertThat(fixture.client().create("SELECT COUNT(*) FROM TX_MATRIX WHERE DATA_VALUE = ?")
-                        .bind(1, "metadata-error").map(Integer.class).one(), is(0));
+                }), description + ", transaction completion");
+                assertThat(description + ", pool release", fixture.activeConnections(), is(0));
+                assertThat(description + ", after rollback",
+                           fixture.client().create("SELECT COUNT(*) FROM TX_MATRIX WHERE DATA_VALUE = ?")
+                                   .bind(1, "metadata-error").map(Integer.class).one(), is(0));
             }
         }
     }

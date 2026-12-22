@@ -24,6 +24,7 @@ import java.util.function.Supplier;
 
 import io.helidon.config.Config;
 import io.helidon.data.DataException;
+import io.helidon.data.NonUniqueResultException;
 import io.helidon.data.jdbc.GeneratedJdbcData;
 import io.helidon.data.jdbc.JdbcClient;
 import io.helidon.tests.integration.data.jdbc.declarative.repository.CallableRoutineRepository;
@@ -230,4 +231,90 @@ public abstract class AbstractJdbcCallableBindingContract {
         }
     }
 
+    /**
+     * An optional scalar accepts SQL NULL without retaining a failure or preventing commit.
+     */
+    @Test
+    protected void nullableScalarCursorCommitsAndPreservesFailureBoundaries() {
+        JdbcClient client = client();
+        String context = "vendor=" + vendor() + ", generated=" + generated();
+        if (vendor().equals("mysql")) {
+            assertThrows(DataException.class, () -> client.create("{? = call sp_add(?)}").bind(2, 3).call()
+                    .returns(JDBCType.REF_CURSOR).consume(result -> {
+                        result.skipRemainingResults();
+                        result.cursor("return", row -> row.optional(1, Integer.class)).optional();
+                    }), context + ", unsupported cursor registration");
+            return;
+        }
+        Tx.transaction(Tx.Type.REQUIRED, () -> {
+            client.create("INSERT INTO TX_MATRIX (DATA_VALUE) VALUES (?)").bind(1, "nullable-cursor").execute();
+            for (int input : new int[] {0, 1, 3}) {
+                String description = context + ", input=" + input;
+                Optional<Integer> expected = input == 1 ? Optional.of(42) : Optional.empty();
+                if (generated()) {
+                    CallableRoutineRepository repository = callableRepository();
+                    assertThat(description + ", cursorOptional", repository.cursorOptional(input), is(expected));
+                    assertThat(description + ", configuredCursorOptional",
+                               repository.configuredCursorOptional(input), is(expected));
+                    if (vendor().equals("oracle")) {
+                        assertThat(description + ", aggregateNullableCursor", repository.aggregateNullableCursor(input),
+                                   is(new CallableRoutineRepository.NullableBundle(expected, input + 1)));
+                    }
+                } else {
+                    Optional<Integer> value = client.create("{? = call sp_cursor(?)}").bind(2, input).call()
+                            .returns(JDBCType.REF_CURSOR).map(result -> {
+                                result.skipRemainingResults();
+                                return result.cursor("return", row -> row.optional(1, Integer.class))
+                                        .optional().flatMap(row -> row);
+                            });
+                    assertThat(description + ", imperative optional cursor", value, is(expected));
+                }
+            }
+            return null;
+        });
+        assertThat(context + ", after nullable cursor commit",
+                   client.create("SELECT COUNT(*) FROM TX_MATRIX WHERE DATA_VALUE = ?").bind(1, "nullable-cursor")
+                           .map(Integer.class).one(), is(1));
+
+        for (int input : new int[] {-1, 3, 4}) {
+            String description = context + ", input=" + input;
+            Class<? extends RuntimeException> failureType = switch (input) {
+            case -1 -> IllegalArgumentException.class;
+            case 4 -> NonUniqueResultException.class;
+            default -> DataException.class;
+            };
+            assertThrows(TxException.class, () -> Tx.transaction(Tx.Type.REQUIRED, () -> {
+                client.create("INSERT INTO TX_MATRIX (DATA_VALUE) VALUES (?)").bind(1, "rejected-cursor").execute();
+                if (generated()) {
+                    CallableRoutineRepository repository = callableRepository();
+                    if (input == 3) {
+                        assertThrows(DataException.class, () -> repository.cursorOne(input), description + ", cursorOne");
+                        assertThrows(DataException.class, () -> repository.customCursorOptional(input),
+                                     description + ", customCursorOptional");
+                    } else {
+                        assertThrows(failureType, () -> repository.cursorOptional(input), description + ", cursorOptional");
+                        assertThrows(failureType, () -> repository.configuredCursorOptional(input),
+                                     description + ", configuredCursorOptional");
+                    }
+                } else {
+                    assertThrows(failureType, () -> client.create("{? = call sp_cursor(?)}").bind(2, input).call()
+                            .returns(JDBCType.REF_CURSOR).consume(result -> {
+                                result.skipRemainingResults();
+                                if (input == 3) {
+                                    result.cursor("return", row -> row.get(1, Integer.class)).optional();
+                                } else {
+                                    result.cursor("return", row -> row.optional(1, Integer.class)).optional();
+                                }
+                            }), description + ", imperative cursor read");
+                }
+                assertThat(description + ", before rollback",
+                           client.create("SELECT COUNT(*) FROM TX_MATRIX WHERE DATA_VALUE = ?").bind(1, "rejected-cursor")
+                                   .map(Integer.class).one(), is(1));
+                return null;
+            }), description + ", transaction completion");
+            assertThat(description + ", after rollback",
+                       client.create("SELECT COUNT(*) FROM TX_MATRIX WHERE DATA_VALUE = ?").bind(1, "rejected-cursor")
+                               .map(Integer.class).one(), is(0));
+        }
+    }
 }
