@@ -1,5 +1,5 @@
 /*
- * Copyright (c) 2025 Oracle and/or its affiliates.
+ * Copyright (c) 2025, 2026 Oracle and/or its affiliates.
  *
  * Licensed under the Apache License, Version 2.0 (the "License");
  * you may not use this file except in compliance with the License.
@@ -33,6 +33,7 @@ import io.helidon.webserver.testing.junit5.SetUpServer;
 
 import org.junit.jupiter.api.AfterAll;
 
+import static io.helidon.common.testing.junit5.MatcherWithRetry.assertThatWithRetry;
 import static org.hamcrest.CoreMatchers.is;
 import static org.hamcrest.MatcherAssert.assertThat;
 import static org.hamcrest.Matchers.greaterThan;
@@ -60,14 +61,15 @@ class GrpcEnabledMetricsTest extends GrpcBaseMetricsTest {
 
             Optional<Timer> timer = meterRegistry.timer(CALL_DURATION, List.of(tag, OK_TAG));
             assertThat(timer.isPresent(), is(true));
-            assertThat(timer.get().count(), is(20L));
 
-            Optional<DistributionSummary> summary = meterRegistry.summary(SENT_MESSAGE_SIZE, List.of(tag, OK_TAG));
-            assertThat(summary.isPresent(), is(true));
-            assertThat(summary.get().count(), is(20L));
-            assertThat(summary.get().max(), greaterThan(0.0));
+            Optional<DistributionSummary> sentSummary = meterRegistry.summary(SENT_MESSAGE_SIZE, List.of(tag, OK_TAG));
+            assertThat(sentSummary.isPresent(), is(true));
+            assertThatWithRetry("gRPC duration and sent message size counts for " + tag,
+                                () -> List.of(timer.get().count(), sentSummary.get().count()),
+                                is(List.of(20L, 20L)));
+            assertThat(sentSummary.get().max(), greaterThan(0.0));
 
-            summary = meterRegistry.summary(RCVD_MESSAGE_SIZE, List.of(tag, OK_TAG));
+            Optional<DistributionSummary> summary = meterRegistry.summary(RCVD_MESSAGE_SIZE, List.of(tag, OK_TAG));
             assertThat(summary.isPresent(), is(true));
             assertThat(summary.get().count(), is(20L));
             assertThat(summary.get().max(), greaterThan(0.0));
