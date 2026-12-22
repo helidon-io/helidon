@@ -24,7 +24,6 @@ import java.nio.charset.StandardCharsets;
 import java.time.Duration;
 import java.util.Objects;
 import java.util.concurrent.CompletableFuture;
-import java.util.concurrent.TimeUnit;
 import java.util.function.Supplier;
 
 import io.helidon.common.buffers.BufferData;
@@ -33,6 +32,7 @@ import io.helidon.common.buffers.DataReader;
 import io.helidon.common.buffers.DataWriter;
 import io.helidon.common.context.Contexts;
 import io.helidon.common.socket.SocketContext;
+import io.helidon.common.task.DeadlineGuard;
 import io.helidon.common.uri.UriFragment;
 import io.helidon.http.ClientRequestHeaders;
 import io.helidon.http.ClientResponseHeaders;
@@ -236,32 +236,16 @@ class Http1CallOutputStreamChain extends Http1CallChainBase {
         if (!readTimeout.isZero()) {
             budget = Math.clamp(readTimeout.toMillis(), 1, budget);
         }
-        long deadline = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(budget);
-        // Bound the entire head, including interim responses, even when the peer sends it in fragments.
-        DataReader probe = DataReader.create(new Supplier<>() {
-            private int copied;
-
-            @Override
-            public byte[] get() {
-                // The parser needs another chunk, so the preceding one belonged to the head.
-                reader.skip(copied);
-                while (reader.available() == 0) {
-                    long remaining = deadline - System.nanoTime();
-                    if (remaining <= 0) {
-                        return null;
-                    }
-                    connection.readTimeout(Duration.ofMillis(Math.max(1, TimeUnit.NANOSECONDS.toMillis(remaining))));
-                    reader.pullData();
-                }
-                copied = reader.available();
-                return reader.getBuffer(copied).readBytes();
-            }
-        });
-        ResponseHead head = readResponseHead(connection, probe);
-        // Leave any response body received with the final headers on the original reader.
-        reader.skip(reader.available() - probe.available());
-        if (connection.isConnected()) {
-            connection.readTimeout(readTimeout);
+        // Bound the entire head, including interim responses, even on transports without a socket read timeout.
+        var guard = DeadlineGuard.create(Duration.ofMillis(budget), connection::closeResource);
+        ResponseHead head;
+        try {
+            head = readResponseHead(connection, reader);
+        } finally {
+            guard.close();
+        }
+        if (guard.timedOut()) {
+            throw new UncheckedIOException(new SocketTimeoutException("Timed out reading the upload rejection"));
         }
         return head;
     }

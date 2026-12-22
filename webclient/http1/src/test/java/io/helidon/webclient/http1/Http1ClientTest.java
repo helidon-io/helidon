@@ -47,6 +47,7 @@ import java.util.concurrent.ArrayBlockingQueue;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CompletionException;
 import java.util.concurrent.CompletionStage;
+import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
@@ -1635,14 +1636,19 @@ class Http1ClientTest {
         assertThat(failure, sameInstance(handlerFailure));
     }
 
-    @Test
-    void uploadFailureAfterContinueBoundsReadWhenResponseIsMissing() {
-        var connection = new FailedUploadConnection("HTTP/1.1 100 Continue\r\n\r\n");
-        var request = connection.upload().readContinueTimeout(Duration.ofSeconds(5)).readTimeout(Duration.ZERO);
+    @ParameterizedTest
+    @ValueSource(strings = {"", "HTTP/1.1 503 Service Unavailable\r\nContent-Length: "})
+    void uploadFailureAfterContinueStopsBlockedReadWithoutSocketTimeout(String partialHead) {
+        var connection = new FailedUploadConnection("HTTP/1.1 100 Continue\r\n\r\n" + partialHead);
+        connection.waitForClose = true;
+        // The recovery cap must expire before the test's safety timeout even with a long Continue timeout.
+        var request = connection.upload().readContinueTimeout(Duration.ofSeconds(30)).readTimeout(Duration.ZERO);
+
         var failure = assertThrows(UncheckedIOException.class, () -> request.outputStream(OutputStream::close));
+
         assertThat(failure, sameInstance(connection.writeFailure));
-        assertThat("recovery read uses a finite timeout", connection.timeout.toMillis() > 0, is(true));
-        assertThat("recovery read is capped at one second", connection.timeout.toMillis() <= 1000, is(true));
+        assertThat(connection.closed.getCount(), is(0L));
+        assertThat(connection.releaseCount(), is(0));
     }
 
     @Test
@@ -2457,6 +2463,7 @@ class Http1ClientTest {
     }
 
     private static final class FailedUploadConnection extends FakeHttp1ClientConnection {
+        private final CountDownLatch closed = new CountDownLatch(1);
         private final UncheckedIOException writeFailure = new UncheckedIOException(new IOException("Upload stopped"));
         private final DataReader reader;
         private final DataWriter writer = SocketWriter.create(new FakeSocket() {
@@ -2475,16 +2482,33 @@ class Http1ClientTest {
         });
 
         private Duration timeout;
+        private boolean waitForClose;
 
         private FailedUploadConnection(String... chunks) {
             var responses = List.of(chunks).iterator();
             reader = DataReader.create(() -> {
+                if (!responses.hasNext() && waitForClose) {
+                    // Unix-domain sockets ignore readTimeout. Only closing the connection wakes this read.
+                    try {
+                        assertThat("blocked recovery read must be cancelled", closed.await(5, TimeUnit.SECONDS), is(true));
+                    } catch (InterruptedException e) {
+                        Thread.currentThread().interrupt();
+                        throw new AssertionError(e);
+                    }
+                    throw new UncheckedIOException(new IOException("Connection closed"));
+                }
                 String chunk = responses.hasNext() ? responses.next() : "";
                 if (chunk.isEmpty()) {
                     throw new UncheckedIOException(new SocketTimeoutException("Response timed out"));
                 }
                 return chunk.getBytes(StandardCharsets.US_ASCII);
             });
+        }
+
+        @Override
+        public void closeResource() {
+            super.closeResource();
+            closed.countDown();
         }
 
         @Override
