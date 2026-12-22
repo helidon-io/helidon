@@ -22,6 +22,7 @@ import java.util.Optional;
 
 import io.helidon.codegen.CodegenException;
 import io.helidon.codegen.RoundContext;
+import io.helidon.codegen.TypeHierarchyResolver;
 import io.helidon.codegen.classmodel.ClassModel;
 import io.helidon.common.types.Annotation;
 import io.helidon.common.types.ElementKind;
@@ -35,11 +36,87 @@ import io.helidon.data.jdbc.Jdbc;
 
 import org.junit.jupiter.api.Test;
 
+import static org.hamcrest.CoreMatchers.containsString;
 import static org.hamcrest.CoreMatchers.is;
 import static org.hamcrest.MatcherAssert.assertThat;
 import static org.junit.jupiter.api.Assertions.assertThrows;
+import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.eq;
+import static org.mockito.Mockito.atMost;
+import static org.mockito.Mockito.doReturn;
+import static org.mockito.Mockito.never;
+import static org.mockito.Mockito.spy;
+import static org.mockito.Mockito.times;
+import static org.mockito.Mockito.verify;
 
 class JdbcTypeHierarchyTest {
+
+    /**
+     * Verifies inheritance comparison leaves projection construction to ordinary row mapping.
+     */
+    @Test
+    void resolvesInheritedProjectionsOnlyForMapping() {
+        for (int count : List.of(1, 32)) {
+            TypeName variable = TypeName.createFromGenericDeclaration("T");
+            TypeName recordType = TypeName.create("example.Projection");
+            TypeName mappedType = TypeName.builder(recordType).addTypeArgument(TypeNames.STRING).build();
+            TypeInfo.Builder projection = TypeInfo.builder().typeName(recordType).kind(ElementKind.RECORD)
+                    .declaredType(TypeName.builder(recordType).addTypeParameter("T").addTypeArgument(variable).build());
+            for (int index = 0; index < count; index++) {
+                String name = "value" + index;
+                projection.addElementInfo(component -> component.kind(ElementKind.RECORD_COMPONENT)
+                        .elementName(name).typeName(variable));
+            }
+            TypeInfo info = projection.build();
+            for (TypeName result : List.of(mappedType, TypeName.builder(TypeNames.LIST).addTypeArgument(mappedType).build(),
+                                           TypeName.builder(TypeNames.OPTIONAL).addTypeArgument(mappedType).build())) {
+                for (String sql : List.of("select VALUE from ITEM", "${application.projection:select VALUE from ITEM}")) {
+                    String description = count + " components, " + result.resolvedName() + ", " + sql;
+                    TypeInfo left = repository("example.Left", method("find", result, sql));
+                    TypeInfo right = repository("example.Right", method("find", result, sql));
+                    RoundContext context = spy(new TypesRoundContext(Map.of(mappedType, info)));
+                    TypeHierarchyResolver resolver = spy(context.typeHierarchyResolver());
+                    doReturn(resolver).when(context).typeHierarchyResolver();
+
+                    List<TypedElementInfo> methods = JdbcTypeHierarchy.abstractMethods(
+                            repository("example.Repository", left, right), context);
+                    assertThat(description, methods.size(), is(1));
+                    verify(resolver, never()).resolveMemberType(eq(info), eq(mappedType), any());
+                    // Bound lookup work while allowing later improvements to inspect less metadata.
+                    verify(context, atMost(4).description(description)).typeInfo(mappedType);
+                    JdbcMethodPlan plan = JdbcMethodPlan.create(methods.getFirst(), context);
+                    assertThat(description, plan.recordComponents().size(), is(count));
+                    assertThat(description, plan.recordComponents().getFirst().typeName(), is(TypeNames.STRING));
+                    verify(resolver, times(count)).resolveMemberType(eq(info), eq(mappedType), any());
+                }
+            }
+        }
+    }
+
+    @Test
+    void preservesInheritedLegacyOutputDiagnostics() {
+        for (boolean accessor : List.of(false, true)) {
+            TypeName recordType = TypeName.create("example.Legacy");
+            TypedElementInfo.Builder component = TypedElementInfo.builder().kind(ElementKind.RECORD_COMPONENT)
+                    .elementName("value").typeName(TypeNames.PRIMITIVE_INT);
+            if (!accessor) {
+                component.addAnnotation(Annotation.create(JdbcCodegenTypes.JDBC_OUT));
+            }
+            TypeInfo.Builder projection = TypeInfo.builder().typeName(recordType).kind(ElementKind.RECORD)
+                    .addElementInfo(component.build());
+            if (accessor) {
+                projection.addElementInfo(method -> method.kind(ElementKind.METHOD).elementName("value")
+                        .typeName(TypeNames.PRIMITIVE_INT).addAnnotation(Annotation.create(JdbcCodegenTypes.JDBC_OUT)));
+            }
+            String sql = "select VALUE from ITEM";
+            TypeInfo left = repository("example.Left", method("find", recordType, sql));
+            TypeInfo right = repository("example.Right", method("find", recordType, sql));
+            CodegenException failure = assertThrows(CodegenException.class,
+                    () -> JdbcTypeHierarchy.abstractMethods(repository("example.Repository", left, right),
+                            new TypesRoundContext(Map.of(recordType, projection.build()))), "accessor=" + accessor);
+            assertThat("accessor=" + accessor, failure.getMessage(), containsString("Move output declarations"));
+        }
+    }
 
     /**
      * Verifies unrelated inherited methods cannot declare different JDBC policy.

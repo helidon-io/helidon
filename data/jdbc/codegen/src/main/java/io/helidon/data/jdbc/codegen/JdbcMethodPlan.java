@@ -15,9 +15,12 @@
  */
 package io.helidon.data.jdbc.codegen;
 
+import java.util.ArrayList;
+import java.util.HashMap;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Locale;
+import java.util.Map;
 import java.util.Set;
 import java.util.stream.BaseStream;
 
@@ -36,7 +39,7 @@ import io.helidon.common.types.TypedElementInfo;
 /**
  * Validated compile-time plan for one JDBC repository method.
  * <p>
- * Planning resolves execution, materialized cardinality, mapping, generated
+ * Planning resolves execution, result shape, mapping, generated
  * keys, and SQL bindings before source emission. No generated method needs to
  * interpret annotations or SQL structure at runtime.
  */
@@ -46,16 +49,29 @@ final class JdbcMethodPlan {
                                                                              TypeNames.MAP,
                                                                              TypeName.create(BaseStream.class));
 
+    private static final Set<TypeName> UNSUPPORTED_CALL_ROW_TYPES = Set.of(
+            JdbcCodegenTypes.JDBC_CLIENT_ROW,
+            TypeName.create("io.helidon.data.jdbc.JdbcClient.Rows"),
+            TypeName.create("io.helidon.data.jdbc.JdbcClient.CallResult"),
+            TypeName.create("io.helidon.data.jdbc.JdbcClient.Call"),
+            TypeName.create("io.helidon.data.jdbc.JdbcClient.OutParameters"),
+            TypeName.create("java.sql.ResultSet"), TypeName.create("java.sql.Blob"), TypeName.create("java.sql.Clob"),
+            TypeName.create("java.sql.NClob"), TypeName.create("java.sql.Array"), TypeName.create("java.sql.Ref"),
+            TypeName.create("java.sql.SQLXML"), TypeName.create("java.sql.Statement"),
+            TypeName.create("java.sql.PreparedStatement"), TypeName.create("java.sql.CallableStatement"),
+            TypeName.create("java.sql.Connection"));
+
     private final TypedElementInfo method;
     private final Operation operation;
     private final ReturnShape returnShape;
     private final MappingKind mappingKind;
     private final TypeName mappedType;
     private final JdbcSqlParameterPlan parameterPlan;
-    private final JdbcSqlReference reference;
     private final List<String> generatedColumns;
     private final TypeName explicitMapper;
     private final List<TypedElementInfo> recordComponents;
+    private JdbcSqlReference reference;
+    private JdbcCallablePlan callable;
     private String sqlFieldName;
     private String mapperFieldName;
 
@@ -113,6 +129,10 @@ final class JdbcMethodPlan {
         }
         JdbcSqlReference reference = JdbcSqlReference.parse(sql, method);
 
+        if (JdbcCallablePlan.selected(method, roundContext)) {
+            return JdbcCallablePlan.create(method, roundContext, sql, reference);
+        }
+
         Return result = returnPlan(method);
         boolean generatedKeys = method.hasAnnotation(JdbcCodegenTypes.JDBC_GENERATED_KEYS);
         Annotation rowMapperAnnotation = method.findAnnotation(JdbcCodegenTypes.JDBC_ROW_MAPPER).orElse(null);
@@ -161,6 +181,39 @@ final class JdbcMethodPlan {
                                   mapping.recordComponents());
     }
 
+    static JdbcMethodPlan callableMapping(TypedElementInfo declaration, RoundContext context,
+                                          TypeName resultType, JdbcSqlParameterPlan parameters) {
+        TypeName mapped = resultType;
+        ReturnShape shape = ReturnShape.ITEM;
+        if (mapped.isOptional() || mapped.isList()) {
+            shape = mapped.isList() ? ReturnShape.LIST : ReturnShape.OPTIONAL;
+            mapped = singleTypeArgument(declaration, mapped);
+            if (shape == ReturnShape.OPTIONAL && mapped.isList()) {
+                if (JdbcCallablePlan.declarations(declaration).isEmpty()) {
+                    throw failure(declaration, "Optional<List<T>> requires an explicit cursor output.");
+                }
+                mapped = singleTypeArgument(declaration, mapped);
+            }
+        }
+        if (mapped.isOptional() || UNSUPPORTED_CALL_ROW_TYPES.contains(mapped.genericTypeName())) {
+            throw failure(declaration,
+                          "Callable row mapping cannot return nested containers, snapshots, or live JDBC resources.");
+        }
+        validateReturn(declaration, context.typeHierarchyResolver(), Operation.QUERY, new Return(shape, mapped));
+        boolean mapperRequested = declaration.hasAnnotation(JdbcCodegenTypes.JDBC_ROW_MAPPER);
+        TypeName explicit = declaration.findAnnotation(JdbcCodegenTypes.JDBC_ROW_MAPPER)
+                .flatMap(Annotation::typeValue).filter(type -> !JdbcCodegenTypes.ROW_MAPPER.equals(type)).orElse(null);
+        Mapping mapping = mapping(declaration, context, Operation.QUERY, mapped, mapperRequested, explicit);
+        validateMappedTypeParameters(declaration, Operation.QUERY, mapped);
+        return new JdbcMethodPlan(declaration, Operation.CALL, shape, mapping.kind(), mapped,
+                                  parameters, null, List.of(), explicit, mapping.recordComponents());
+    }
+
+    static JdbcMethodPlan callableUnmapped(TypedElementInfo method, JdbcSqlParameterPlan parameters) {
+        return new JdbcMethodPlan(method, Operation.CALL, ReturnShape.ITEM, MappingKind.NONE,
+                                  method.typeName(), parameters, null, List.of(), null, List.of());
+    }
+
     /**
      * Creates a code-generation diagnostic attached to a repository method.
      *
@@ -170,6 +223,49 @@ final class JdbcMethodPlan {
      */
     static CodegenException failure(TypedElementInfo method, String message) {
         return new CodegenException(message, method.originatingElementValue());
+    }
+
+    /**
+     * Resolves record components and retains annotations exposed through their accessors.
+     *
+     * @param info The type information describes the record.
+     * @param recordType The record type supplies the resolved type arguments.
+     * @param context The context supplies metadata for the current processing round.
+     * @return The components retain constructor order and resolved types.
+     */
+    static List<TypedElementInfo> recordComponents(TypeInfo info, TypeName recordType, RoundContext context) {
+        // Class files can retain propagated method annotations only on component accessors.
+        Map<String, List<TypedElementInfo>> accessors = new HashMap<>();
+        for (TypedElementInfo element : info.elementInfo()) {
+            if (element.kind() == ElementKind.METHOD && element.parameterArguments().isEmpty()) {
+                accessors.computeIfAbsent(element.elementName(), _ -> new ArrayList<>()).add(element);
+            }
+        }
+        return info.elementInfo().stream().filter(element -> element.kind() == ElementKind.RECORD_COMPONENT)
+                .map(element -> {
+                    TypedElementInfo.Builder builder = TypedElementInfo.builder(element)
+                            .typeName(context.typeHierarchyResolver().resolveMemberType(info, recordType, element.typeName()));
+                    accessors.getOrDefault(element.elementName(), List.of()).forEach(accessor -> {
+                        JdbcCallablePlan.declarations(accessor).forEach(builder::addAnnotation);
+                        if (!element.hasAnnotation(JdbcCodegenTypes.JDBC_ROW_MAPPER)) {
+                            accessor.findAnnotation(JdbcCodegenTypes.JDBC_ROW_MAPPER).ifPresent(builder::addAnnotation);
+                        }
+                    });
+                    return builder.build();
+                })
+                .toList();
+    }
+
+    JdbcCallablePlan callable() {
+        return callable;
+    }
+
+    void callable(JdbcCallablePlan plan) {
+        callable = plan;
+    }
+
+    void reference(JdbcSqlReference sqlReference) {
+        reference = sqlReference;
     }
 
     TypedElementInfo method() {
@@ -452,6 +548,20 @@ final class JdbcMethodPlan {
             }
             return Mapping.of(MappingKind.NONE);
         }
+        TypeInfo typeInfo = JdbcScalarTypes.isScalar(mappedType) ? null : roundContext.typeInfo(mappedType).orElse(null);
+        List<TypedElementInfo> components = List.of();
+        if (typeInfo != null && typeInfo.kind() == ElementKind.RECORD) {
+            components = recordComponents(typeInfo, mappedType, roundContext);
+            // Check placement before mapper selection so a method mapper cannot hide an ignored component annotation.
+            for (TypedElementInfo component : components) {
+                if (component.hasAnnotation(JdbcCodegenTypes.JDBC_ROW_MAPPER)) {
+                    throw failure(method, "Record component '" + component.elementName()
+                            + "' cannot select a row mapper. "
+                            + "For an output aggregate, use CallMapper with explicit cursor mappers. "
+                            + "For other row results, apply @Jdbc.RowMapper to the repository method.");
+                }
+            }
+        }
         if (rowMapperRequested) {
             if (mappedType.primitive()) {
                 throw failure(method, "@Jdbc.RowMapper does not support the primitive result type '"
@@ -469,20 +579,10 @@ final class JdbcMethodPlan {
         if (JdbcScalarTypes.isScalar(mappedType)) {
             return Mapping.of(MappingKind.SCALAR);
         }
-        // RoundContext presents records known to javac and records generated earlier in this processing run
-        // through the same TypeInfo contract.
-        TypeInfo typeInfo = roundContext.typeInfo(mappedType)
-                .orElseThrow(() -> failure(method, "Type information is unavailable for mapped result '"
-                        + mappedType.resolvedName() + "'."));
+        if (typeInfo == null) {
+            throw failure(method, "Type information is unavailable for mapped result '" + mappedType.resolvedName() + "'.");
+        }
         if (typeInfo.kind() == ElementKind.RECORD) {
-            TypeHierarchyResolver typeResolver = roundContext.typeHierarchyResolver();
-            List<TypedElementInfo> components = typeInfo.elementInfo()
-                    .stream()
-                    .filter(element -> element.kind() == ElementKind.RECORD_COMPONENT)
-                    .map(component -> TypedElementInfo.builder(component)
-                            .typeName(typeResolver.resolveMemberType(typeInfo, mappedType, component.typeName()))
-                            .build())
-                    .toList();
             validateRecordComponents(method, components);
             return new Mapping(MappingKind.RECORD, components);
         }
@@ -560,11 +660,12 @@ final class JdbcMethodPlan {
     enum Operation {
         QUERY,
         UPDATE,
-        GENERATED_KEYS
+        GENERATED_KEYS,
+        CALL
     }
 
     /**
-     * Supported materialized cardinalities.
+     * Supported repository result shapes.
      */
     enum ReturnShape {
         ITEM,

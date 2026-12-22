@@ -18,6 +18,7 @@ package io.helidon.data.jdbc.codegen;
 import java.util.Optional;
 
 import io.helidon.codegen.classmodel.ClassModel;
+import io.helidon.codegen.classmodel.ContentBuilder;
 import io.helidon.common.types.TypeName;
 import io.helidon.common.types.TypedElementInfo;
 
@@ -39,10 +40,12 @@ final class JdbcRecordMapperGenerator {
      * @param plan method plan
      * @param fieldName generated mapper field name
      * @param classModel repository implementation
+     * @param nullCheckOwner The type provides null checks outside inherited scope when necessary.
      */
     static void generate(JdbcMethodPlan plan,
                          String fieldName,
-                         ClassModel.Builder classModel) {
+                         ClassModel.Builder classModel,
+                         TypeName nullCheckOwner) {
 
         TypeName mapperType = TypeName.builder(JdbcCodegenTypes.ROW_MAPPER)
                 .addTypeArgument(plan.mappedType())
@@ -52,9 +55,9 @@ final class JdbcRecordMapperGenerator {
                     .type(mapperType)
                     .isStatic(true)
                     .isFinal(true)
-                    .addContent("row -> new ")
-                    .addContent(plan.mappedType())
-                    .addContent("(");
+                    .addContentLine("row -> {")
+                    .addContent(nullCheckOwner).addContentLine(".requireNonNull(row, \"The current row must not be null.\");");
+            addConstructor(field, plan.mappedType());
             // Record components use canonical constructor order. Labels allow the SQL columns to use a different order.
             for (int index = 0; index < plan.recordComponents().size(); index++) {
                 if (index > 0) {
@@ -69,8 +72,15 @@ final class JdbcRecordMapperGenerator {
                         .addContent(optionalType.orElse(component.typeName()).boxed())
                         .addContent(".class)");
             }
-            field.addContent(")");
+            field.addContentLine(");").addContent("}");
         });
+    }
+
+    static void addConstructor(ContentBuilder<?> content, TypeName type) {
+        // The target type can contain wildcards or bounded variables that cannot be printed as constructor arguments.
+        content.addContent("return new ")
+                .addContent(type.genericTypeName())
+                .addContent(type.typeArguments().isEmpty() ? "(" : "<>(");
     }
 
 }

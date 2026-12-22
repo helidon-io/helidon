@@ -22,6 +22,7 @@ import java.util.Optional;
 
 import io.helidon.codegen.CodegenException;
 import io.helidon.codegen.RoundContext;
+import io.helidon.codegen.TypeHierarchyResolver;
 import io.helidon.codegen.classmodel.ClassModel;
 import io.helidon.common.types.AccessModifier;
 import io.helidon.common.types.Annotation;
@@ -37,8 +38,55 @@ import static org.hamcrest.CoreMatchers.is;
 import static org.hamcrest.CoreMatchers.nullValue;
 import static org.hamcrest.MatcherAssert.assertThat;
 import static org.junit.jupiter.api.Assertions.assertThrows;
+import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.Mockito.doReturn;
+import static org.mockito.Mockito.never;
+import static org.mockito.Mockito.spy;
+import static org.mockito.Mockito.times;
+import static org.mockito.Mockito.verify;
 
 class JdbcMethodPlanRoundContextTest {
+
+    @Test
+    void resolvesRecordComponentsOnlyForMapping() {
+        for (int count : List.of(1, 32)) {
+            TypeName recordType = TypeName.create("example.Projection");
+            TypeInfo.Builder record = TypeInfo.builder().typeName(recordType).kind(ElementKind.RECORD);
+            for (int index = 0; index < count; index++) {
+                String name = "value" + index;
+                record.addElementInfo(component -> component.kind(ElementKind.RECORD_COMPONENT)
+                        .elementName(name).typeName(TypeNames.STRING));
+            }
+            TypeInfo info = record.build();
+            for (TypeName result : List.of(recordType, TypeName.builder(TypeNames.LIST).addTypeArgument(recordType).build(),
+                                           TypeName.builder(TypeNames.OPTIONAL).addTypeArgument(recordType).build())) {
+                String description = count + " components, " + result.resolvedName();
+                RoundContext context = spy(new TypesRoundContext(Map.of(recordType, info)));
+                TypeHierarchyResolver resolver = spy(context.typeHierarchyResolver());
+                doReturn(resolver).when(context).typeHierarchyResolver();
+                TypedElementInfo method = repositoryMethod("projection", result, null);
+
+                assertThat(description, JdbcCallablePlan.selected(method, context), is(false));
+                verify(resolver, never()).resolveMemberType(any(), any(), any());
+                JdbcMethodPlan plan = JdbcMethodPlan.create(method, context);
+                assertThat(description, plan.recordComponents().size(), is(count));
+                verify(resolver, times(count)).resolveMemberType(any(), any(), any());
+            }
+        }
+    }
+
+    @Test
+    void ignoresOutputAnnotationsOnUnrelatedRecordMethods() {
+        TypeName recordType = TypeName.create("example.Projection");
+        TypeInfo record = TypeInfo.builder().typeName(recordType).kind(ElementKind.RECORD)
+                .addElementInfo(component -> component.kind(ElementKind.RECORD_COMPONENT)
+                        .elementName("value").typeName(TypeNames.STRING))
+                .addElementInfo(helper -> helper.kind(ElementKind.METHOD).elementName("helper")
+                        .typeName(TypeNames.STRING).addAnnotation(Annotation.create(JdbcCodegenTypes.JDBC_OUT)))
+                .build();
+        assertThat(JdbcCallablePlan.selected(repositoryMethod("projection", recordType, null),
+                                             new TypesRoundContext(Map.of(recordType, record))), is(false));
+    }
 
     @Test
     void acceptsARecordAvailableOnlyFromTheCurrentRound() {
