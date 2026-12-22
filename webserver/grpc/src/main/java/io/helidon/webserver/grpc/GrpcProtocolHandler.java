@@ -22,7 +22,6 @@ import java.io.InputStream;
 import java.io.OutputStream;
 import java.io.UncheckedIOException;
 import java.nio.charset.StandardCharsets;
-import java.time.Duration;
 import java.util.HexFormat;
 import java.util.List;
 import java.util.Objects;
@@ -144,7 +143,7 @@ class GrpcProtocolHandler<REQ, RES> implements Http2SubProtocolSelector.SubProto
     private boolean identityCompressor;
     private long bytesReceived;
     private MethodMetrics methodMetrics;
-    private long startMillis;
+    private long startNanos;
     private int numMessages;
     private boolean readyPending;
     private boolean halfClosePending;
@@ -242,7 +241,7 @@ class GrpcProtocolHandler<REQ, RES> implements Http2SubProtocolSelector.SubProto
             // init metrics
             if (grpcConfig.enableMetrics()) {
                 initMetrics();
-                startMillis = System.currentTimeMillis();
+                startNanos = System.nanoTime();
                 methodMetrics.callStarted.increment();
             }
 
@@ -1254,7 +1253,7 @@ class GrpcProtocolHandler<REQ, RES> implements Http2SubProtocolSelector.SubProto
                 }
                 if (callState.get() == CallState.COMPLETED && status.isOk() && methodMetrics != null) {
                     methodMetrics.sentMessageSize.record(bytesSent);
-                    methodMetrics.callDuration.record(Duration.ofMillis(System.currentTimeMillis() - startMillis));
+                    methodMetrics.callDuration.record(System.nanoTime() - startNanos, TimeUnit.NANOSECONDS);
                 }
             } finally {
                 responseLock.unlock();
