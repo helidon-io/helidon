@@ -178,6 +178,9 @@ public class HeadersServerTest {
     private static void routes(HttpRouting.Builder router) {
         router.error(IllegalStateException.class, (req, res, t) -> res.status(500).send(t.getMessage()));
         router.route(Http2Route.route(GET, "/ping", (req, res) -> res.send("pong")));
+        router.route(Http2Route.route(GET, "/response-host", (_, res) -> res
+                .header(HeaderNames.HOST, "response.example")
+                .send("pong")));
         router.route(Http2Route.route(GET, "/method-proof", (req, res) -> res
                 .header("x-method-proof", req.headers().get(HeaderNames.create("x-method-proof")).get())
                 .send()));
@@ -617,9 +620,10 @@ public class HeadersServerTest {
         try (Http2TestConnection connection = testClient.createConnection()) {
             WritableHeaders<?> headers = WritableHeaders.create();
             Http2Headers connectHeaders = Http2Headers.create(headers);
-            headers.add(HeaderNames.HOST, host);
             connectHeaders.method(Method.CONNECT);
             connectHeaders.authority(authority);
+            // Add Host after setting the method so both fields are sent on the wire.
+            headers.add(HeaderNames.HOST, host);
             connection.writer()
                     .writeHeaders(connectHeaders,
                                   1,
@@ -646,9 +650,10 @@ public class HeadersServerTest {
         try (Http2TestConnection connection = testClient.createConnection()) {
             WritableHeaders<?> headers = WritableHeaders.create();
             Http2Headers connectHeaders = Http2Headers.create(headers);
-            headers.add(HeaderNames.HOST, host);
             connectHeaders.method(Method.CONNECT);
             connectHeaders.authority(authority);
+            // Add Host after setting the method so both fields are sent on the wire.
+            headers.add(HeaderNames.HOST, host);
             connection.writer()
                     .writeHeaders(connectHeaders,
                                   1,
@@ -738,6 +743,15 @@ public class HeadersServerTest {
 
             connection.assertHeaders(1, TIMEOUT);
         }
+    }
+
+    @Test
+    void responsePreservesHostHeader() {
+        ClientResponseTyped<String> res = client.get("/response-host").request(String.class);
+
+        assertThat(res.status(), is(Status.OK_200));
+        assertThat(res.headers().get(HeaderNames.HOST).get(), is("response.example"));
+        assertThat(res.entity(), is("pong"));
     }
 
     @Test
