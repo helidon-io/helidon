@@ -308,7 +308,7 @@ Configuration of a JSON-RPC client
 <td>
 <code>PT1S</code>
 </td>
-<td>Socket 100-Continue read timeout</td>
+<td>How long to wait for a response to Expect: 100-continue and, for HTTP/1.1 output stream uploads, for a rejection after a transport failure</td>
 </tr>
 </tbody>
 </table>

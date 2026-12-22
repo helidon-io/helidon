@@ -533,10 +533,16 @@ public interface ClientRequest<T extends ClientRequest<T>> {
     T readTimeout(Duration readTimeout);
 
     /**
-     * Read 100-Continue timeout for this request.
-     * This read timeout is used when 100-Continue is sent by the client, before it sends an entity.
+     * Set how long to wait for a response to {@code Expect: 100-continue} before sending the request body.
+     * <p>
+     * For HTTP/1.1, if a transport write or close fails during {@link #outputStream(OutputStreamHandler)}
+     * after the server sends {@code 100 Continue}, the client also uses this timeout to read the final
+     * response headers. If it receives a 4xx or 5xx response in time, it returns that response.
+     * Otherwise, it propagates the original write or close failure.
+     * This second wait is capped at one second and shortened by a smaller nonzero {@link #readTimeout(Duration)
+     * read timeout}, with a minimum of one millisecond.
      *
-     * @param readContinueTimeout read 100-Continue timeout duration
+     * @param readContinueTimeout timeout for this request
      * @return updated client request
      * @see HttpClientConfig#readContinueTimeout()
      */
