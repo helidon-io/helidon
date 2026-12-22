@@ -226,8 +226,14 @@ public class Http2LoggingFrameListener implements Http2FrameListener {
                                Http2Headers.PATH,
                                unsafe ? headers.path() : LogFormatter.pathOnly(headers.path()));
         }
-        if (headers.status() != null) {
-            appendPseudoHeader(builder, Http2Headers.STATUS, headers.status().codeText());
+        try {
+            var status = headers.status();
+            if (status != null) {
+                appendPseudoHeader(builder, Http2Headers.STATUS, status.codeText());
+            }
+        } catch (Http2Exception ignored) {
+            // Logging must not turn a malformed stream into a connection failure.
+            appendPseudoHeader(builder, Http2Headers.STATUS, "<invalid>");
         }
         builder.append(unsafe ? logFormatter.formatAll(headers.httpHeaders())
                                : logFormatter.format(headers.httpHeaders()));

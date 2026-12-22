@@ -41,6 +41,55 @@ followed by a cache hit. Each workload uses enabled TLS with provider-default gr
 `X25519MLKEM768`, `x25519` group policy. The cache uses `ConcurrentHashMap`, matching the source workloads.
 The existing `JunitJmhRunnerTest` campaign discovers these six methods through its `.*JmhTest` include.
 
+## HTTP/2 header decoding and validation
+
+`Http2HeadersJmhBenchmark` measures pre-encoded HPACK request and response decoding together with semantic validation.
+Requests cover `http`, `https`, and a custom scheme. Responses cover
+status 200 and 299. The common request fields use static indexes; custom scheme and status 299 values use indexed names
+with literal values. The initial-header fixtures do not insert dynamic-table entries. Request trailers contain two
+ordinary fields; response trailers cover a single `grpc-status` and three trailing metadata fields. Trailer setup
+primes the dynamic table once, and the measured blocks reuse those indexed entries without inserting more. Decoding
+reuses thread-local input buffers and decoder state, and includes allocations performed by decoding and validation.
+Encoding, network, TLS, routing, connection locks, and the complete stream lifecycle are excluded. This is a
+decoder/validation microbenchmark, not a full connection or throughput benchmark.
+
+After preparing repository artifacts, verify the fixtures and run only this benchmark with:
+
+```shell
+mvn test -Ptests,jmh -pl tests/benchmark/jmh -Dtest=Http2HeadersJmhFixtureTest
+mvn test -Ptests,jmh -pl tests/benchmark/jmh -Dtest=Http2HeadersJmhRunnerTest \
+    -Dhttp2.headers.jmh.result=target/http2-headers-jmh.json
+```
+
+The runner defaults to one thread, three forks, three 500 ms warmups, five one-second measurements, a fixed 512 MiB heap,
+G1 GC, and the GC profiler. Results report average nanoseconds and normalized allocated bytes per operation. The
+`http2.headers.jmh.include`, `result`, `forks`, `warmupIterations`, `warmupMillis`, `measurementIterations`, and
+`measurementMillis` properties override the corresponding settings.
+
+Compare identical benchmark source on the base and candidate with separate artifact sets and the same environment.
+On a base that rejects literal pseudo-header names, select `Http2HeadersJmhFixtureTest#comparableFixtures` for the
+fixture check. The default benchmark selection excludes `decodeLiteralRequest`; its raw and Huffman literal-name cases
+can be measured separately on the fixed candidate:
+
+```shell
+mvn test -Ptests,jmh -pl tests/benchmark/jmh -Dtest=Http2HeadersJmhRunnerTest \
+    '-Dhttp2.headers.jmh.include=^io\.helidon\.http\.http2\.Http2HeadersJmhBenchmark\.decodeLiteralRequest$' \
+    -Dhttp2.headers.jmh.result=target/http2-literal-headers-jmh.json
+```
+
+Do not compare baseline rejection timing with successful candidate decoding as a throughput improvement.
+
+For the 4.x baseline lacking `validateTrailers`, overlay the same benchmark, fixtures and runner, then adapt only the
+two trailer validation statements in the benchmark: omit `headers.validateTrailers()` in `decodeRequestTrailers`
+(retaining `headers.method()`), and replace `headers.validateTrailers()` with `headers.method()` in
+`decodeResponseTrailers`. These are the respective baseline call boundaries. Run both `comparableFixtures` and
+`trailerFixtures` for the baseline fixture check; the default runner includes both trailer methods. This explicit
+adaptation means the validation operations differ, while the encoded workload and harness remain the same.
+
+```shell
+mvn test -Ptests,jmh -pl tests/benchmark/jmh '-Dtest=Http2HeadersJmhFixtureTest#comparableFixtures+trailerFixtures'
+```
+
 ## Troubleshooting
 
 When tests fails repeatedly without any code change, try regenerating baseline file

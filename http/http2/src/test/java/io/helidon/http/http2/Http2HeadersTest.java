@@ -18,25 +18,30 @@ package io.helidon.http.http2;
 
 import java.nio.charset.StandardCharsets;
 import java.util.HexFormat;
+import java.util.Optional;
 import java.util.Set;
 import java.util.function.LongConsumer;
 
 import io.helidon.common.buffers.BufferData;
+import io.helidon.http.ClientResponseHeaders;
 import io.helidon.http.HeaderName;
 import io.helidon.http.HeaderNames;
 import io.helidon.http.Headers;
 import io.helidon.http.Method;
+import io.helidon.http.Status;
 import io.helidon.http.WritableHeaders;
 import io.helidon.http.http2.Http2Headers.DynamicTable;
 import io.helidon.http.http2.Http2Headers.HeaderRecord;
 
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.CsvSource;
 import org.junit.jupiter.params.provider.ValueSource;
 import org.mockito.Mockito;
 
 import static org.hamcrest.CoreMatchers.is;
 import static org.hamcrest.CoreMatchers.not;
+import static org.hamcrest.CoreMatchers.nullValue;
 import static org.hamcrest.CoreMatchers.sameInstance;
 import static org.hamcrest.MatcherAssert.assertThat;
 import static org.junit.jupiter.api.Assertions.assertThrows;
@@ -44,6 +49,353 @@ import static org.junit.jupiter.api.Assertions.assertThrows;
 class Http2HeadersTest {
     private static final HeaderName CUSTOM_HEADER_NAME = HeaderNames.create("custom-key");
     private static final Method CUSTOM_METHOD = Method.create("SEARCH");
+
+    @ParameterizedTest
+    @CsvSource({
+            ":method, b9495339e4, GET, 82",
+            ":scheme, b8824e5a4b, http, 86",
+            ":scheme, b8824e5a4b, https, 87",
+            ":authority, b83b5339ec327d7f, example.com, 81",
+            ":path, b958d33f, /resource, 84",
+            ":status, b8848d36a3, 200, 88"
+    })
+    void literalPseudoHeaderNames(String name, String huffmanName, String value, String indexed) {
+        String rawName = lengthAndValue(name);
+        String encodedName = String.format("%02x %s", 0x80 + huffmanName.length() / 2, huffmanName);
+        for (String prefix : new String[] {"00", "40", "10"}) {
+            for (String wireName : new String[] {rawName, encodedName}) {
+                DynamicTable table = DynamicTable.create(Http2Settings.create());
+                Http2Headers decoded = headers(prefix + " " + wireName + " " + lengthAndValue(value), table);
+                assertPseudoHeader(decoded, name, value);
+                assertThat(decoded.httpHeaders().size(), is(0));
+                Http2Exception trailer = assertThrows(Http2Exception.class, decoded::validateTrailers);
+                assertThat(trailer.code(), is(Http2ErrorCode.PROTOCOL));
+
+                if (prefix.equals("40")) {
+                    Http2Headers reused = headers("be", table);
+                    assertPseudoHeader(reused, name, value);
+                    assertThat(reused.httpHeaders().size(), is(0));
+                    Http2Exception duplicate = assertThrows(Http2Exception.class,
+                            () -> headers(indexed + " be", table));
+                    assertThat(duplicate.code(), is(Http2ErrorCode.PROTOCOL));
+                }
+            }
+        }
+    }
+
+    @ParameterizedTest
+    @CsvSource({
+            ":method, GET, 12",
+            ":scheme, http, 16",
+            ":path, /, 14",
+            ":path, /resource, 14",
+            ":authority, example.com, 11",
+            ":status, 200, 18",
+            ":status, 299, 18"
+    })
+    void neverIndexedPseudoHeadersRoundTrip(String name, String value, String indexedName) {
+        for (String prefix : new String[] {"10 " + lengthAndValue(name), indexedName}) {
+            Http2Headers decoded = headers(prefix + " " + lengthAndValue(value), DynamicTable.create(4096));
+            DynamicTable outbound = DynamicTable.create(4096);
+            BufferData buffer = BufferData.growing(64);
+
+            decoded.write(outbound, Http2HuffmanEncoder.create(), buffer);
+
+            byte[] encoded = buffer.readBytes();
+            assertThat(name, encoded[0] & 0xf0, is(0x10));
+            assertThat(outbound.currentTableSize(), is(0));
+            assertPseudoHeader(headers(HexFormat.of().formatHex(encoded), DynamicTable.create(4096)), name, value);
+        }
+    }
+
+    @Test
+    void neverIndexedPseudoHeaderWithDynamicName() {
+        DynamicTable inbound = DynamicTable.create(4096);
+        inbound.add(Http2Headers.AUTHORITY_NAME, "first.example");
+        // Never-indexed literal, with the name at dynamic index 62.
+        Http2Headers decoded = headers("1f 2f " + lengthAndValue("second.example"), inbound);
+        DynamicTable outbound = DynamicTable.create(4096);
+        outbound.add(Http2Headers.AUTHORITY_NAME, "second.example");
+        int size = outbound.currentTableSize();
+        BufferData buffer = BufferData.growing(64);
+
+        decoded.write(outbound, Http2HuffmanEncoder.create(), buffer);
+
+        assertThat(buffer.read() & 0xf0, is(0x10));
+        assertThat(outbound.currentTableSize(), is(size));
+    }
+
+    @Test
+    void neverIndexedSchemeDoesNotAffectOtherFields() {
+        Http2Headers decoded = headers("82 16 " + lengthAndValue("http") + " 84 01 " + lengthAndValue("example.com"),
+                                       DynamicTable.create(4096));
+        DynamicTable outbound = DynamicTable.create(4096);
+        BufferData buffer = BufferData.growing(64);
+
+        decoded.write(outbound, Http2HuffmanEncoder.create(), buffer);
+
+        assertThat(buffer.read(), is(0x82));
+        assertThat(buffer.read() & 0xf0, is(0x10));
+        assertThat(outbound.get(62).headerName(), is(Http2Headers.AUTHORITY_NAME));
+        assertThat(outbound.get(62).value(), is("example.com"));
+    }
+
+    @Test
+    void literalPseudoHeadersRespectValidationAndOrdering() {
+        DynamicTable table = DynamicTable.create(Http2Settings.create());
+        String method = "00 " + lengthAndValue(":method") + " " + lengthAndValue("GET");
+        String scheme = "10 " + lengthAndValue(":scheme") + " " + lengthAndValue("https");
+        String path = "00 " + lengthAndValue(":path") + " " + lengthAndValue("/");
+        String authority = "00 " + lengthAndValue(":authority") + " " + lengthAndValue("example.com");
+        Http2Headers request = headers(method + " " + scheme + " " + path + " " + authority, table);
+        request.validateRequest();
+        Http2Exception trailer = assertThrows(Http2Exception.class, request::validateTrailers);
+        assertThat(trailer.code(), is(Http2ErrorCode.PROTOCOL));
+
+        Http2Headers response = headers("00 " + lengthAndValue(":status") + " " + lengthAndValue("200"), table);
+        response.validateResponse();
+        Http2Headers invalidResponse = headers("88 " + method, table);
+        Http2Exception responseMethod = assertThrows(Http2Exception.class, invalidResponse::validateResponse);
+        assertThat(responseMethod.code(), is(Http2ErrorCode.PROTOCOL));
+
+        for (String invalid : new String[] {
+                "00 " + lengthAndValue(":unknown") + " " + lengthAndValue("x"),
+                "00 " + lengthAndValue(":Method") + " " + lengthAndValue("GET"),
+                literalWithNewName("regular", "x") + " " + method,
+                "82 " + method,
+                method + " 82"
+        }) {
+            Http2Exception exception = assertThrows(Http2Exception.class, () -> headers(invalid, table));
+            assertThat(exception.code(), is(Http2ErrorCode.PROTOCOL));
+        }
+    }
+
+    @Test
+    void trailersRejectPseudoHeaderFromDecodeBasis() {
+        Http2Headers basis = Http2Headers.create(WritableHeaders.create().add(HeaderNames.create(":unknown"), "x"));
+        Http2Headers trailers = headers(literalWithNewName("grpc-status", "0"), DynamicTable.create(4096), basis);
+
+        assertThat(assertThrows(Http2Exception.class, trailers::validateTrailers).code(), is(Http2ErrorCode.PROTOCOL));
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"200", "abc"})
+    void requestRejectsLiteralStatus(String status) {
+        String block = requestHeaders("example.com") + " " + literalWithNewName(":status", status);
+        Http2Headers request = headers(block, DynamicTable.create(Http2Settings.create()));
+
+        Http2Exception failure = assertThrows(Http2Exception.class, request::validateRequest);
+        assertThat(failure.code(), is(Http2ErrorCode.PROTOCOL));
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {true, false})
+    void requestPromotesHostToAuthority(boolean methodInHeaders) {
+        WritableHeaders<?> input = WritableHeaders.create().add(HeaderNames.HOST, "example.com");
+        if (methodInHeaders) {
+            input.add(Http2Headers.METHOD_NAME, "GET");
+        }
+        Http2Headers request = Http2Headers.create(input);
+        if (!methodInHeaders) {
+            request.method(Method.GET);
+        }
+
+        assertThat(request.authority(), is("example.com"));
+        assertThat(request.httpHeaders().contains(HeaderNames.HOST), is(false));
+    }
+
+    @Test
+    void requestPreservesHostWithExplicitAuthority() {
+        WritableHeaders<?> input = WritableHeaders.create()
+                .add(Http2Headers.METHOD_NAME, "GET")
+                .add(Http2Headers.AUTHORITY_NAME, "example.com")
+                .add(HeaderNames.HOST, "other.example");
+        Http2Headers request = Http2Headers.create(input).scheme("https").path("/");
+
+        Http2Exception failure = assertThrows(Http2Exception.class, request::validateRequest);
+        assertThat(failure.code(), is(Http2ErrorCode.PROTOCOL));
+        assertThat(request.httpHeaders().first(HeaderNames.HOST), is(Optional.of("other.example")));
+    }
+
+    @ParameterizedTest
+    @CsvSource({"true, example.com", "false, example.com", "true, other.example", "false, other.example"})
+    void requestChecksHostAddedBeforeOrAfterMethod(boolean hostFirst, String host) {
+        WritableHeaders<?> input = WritableHeaders.create();
+        Http2Headers request = Http2Headers.create(input).authority("example.com").scheme("https").path("/");
+        if (hostFirst) {
+            input.add(HeaderNames.HOST, host);
+            request.method(Method.GET);
+        } else {
+            request.method(Method.GET);
+            input.add(HeaderNames.HOST, host);
+        }
+
+        assertThat(request.authority(), is("example.com"));
+        assertThat(request.httpHeaders().first(HeaderNames.HOST), is(Optional.of(host)));
+        if (host.equals("example.com")) {
+            request.validateRequest();
+        } else {
+            Http2Exception failure = assertThrows(Http2Exception.class, request::validateRequest);
+            assertThat(failure.code(), is(Http2ErrorCode.PROTOCOL));
+        }
+    }
+
+    @Test
+    void responseRejectsAuthorityAfterDecodingEntireHeaderBlock() {
+        for (String authority : new String[] {literalWithIndexedName(1, "example.com"),
+                literalWithNewName(":authority", "example.com")}) {
+            DynamicTable table = DynamicTable.create(Http2Settings.create());
+            Http2Headers response = headers("88 " + authority + " "
+                                                    + literalWithNewName("x-proof", "decoded"), table);
+
+            Http2Exception exception = assertThrows(Http2Exception.class, response::validateResponse);
+            assertThat(exception.code(), is(Http2ErrorCode.PROTOCOL));
+
+            Http2Headers valid = headers("88 be", table);
+            valid.validateResponse();
+            assertThat(valid.httpHeaders().get(HeaderNames.create("x-proof")).get(), is("decoded"));
+        }
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"", "1http", "ht_tp", "h\u00e9"})
+    void requestRejectsInvalidSchemeAfterDecodingEntireHeaderBlock(String scheme) {
+        for (String encoded : new String[] {literalWithIndexedName(6, scheme),
+                literalWithNewName(":scheme", scheme)}) {
+            DynamicTable table = DynamicTable.create(Http2Settings.create());
+            Http2Headers request = headers("82 " + encoded + " 84 01 " + lengthAndValue("example.com")
+                                                   + " " + literalWithNewName("x-proof", "decoded"), table);
+
+            Http2Exception exception = assertThrows(Http2Exception.class, request::validateRequest);
+            assertThat(exception.code(), is(Http2ErrorCode.PROTOCOL));
+
+            Http2Headers valid = headers("82 86 84 01 " + lengthAndValue("example.com") + " be", table);
+            valid.validateRequest();
+            assertThat(valid.httpHeaders().get(HeaderNames.create("x-proof")).get(), is("decoded"));
+        }
+    }
+
+    @Test
+    void requestAcceptsLiteralCustomScheme() {
+        String scheme = literalWithNewName(":scheme", "Custom+Scheme.1-test");
+        Http2Headers request = headers("82 " + scheme + " 84 01 " + lengthAndValue("example.com"),
+                                       DynamicTable.create(Http2Settings.create()));
+
+        request.validateRequest();
+        assertThat(request.scheme(), is("Custom+Scheme.1-test"));
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"0200", "", "abc", "+200", "-20", "20", "2000", "\u0662\u0660\u0660",
+            "099", "600", "999"})
+    void responseRejectsInvalidStatusAfterDecodingEntireHeaderBlock(String status) {
+        for (String encoded : new String[] {"48 " + lengthAndValueUtf8(status),
+                literalWithNewNameUtf8(":status", status)}) {
+            DynamicTable table = DynamicTable.create(Http2Settings.create());
+            Http2Headers response = headers(encoded + " " + literalWithNewName("x-proof", "decoded"), table);
+
+            Http2Exception exception = assertThrows(Http2Exception.class, response::validateResponse);
+            assertThat(exception.code(), is(Http2ErrorCode.PROTOCOL));
+
+            // Both the later regular field and the invalid status remain in the HPACK table.
+            Http2Headers reusedStatus = headers("bf", table);
+            Http2Exception reusedException = assertThrows(Http2Exception.class, reusedStatus::validateResponse);
+            assertThat(reusedException.code(), is(Http2ErrorCode.PROTOCOL));
+            Http2Headers valid = headers("88 be", table);
+            valid.validateResponse();
+            assertThat(valid.httpHeaders().get(HeaderNames.create("x-proof")).get(), is("decoded"));
+        }
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"0200", "abc", "099", "600"})
+    void cannotEncodeMalformedWireStatusBeforeValidation(String status) {
+        for (String encoded : new String[] {literalWithIndexedName(8, status), literalWithNewName(":status", status)}) {
+            Http2Headers response = headers(encoded, DynamicTable.create(Http2Settings.create()));
+            DynamicTable outbound = DynamicTable.create(Http2Settings.create());
+            BufferData buffer = BufferData.growing(32);
+            buffer.write(42);
+
+            Http2Exception failure = assertThrows(Http2Exception.class,
+                                                  () -> response.write(outbound, Http2HuffmanEncoder.create(), buffer));
+            assertThat(failure.code(), is(Http2ErrorCode.PROTOCOL));
+            assertThat(outbound.currentTableSize(), is(0));
+            assertThat(buffer.available(), is(1));
+            assertThat(buffer.read(), is(42));
+        }
+    }
+
+    @Test
+    void absentStatusReturnsNull() {
+        Http2Headers request = headers(requestHeaders("example.com"), DynamicTable.create(4096));
+        request.validateRequest();
+        assertThat(request.status(), is(nullValue()));
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"abc", "0200", ""})
+    void malformedStatusFailsOnAccessAfterDecoding(String value) {
+        for (String field : new String[] {literalWithIndexedName(8, value), literalWithNewName(":status", value)}) {
+            DynamicTable table = DynamicTable.create(4096);
+            Http2Headers response = headers(field + " " + literalWithNewName("x-proof", "decoded"), table);
+
+            Http2Exception failure = assertThrows(Http2Exception.class, response::status);
+            assertThat(failure.code(), is(Http2ErrorCode.PROTOCOL));
+
+            Http2Headers sibling = headers("88 be", table);
+            assertThat(sibling.status(), is(Status.OK_200));
+            assertThat(sibling.httpHeaders().get(HeaderNames.create("x-proof")).get(), is("decoded"));
+        }
+    }
+
+    @ParameterizedTest
+    @CsvSource({"099, 99", "600, 600"})
+    void numericStatusIsReadableBeforeValidation(String value, int code) {
+        Http2Headers response = headers(literalWithIndexedName(8, value), DynamicTable.create(4096));
+        assertThat(response.status().code(), is(code));
+    }
+
+    @Test
+    void responseAcceptsUnknownThreeDigitStatusInRange() {
+        for (String encoded : new String[] {literalWithIndexedName(8, "299"),
+                literalWithNewName(":status", "299")}) {
+            Http2Headers response = headers(encoded, DynamicTable.create(Http2Settings.create()));
+
+            response.validateResponse();
+            assertThat(response.status().code(), is(299));
+        }
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void programmaticStatusNormalizesAndRoundTrips(boolean readOnly) {
+        WritableHeaders<?> input = WritableHeaders.create().add(Http2Headers.STATUS_NAME, "0200");
+        Http2Headers outbound = readOnly
+                ? Http2Headers.create(ClientResponseHeaders.create(input))
+                : Http2Headers.create(input);
+
+        assertThat(outbound.status(), is(Status.OK_200));
+        BufferData buffer = BufferData.growing(32);
+        outbound.write(DynamicTable.create(Http2Settings.create()), Http2HuffmanEncoder.create(), buffer);
+
+        Http2Headers decoded = headers(HexFormat.of().formatHex(buffer.readBytes()),
+                                       DynamicTable.create(Http2Settings.create()));
+        decoded.validateResponse();
+        assertThat(decoded.status(), is(Status.OK_200));
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void programmaticNonnumericStatusIsRejectedImmediately(boolean readOnly) {
+        WritableHeaders<?> input = WritableHeaders.create().add(Http2Headers.STATUS_NAME, "abc");
+
+        if (readOnly) {
+            Headers headers = ClientResponseHeaders.create(input);
+            assertThrows(IllegalArgumentException.class, () -> Http2Headers.create(headers));
+        } else {
+            assertThrows(IllegalArgumentException.class, () -> Http2Headers.create(input));
+        }
+    }
 
     @Test
     void testRequestRejectsTransferEncoding() {
@@ -450,13 +802,51 @@ class Http2HeadersTest {
         assertThat(http2Headers.httpHeaders().get(HeaderNames.HOST).get(), is("signed.example"));
     }
 
-    @Test
-    void testRequestAcceptsNormalizedHostAuthority() {
-        String hexEncoded = requestHeaders("Signed.Example:80", "signed.example");
+    @ParameterizedTest
+    @CsvSource({
+            "http, Signed.Example:80, signed.example",
+            "https, api_1.example, api_1.example",
+            "https, api_1.example:8443, API_1.EXAMPLE:8443",
+            "https, api_1.example, api_1.example:443",
+            "http, API_1.EXAMPLE:080, api_1.example",
+            "https, api_1.example:, api_1.example:443",
+            "https, api%5F1.example, api_1.example:443",
+            "https, print%65r, printer:443",
+            "https, printer%2e, PRINTER.:443",
+            "https, printer., printer%2E:443",
+            "https, api%5F1.example:65535, api_1.example:65535"
+    })
+    void testRequestAcceptsNormalizedHostAuthority(String scheme, String authority, String host) {
         DynamicTable dynamicTable = DynamicTable.create(Http2Settings.create());
-        Http2Headers http2Headers = headers(hexEncoded, dynamicTable);
+        Http2Headers http2Headers = headers(requestHeaders(authority, host), dynamicTable).scheme(scheme);
 
         http2Headers.validateRequest();
+        assertThat(http2Headers.authority(), is(authority));
+        assertThat(http2Headers.httpHeaders().get(HeaderNames.HOST).get(), is(host));
+    }
+
+    @ParameterizedTest
+    @CsvSource({
+            "api_1.example, api_2.example",
+            "api_1.example, api_1.example:80",
+            "api_1.example:8443, api_1.example:443",
+            "api_1.example, api_1.example:bad",
+            "api_1.example, api_1.example::443",
+            "api+1.example, api%2B1.example",
+            "printer, printer.:443",
+            "printer., printer:443",
+            "print%65r, printer.:443",
+            "printer%2E, printer:443",
+            "printer, printer%2e:443",
+            "api%5F1.example:65536, api_1.example:65536",
+            "api_1.example:65536, api_1.example:65536"
+    })
+    void testRequestRejectsConflictingRegisteredName(String authority, String host) {
+        DynamicTable dynamicTable = DynamicTable.create(Http2Settings.create());
+        Http2Headers request = headers(requestHeaders(authority, host), dynamicTable).scheme("https");
+
+        Http2Exception exception = assertThrows(Http2Exception.class, request::validateRequest);
+        assertThat(exception.code(), is(Http2ErrorCode.PROTOCOL));
     }
 
     @ParameterizedTest
@@ -803,7 +1193,22 @@ class Http2HeadersTest {
         assertThat(requestHeaders.contains(HeaderNames.CONTENT_LOCATION), is(false));
     }
 
+    private static void assertPseudoHeader(Http2Headers headers, String name, String value) {
+        switch (name) {
+        case ":method" -> assertThat(headers.method().text(), is(value));
+        case ":scheme" -> assertThat(headers.scheme(), is(value));
+        case ":authority" -> assertThat(headers.authority(), is(value));
+        case ":path" -> assertThat(headers.path(), is(value));
+        case ":status" -> assertThat(headers.status().codeText(), is(value));
+        default -> throw new AssertionError("Unexpected pseudo header: " + name);
+        }
+    }
+
     private Http2Headers headers(String hexEncoded, DynamicTable dynamicTable) {
+        return headers(hexEncoded, dynamicTable, Http2Headers.create(WritableHeaders.create()));
+    }
+
+    private Http2Headers headers(String hexEncoded, DynamicTable dynamicTable, Http2Headers basis) {
         BufferData data = data(hexEncoded);
         Http2FrameHeader header = Http2FrameHeader.create(data.available(),
                                                           Http2FrameTypes.HEADERS,
@@ -815,6 +1220,7 @@ class Http2HeadersTest {
         return Http2Headers.create(stream,
                                    dynamicTable,
                                    Http2HuffmanDecoder.create(),
+                                   basis,
                                    new Http2FrameData(header, data));
     }
 
@@ -867,6 +1273,15 @@ class Http2HeadersTest {
 
     private static String literalWithNewName(String name, String value) {
         return "40 " + lengthAndValue(name) + " " + lengthAndValue(value);
+    }
+
+    private static String literalWithNewNameUtf8(String name, String value) {
+        return "40 " + lengthAndValue(name) + " " + lengthAndValueUtf8(value);
+    }
+
+    private static String lengthAndValueUtf8(String value) {
+        byte[] bytes = value.getBytes(StandardCharsets.UTF_8);
+        return String.format("%02x %s", bytes.length, HexFormat.of().formatHex(bytes));
     }
 
     private static String lengthAndValue(String value) {
