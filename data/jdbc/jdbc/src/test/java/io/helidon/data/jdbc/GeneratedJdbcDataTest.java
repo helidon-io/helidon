@@ -129,13 +129,15 @@ class GeneratedJdbcDataTest {
                 () -> GeneratedJdbcData.prepareNamed(client, " ", Arrays.asList("", null)));
         for (String sql : List.of(" ", "select ?", "select 1", "select ':name'", "select :name, ?",
                 "select :absent", "select :name, :additional", "select :name /* SQL_CANARY")) {
+            String scenario = "Verify named preparation with SQL [" + sql + "].";
             IllegalArgumentException failure = assertThrows(IllegalArgumentException.class,
-                    () -> GeneratedJdbcData.prepareNamed(client, sql, List.of("name")));
-            assertThat(failure.toString(), not(containsString("SQL_CANARY")));
-            assertThat(failure.getSuppressed().length, is(0));
+                    () -> GeneratedJdbcData.prepareNamed(client, sql, List.of("name")), scenario);
+            assertThat(scenario, failure.toString(), not(containsString("SQL_CANARY")));
+            assertThat(scenario, failure.getSuppressed().length, is(0));
         }
         for (List<String> names : List.of(List.<String>of(), List.of("name", "name"), List.of(":name"), List.of("name "))) {
-            assertThrows(IllegalArgumentException.class, () -> GeneratedJdbcData.prepareNamed(client, "select :name", names));
+            assertThrows(IllegalArgumentException.class, () -> GeneratedJdbcData.prepareNamed(client, "select :name", names),
+                         "Verify named preparation with input names " + names + ".");
         }
         assertThrows(IllegalArgumentException.class, () -> GeneratedJdbcData.prepareNamed(client, "select 1", List.of()));
         client.prepare("select ?", List.of("name")).get().bind(1, "value");
@@ -233,16 +235,19 @@ class GeneratedJdbcDataTest {
         assertThat(incompleteNames.getMessage(), is("The number of input names must match the batch input count."));
         for (List<String> names : List.of(List.of("name", "name"), List.of("name", ""), List.of("name", ":id"))) {
             assertThrows(IllegalArgumentException.class,
-                    () -> GeneratedJdbcData.prepareBatch(client, "select ?, ?", 2, names, false));
+                    () -> GeneratedJdbcData.prepareBatch(client, "select ?, ?", 2, names, false),
+                    "Verify positional batch preparation with input names " + names + ".");
         }
         for (String sql : List.of(" ", "select :name", "select ?, ?", "select 1", "select :name, ?", "select /* SQL_CANARY")) {
+            String scenario = "Verify positional batch preparation with SQL [" + sql + "].";
             IllegalArgumentException failure = assertThrows(IllegalArgumentException.class,
-                    () -> GeneratedJdbcData.prepareBatch(client, sql, 1, List.of(), false));
-            assertThat(failure.toString(), not(containsString("SQL_CANARY")));
+                    () -> GeneratedJdbcData.prepareBatch(client, sql, 1, List.of(), false), scenario);
+            assertThat(scenario, failure.toString(), not(containsString("SQL_CANARY")));
         }
         for (String sql : List.of("select ?", "select :other", "select :name, :extra")) {
             assertThrows(IllegalArgumentException.class,
-                    () -> GeneratedJdbcData.prepareBatch(client, sql, 1, List.of("name"), true));
+                    () -> GeneratedJdbcData.prepareBatch(client, sql, 1, List.of("name"), true),
+                    "Verify named batch preparation with SQL [" + sql + "].");
         }
         IllegalArgumentException missingNames = assertThrows(IllegalArgumentException.class,
                 () -> GeneratedJdbcData.prepareBatch(client, "delete from T", 0, List.of(), true));
@@ -284,14 +289,21 @@ class GeneratedJdbcDataTest {
             throw new AssertionError("The default must not invoke the binder.");
         };
         for (int size : new int[] {0, -1, 1, Integer.MAX_VALUE}) {
-            assertThrows(NullPointerException.class, () -> statement.executeBatch(null, size, binder));
-            assertThrows(NullPointerException.class, () -> statement.executeBatch(forbidden, size, null));
-            assertThrows(NullPointerException.class, () -> statement.executeBatch(null, size, null));
+            String scenario = "Verify the default batch terminal with submission size " + size + ".";
+            assertThrows(NullPointerException.class, () -> statement.executeBatch(null, size, binder),
+                         scenario + " The source is null.");
+            assertThrows(NullPointerException.class, () -> statement.executeBatch(forbidden, size, null),
+                         scenario + " The binder is null.");
+            assertThrows(NullPointerException.class, () -> statement.executeBatch(null, size, null),
+                         scenario + " The source and binder are null.");
             if (size < 1) {
-                assertThrows(IllegalArgumentException.class, () -> statement.executeBatch(forbidden, size, binder));
+                assertThrows(IllegalArgumentException.class, () -> statement.executeBatch(forbidden, size, binder),
+                             scenario + " The size is invalid.");
             } else {
-                assertThrows(UnsupportedOperationException.class, () -> statement.executeBatch(forbidden, size, binder));
-                assertThrows(UnsupportedOperationException.class, () -> statement.executeBatch(List.of(), size, binder));
+                assertThrows(UnsupportedOperationException.class, () -> statement.executeBatch(forbidden, size, binder),
+                             scenario + " The supplied source must not be traversed.");
+                assertThrows(UnsupportedOperationException.class, () -> statement.executeBatch(List.of(), size, binder),
+                             scenario + " The source is empty.");
             }
         }
     }

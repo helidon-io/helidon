@@ -22,12 +22,15 @@ import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.StandardCopyOption;
 import java.sql.Connection;
+import java.sql.JDBCType;
 import java.sql.PreparedStatement;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
+import java.util.IdentityHashMap;
 import java.util.Iterator;
 import java.util.List;
+import java.util.Map;
 import java.util.NoSuchElementException;
 import java.util.Objects;
 import java.util.concurrent.TimeUnit;
@@ -125,7 +128,7 @@ public class JdbcBatchCaptureJmhBenchmark {
         Objects.requireNonNull(input, "The capture state must not be null.");
         List<JdbcOperation.Bind[]> rows = new ArrayList<>(input.rowCount);
         for (int row = 0; row < input.rowCount; row++) {
-            JdbcBatchBindings bindings = new JdbcBatchBindings(input.repetitions + 1, null);
+            LegacyBindings bindings = new LegacyBindings(input.repetitions + 1, null);
             try {
                 bindings.bind(1, row);
                 for (int marker = 2; marker <= input.repetitions + 1; marker++) {
@@ -151,7 +154,7 @@ public class JdbcBatchCaptureJmhBenchmark {
         Objects.requireNonNull(input, "The capture state must not be null.");
         List<JdbcOperation.Bind[]> rows = new ArrayList<>(input.rowCount);
         for (int row = 0; row < input.rowCount; row++) {
-            JdbcBatchBindings bindings = new JdbcBatchBindings(input.repetitions + 1, input.configured);
+            LegacyBindings bindings = new LegacyBindings(input.repetitions + 1, input.configured);
             try {
                 bindings.bind("id", row).bind("payload", input.payloads[row]);
                 rows.add(bindings.complete());
@@ -174,7 +177,7 @@ public class JdbcBatchCaptureJmhBenchmark {
         Objects.requireNonNull(input, "The capture state must not be null.");
         List<JdbcOperation.Bind[]> rows = new ArrayList<>(input.rowCount);
         for (int row = 0; row < input.rowCount; row++) {
-            JdbcBatchBindings bindings = new JdbcBatchBindings(input.repetitions + 1, null);
+            LegacyBindings bindings = new LegacyBindings(input.repetitions + 1, null);
             try {
                 bindings.bind(1, row);
                 for (int marker = 2; marker <= input.repetitions + 1; marker++) {
@@ -200,7 +203,7 @@ public class JdbcBatchCaptureJmhBenchmark {
         Objects.requireNonNull(input, "The capture state must not be null.");
         List<JdbcOperation.Bind[]> rows = new ArrayList<>(input.rowCount);
         for (int row = 0; row < input.rowCount; row++) {
-            JdbcBatchBindings bindings = new JdbcBatchBindings(input.repetitions + 1, null);
+            LegacyBindings bindings = new LegacyBindings(input.repetitions + 1, null);
             try {
                 bindings.bind(1, row);
                 byte[] value = input.payloads[row];
@@ -230,7 +233,7 @@ public class JdbcBatchCaptureJmhBenchmark {
         Objects.requireNonNull(input, "The capture state must not be null.");
         List<JdbcOperation.Bind[]> rows = new ArrayList<>(input.rowCount);
         for (int row = 0; row < input.rowCount; row++) {
-            JdbcBatchBindings bindings = new JdbcBatchBindings(input.repetitions + 1, null);
+            LegacyBindings bindings = new LegacyBindings(input.repetitions + 1, null);
             try {
                 bindings.bind(1, row);
                 for (int marker = 2; marker <= input.repetitions + 1; marker++) {
@@ -257,7 +260,7 @@ public class JdbcBatchCaptureJmhBenchmark {
         Payloads payloads = input.payloads();
         List<JdbcOperation.Bind[]> rows = new ArrayList<>(input.rowCount);
         for (int row = 0; row < input.rowCount; row++) {
-            JdbcBatchBindings bindings = new JdbcBatchBindings(input.workload.equals("columns") ? 3 : 2, null);
+            LegacyBindings bindings = new LegacyBindings(input.workload.equals("columns") ? 3 : 2, null);
             try {
                 bindings.bind(1, payloads.ids.get(row));
                 if (input.workload.equals("columns")) {
@@ -542,8 +545,8 @@ public class JdbcBatchCaptureJmhBenchmark {
             if (batchSize != 0 && batchSize != 128) {
                 throw new IllegalArgumentException("The submission size must be zero or 128.");
             }
-            int[] counts = new int[Math.min(rowCount, batchSize == 0 ? rowCount : batchSize)];
-            int[] remainder = new int[batchSize == 0 ? 0 : rowCount % batchSize];
+            long[] counts = new long[Math.min(rowCount, batchSize == 0 ? rowCount : batchSize)];
+            long[] remainder = new long[batchSize == 0 ? 0 : rowCount % batchSize];
             Arrays.fill(counts, 1);
             Arrays.fill(remainder, 1);
             PreparedStatement statement = (PreparedStatement) Proxy.newProxyInstance(
@@ -596,8 +599,8 @@ public class JdbcBatchCaptureJmhBenchmark {
                                     queued++;
                                     yield null;
                                 }
-                                case "executeBatch" -> {
-                                    int[] result = queued == counts.length ? counts : remainder;
+                                case "executeLargeBatch" -> {
+                                    long[] result = queued == counts.length ? counts : remainder;
                                     if (queued == 0 || queued != result.length) {
                                         throw new IllegalStateException("The JDBC submission has an unexpected row count.");
                                     }
@@ -863,5 +866,169 @@ public class JdbcBatchCaptureJmhBenchmark {
                 }
             };
         }
+    }
+    /**
+     * Preserves per-row capture without cross-row reuse as a benchmark control.
+     * This copy keeps the control independent of production snapshot storage.
+     */
+    private static final class LegacyBindings implements JdbcClient.BatchBindings {
+        private final Thread owner = Thread.currentThread();
+        private final JdbcOperation.Bind[] binds;
+        private final JdbcConfiguredStatement configured;
+        private BinarySnapshots binarySnapshots;
+        private boolean open = true;
+
+        private LegacyBindings(int parameterCount, JdbcConfiguredStatement configured) {
+            binds = new JdbcOperation.Bind[parameterCount];
+            this.configured = configured;
+        }
+
+        @Override
+        public JdbcClient.BatchBindings bind(int index, Object value) {
+            Objects.requireNonNull(value, "The bind value must not be null.");
+            validate(index);
+            if (!JdbcScalarAccess.supported(value.getClass())) {
+                throw new IllegalArgumentException("The batch value must be a supported scalar.");
+            }
+            binds[index - 1] = snapshot(value, 1);
+            return this;
+        }
+
+        @Override
+        public JdbcClient.BatchBindings bindNull(int index, JDBCType type) {
+            Objects.requireNonNull(type, "The JDBC type must not be null.");
+            validate(index);
+            validateType(type);
+            binds[index - 1] = new JdbcOperation.Bind(null, type);
+            return this;
+        }
+
+        @Override
+        public JdbcClient.BatchBindings bind(String name, Object value) {
+            Objects.requireNonNull(name, "The bind name must not be null.");
+            Objects.requireNonNull(value, "The bind value must not be null.");
+            List<Integer> positions = positions(name);
+            if (!JdbcScalarAccess.supported(value.getClass())) {
+                throw new IllegalArgumentException("The batch value must be a supported scalar.");
+            }
+            JdbcOperation.Bind bind = snapshot(value, positions.size());
+            for (int index : positions) {
+                binds[index - 1] = bind;
+            }
+            return this;
+        }
+
+        @Override
+        public JdbcClient.BatchBindings bindNull(String name, JDBCType type) {
+            Objects.requireNonNull(name, "The bind name must not be null.");
+            Objects.requireNonNull(type, "The JDBC type must not be null.");
+            List<Integer> positions = positions(name);
+            validateType(type);
+            JdbcOperation.Bind bind = new JdbcOperation.Bind(null, type);
+            for (int index : positions) {
+                binds[index - 1] = bind;
+            }
+            return this;
+        }
+
+        void close() {
+            open = false;
+            binarySnapshots = null;
+        }
+
+        JdbcOperation.Bind[] complete() {
+            for (JdbcOperation.Bind bind : binds) {
+                if (bind == null) {
+                    throw new IllegalStateException("The batch binder left a SQL parameter position unbound.");
+                }
+            }
+            return binds;
+        }
+
+        private static void validateType(JDBCType type) {
+            switch (type) {
+                case NULL, REF_CURSOR, ARRAY, DISTINCT, JAVA_OBJECT, REF, STRUCT ->
+                        throw new IllegalArgumentException("This JDBC type is not supported for batch SQL NULL bindings.");
+                default -> {
+                }
+            }
+        }
+
+        private void validateOpen() {
+            if (!open || Thread.currentThread() != owner) {
+                throw new IllegalStateException("Use batch bindings only during the callback and on its thread.");
+            }
+        }
+
+        private JdbcOperation.Bind snapshot(Object value, int positions) {
+            if (!(value instanceof byte[] bytes)) {
+                return new JdbcOperation.Bind(value, null);
+            }
+            if (binarySnapshots == null) {
+                JdbcOperation.Bind captured = new JdbcOperation.Bind(bytes, null);
+                int unassigned = 0;
+                // Keep the snapshot for reuse only if another assignment can follow this one.
+                for (JdbcOperation.Bind bind : binds) {
+                    if (bind == null && ++unassigned > positions) {
+                        binarySnapshots = new BinarySnapshots(bytes, captured);
+                        break;
+                    }
+                }
+                return captured;
+            }
+            boolean first = bytes == binarySnapshots.firstValue;
+            if (!first && binarySnapshots.otherSnapshots == null) {
+                binarySnapshots.otherSnapshots = new IdentityHashMap<>(1);
+            }
+            JdbcOperation.Bind previous = first ? binarySnapshots.firstSnapshot : binarySnapshots.otherSnapshots.get(bytes);
+            // Compare the bytes because the callback can mutate an array between assignments.
+            if (previous != null && Arrays.equals((byte[]) previous.value(), bytes)) {
+                return previous;
+            }
+            JdbcOperation.Bind captured = new JdbcOperation.Bind(bytes, null);
+            if (first) {
+                binarySnapshots.firstSnapshot = captured;
+            } else {
+                binarySnapshots.otherSnapshots.put(bytes, captured);
+            }
+            return captured;
+        }
+
+        private List<Integer> positions(String name) {
+            validateOpen();
+            if (configured == null) {
+                throw new IllegalStateException("Named batch bindings require a prepared statement definition with input names.");
+            }
+            List<Integer> positions = configured.positions(name);
+            for (int index : positions) {
+                validate(index);
+            }
+            return positions;
+        }
+
+        private void validate(int index) {
+            validateOpen();
+            if (index < 1 || index > binds.length) {
+                throw new IllegalArgumentException("The batch binding position is outside the statement parameter range.");
+            }
+            if (binds[index - 1] != null) {
+                throw new IllegalArgumentException("The batch binding position has already been assigned.");
+            }
+        }
+
+        /**
+         * Keeps the first array and its snapshot in fields. A map tracks snapshots for additional arrays.
+         */
+        private static final class BinarySnapshots {
+            private final byte[] firstValue;
+            private JdbcOperation.Bind firstSnapshot;
+            private Map<byte[], JdbcOperation.Bind> otherSnapshots;
+
+            private BinarySnapshots(byte[] firstValue, JdbcOperation.Bind firstSnapshot) {
+                this.firstValue = firstValue;
+                this.firstSnapshot = firstSnapshot;
+            }
+        }
+
     }
 }

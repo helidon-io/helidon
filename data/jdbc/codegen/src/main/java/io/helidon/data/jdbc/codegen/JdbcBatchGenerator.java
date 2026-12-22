@@ -104,6 +104,16 @@ final class JdbcBatchGenerator {
                         .addContentLine(", \"The batch iterator must not be null.\");");
             }
         }
+        for (int first = 0; first < iterators.size(); first++) {
+            for (int second = first + 1; second < iterators.size(); second++) {
+                method.addContentLine("// Shared exhausted cursors remain valid.").addContent("if ((");
+                addTypeReference(method, TypeNames.OBJECT, typeParameterNames)
+                        .addContent(") " + iterators.get(first) + " == " + iterators.get(second)
+                                            + " && " + iterators.get(first) + ".hasNext()) {\n")
+                        .addContent("throw new ").addContent(JdbcCodegenTypes.ILLEGAL_ARGUMENT_EXCEPTION)
+                        .addContentLine("(\"Nonempty batch sources must use independent iterators.\");\n}");
+            }
+        }
         method.addContent("return new ");
         addTypeReference(method, JdbcCodegenTypes.ITERATOR, typeParameterNames).addContent("<");
         addTypeReference(method, TypeNames.OBJECT, typeParameterNames).addContentLine("[]>() {")

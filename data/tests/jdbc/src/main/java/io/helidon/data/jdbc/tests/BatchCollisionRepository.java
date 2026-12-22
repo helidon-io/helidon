@@ -88,6 +88,15 @@ final class BatchCollisionRepository {
     @Data.Repository
     @Data.Provider("jdbc")
     interface Literal extends AliasContract<String> {
+        @Jdbc.Statement("INSERT INTO T VALUES (:first, :second)")
+        JdbcClient.BatchResult cursors(Iterator<String> first, Iterable<String> second);
+
+        @Jdbc.Statement("INSERT INTO T VALUES (:first, :second)")
+        JdbcClient.BatchResult iterables(Iterable<String> first, Iterable<String> second);
+
+        @Jdbc.Statement("INSERT INTO T VALUES (:first, :second, :third)")
+        JdbcClient.BatchResult threeCursors(Iterable<String> first, Iterator<String> second, Iterable<String> third);
+
         // These parameter names exercise collisions with generated Java names.
         @SuppressWarnings("checkstyle:ParameterName")
         @Jdbc.Statement("INSERT INTO T VALUES (:Objects, :JDBCType)")
@@ -161,6 +170,15 @@ final class BatchCollisionRepository {
     @Data.Repository
     @Data.Provider("jdbc")
     interface Configured extends ConfiguredParent<String> {
+        @Jdbc.Statement("${app.cursors:INSERT INTO T VALUES (:first, :second)}")
+        JdbcClient.BatchResult cursors(Iterator<String> first, Iterable<String> second);
+
+        @Jdbc.Statement("${app.cursors:INSERT INTO T VALUES (:first, :second)}")
+        JdbcClient.BatchResult iterables(Iterable<String> first, Iterable<String> second);
+
+        @Jdbc.Statement("${app.three-cursors:INSERT INTO T VALUES (:first, :second, :third)}")
+        JdbcClient.BatchResult threeCursors(Iterable<String> first, Iterator<String> second, Iterable<String> third);
+
         // These parameter names exercise collisions with generated Java names.
         @SuppressWarnings("checkstyle:ParameterName")
         @Jdbc.Statement("${app.original-adapter-names:INSERT INTO T VALUES (:Objects, :JDBCType)}")

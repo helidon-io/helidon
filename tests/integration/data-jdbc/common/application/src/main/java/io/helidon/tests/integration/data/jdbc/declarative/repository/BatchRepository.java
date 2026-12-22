@@ -58,6 +58,19 @@ public interface BatchRepository extends BatchAliasStatements<String> {
     @Jdbc.BatchSize(2)
     JdbcClient.BatchResult declaredNames(Iterable<String> arg1, Iterable<String> arg0);
 
+    /**
+     * Inserts contact names and emails through configured batch SQL.
+     *
+     * @param name The source supplies contact names.
+     * @param email The source supplies contact emails.
+     * @return The result contains one outcome per captured contact.
+     * @throws NullPointerException A source is null.
+     * @throws IllegalArgumentException Nonempty sources share an iterator or have unequal lengths.
+     */
+    @Jdbc.Statement("${application.batches.insert:INSERT INTO CONTACT (NAME, EMAIL) VALUES (:name, :email)}")
+    @Jdbc.BatchSize(2)
+    JdbcClient.BatchResult configuredSources(Iterable<String> name, Iterable<String> email);
+
     @Jdbc.Statement("INSERT INTO CONTACT (NAME, EMAIL) VALUES (:rows, :statement)")
     @Jdbc.BatchSize(2)
     JdbcClient.BatchResult sizedInsert(Iterable<String> rows, String statement);

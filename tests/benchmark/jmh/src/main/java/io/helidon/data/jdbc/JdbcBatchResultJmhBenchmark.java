@@ -226,7 +226,7 @@ public class JdbcBatchResultJmhBenchmark {
         public boolean configured;
 
         private List<String> values;
-        private int[] exactCounts;
+        private long[] exactCounts;
         private Repository repository;
         private int queued;
         private int submitted;
@@ -238,13 +238,13 @@ public class JdbcBatchResultJmhBenchmark {
         @Setup
         public void setup() {
             values = Collections.nCopies(rowCount, "x".repeat(48));
-            exactCounts = new int[rowCount];
+            exactCounts = new long[rowCount];
             Arrays.fill(exactCounts, 1);
             if (rowCount > 0) {
                 exactCounts[0] = 0;
             }
-            int[] submission = Arrays.copyOf(exactCounts, Math.min(rowCount, batchSize == 0 ? rowCount : batchSize));
-            int[] remainder = new int[batchSize == 0 ? 0 : rowCount % batchSize];
+            long[] submission = Arrays.copyOf(exactCounts, Math.min(rowCount, batchSize == 0 ? rowCount : batchSize));
+            long[] remainder = new long[batchSize == 0 ? 0 : rowCount % batchSize];
             Arrays.fill(remainder, 1);
             PreparedStatement statement = (PreparedStatement) Proxy.newProxyInstance(
                     PreparedStatement.class.getClassLoader(), new Class<?>[] {PreparedStatement.class}, (_, method, args) ->
@@ -261,8 +261,8 @@ public class JdbcBatchResultJmhBenchmark {
                                 queued++;
                                 yield null;
                             }
-                            case "executeBatch" -> {
-                                int[] counts = queued == submission.length ? submission : remainder;
+                            case "executeLargeBatch" -> {
+                                long[] counts = queued == submission.length ? submission : remainder;
                                 if (queued == 0 || queued != counts.length) {
                                     throw new IllegalStateException("The JDBC submission must have the expected size.");
                                 }

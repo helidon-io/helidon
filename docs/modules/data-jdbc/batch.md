@@ -213,6 +213,11 @@ See [Statement Parameters](declarative.md#statement-parameters) for alias syntax
 inheritance, Java parameter name requirements, and SQL NULL predicates, and
 [Supported Scalar Types](declarative.md#supported-scalar-types) for canonical null types.
 
+Generated methods require independent nonempty source iterators. Passing the same
+nonempty iterator through two sources fails before consuming elements or acquiring
+JDBC resources. Shared exhausted iterators are valid. Distinct iterator wrappers
+that share hidden traversal state remain the application responsibility.
+
 ## Capture and Binding Lifetime
 
 Helidon checks the source, binder, and statement state before claiming the
@@ -261,8 +266,7 @@ full input, across all submissions. The result can outlive the inputs and JDBC r
 
 Successful returns contain only `EXACT_COUNT` and `SUCCESS_NO_INFO` entries.
 `totalUpdateCount()` is present only when every count is exact and the sum fits in a
-`long`. Empty input has an exact total of zero. Helidon widens the driver's `int`
-counts to `long`.
+`long`. Empty input has an exact total of zero.
 
 A `JdbcBatchException` preserves available outcomes in `result()`. For example, with
 an existing `ContactBatchRepository repository` and the `contacts` list above:
@@ -291,29 +295,44 @@ for items that succeeded after the driver encountered a failure. Helidon stops f
 submissions and marks items with no reliable counts `NOT_REPORTED`. A nonfatal cleanup
 failure after successful execution still produces an exception with the successful entries.
 
+JDBC success and partial-failure counts retain their full `long` range through
+`executeLargeBatch()` and `getLargeUpdateCounts()`. No integer execution fallback is
+attempted. The total is absent if any outcome is not exact or the sum overflows `long`.
+
 The exception preserves supported SQLSTATE and vendor-code diagnostics while excluding
 SQL, bound values, credentials, and raw driver messages. Source traversal and application
 binder failures propagate unchanged before batch JDBC work and are not automatically
 redacted. See
 [Errors and JDBC Warnings](data-jdbc.md#errors-and-jdbc-warnings) for shared diagnostic rules.
 
-During batch JDBC work and cleanup, the first `Error` takes precedence over nonfatal
-failures. For example, if execution throws an `SQLException` and statement cleanup then
-throws an `Error`, Helidon propagates the `Error` with the sanitized execution failure
-attached as a suppressed exception. It still attempts the remaining resource releases.
-Batch execution does not wrap the `Error` in `JdbcBatchException` or expose a `BatchResult`
-on this path. Ordinary query, update, and generated-key operations instead keep an existing
-SQL execution failure primary when cleanup subsequently throws an `Error`.
+When an `Error` reaches the batch runner from JDBC work or a resource release, it
+takes precedence over nonfatal failures already observed by that runner. For example,
+if execution throws an `SQLException` and statement cleanup then throws an `Error`,
+Helidon propagates the `Error` with the sanitized execution failure suppressed. It
+still attempts the remaining resource releases. This path exposes no `BatchResult`
+through `JdbcBatchException`. Ordinary query, update, and generated-key operations
+instead keep an existing SQL execution failure primary.
+
+Nested connection invalidation retains its existing failure policy. If an owned
+connection fails to close with an `SQLException`, a later `Error` from `abort()` does
+not replace that SQL failure. After successful batch execution, the runner reports
+`JdbcBatchException` with the successful outcomes.
 
 If a transaction boundary wraps a `JdbcBatchException` in `TxException`, follow the
 cause chain to find the batch exception and its result. Check the transaction outcome
 before treating a reported success as committed.
 
+An alternate provider can use `JdbcBatchException.create(result, cause)` after
+cleanup to expose the same exception contract. The factory copies and validates
+entry values and sanitizes the supplied JDBC exception. It derives the total from
+those entries. Providers remain responsible for selecting the primary failure and
+propagating fatal errors before calling the factory.
+
 ## Transactions and Cleanup
 
 A captured, nonempty batch uses one connection lease and one prepared statement and
 adds one complete parameter set per item. Without an explicit submission size,
-successful execution calls JDBC `executeBatch()` once. An
+successful execution calls JDBC `executeLargeBatch()` once. An
 [explicit submission size](#batch-size-and-limits) can require several calls through
 the same lease and prepared statement. Helidon closes the
 statement and releases the lease before returning or throwing, attempting later releases
@@ -342,7 +361,7 @@ and [Resource Management](imperative.md#resource-management) for shared ownershi
 ## Batch Size and Limits
 
 An explicit submission size limits the number of parameter sets in each JDBC
-`executeBatch()` call. It counts parameter sets rather than affected rows or bytes.
+`executeLargeBatch()` call. It counts parameter sets rather than affected rows or bytes.
 
 For declarative repositories, add `@Jdbc.BatchSize` to the method. For example, this
 declaration replaces `updateStatus` in the repository above and uses the same imports:

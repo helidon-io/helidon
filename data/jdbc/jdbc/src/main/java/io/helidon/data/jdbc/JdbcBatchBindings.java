@@ -33,10 +33,6 @@ final class JdbcBatchBindings implements JdbcClient.BatchBindings {
     private CaptureSnapshots captureSnapshots;
     private boolean open = true;
 
-    JdbcBatchBindings(int parameterCount, JdbcConfiguredStatement configured) {
-        this(parameterCount, configured, null);
-    }
-
     JdbcBatchBindings(int parameterCount, JdbcConfiguredStatement configured, CaptureSnapshots captureSnapshots) {
         binds = new JdbcOperation.Bind[parameterCount];
         this.configured = configured;
@@ -126,8 +122,7 @@ final class JdbcBatchBindings implements JdbcClient.BatchBindings {
             return new JdbcOperation.Bind(value, null);
         }
         if (binarySnapshots == null) {
-            JdbcOperation.Bind captured = captureSnapshots == null
-                    ? new JdbcOperation.Bind(bytes, null) : captureSnapshots.snapshot(bytes, position);
+            JdbcOperation.Bind captured = captureSnapshots.snapshot(bytes, position);
             int unassigned = 0;
             // Keep the snapshot for reuse only if another assignment can follow this one.
             for (JdbcOperation.Bind bind : binds) {
@@ -147,8 +142,7 @@ final class JdbcBatchBindings implements JdbcClient.BatchBindings {
         if (previous != null && Arrays.equals((byte[]) previous.value(), bytes)) {
             return previous;
         }
-        JdbcOperation.Bind captured = captureSnapshots == null
-                ? new JdbcOperation.Bind(bytes, null) : captureSnapshots.snapshot(bytes, position);
+        JdbcOperation.Bind captured = captureSnapshots.snapshot(bytes, position);
         if (first) {
             binarySnapshots.firstSnapshot = captured;
         } else {

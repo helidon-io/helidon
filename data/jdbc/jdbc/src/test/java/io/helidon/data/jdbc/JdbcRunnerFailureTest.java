@@ -654,7 +654,7 @@ class JdbcRunnerFailureTest {
                 }, scenario);
 
                 Throwable cause = failure.getCause();
-                assertSafeSqlCause(cause, executionFailure);
+                assertSafeSqlCause(scenario, cause, executionFailure);
                 assertThat(scenario, cause, not(sameInstance(executionFailure)));
                 assertThat(scenario, cause.getCause(), nullValue());
                 assertThat(scenario, cause.getSuppressed().length, is(1));
@@ -714,6 +714,9 @@ class JdbcRunnerFailureTest {
             for (String terminal : List.of("one", "optional", "list")) {
                 for (String location : List.of("resultSet", "statement", "lease")) {
                     for (boolean dataFailure : List.of(false, true)) {
+                        String scenario = "Verify the " + (keys ? "generated keys" : "query") + " " + terminal
+                                + " terminal with " + location + " cleanup and a mapper throwing "
+                                + (dataFailure ? "DataException" : "IllegalStateException") + ".";
                         setUp();
                         ResultSet resultSet = keys ? prepareSuccessfulGeneratedKeys() : prepareSuccessfulQuery();
                         LinkageError closeFailure = new LinkageError("The cleanup failed with SECRET details.");
@@ -742,16 +745,16 @@ class JdbcRunnerFailureTest {
                             case "list" -> rows.list();
                             default -> throw new IllegalArgumentException("The test terminal is unknown.");
                             }
-                        });
+                        }, scenario);
 
-                        assertThat(failure, sameInstance(expected));
-                        assertThat(failure.getSuppressed().length, is(1));
+                        assertThat(scenario, failure, sameInstance(expected));
+                        assertThat(scenario, failure.getSuppressed().length, is(1));
                         Throwable cleanup = failure.getSuppressed()[0];
-                        assertThat(cleanup, not(sameInstance(closeFailure)));
-                        assertThat(cleanup.getMessage(), containsString("java.lang.LinkageError"));
-                        assertThat(cleanup.getMessage(), not(containsString("SECRET")));
-                        assertThat(cleanup.getCause(), nullValue());
-                        assertThat(cleanup.getSuppressed().length, is(0));
+                        assertThat(scenario, cleanup, not(sameInstance(closeFailure)));
+                        assertThat(scenario, cleanup.getMessage(), containsString("java.lang.LinkageError"));
+                        assertThat(scenario, cleanup.getMessage(), not(containsString("SECRET")));
+                        assertThat(scenario, cleanup.getCause(), nullValue());
+                        assertThat(scenario, cleanup.getSuppressed().length, is(0));
                         InOrder order = inOrder(resultSet, statement, connection);
                         order.verify(resultSet).close();
                         order.verify(statement).close();
@@ -770,6 +773,8 @@ class JdbcRunnerFailureTest {
     void reportsFatalCleanupAfterSuccessfulMapping() throws Exception {
         for (boolean keys : List.of(false, true)) {
             for (String location : keys ? List.of("resultSet", "statement", "lease") : List.of("statement", "lease")) {
+                String scenario = "Verify the " + (keys ? "generated keys" : "query") + " terminal with " + location
+                        + " cleanup.";
                 setUp();
                 ResultSet resultSet = keys ? prepareSuccessfulGeneratedKeys() : prepareSuccessfulQuery();
                 OutOfMemoryError expected = new OutOfMemoryError("The controlled cleanup failure is fatal.");
@@ -786,7 +791,7 @@ class JdbcRunnerFailureTest {
                         })
                         : client.create("SELECT VALUE FROM TEST_VALUE").map(String.class);
 
-                assertThat(assertThrows(OutOfMemoryError.class, rows::one), sameInstance(expected));
+                assertThat(scenario, assertThrows(OutOfMemoryError.class, rows::one, scenario), sameInstance(expected));
                 // Query advancement owns result closure before the runner performs final cleanup.
                 verify(resultSet, times(keys ? 1 : 0)).close();
                 verify(statement).close();
@@ -1356,11 +1361,15 @@ class JdbcRunnerFailureTest {
     }
 
     private static void assertSafeSqlCause(Throwable actual, SQLException expected) {
-        assertThat(actual, instanceOf(SQLException.class));
+        assertSafeSqlCause("Verify the SQL diagnostic.", actual, expected);
+    }
+
+    private static void assertSafeSqlCause(String scenario, Throwable actual, SQLException expected) {
+        assertThat(scenario, actual, instanceOf(SQLException.class));
         SQLException safe = (SQLException) actual;
-        assertThat(safe.getMessage(), is("The JDBC driver reported a failure."));
-        assertThat(safe.getSQLState(), is(expected.getSQLState()));
-        assertThat(safe.getErrorCode(), is(expected.getErrorCode()));
+        assertThat(scenario, safe.getMessage(), is("The JDBC driver reported a failure."));
+        assertThat(scenario, safe.getSQLState(), is(expected.getSQLState()));
+        assertThat(scenario, safe.getErrorCode(), is(expected.getErrorCode()));
     }
 
     private static void assertSanitizedResultValueFailure(DataException failure) {

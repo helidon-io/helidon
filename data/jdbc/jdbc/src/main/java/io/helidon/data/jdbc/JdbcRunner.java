@@ -103,11 +103,22 @@ final class JdbcRunner {
                         bind(scope.statement(), items.get(index));
                         JdbcExceptionTranslator.invokeVoid("adding a JDBC batch item", scope.statement()::addBatch);
                     }
-                    int[] counts;
+                    long[] counts;
                     try {
-                        counts = JdbcExceptionTranslator.invoke("executing a JDBC batch", scope.statement()::executeBatch);
+                        counts = JdbcExceptionTranslator.invoke("executing a JDBC batch", scope.statement()::executeLargeBatch);
                     } catch (BatchUpdateException failure) {
-                        evidence.record(offset, size, failure.getUpdateCounts());
+                        long[] partialCounts;
+                        // A broken count accessor must not replace the execution diagnostic.
+                        try {
+                            partialCounts = failure.getLargeUpdateCounts();
+                        } catch (RuntimeException countFailure) {
+                            throw (SQLException) JdbcExceptionTranslator.suppress(failure,
+                                    "reading JDBC batch update counts", countFailure);
+                        } catch (Error countFailure) {
+                            throw (Error) JdbcExceptionTranslator.mergeInfrastructure(failure,
+                                    "reading JDBC batch update counts", countFailure);
+                        }
+                        evidence.record(offset, size, partialCounts);
                         throw failure;
                     }
                     if (!evidence.record(offset, size, counts)) {

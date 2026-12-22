@@ -30,10 +30,11 @@ import java.util.RandomAccess;
  * Converts JDBC counts to immutable item outcomes without retaining driver arrays.
  */
 final class JdbcBatchResult implements JdbcClient.BatchResult {
-    private final int[] counts;
+    private final long[] counts;
     private final List<Entry> entries;
 
-    private JdbcBatchResult(int[] counts) {
+    JdbcBatchResult(long[] counts) {
+        // Callers transfer an owned buffer that will never be written again.
         this.counts = counts;
         this.entries = Collections.unmodifiableList(new Entries(this.counts));
     }
@@ -46,7 +47,7 @@ final class JdbcBatchResult implements JdbcClient.BatchResult {
     @Override
     public OptionalLong totalUpdateCount() {
         long total = 0;
-        for (int count : counts) {
+        for (long count : counts) {
             if (count < 0) {
                 return OptionalLong.empty();
             }
@@ -64,15 +65,15 @@ final class JdbcBatchResult implements JdbcClient.BatchResult {
      * Freezing hands the buffer to the immutable result and prevents further writes.
      */
     static final class Accumulator {
-        private final int[] counts;
+        private final long[] counts;
         private int recorded;
         private JdbcBatchResult result;
 
         Accumulator(int size) {
-            counts = new int[size];
+            counts = new long[size];
         }
 
-        boolean record(int offset, int size, int[] counts) {
+        boolean record(int offset, int size, long[] counts) {
             if (result != null) {
                 throw new IllegalStateException("The batch outcomes have already been frozen.");
             }
@@ -81,7 +82,7 @@ final class JdbcBatchResult implements JdbcClient.BatchResult {
             }
             boolean valid = counts != null && counts.length == size;
             for (int index = 0; index < size; index++) {
-                int count = counts != null && index < counts.length ? counts[index] : -1;
+                long count = counts != null && index < counts.length ? counts[index] : -1;
                 this.counts[offset + index] = count >= 0 || count == Statement.SUCCESS_NO_INFO
                         || count == Statement.EXECUTE_FAILED ? count : -1;
                 valid &= count >= 0 || count == Statement.SUCCESS_NO_INFO;
@@ -104,16 +105,16 @@ final class JdbcBatchResult implements JdbcClient.BatchResult {
      * Creates an entry on demand from the captured count at its input position.
      */
     private static final class Entries extends AbstractList<Entry> implements RandomAccess {
-        private final int[] counts;
+        private final long[] counts;
 
-        private Entries(int[] counts) {
+        private Entries(long[] counts) {
             this.counts = counts;
         }
 
         @Override
         public Entry get(int index) {
-            int count = counts[Objects.checkIndex(index, counts.length)];
-            Status status = count >= 0 ? Status.EXACT_COUNT : switch (count) {
+            long count = counts[Objects.checkIndex(index, counts.length)];
+            Status status = count >= 0 ? Status.EXACT_COUNT : switch ((int) count) {
                 case Statement.SUCCESS_NO_INFO -> Status.SUCCESS_NO_INFO;
                 case Statement.EXECUTE_FAILED -> Status.EXECUTE_FAILED;
                 default -> Status.NOT_REPORTED;

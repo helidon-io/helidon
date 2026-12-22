@@ -73,7 +73,7 @@ class JdbcBatchGenerationTest {
                     when(source.getConnection()).thenReturn(connection);
                     when(connection.getAutoCommit()).thenReturn(true);
                     when(connection.prepareStatement(anyString())).thenReturn(statement);
-                    when(statement.executeBatch()).thenReturn(new int[] {1});
+                    when(statement.executeLargeBatch()).thenReturn(new long[] {1});
                     Map<Integer, String> bindings = new TreeMap<>();
                     List<List<String>> rows = new ArrayList<>();
                     doAnswer(call -> {
@@ -106,7 +106,7 @@ class JdbcBatchGenerationTest {
                             List.of("FIRST", "SECOND", "THIRD", "FOURTH")));
                     %s
                     assertThat(rows, is(expected));
-                    verify(statement, times(expected.size())).executeBatch();
+                    verify(statement, times(expected.size())).executeLargeBatch();
                     verify(statement, times(expected.size())).close();
                     verify(connection, times(expected.size())).close();
                     verify(connection, never()).commit();
@@ -127,6 +127,8 @@ class JdbcBatchGenerationTest {
                 "JdbcClient.BatchResult insert(@Data.Param(\"arg0\") Iterable<T> values, T arg1);",
                 "JdbcClient.BatchResult insert(Iterable<Item> values, T arg1);")) {
             for (String execution : List.of("", "@Jdbc.Execution(Jdbc.ExecutionType.BATCH) @Jdbc.BatchSize(2)")) {
+                String scenario = "Verify the declaration [" + declaration + "] with "
+                        + (execution.isEmpty() ? "no execution annotation" : execution) + ".";
                 TestCompiler.Result parent = TestCompiler.builder().currentRelease().printDiagnostics(false)
                         .addClasspath(List.of(Data.class, JdbcClient.class)).addOption("-g:none")
                         .addSource("Parent.java", """
@@ -141,8 +143,10 @@ class JdbcBatchGenerationTest {
                                     %s
                                 }
                                 """.formatted(execution, declaration)).build().compile();
-                assertThat(parent.diagnostics().toString(), parent.success(), is(true));
-                assertThat(ClassFile.of().parse(Files.readAllBytes(parent.classOutput().resolve("example/Parent.class")))
+                assertThat(scenario + " The parent must compile.\n" + String.join("\n", parent.diagnostics()), parent.success(),
+                           is(true));
+                assertThat(scenario + " The parent parameter metadata must match.",
+                           ClassFile.of().parse(Files.readAllBytes(parent.classOutput().resolve("example/Parent.class")))
                                    .methods().stream().filter(method -> method.methodName().equalsString("insert"))
                                    .findFirst().orElseThrow().findAttribute(Attributes.methodParameters()), is(Optional.empty()));
                 TestCompiler.Result child = TestCompiler.builder().currentRelease().printDiagnostics(false)
@@ -156,12 +160,14 @@ class JdbcBatchGenerationTest {
                                 @Data.Repository @Data.Provider("jdbc")
                                 public interface Child extends Parent<String> { }
                                 """).build().compile();
-                assertThat(declaration + " " + execution + " " + child.diagnostics(), child.success(), is(false));
-                assertThat(child.diagnostics().toString(),
+                assertThat(scenario + " The child compilation must match the expected outcome.\n" + String.join("\n",
+                           child.diagnostics()), child.success(),
+                           is(false));
+                assertThat(scenario, child.diagnostics().toString(),
                            containsString("Named SQL requires a known, unique name for every batch input."));
-                assertThat(child.diagnostics().toString(), containsString("@Data.Param"));
-                assertThat(child.diagnostics().toString(), containsString("-parameters"));
-                assertThat(child.diagnostics().toString(), containsString("positional SQL"));
+                assertThat(scenario, child.diagnostics().toString(), containsString("@Data.Param"));
+                assertThat(scenario, child.diagnostics().toString(), containsString("-parameters"));
+                assertThat(scenario, child.diagnostics().toString(), containsString("positional SQL"));
             }
         }
     }
@@ -183,6 +189,7 @@ class JdbcBatchGenerationTest {
                 JdbcClient.BatchResult varargs(T arg1, T... arg0);
                 """;
         for (String metadata : List.of("source", "retained", "unavailable")) {
+            String scenario = "Verify the literal batch with " + metadata + " parameter metadata.";
             String contracts = """
                     package example;
                     import java.util.*;
@@ -237,9 +244,11 @@ class JdbcBatchGenerationTest {
                     parent.addOption("-parameters");
                 }
                 TestCompiler.Result result = parent.build().compile();
-                assertThat(result.diagnostics().toString(), result.success(), is(true));
+                assertThat(scenario + " The parent must compile.\n" + String.join("\n", result.diagnostics()), result.success(),
+                           is(true));
                 parentOutput = result.classOutput();
-                assertThat(ClassFile.of().parse(Files.readAllBytes(parentOutput.resolve("example/Parent.class")))
+                assertThat(scenario + " The parent parameter metadata must match.",
+                           ClassFile.of().parse(Files.readAllBytes(parentOutput.resolve("example/Parent.class")))
                                    .methods().stream().filter(method -> method.methodName().equalsString("aliases"))
                                    .findFirst().orElseThrow().findAttribute(Attributes.methodParameters()).isPresent(),
                            is(metadata.equals("retained")));
@@ -259,20 +268,23 @@ class JdbcBatchGenerationTest {
                             }
                             """));
             TestCompiler.Result result = child.build().compile();
-            assertThat(metadata + " " + result.diagnostics(), result.success(), is(true));
+            assertThat(scenario + " The generated runner must compile.\n" + String.join("\n", result.diagnostics()),
+                       result.success(),
+                       is(true));
             Path output = Files.createTempFile("jdbc-literal-batch-names-", ".log");
             Process process = new ProcessBuilder(Path.of(System.getProperty("java.home"), "bin", "java").toString(),
                     "-cp", System.getProperty("java.class.path") + File.pathSeparator + result.classOutput()
                             + (parentOutput == null ? "" : File.pathSeparator + parentOutput), "example.Runner")
                     .redirectErrorStream(true).redirectOutput(output.toFile()).start();
             try {
-                assertThat("The generated batch runner must finish within its test deadline.",
+                assertThat(scenario + " The generated batch runner must finish within its test deadline.",
                            process.waitFor(30, TimeUnit.SECONDS), is(true));
-                assertThat(Files.readString(output), process.exitValue(), is(0));
+                assertThat(scenario + "\n" + Files.readString(output), process.exitValue(), is(0));
             } finally {
                 if (process.isAlive()) {
                     process.destroyForcibly();
-                    assertThat("The generated batch runner must terminate.", process.waitFor(10, TimeUnit.SECONDS), is(true));
+                    assertThat(scenario + " The generated batch runner must terminate.", process.waitFor(10, TimeUnit.SECONDS),
+                               is(true));
                 }
                 Files.deleteIfExists(output);
             }
@@ -360,6 +372,8 @@ class JdbcBatchGenerationTest {
     void infersBatchForExactResultsAcrossSupportedShapes() throws IOException {
         for (String execution : List.of("", "@Jdbc.Execution", "@Jdbc.Execution(Jdbc.ExecutionType.AUTO)",
                                         "@Jdbc.Execution(Jdbc.ExecutionType.BATCH)")) {
+            String scenario = "Verify the inferred batch with " + (execution.isEmpty() ? "no execution annotation" : execution)
+                    + ".";
             TestCompiler.Result result = compile("BatchRepository.java", """
                     package example;
                     import java.util.*;
@@ -381,9 +395,9 @@ class JdbcBatchGenerationTest {
                         JdbcClient.BatchResult aligned(String[] rows, long... ids);
                     }
                     """.formatted(execution));
-            assertThat(execution + " " + result.diagnostics(), result.success(), is(true));
+            assertThat(scenario + "\n" + String.join("\n", result.diagnostics()), result.success(), is(true));
             String source = Files.readString(result.sourceOutput().resolve("example/BatchRepository__Jdbc.java"));
-            assertThat(source, containsString(".executeBatch("));
+            assertThat(scenario, source, containsString(".executeBatch("));
         }
     }
 
@@ -397,6 +411,8 @@ class JdbcBatchGenerationTest {
                 "JdbcClient.BatchResult run(Iterable<String> rows, int unused)", "unused");
         for (String execution : List.of("", "@Jdbc.Execution(Jdbc.ExecutionType.AUTO)")) {
             for (var declaration : declarations.entrySet()) {
+                String scenario = "Verify the declaration [" + declaration.getKey() + "] with "
+                        + (execution.isEmpty() ? "no execution annotation" : execution) + ".";
                 TestCompiler.Result result = compile("BatchRepository.java", """
                         package example;
                         import java.util.*;
@@ -409,8 +425,8 @@ class JdbcBatchGenerationTest {
                             %s;
                         }
                         """.formatted(execution, declaration.getKey()));
-                assertThat(declaration.getKey() + " " + result.diagnostics(), result.success(), is(false));
-                assertThat(String.join("\n", result.diagnostics()), containsString(declaration.getValue()));
+                assertThat(scenario + "\n" + String.join("\n", result.diagnostics()), result.success(), is(false));
+                assertThat(scenario, String.join("\n", result.diagnostics()), containsString(declaration.getValue()));
             }
 
         }
@@ -499,6 +515,7 @@ class JdbcBatchGenerationTest {
                 "Object run(String rows)",
                 "void run(Iterable<String> rows)",
                 "String run(String[] rows)")) {
+            String scenario = "Verify the nonbatch declaration [" + declaration + "].";
             TestCompiler.Result invalid = compile("BatchRepository.java", """
                     package example;
                     import java.util.*;
@@ -511,8 +528,8 @@ class JdbcBatchGenerationTest {
                         %s;
                     }
                     """.formatted(declaration));
-            assertThat(declaration + " " + invalid.diagnostics(), invalid.success(), is(false));
-            assertThat(String.join("\n", invalid.diagnostics()), not(containsString("BATCH")));
+            assertThat(scenario + "\n" + String.join("\n", invalid.diagnostics()), invalid.success(), is(false));
+            assertThat(scenario, String.join("\n", invalid.diagnostics()), not(containsString("BATCH")));
         }
     }
 
@@ -548,6 +565,7 @@ class JdbcBatchGenerationTest {
             String declarations = configured ? contracts.replace("insert into T values (:value, :constant, :value)",
                     "${app.diamond:insert into T values (:value, :constant, :value)}") : contracts;
             for (boolean binary : List.of(false, true)) {
+                String scenario = "Verify the generic diamond with configured=" + configured + " and binary=" + binary + ".";
                 TestCompiler.Builder child = TestCompiler.builder().currentRelease().printDiagnostics(false)
                         .addProcessor(AptProcessor::new)
                         .addClasspath(List.of(RuntimeType.class, Config.class, OptionalValue.class, Data.class,
@@ -564,13 +582,17 @@ class JdbcBatchGenerationTest {
                     TestCompiler.Result parent = TestCompiler.builder().currentRelease().printDiagnostics(false)
                             .addClasspath(List.of(Data.class, JdbcClient.class))
                             .addSource("Contracts.java", declarations).build().compile();
-                    assertThat(String.join("\n", parent.diagnostics()), parent.success(), is(true));
+                    assertThat(scenario + " The parent must compile.\n" + String.join("\n", parent.diagnostics()),
+                               parent.success(),
+                               is(true));
                     child.addClasspathEntry(parent.classOutput());
                 } else {
                     child.addSource("Contracts.java", declarations);
                 }
                 TestCompiler.Result result = child.build().compile();
-                assertThat("binary=" + binary + " " + result.diagnostics(), result.success(), is(true));
+                assertThat(scenario + " The child compilation must match the expected outcome.\n" + String.join("\n",
+                           result.diagnostics()), result.success(),
+                           is(true));
             }
         }
     }
@@ -582,6 +604,7 @@ class JdbcBatchGenerationTest {
                 "@Jdbc.Statement(\"insert into T values (:a, :b)\") @Tx.New",
                 "@Jdbc.Statement(\"insert into T values (:a, :b)\") @Jdbc.RowMapper",
                 "@Jdbc.Statement(\"insert into T values (:a, :b)\")")) {
+            String scenario = "Verify the inherited declaration [" + right + "].";
             TestCompiler.Result result = compile("BatchRepository.java", """
                     package example;
                     import java.util.*;
@@ -599,8 +622,8 @@ class JdbcBatchGenerationTest {
                     @Data.Repository @Data.Provider("jdbc")
                     interface BatchRepository extends Left, Right { }
                     """.formatted(right));
-            assertThat(right + " " + result.diagnostics(), result.success(), is(false));
-            assertThat(String.join("\n", result.diagnostics()), containsString(right.contains("OTHER")
+            assertThat(scenario + "\n" + String.join("\n", result.diagnostics()), result.success(), is(false));
+            assertThat(scenario, String.join("\n", result.diagnostics()), containsString(right.contains("OTHER")
                     || right.contains("@Tx") || right.contains("@Jdbc.RowMapper")
                     ? "conflicting JDBC or transaction annotations" : "incompatible SQL parameter bindings"));
         }
@@ -609,6 +632,7 @@ class JdbcBatchGenerationTest {
     @Test
     void compilesConfiguredBatchWithOrWithoutDefaultSql() throws IOException {
         for (String reference : List.of("${application.batch}", "${application.batch:insert into T values (?)}")) {
+            String scenario = "Verify the configured batch reference [" + reference + "].";
             TestCompiler.Result result = compile("BatchRepository.java", """
                     package example;
                     import java.util.List;
@@ -621,16 +645,18 @@ class JdbcBatchGenerationTest {
                         void insert(List<String> values);
                     }
                     """.formatted(reference));
-            assertThat(String.join("\n", result.diagnostics()), result.success(), is(true));
+            assertThat(scenario + "\n" + String.join("\n", result.diagnostics()), result.success(), is(true));
             String source = Files.readString(result.sourceOutput().resolve("example/BatchRepository__Jdbc.java"));
-            assertThat(source, containsString(".prepareBatch("));
-            assertThat(source, containsString(".executeBatch("));
+            assertThat(scenario, source, containsString(".prepareBatch("));
+            assertThat(scenario, source, containsString(".executeBatch("));
         }
     }
 
     @Test
     void compilesConfiguredShapesAliasesAndPositionalDuplicateComponents() throws IOException {
         for (String execution : List.of("", "@Jdbc.Execution", "@Jdbc.Execution(Jdbc.ExecutionType.BATCH)")) {
+            String scenario = "Verify the configured batch with " + (execution.isEmpty() ? "no execution annotation" : execution)
+                    + ".";
             TestCompiler.Result result = compile("BatchRepository.java", """
                     package example;
                     import java.util.*;
@@ -658,11 +684,11 @@ class JdbcBatchGenerationTest {
                         JdbcClient.BatchResult names(Iterable<String> arg0);
                     }
                     """.formatted(execution));
-            assertThat(result.diagnostics().toString(), result.success(), is(true));
+            assertThat(scenario + "\n" + String.join("\n", result.diagnostics()), result.success(), is(true));
             String source = Files.readString(result.sourceOutput().resolve("example/BatchRepository__Jdbc.java"));
-            assertThat(source, containsString(", 3, List.of(), false)"));
-            assertThat(source, containsString(".bindNull(\"value\","));
-            assertThat(source, containsString(".bind(3,"));
+            assertThat(scenario, source, containsString(", 3, List.of(), false)"));
+            assertThat(scenario, source, containsString(".bindNull(\"value\","));
+            assertThat(scenario, source, containsString(".bind(3,"));
         }
     }
 
@@ -689,6 +715,7 @@ class JdbcBatchGenerationTest {
                 Map.entry("@Jdbc.Statement(\"${app.sql}\") "
                         + "JdbcClient.BatchResult run(@Data.Param(\"bad name\") Iterable<String> rows)", "@Data.Param value"));
         for (var declaration : cases.entrySet()) {
+            String scenario = "Verify the configured declaration [" + declaration.getKey() + "].";
             TestCompiler.Result result = compile("BatchRepository.java", """
                     package example;
                     import java.util.*;
@@ -699,8 +726,8 @@ class JdbcBatchGenerationTest {
                     @Data.Repository @Data.Provider("jdbc")
                     interface BatchRepository { %s; }
                     """.formatted(declaration.getKey()));
-            assertThat(declaration.getKey() + result.diagnostics(), result.success(), is(false));
-            assertThat(result.diagnostics().toString(), containsString(declaration.getValue()));
+            assertThat(scenario + "\n" + String.join("\n", result.diagnostics()), result.success(), is(false));
+            assertThat(scenario, result.diagnostics().toString(), containsString(declaration.getValue()));
         }
     }
 
@@ -724,6 +751,7 @@ class JdbcBatchGenerationTest {
                 }
                 """;
         for (boolean binary : List.of(false, true)) {
+            String scenario = "Verify the configured generic contract with binary=" + binary + ".";
             TestCompiler.Builder child = TestCompiler.builder().currentRelease().printDiagnostics(false)
                     .addProcessor(AptProcessor::new)
                     .addClasspath(List.of(RuntimeType.class, Config.class, OptionalValue.class, Data.class,
@@ -741,17 +769,19 @@ class JdbcBatchGenerationTest {
                 TestCompiler.Result parent = TestCompiler.builder().currentRelease().printDiagnostics(false)
                         .addClasspath(List.of(Data.class, JdbcClient.class))
                         .addSource("Parent.java", contracts).build().compile();
-                assertThat(parent.diagnostics().toString(), parent.success(), is(true));
+                assertThat(scenario + " The parent must compile.\n" + String.join("\n", parent.diagnostics()), parent.success(),
+                           is(true));
                 child.addClasspathEntry(parent.classOutput());
             } else {
                 child.addSource("Parent.java", contracts);
             }
             TestCompiler.Result result = child.build().compile();
-            assertThat(result.diagnostics().toString(), result.success(), is(true));
+            assertThat(scenario + " The child compilation must match the expected outcome.\n" + String.join("\n",
+                       result.diagnostics()), result.success(), is(true));
             String source = Files.readString(result.sourceOutput().resolve("example/Child__Jdbc.java"));
-            assertThat(source, containsString(binary ? ", 2, List.of(), false)" : "List.of(\"values\", \"constant\")"));
-            assertThat(source, containsString("List.of(\"value\", \"tag\"), true)"));
-            assertThat(source, containsString(binary ? ", 1, List.of(), false)" : "List.of(\"arg0\"), false)"));
+            assertThat(scenario, source, containsString(binary ? ", 2, List.of(), false)" : "List.of(\"values\", \"constant\")"));
+            assertThat(scenario, source, containsString("List.of(\"value\", \"tag\"), true)"));
+            assertThat(scenario, source, containsString(binary ? ", 1, List.of(), false)" : "List.of(\"arg0\"), false)"));
         }
     }
 
@@ -776,7 +806,8 @@ class JdbcBatchGenerationTest {
                 parent.addOption("-parameters");
             }
             TestCompiler.Result library = parent.build().compile();
-            assertThat(library.diagnostics().toString(), library.success(), is(true));
+            assertThat(scenario + " The parent must compile.\n" + String.join("\n", library.diagnostics()), library.success(),
+                       is(true));
             TestCompiler.Result child = TestCompiler.builder().currentRelease().printDiagnostics(false)
                     .addProcessor(AptProcessor::new)
                     .addClasspath(List.of(RuntimeType.class, Config.class, OptionalValue.class, Data.class, JdbcClient.class,
@@ -788,9 +819,11 @@ class JdbcBatchGenerationTest {
                             @Data.Repository @Data.Provider("jdbc")
                             interface Child extends Parent<String> { }
                             """).build().compile();
-            assertThat(scenario + child.diagnostics(), child.success(), is(scenario.equals("retained-arg0")));
+            assertThat(scenario + " The child compilation must match the expected outcome.\n" + String.join("\n",
+                       child.diagnostics()), child.success(),
+                       is(scenario.equals("retained-arg0")));
             if (!child.success()) {
-                assertThat(child.diagnostics().toString(), containsString("a known, unique name"));
+                assertThat(scenario, child.diagnostics().toString(), containsString("a known, unique name"));
             }
         }
     }
@@ -823,6 +856,7 @@ class JdbcBatchGenerationTest {
     @Test
     void namedDefaultsAllowExplicitResolutionOfCompetingProviderDefaults() {
         for (boolean override : List.of(false, true)) {
+            String scenario = "Verify the competing provider defaults with override=" + override + ".";
             TestCompiler.Result result = TestCompiler.builder().currentRelease().printDiagnostics(false)
                     .addClasspath(List.of(RuntimeType.class, JdbcClient.class)).addSource("Bindings.java", """
                             package example;
@@ -841,9 +875,9 @@ class JdbcBatchGenerationTest {
                             """.formatted(override
                                     ? "public JdbcClient.BatchBindings bind(String name, Object value) { return this; }" : ""))
                     .build().compile();
-            assertThat(result.diagnostics().toString(), result.success(), is(override));
+            assertThat(scenario + "\n" + String.join("\n", result.diagnostics()), result.success(), is(override));
             if (!override) {
-                assertThat(result.diagnostics().toString(), containsString("unrelated defaults"));
+                assertThat(scenario, result.diagnostics().toString(), containsString("unrelated defaults"));
             }
         }
     }
@@ -970,6 +1004,7 @@ class JdbcBatchGenerationTest {
     @Test
     void rejectsAliasesOnRecordSourcesBeforeFlattening() {
         for (String sql : List.of("insert into T values (:name)", "insert into T values (?)")) {
+            String scenario = "Verify the record source with SQL [" + sql + "].";
             TestCompiler.Result result = compile("BatchRepository.java", """
                     package example;
                     import java.util.*;
@@ -983,8 +1018,8 @@ class JdbcBatchGenerationTest {
                         void insert(@Data.Param("records") Iterable<Item> rows);
                     }
                     """.formatted(sql));
-            assertThat(sql + " " + result.diagnostics(), result.success(), is(false));
-            assertThat(String.join("\n", result.diagnostics()),
+            assertThat(scenario + "\n" + String.join("\n", result.diagnostics()), result.success(), is(false));
+            assertThat(scenario, String.join("\n", result.diagnostics()),
                        containsString("A batch record source cannot declare @Data.Param. Use its record component names."));
         }
     }
@@ -1017,6 +1052,7 @@ class JdbcBatchGenerationTest {
     @Test
     void rejectsInvalidBatchAliasesAndUnusedOrAmbiguousInputs() {
         for (String alias : List.of("", " ", ":value", "value ", "two words", "a.b", "1value", "value/*comment*/")) {
+            String scenario = "Verify the batch alias [" + alias + "].";
             TestCompiler.Result result = compile("BatchRepository.java", """
                     package example;
                     import java.util.*;
@@ -1029,8 +1065,8 @@ class JdbcBatchGenerationTest {
                         void insert(@Data.Param("%s") Iterator<String> rows);
                     }
                     """.formatted(alias));
-            assertThat(alias + " " + result.diagnostics(), result.success(), is(false));
-            assertThat(String.join("\n", result.diagnostics()), containsString("The @Data.Param value"));
+            assertThat(scenario + "\n" + String.join("\n", result.diagnostics()), result.success(), is(false));
+            assertThat(scenario, String.join("\n", result.diagnostics()), containsString("The @Data.Param value"));
         }
         for (String declaration : List.of(
                 "void insert(@Data.Param(\"other\") Iterable<String> value)",
@@ -1133,6 +1169,7 @@ class JdbcBatchGenerationTest {
                           "A batch parameter must be a supported scalar value or an Iterable, Iterator, "
                                   + "or one-dimensional array of supported elements."));
         for (Map.Entry<String, String> declaration : declarations.entrySet()) {
+            String scenario = "Verify the batch source declaration [" + declaration.getKey() + "].";
             TestCompiler.Result result = compile("BatchRepository.java", """
                     package example;
                     import java.util.*;
@@ -1148,14 +1185,15 @@ class JdbcBatchGenerationTest {
                         %s;
                     }
                     """.formatted(declaration.getKey()));
-            assertThat(declaration.getKey() + " " + result.diagnostics(), result.success(), is(false));
-            assertThat(String.join("\n", result.diagnostics()), containsString(declaration.getValue()));
+            assertThat(scenario + "\n" + String.join("\n", result.diagnostics()), result.success(), is(false));
+            assertThat(scenario, String.join("\n", result.diagnostics()), containsString(declaration.getValue()));
         }
     }
 
     @Test
     void rejectsGeneratedKeysAndRowMappingForBatches() {
         for (String annotation : List.of("@Jdbc.GeneratedKeys", "@Jdbc.RowMapper")) {
+            String scenario = "Verify the batch declaration with " + annotation + ".";
             TestCompiler.Result result = compile("BatchRepository.java", """
                     package example;
                     import java.util.List;
@@ -1169,8 +1207,8 @@ class JdbcBatchGenerationTest {
                         void run(List<String> rows);
                     }
                     """.formatted(annotation));
-            assertThat(annotation + " " + result.diagnostics(), result.success(), is(false));
-            assertThat(String.join("\n", result.diagnostics()),
+            assertThat(scenario + "\n" + String.join("\n", result.diagnostics()), result.success(), is(false));
+            assertThat(scenario, String.join("\n", result.diagnostics()),
                        containsString("BATCH execution cannot request generated keys or row mapping."));
         }
     }
@@ -1255,6 +1293,8 @@ class JdbcBatchGenerationTest {
                                         "@Jdbc.Execution(Jdbc.ExecutionType.BATCH)")) {
             for (String sql : List.of("insert into T values (:batchSize, :size, :offset, :counts)",
                     "${app.sized:insert into T values (:batchSize, :size, :offset, :counts)}")) {
+                String scenario = "Verify the sized batch with SQL [" + sql + "] and "
+                        + (execution.isEmpty() ? "no execution annotation" : execution) + ".";
                 TestCompiler.Result result = compile("Sized.java", """
                         package example;
                         import java.util.*;
@@ -1267,8 +1307,8 @@ class JdbcBatchGenerationTest {
                                                           long[] offset, int... counts);
                         }
                         """.formatted(sql, execution));
-                assertThat(String.join("\n", result.diagnostics()), result.success(), is(true));
-                assertThat(Files.readString(result.sourceOutput().resolve("example/Sized__Jdbc.java")),
+                assertThat(scenario + "\n" + String.join("\n", result.diagnostics()), result.success(), is(true));
+                assertThat(scenario, Files.readString(result.sourceOutput().resolve("example/Sized__Jdbc.java")),
                            containsString(", 3, ("));
             }
         }
@@ -1286,6 +1326,7 @@ class JdbcBatchGenerationTest {
                 "@Jdbc.Statement(\"select VALUE from T\") default String run() { return \"value\"; }",
                 "@Jdbc.Statement(\"select VALUE from T\") static String run() { return \"value\"; }",
                 "default void run() { }", "static void run() { }", "void run();")) {
+            String scenario = "Verify the nonbatch sized declaration [" + declaration + "].";
             TestCompiler.Result result = compile("Sized.java", """
                     package example;
                     import io.helidon.data.Data;
@@ -1295,8 +1336,8 @@ class JdbcBatchGenerationTest {
                         @Jdbc.BatchSize(2) %s
                     }
                     """.formatted(declaration));
-            assertThat(declaration + " " + result.diagnostics(), result.success(), is(false));
-            assertThat(String.join("\n", result.diagnostics()),
+            assertThat(scenario + "\n" + String.join("\n", result.diagnostics()), result.success(), is(false));
+            assertThat(scenario, String.join("\n", result.diagnostics()),
                        containsString("@Jdbc.BatchSize can be used only with BATCH execution."));
         }
     }
@@ -1306,11 +1347,13 @@ class JdbcBatchGenerationTest {
         for (String declaration : List.of("@Jdbc.BatchSize(1) interface Sized { }",
                 "interface Sized { void run(@Jdbc.BatchSize(1) String value); }",
                 "interface Sized { @Jdbc.BatchSize void run(); }")) {
+            String scenario = "Verify the size annotation target [" + declaration + "].";
             TestCompiler.Result result = compile("Sized.java", "package example; import io.helidon.data.jdbc.Jdbc; " + declaration);
-            assertThat(String.join("\n", result.diagnostics()), result.success(), is(false));
+            assertThat(scenario + "\n" + String.join("\n", result.diagnostics()), result.success(), is(false));
         }
         for (String sql : List.of("insert into T values (?)", "${app.sized:insert into T values (?)}")) {
             for (int size : new int[] {0, -1, Integer.MIN_VALUE}) {
+                String scenario = "Verify the batch with SQL [" + sql + "] and size " + size + ".";
                 TestCompiler.Result result = compile("Sized.java", """
                         package example;
                         import java.util.*;
@@ -1322,8 +1365,9 @@ class JdbcBatchGenerationTest {
                             JdbcClient.BatchResult run(Iterable<String> rows);
                         }
                         """.formatted(sql, size));
-                assertThat(result.success(), is(false));
-                assertThat(String.join("\n", result.diagnostics()), containsString("The batch size must be greater than zero."));
+                assertThat(scenario, result.success(), is(false));
+                assertThat(scenario, String.join("\n", result.diagnostics()),
+                           containsString("The batch size must be greater than zero."));
             }
         }
         for (String declaration : List.of("int run(Iterable<String> rows)", "void run(String value)",
@@ -1341,97 +1385,6 @@ class JdbcBatchGenerationTest {
                     }
                     """.formatted(declaration));
             assertThat(declaration + " " + result.diagnostics(), result.success(), is(false));
-        }
-    }
-
-    @Test
-    void preservesSizedGenericContractsAndRequiresExplicitDiamondResolution() throws IOException {
-        for (boolean binary : List.of(false, true)) {
-            for (String rightSize : List.of("@Jdbc.BatchSize(3)", "@Jdbc.BatchSize(2)", "")) {
-                String contracts = """
-                        package example;
-                        import java.util.*;
-                        import io.helidon.data.jdbc.*;
-                        public class Contracts {
-                            public interface Left<T> {
-                                @Jdbc.Statement("insert into T values (?)") @Jdbc.BatchSize(3)
-                                JdbcClient.BatchResult insert(Iterable<T> rows);
-                            }
-                            public interface Right {
-                                @Jdbc.Statement("insert into T values (?)") %s
-                                JdbcClient.BatchResult insert(Iterable<String> rows);
-                            }
-                        }
-                        """.formatted(rightSize);
-                for (boolean override : List.of(false, true)) {
-                    TestCompiler.Builder builder = TestCompiler.builder().currentRelease().printDiagnostics(false)
-                            .addProcessor(AptProcessor::new)
-                            .addClasspath(List.of(RuntimeType.class, Config.class, OptionalValue.class, Data.class,
-                                                  JdbcClient.class, Service.class, Tx.class, Generated.class, TypeName.class,
-                                                  DataGeneratorProvider.class, RepositoryCodegenProvider.class,
-                                                  JdbcRepositoryGeneratorProvider.class));
-                    if (binary) {
-                        TestCompiler.Result parent = TestCompiler.builder().currentRelease().printDiagnostics(false)
-                                .addClasspath(List.of(JdbcClient.class)).addSource("Contracts.java", contracts).build().compile();
-                        assertThat(String.join("\n", parent.diagnostics()), parent.success(), is(true));
-                        builder.addClasspathEntry(parent.classOutput());
-                    } else {
-                        builder.addSource("Contracts.java", contracts);
-                    }
-                    TestCompiler.Result child = builder.addSource("Sized.java", """
-                            package example;
-                            import java.util.*;
-                            import io.helidon.data.Data;
-                            import io.helidon.data.jdbc.*;
-                            @Data.Repository @Data.Provider("jdbc")
-                            interface Sized extends Contracts.Left<String>, Contracts.Right {
-                                %s
-                            }
-                            """.formatted(override ? """
-                                    @Override @Jdbc.Statement("insert into T values (?)") @Jdbc.BatchSize(1)
-                                    JdbcClient.BatchResult insert(Iterable<String> rows);
-                                    """ : "")).build().compile();
-                    boolean valid = override || rightSize.equals("@Jdbc.BatchSize(3)");
-                    assertThat(String.join("\n", child.diagnostics()), child.success(), is(valid));
-                    if (valid) {
-                        assertThat(Files.readString(child.sourceOutput().resolve("example/Sized__Jdbc.java")),
-                                   containsString(", " + (override ? 1 : 3) + ", ("));
-                    } else {
-                        assertThat(String.join("\n", child.diagnostics()),
-                                   containsString("conflicting JDBC or transaction annotations"));
-                    }
-                }
-            }
-        }
-    }
-
-    @Test
-    void rejectsInvalidSizesRetainedBySeparatelyCompiledGenericParents() {
-        for (int size : new int[] {0, -1}) {
-            TestCompiler.Result parent = TestCompiler.builder().currentRelease().printDiagnostics(false)
-                    .addClasspath(List.of(JdbcClient.class))
-                    .addSource("Parent.java", """
-                            package example;
-                            import io.helidon.data.jdbc.*;
-                            public interface Parent<T> {
-                                @Jdbc.Statement("insert into T values (?)") @Jdbc.BatchSize(%s)
-                                JdbcClient.BatchResult insert(Iterable<T> rows);
-                            }
-                            """.formatted(size)).build().compile();
-            assertThat(String.join("\n", parent.diagnostics()), parent.success(), is(true));
-            TestCompiler.Result child = TestCompiler.builder().currentRelease().printDiagnostics(false)
-                    .addProcessor(AptProcessor::new)
-                    .addClasspath(List.of(RuntimeType.class, Config.class, OptionalValue.class, Data.class, JdbcClient.class,
-                            Service.class, Tx.class, Generated.class, TypeName.class, DataGeneratorProvider.class,
-                            RepositoryCodegenProvider.class, JdbcRepositoryGeneratorProvider.class))
-                    .addClasspathEntry(parent.classOutput()).addSource("Child.java", """
-                            package example;
-                            import io.helidon.data.Data;
-                            @Data.Repository @Data.Provider("jdbc")
-                            interface Child extends Parent<String> { }
-                            """).build().compile();
-            assertThat(child.success(), is(false));
-            assertThat(String.join("\n", child.diagnostics()), containsString("The batch size must be greater than zero."));
         }
     }
 

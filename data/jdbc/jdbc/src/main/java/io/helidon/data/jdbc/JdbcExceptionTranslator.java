@@ -180,6 +180,20 @@ final class JdbcExceptionTranslator {
     }
 
     /**
+     * Copies diagnostics supplied through the public batch exception factory.
+     * External callers can mutate previously sanitized exception graphs, so their identity is not trusted.
+     *
+     * @param failure The caller supplies a JDBC failure after cleanup.
+     * @return The diagnostic contains no caller-owned throwables.
+     */
+    static Throwable sanitizeExternal(Exception failure) {
+        if (failure instanceof SQLException sqlException) {
+            return new ExceptionGraphSanitizer(sqlException).sanitize();
+        }
+        return diagnostic("executing a JDBC batch", failure);
+    }
+
+    /**
      * Creates a stable diagnostic for a runtime failure from a result value accessor.
      * The driver-owned failure is deliberately not retained.
      *

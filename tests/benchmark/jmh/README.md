@@ -244,6 +244,11 @@ memory usage from this experiment.
 
 ## JDBC batch results
 
+The batch runtime uses JDBC `executeLargeBatch()` and retains `long` counts. Result
+benchmarks use matching reusable `long[]` driver buffers.
+`JdbcBatchCaptureJmhBenchmark` keeps its legacy per-row capture control in the
+benchmark module. Compare revisions with the same control and JDBC-double harness.
+
 `JdbcBatchResultJmhBenchmark` measures generated `void` and `BatchResult` methods that call `Statement.executeBatch`.
 It covers literal and configured SQL with 0, 1, 32, 129, 4096, and 4097 items. Each item binds a string of 48 characters
 and a constant integer. Set `batchSize` to zero to select the overload without a size, or to 128 to select the generated
@@ -270,8 +275,9 @@ mvn -ntp -f tests/benchmark/jmh/pom.xml \
 JDBC_BATCH_RESULT_CLASSPATH="tests/benchmark/jmh/target/classes:$(cat tests/benchmark/jmh/target/jdbc-batch-result-classpath)"
 java -cp "$JDBC_BATCH_RESULT_CLASSPATH" org.openjdk.jmh.Main \
     '^io\.helidon\.data\.jdbc\.JdbcBatchResultJmhBenchmark\.(discarded|inspected)$' \
-    -p rowCount=1,32,4096 -t 1 -f 3 -wi 5 -w 1s -i 5 -r 1s -foe true \
-    -jvmArgs '-Xms256m -Xmx256m -XX:+UseG1GC' -prof gc -rf json \
+    -p rowCount=1,32,4096 -p configured=false,true -p batchSize=0,128 \
+    -t 1 -f 3 -wi 5 -w 1s -i 5 -r 1s -foe true \
+    -jvmArgs '-Xms2g -Xmx2g -XX:+UseG1GC' -prof gc -rf json \
     -rff tests/benchmark/jmh/target/jdbc-batch-result-baseline.json
 ```
 
@@ -293,7 +299,7 @@ Measure the reading controls on small and bulk inputs:
 java -cp "$JDBC_BATCH_RESULT_CLASSPATH" org.openjdk.jmh.Main \
     '^io\.helidon\.data\.jdbc\.JdbcBatchResultJmhBenchmark\.(totalOnly|firstEntry|repeatedEntries)$' \
     -p configured=false -p batchSize=0 -p rowCount=1,4096 -t 1 -f 3 -wi 5 -w 1s -i 5 -r 1s \
-    -foe true -jvmArgs '-Xms256m -Xmx256m -XX:+UseG1GC' -prof gc -rf json \
+    -foe true -jvmArgs '-Xms2g -Xmx2g -XX:+UseG1GC' -prof gc -rf json \
     -rff tests/benchmark/jmh/target/jdbc-batch-reading-baseline.json
 ```
 
@@ -303,7 +309,7 @@ Run the isolated control separately to avoid repeating it for configuration and 
 java -cp "$JDBC_BATCH_RESULT_CLASSPATH" org.openjdk.jmh.Main \
     '^io\.helidon\.data\.jdbc\.JdbcBatchResultJmhBenchmark\.evidence$' \
     -p configured=false -p batchSize=0 -p rowCount=1,32,4096 -t 1 -f 3 -wi 5 -w 1s -i 5 -r 1s \
-    -foe true -jvmArgs '-Xms256m -Xmx256m -XX:+UseG1GC' -prof gc -rf json \
+    -foe true -jvmArgs '-Xms2g -Xmx2g -XX:+UseG1GC' -prof gc -rf json \
     -rff tests/benchmark/jmh/target/jdbc-batch-evidence-baseline.json
 ```
 

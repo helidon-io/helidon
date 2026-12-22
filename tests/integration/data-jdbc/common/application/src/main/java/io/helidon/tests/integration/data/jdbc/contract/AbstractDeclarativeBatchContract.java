@@ -425,6 +425,62 @@ public abstract class AbstractDeclarativeBatchContract extends AbstractJdbcBatch
     }
 
     /**
+     * Rejected shared cursors leave no written prefix and do not prevent later work from committing.
+     */
+    @Test
+    protected final void sharedCursorsFailBeforeWritesAndAllowReuse() {
+        restartBatch(batchConfiguration("reordered/"));
+        BatchRepository repository = service(BatchRepository.class);
+        DatabaseFixture fixture = service(DatabaseFixture.class);
+        for (boolean configured : List.of(false, true)) {
+            String mode = configured ? "configured" : "literal";
+            BiFunction<Iterable<String>, Iterable<String>, JdbcClient.BatchResult> execute = (names, emails) -> {
+                Objects.requireNonNull(names, "The batch names must not be null.");
+                Objects.requireNonNull(emails, "The batch emails must not be null.");
+                return configured ? repository.configuredSources(names, emails) : repository.declaredNames(emails, names);
+            };
+            for (boolean transactional : List.of(false, true)) {
+                String prefix = "cursor-" + mode + (transactional ? "-transaction" : "-outside");
+                String beforeEmail = prefix + "-before@example.test";
+                String afterEmail = prefix + "-after@example.test";
+                String scenario = "Shared cursors with " + mode + " SQL and transactional=" + transactional + ".";
+                List<String> rejected = List.of(prefix + "-rejected-0", prefix + "-rejected-1",
+                                                prefix + "-rejected-2", prefix + "-rejected-3");
+                Runnable work = () -> {
+                    assertThat(scenario + " Work before the rejection must execute.",
+                               execute.apply(List.of(prefix + "-before"), List.of(beforeEmail)).entries().size(),
+                               is(1));
+                    Iterator<String> cursor = rejected.iterator();
+                    Iterable<String> shared = () -> cursor;
+                    assertThrows(IllegalArgumentException.class, () -> execute.apply(shared, shared),
+                                 scenario + " The shared nonempty cursor must be rejected.");
+                    assertThat(scenario + " Work after the caught rejection must execute.",
+                               execute.apply(List.of(prefix + "-after"), List.of(afterEmail)).entries().size(), is(1));
+                };
+                if (transactional) {
+                    transactions().transaction(Tx.Type.REQUIRED, () -> {
+                        work.run();
+                        return null;
+                    });
+                } else {
+                    work.run();
+                }
+                // Inspect committed state after the transaction releases its connection.
+                for (String name : rejected) {
+                    assertThat(scenario + " The rejected item " + name + " must not be committed.",
+                               fixture.committedByName(name), is(Optional.empty()));
+                }
+                assertThat(scenario + " Work before the rejection must remain committed.",
+                           fixture.committedByName(prefix + "-before").map(ContactView::email),
+                           is(Optional.of(Optional.of(beforeEmail))));
+                assertThat(scenario + " Work after the rejection must remain committed.",
+                           fixture.committedByName(prefix + "-after").map(ContactView::email),
+                           is(Optional.of(Optional.of(afterEmail))));
+            }
+        }
+    }
+
+    /**
      * Invalid deployment metadata fails at repository activation even when the requested batch would be empty.
      */
     @Test
