@@ -97,10 +97,11 @@ Here `Context` is `io.opentelemetry.context.Context` and `LogBridgeContext` is
 
 ## Export-Time Suppression
 
-For an SDK initialized through OpenTelemetry's property-based autoconfiguration,
-add `io.helidon.telemetry:helidon-telemetry-logging-sdk`. This optional integration
-registers a customizer that decorates log exporters without constructing or owning
-the SDK.
+Add `io.helidon.telemetry:helidon-telemetry-logging-sdk` alongside the native
+logging adapter to use either automatic or programmatic exporter suppression.
+This dependency provides `LogRecordExporters` for the example below. For
+OpenTelemetry's property-based autoconfiguration, it registers a customizer that
+decorates log exporters without constructing or owning the SDK.
 
 In OpenTelemetry Java 1.67.0, the SDK's declarative file path (`OTEL_CONFIG_FILE`)
 returns before loading autoconfiguration customizers. Helidon's declarative
