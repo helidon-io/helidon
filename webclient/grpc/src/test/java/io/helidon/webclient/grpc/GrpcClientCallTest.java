@@ -276,12 +276,14 @@ class GrpcClientCallTest {
                     .readTimeout(Duration.ofSeconds(10))
                     .protocolConfig(GrpcClientProtocolConfig.builder().heartbeatPeriod(Duration.ZERO).build())
                     .build();
-            var call = client.channel().newCall(descriptor().toBuilder().setType(type).build(), CallOptions.DEFAULT);
+            var method = descriptor().toBuilder().setType(type).build();
+            var call = (GrpcBaseClientCall<String, String>) client.channel().newCall(method, CallOptions.DEFAULT);
             try {
                 call.start(new ClientCall.Listener<>() {
                     @Override
                     public void onMessage(String message) {
-                        if (!unary && !demandIssued.get()) {
+                        // The reader can run between setting the test marker and issuing the request.
+                        if (!unary && (call.awaitingFirstDemand() || !demandIssued.get())) {
                             deliveredBeforeDemand.set(true);
                         }
                         received.complete(message);
@@ -308,7 +310,7 @@ class GrpcClientCallTest {
                     }
                 }
                 assertThat(status.get(5, TimeUnit.SECONDS).getCode(), is(Status.Code.PERMISSION_DENIED));
-                assertThat("No response message before request(1)", deliveredBeforeDemand.get(), is(false));
+                assertThat("No response message before the first positive demand", deliveredBeforeDemand.get(), is(false));
                 assertThat(received.getNow(null), is(withMessage ? "response" : null));
                 assertThat(trailersReceived.get(5, TimeUnit.SECONDS).get(marker), is("stopped"));
                 assertThat("the reset prevents additional request DATA", peer.get(5, TimeUnit.SECONDS),
