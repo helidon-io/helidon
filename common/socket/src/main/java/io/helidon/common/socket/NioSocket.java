@@ -23,6 +23,7 @@ import java.net.SocketAddress;
 import java.net.UnixDomainSocketAddress;
 import java.nio.ByteBuffer;
 import java.nio.channels.SocketChannel;
+import java.util.concurrent.locks.ReentrantLock;
 
 import io.helidon.common.Api;
 import io.helidon.common.buffers.BufferData;
@@ -32,7 +33,7 @@ import io.helidon.common.buffers.BufferData;
  * This socket uses ByteBuffer for reading and writing.
  */
 @Api.Internal
-public sealed class NioSocket implements HelidonSocket permits TlsNioSocket {
+public sealed class NioSocket implements HelidonSocket permits TlsNioSocket, NioSocket.Client {
     private static final int BUFFER_LENGTH = 8 * 1024;
 
     private final ByteBuffer readBuffer = ByteBuffer.allocate(BUFFER_LENGTH);
@@ -75,7 +76,7 @@ public sealed class NioSocket implements HelidonSocket permits TlsNioSocket {
      * @return a new plain socket
      */
     public static NioSocket client(SocketChannel delegate, String channelId) {
-        return new NioSocket(delegate, channelId, "client");
+        return new Client(delegate, channelId);
     }
 
     @Override
@@ -275,5 +276,89 @@ public sealed class NioSocket implements HelidonSocket permits TlsNioSocket {
         }
         throw new IllegalStateException("Remote host is not an a supported socket address. Address: "
                                                 + remoteSocketAddress.getClass().getName());
+    }
+
+    static final class Client extends NioSocket {
+        private final ReentrantLock idleLock = new ReentrantLock();
+        private volatile State state = State.ACTIVE;
+
+        private Client(SocketChannel delegate, String channelId) {
+            super(delegate, channelId, "client");
+        }
+
+        @Override
+        public void idle() {
+            idleLock.lock();
+            try {
+                if (state == State.ACTIVE) {
+                    state = State.IDLE;
+                }
+            } finally {
+                idleLock.unlock();
+            }
+        }
+
+        @Override
+        public boolean isConnected() {
+            if (state == State.ACTIVE) {
+                return super.isConnected();
+            }
+            idleLock.lock();
+            try {
+                if (state == State.INVALID || !super.isConnected()) {
+                    return false;
+                }
+                if (state == State.IDLE && !checkIdleSocket()) {
+                    state = State.INVALID;
+                    return false;
+                }
+                return true;
+            } finally {
+                idleLock.unlock();
+            }
+        }
+
+        @Override
+        public void write(BufferData buffer) {
+            active();
+            super.write(buffer);
+        }
+
+        @Override
+        public byte[] get() {
+            active();
+            return super.get();
+        }
+
+        private boolean checkIdleSocket() {
+            // Idle clients expect no input between exchanges. Both EOF and pending bytes prevent reuse.
+            try {
+                super.readBuffer.limit(1);
+                return readNonBlocking(super.readBuffer) == 0;
+            } catch (IOException _) {
+                return false;
+            } finally {
+                super.readBuffer.clear();
+            }
+        }
+
+        private void active() {
+            if (state == State.IDLE) {
+                idleLock.lock();
+                try {
+                    if (state == State.IDLE) {
+                        state = State.ACTIVE;
+                    }
+                } finally {
+                    idleLock.unlock();
+                }
+            }
+        }
+
+        private enum State {
+            ACTIVE,
+            IDLE,
+            INVALID
+        }
     }
 }
