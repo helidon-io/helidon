@@ -16,10 +16,12 @@
 
 package io.helidon.service.registry;
 
+import java.lang.ref.WeakReference;
 import java.util.HashMap;
 import java.util.Map;
 import java.util.ServiceLoader;
 import java.util.Set;
+import java.util.WeakHashMap;
 import java.util.concurrent.locks.ReentrantLock;
 import java.util.function.Supplier;
 
@@ -36,7 +38,10 @@ public abstract class ServiceLoader__ServiceDescriptor implements ServiceDescrip
     private static final TypeName DESCRIPTOR_TYPE = TypeName.create(ServiceLoader__ServiceDescriptor.class);
 
     // we must use instance comparison, so we must make sure we give the same instance for the same combination
-    private static final Map<ProviderKey, ServiceLoader__ServiceDescriptor> INSTANCE_CACHE = new HashMap<>();
+    // keyed by the provider class (not its name), as the same name may be defined by different class loaders;
+    // weak keys and values so that we do not retain class loaders of undeployed applications
+    private static final Map<Class<?>, Map<ProviderKey, WeakReference<ServiceLoader__ServiceDescriptor>>> INSTANCE_CACHE
+            = new WeakHashMap<>();
     private static final ReentrantLock LOCK = new ReentrantLock();
 
     private ServiceLoader__ServiceDescriptor() {
@@ -57,10 +62,13 @@ public abstract class ServiceLoader__ServiceDescriptor implements ServiceDescrip
         try {
             TypeName providerImpl = TypeName.create(provider.type());
             ProviderKey key = new ProviderKey(providerInterface, providerImpl);
-            ServiceLoader__ServiceDescriptor descriptor = INSTANCE_CACHE.get(key);
+            Map<ProviderKey, WeakReference<ServiceLoader__ServiceDescriptor>> byType =
+                    INSTANCE_CACHE.computeIfAbsent(provider.type(), it -> new HashMap<>());
+            WeakReference<ServiceLoader__ServiceDescriptor> ref = byType.get(key);
+            ServiceLoader__ServiceDescriptor descriptor = ref == null ? null : ref.get();
             if (descriptor == null) {
                 descriptor = new ServiceProviderDescriptor(providerInterface, providerImpl, provider, weight);
-                INSTANCE_CACHE.put(key, descriptor);
+                byType.put(key, new WeakReference<>(descriptor));
             }
 
             return descriptor;
