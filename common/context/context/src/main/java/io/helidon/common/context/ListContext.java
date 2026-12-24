@@ -189,19 +189,24 @@ class ListContext implements Context {
 
         <T> T get(Class<T> type) {
             Objects.requireNonNull(type, "Parameter 'type' is null!");
+            RegisteredItem<?> found = null;
             Lock l = lock.readLock();
             try {
                 l.lock();
                 for (int i = content.size() - 1; i >= 0; i--) {
                     RegisteredItem<?> item = content.get(i);
                     if (type.isAssignableFrom(item.getType())) {
-                        return type.cast(item.get());
+                        found = item;
+                        break;
                     }
                 }
             } finally {
                 l.unlock();
             }
-            return null;
+            // Invoke the supplier outside the read lock: it is user code that may register
+            // into this same context (which needs the write lock and would deadlock against
+            // a held read lock) and a slow supplier must not block register() calls.
+            return found == null ? null : type.cast(found.get());
         }
     }
 

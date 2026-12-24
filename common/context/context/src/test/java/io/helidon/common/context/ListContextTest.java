@@ -16,14 +16,19 @@
 
 package io.helidon.common.context;
 
+import java.time.Duration;
 import java.util.Date;
 import java.util.Optional;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.function.Supplier;
 
 import org.junit.jupiter.api.Test;
 
 import static org.junit.jupiter.api.Assertions.assertThrows;
+import static org.junit.jupiter.api.Assertions.assertTimeoutPreemptively;
+import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import static org.hamcrest.CoreMatchers.is;
 import static org.hamcrest.CoreMatchers.notNullValue;
@@ -348,6 +353,51 @@ public class ListContextTest {
         public int hashCode() {
             return TestValue.class.hashCode();
         }
+    }
+
+    @Test
+    public void supplierCanRegisterIntoItsOwnContext() {
+        Context context = Context.create();
+        context.supply(String.class, () -> {
+            // Registering needs the registry write lock; if the supplier ran under the
+            // read lock this would deadlock, as a read lock holder can never upgrade.
+            context.register(Integer.valueOf(42));
+            return "value";
+        });
+
+        assertTimeoutPreemptively(Duration.ofSeconds(10), () -> {
+            assertThat(context.get(String.class).orElseThrow(), is("value"));
+            assertThat(context.get(Integer.class).orElseThrow(), is(42));
+        });
+    }
+
+    @Test
+    public void slowSupplierDoesNotBlockRegister() throws Exception {
+        Context context = Context.create();
+        CountDownLatch supplierEntered = new CountDownLatch(1);
+        CountDownLatch releaseSupplier = new CountDownLatch(1);
+        context.supply(String.class, () -> {
+            supplierEntered.countDown();
+            try {
+                releaseSupplier.await(10, TimeUnit.SECONDS);
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+            }
+            return "value";
+        });
+
+        Thread getter = new Thread(() -> context.get(String.class));
+        getter.start();
+        try {
+            assertTrue(supplierEntered.await(10, TimeUnit.SECONDS));
+            // Must complete while the supplier is still running.
+            assertTimeoutPreemptively(Duration.ofSeconds(10),
+                                      () -> context.register(Integer.valueOf(42)));
+        } finally {
+            releaseSupplier.countDown();
+            getter.join(TimeUnit.SECONDS.toMillis(10));
+        }
+        assertThat(context.get(Integer.class).orElseThrow(), is(42));
     }
 
     private interface TestValueInterface {
