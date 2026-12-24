@@ -16,6 +16,9 @@
 
 package io.helidon.webserver.tests.sse;
 
+import java.util.ArrayList;
+import java.util.List;
+import java.util.Optional;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
 
@@ -56,6 +59,15 @@ class SseClientTest extends SseBaseTest {
         rules.get("/sseString2", SseClientTest::sseString2);
         rules.get("/sseJson1", SseClientTest::sseJson1);
         rules.get("/sseJson2", SseServerTest::sseJson2);
+        rules.get("/comment-endings", (_, res) -> {
+            try (SseSink sink = res.sink(SseSink.TYPE)) {
+                sink.emit(SseEvent.builder().comment("").build());
+                for (String ending : List.of("\n", "\r", "\r\n")) {
+                    sink.emit(SseEvent.builder().comment("hello" + ending).build());
+                }
+                sink.emit(SseEvent.create("done"));
+            }
+        });
     }
 
     static void sseString1(ServerRequest req, ServerResponse res) {
@@ -84,6 +96,16 @@ class SseClientTest extends SseBaseTest {
                                   .data("first line\nsecond line\nthird line")
                                   .build());
         }
+    }
+
+    @Test
+    void preservesTrailingCommentNewlines() {
+        List<Optional<String>> comments = new ArrayList<>();
+        try (Http1ClientResponse response = client.get("/comment-endings").header(ACCEPT_EVENT_STREAM).request()) {
+            response.source(SseSource.TYPE, event -> comments.add(event.comment()));
+        }
+        Optional<String> expected = Optional.of("hello\n");
+        assertThat(comments, is(List.of(Optional.of(""), expected, expected, expected, Optional.<String>empty())));
     }
 
     @Test
