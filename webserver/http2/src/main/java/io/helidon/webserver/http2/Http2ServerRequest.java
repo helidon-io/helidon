@@ -17,6 +17,7 @@
 package io.helidon.webserver.http2;
 
 import java.io.InputStream;
+import java.nio.ByteBuffer;
 import java.util.Objects;
 import java.util.Optional;
 import java.util.function.Supplier;
@@ -43,6 +44,7 @@ import io.helidon.http.http2.Http2Headers;
 import io.helidon.http.media.ReadableEntity;
 import io.helidon.http.media.ReadableEntityBase;
 import io.helidon.webserver.ConnectionContext;
+import io.helidon.webserver.TransferBufferProvider;
 import io.helidon.webserver.ListenerContext;
 import io.helidon.webserver.ProxyProtocolData;
 import io.helidon.webserver.SniContext;
@@ -52,7 +54,7 @@ import io.helidon.webserver.http.RoutingRequest;
 /**
  * HTTP/2 server request.
  */
-class Http2ServerRequest implements RoutingRequest {
+class Http2ServerRequest implements RoutingRequest, TransferBufferProvider {
     private static final RequestedUriDiscoveryContext DEFAULT_REQUESTED_URI_DISCOVERY_CONTEXT =
             RequestedUriDiscoveryContext.builder()
                     .build();
@@ -77,6 +79,7 @@ class Http2ServerRequest implements RoutingRequest {
     // preparation for continue support in HTTP/2
     private boolean continueSent;
     private boolean streamFilterRegistered;
+    private ByteBuffer transferBuffer;
     private UnaryOperator<InputStream> streamFilter = UnaryOperator.identity();
     private String matchingPattern;
     private Supplier<Optional<String>> matchingPatternSupplier;
@@ -260,6 +263,16 @@ class Http2ServerRequest implements RoutingRequest {
             return matchingPatternSupplier.get();
         }
         return Optional.ofNullable(matchingPattern);
+    }
+
+    @Override
+    public ByteBuffer transferBuffer() {
+        ByteBuffer buffer = transferBuffer;
+        if (buffer == null) {
+            buffer = ByteBuffer.allocate(8192);
+            transferBuffer = buffer;
+        }
+        return buffer;
     }
 
     @Override

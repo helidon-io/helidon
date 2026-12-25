@@ -142,6 +142,24 @@ class CompositeListBufferData extends ReadOnlyBufferData implements CompositeBuf
     }
 
     @Override
+    public ByteBuffer[] readOnlyBuffers() {
+        List<ByteBuffer> buffers = new ArrayList<>(data.size());
+        for (BufferData datum : data) {
+            if (datum.available() == 0) {
+                continue;
+            }
+            ByteBuffer[] childBuffers = datum.readOnlyBuffers();
+            if (childBuffers == null) {
+                return null;
+            }
+            for (ByteBuffer childBuffer : childBuffers) {
+                buffers.add(childBuffer);
+            }
+        }
+        return buffers.toArray(new ByteBuffer[0]);
+    }
+
+    @Override
     public int writeTo(ByteBuffer writeBuffer, int limit) {
         int written = 0;
 

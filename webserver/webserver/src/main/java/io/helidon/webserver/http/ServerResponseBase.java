@@ -601,6 +601,24 @@ public abstract class ServerResponseBase<T extends ServerResponseBase<T>> implem
                 && statusCode != Status.NOT_MODIFIED_304.code();
     }
 
+    /**
+     * Whether a file-backed response entity can be sent without applying response content encoding.
+     *
+     * @return whether direct file transfer is compatible with configured response encoding
+     */
+    protected final boolean canTransferFileDirectly() {
+        if (explicitContentEncoder != null || headers().contains(HeaderNames.CONTENT_ENCODING)) {
+            return false;
+        }
+        if (selectedContentEncoder != null) {
+            return selectedContentEncoder == ContentEncoder.NO_OP;
+        }
+        if (!automaticContentEncoding || !contentEncodingContext.contentEncodingEnabled()) {
+            return true;
+        }
+        return contentEncodingContext.encoder(requestHeaders) == ContentEncoder.NO_OP;
+    }
+
     private ContentEncoder responseContentEncoder(boolean allowAutomaticEncoding) {
         if (selectedContentEncoder != null) {
             return selectedContentEncoder;

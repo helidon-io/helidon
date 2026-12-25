@@ -17,9 +17,12 @@
 package io.helidon.webserver.http1;
 
 import java.io.BufferedOutputStream;
+import java.io.EOFException;
 import java.io.IOException;
 import java.io.OutputStream;
 import java.io.UncheckedIOException;
+import java.nio.ByteBuffer;
+import java.nio.channels.FileChannel;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.Objects;
@@ -32,6 +35,8 @@ import io.helidon.common.buffers.BufferData;
 import io.helidon.common.buffers.DataWriter;
 import io.helidon.common.media.type.MediaType;
 import io.helidon.common.media.type.MediaTypes;
+import io.helidon.common.socket.HelidonSocket;
+import io.helidon.common.socket.NioSocket;
 import io.helidon.common.socket.SocketWriterException;
 import io.helidon.http.DateTime;
 import io.helidon.http.Header;
@@ -48,6 +53,8 @@ import io.helidon.http.media.EntityWriter;
 import io.helidon.http.media.MediaContext;
 import io.helidon.webserver.ConnectionContext;
 import io.helidon.webserver.ServerConnectionException;
+import io.helidon.webserver.TransferBufferProvider;
+import io.helidon.webserver.http.DirectFileResponse;
 import io.helidon.webserver.http.ServerResponseBase;
 import io.helidon.webserver.http.spi.Sink;
 import io.helidon.webserver.http.spi.SinkProvider;
@@ -56,7 +63,8 @@ import io.helidon.webserver.http1.spi.Http1UpgradeResponse;
 /**
  * An HTTP/1 server response.
  */
-class Http1ServerResponse extends ServerResponseBase<Http1ServerResponse> implements Http1UpgradeResponse {
+class Http1ServerResponse extends ServerResponseBase<Http1ServerResponse>
+        implements Http1UpgradeResponse, DirectFileResponse {
     private static final System.Logger LOGGER = System.getLogger(Http1ServerResponse.class.getName());
     private static final byte[] HTTP_BYTES = "HTTP/1.1 ".getBytes(StandardCharsets.UTF_8);
     private static final byte[] OK_200 = "HTTP/1.1 200 OK\r\n".getBytes(StandardCharsets.UTF_8);
@@ -229,6 +237,122 @@ class Http1ServerResponse extends ServerResponseBase<Http1ServerResponse> implem
                 throw new ServerConnectionException("Failed to write response", e);
             }
             // after send is part of the output stream handling
+        }
+    }
+
+    @Override
+    public boolean sendFile(FileChannel fileChannel, long offset, long length) throws IOException {
+        if (fileChannel == null
+                || offset < 0
+                || length < 0
+                || !canSendFileBeforeBeforeSend(length)
+                || !Http1ConnectionListenerUtil.isInactive(sendListener)) {
+            return false;
+        }
+        NioSocket socket = plainNioSocket();
+        if (socket == null) {
+            return false;
+        }
+
+        beforeSend();
+
+        if (!canSendFileAfterBeforeSend(length)) {
+            writeFileThroughOutputStream(fileChannel, offset, length);
+            return true;
+        }
+
+        Status usedStatus = status();
+        sendListener.status(ctx, usedStatus);
+        sendListener.headers(ctx, headers);
+        BufferData headerBuffer = BufferData.growing(256);
+        keepConnectionOpen = resolveKeepConnectionOpen();
+        nonEntityBytes(headers, usedStatus, headerBuffer, keepAlive, validateHeaders);
+        sendListener.data(ctx, headerBuffer);
+
+        bytesWritten = headerBuffer.available() + length;
+        isSent = true;
+        request.reset();
+        writeResponse(dataWriter, headerBuffer, "Failed to write response");
+        try {
+            socket.write(fileChannel, offset, length);
+        } catch (IOException e) {
+            throw new ServerConnectionException("Failed to write response", e);
+        }
+        afterSend();
+        return true;
+    }
+
+    private boolean canSendFileBeforeBeforeSend(long length) {
+        return request.prologue().method() == Method.GET
+                && !isSent
+                && !streamingEntity
+                && !isNoEntityStatus(status())
+                && !hasStreamFilter()
+                && !headers.contains(HeaderNames.TRAILER)
+                && !headers.contains(HeaderNames.TRANSFER_ENCODING)
+                && headers.contentLength().orElse(-1) == length
+                && canTransferFileDirectly();
+    }
+
+    private boolean canSendFileAfterBeforeSend(long length) {
+        return !isSent
+                && !streamingEntity
+                && !isNoEntityStatus(status())
+                && !hasStreamFilter()
+                && !headers.contains(HeaderNames.TRAILER)
+                && !headers.contains(HeaderNames.TRANSFER_ENCODING)
+                && headers.contentLength().orElse(-1) == length
+                && canTransferFileDirectly();
+    }
+
+    private NioSocket plainNioSocket() {
+        var config = ctx.listenerContext().config();
+        if (!config.useNio() || config.writeQueueLength() > 1) {
+            return null;
+        }
+        HelidonSocket serverSocket;
+        try {
+            serverSocket = ctx.serverSocket();
+        } catch (UnsupportedOperationException _) {
+            return null;
+        }
+        if (serverSocket instanceof NioSocket nioSocket && nioSocket.supportsFileTransfer()) {
+            return nioSocket;
+        }
+        return null;
+    }
+
+    private void writeFileThroughOutputStream(FileChannel fileChannel, long offset, long length) throws IOException {
+        ByteBuffer transferBuffer = ctx instanceof TransferBufferProvider provider ? provider.transferBuffer() : null;
+        if (transferBuffer == null) {
+            transferBuffer = ByteBuffer.allocate(8192);
+        }
+        try (OutputStream output = outputStream(true)) {
+            long position = offset;
+            long remaining = length;
+            while (remaining > 0) {
+                transferBuffer.clear();
+                if (remaining < transferBuffer.capacity()) {
+                    transferBuffer.limit((int) remaining);
+                }
+                int read = fileChannel.read(transferBuffer, position);
+                if (read < 0) {
+                    throw new EOFException("Static content ended before the selected byte range");
+                }
+                if (read == 0) {
+                    continue;
+                }
+                if (transferBuffer.hasArray()) {
+                    output.write(transferBuffer.array(), transferBuffer.arrayOffset(), read);
+                } else {
+                    transferBuffer.flip();
+                    byte[] bytes = new byte[read];
+                    transferBuffer.get(bytes);
+                    output.write(bytes);
+                }
+                position += read;
+                remaining -= read;
+            }
         }
     }
 

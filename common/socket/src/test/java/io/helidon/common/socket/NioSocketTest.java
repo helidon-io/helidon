@@ -22,9 +22,13 @@ import java.net.Socket;
 import java.net.SocketAddress;
 import java.net.SocketOption;
 import java.nio.ByteBuffer;
+import java.nio.channels.FileChannel;
 import java.nio.channels.SocketChannel;
 import java.nio.channels.spi.SelectorProvider;
 import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.nio.file.StandardOpenOption;
 import java.util.Arrays;
 import java.util.Collections;
 import java.util.Set;
@@ -35,7 +39,9 @@ import io.helidon.common.buffers.BufferData;
 
 import org.junit.jupiter.api.Test;
 
+import static org.junit.jupiter.api.Assertions.assertArrayEquals;
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertTrue;
 
 public class NioSocketTest {
 
@@ -86,6 +92,48 @@ public class NioSocketTest {
                            chunk(firstChunkPayload),
                            chunk(secondChunkPayload),
                            "0\r\n\r\n".getBytes(StandardCharsets.US_ASCII));
+    }
+
+    @Test
+    void gatheringWriteHandlesLargeCompositeWithPartialSocketChannelWrites() {
+        byte[] first = new byte[10_000];
+        byte[] second = new byte[9_000];
+        for (int i = 0; i < first.length; i++) {
+            first[i] = (byte) (i * 13);
+        }
+        for (int i = 0; i < second.length; i++) {
+            second[i] = (byte) (i * 29);
+        }
+        BufferData composite = BufferData.create(BufferData.create(first), BufferData.createReadOnly(second, 0, second.length));
+        CapturingSocketChannel channel = new CapturingSocketChannel(37);
+        NioSocket socket = NioSocket.server(channel, "child", "server");
+
+        socket.write(composite);
+
+        assertArrayEquals(concat(first, second), channel.writtenBytes());
+        assertTrue(composite.consumed());
+    }
+
+    @Test
+    void fileTransferWritesRequestedRangeAndSurvivesPartialWrites() throws IOException {
+        byte[] fileData = new byte[20_000];
+        for (int i = 0; i < fileData.length; i++) {
+            fileData[i] = (byte) (i * 7 + 3);
+        }
+        Path file = Files.createTempFile("nio-socket-transfer-", ".bin");
+        try {
+            Files.write(file, fileData);
+            try (FileChannel source = FileChannel.open(file, StandardOpenOption.READ)) {
+                CapturingSocketChannel channel = new CapturingSocketChannel(113);
+                NioSocket socket = NioSocket.server(channel, "child", "server");
+
+                socket.write(source, 127, 15_000);
+
+                assertArrayEquals(Arrays.copyOfRange(fileData, 127, 127 + 15_000), channel.writtenBytes());
+            }
+        } finally {
+            Files.deleteIfExists(file);
+        }
     }
 
     private static void assertWrittenBytes(int maxBytesPerWrite, byte[]... writes) {

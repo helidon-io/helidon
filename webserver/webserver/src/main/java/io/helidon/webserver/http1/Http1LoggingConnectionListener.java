@@ -69,6 +69,10 @@ public class Http1LoggingConnectionListener implements Http1ConnectionListener {
                                                                                                               prefix));
     }
 
+    boolean enabled() {
+        return delegate.enabled();
+    }
+
     @Override
     public void data(ConnectionContext ctx, BufferData data) {
         delegate.data(ctx, data);

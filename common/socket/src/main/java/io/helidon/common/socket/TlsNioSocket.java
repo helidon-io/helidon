@@ -233,6 +233,11 @@ public final class TlsNioSocket extends NioSocket {
     }
 
     @Override
+    public boolean supportsFileTransfer() {
+        return false;
+    }
+
+    @Override
     public PeerInfo remotePeer() {
         if (renegotiated()) {
             remotePeer = null;

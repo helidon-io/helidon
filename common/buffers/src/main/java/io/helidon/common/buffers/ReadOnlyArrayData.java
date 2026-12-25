@@ -126,6 +126,15 @@ class ReadOnlyArrayData extends ReadOnlyBufferData {
     }
 
     @Override
+    public ByteBuffer[] readOnlyBuffers() {
+        int available = length - position;
+        if (available == 0) {
+            return new ByteBuffer[0];
+        }
+        return new ByteBuffer[] {ByteBuffer.wrap(bytes, offset + position, available).asReadOnlyBuffer()};
+    }
+
+    @Override
     public int writeTo(ByteBuffer writeBuffer, int length) {
         int toWrite = Math.min(writeBuffer.limit() - writeBuffer.position(), this.length - this.position);
         toWrite = Math.min(toWrite, length);

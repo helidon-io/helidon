@@ -46,6 +46,28 @@ final class Http1ConnectionListenerUtil {
         return listeners;
     }
 
+    static boolean isInactive(Http1ConnectionListener listener) {
+        if (listener == NoOpFrameListener.INSTANCE) {
+            return true;
+        }
+        if (listener.getClass() == Http1LoggingConnectionListener.class) {
+            return !((Http1LoggingConnectionListener) listener).enabled();
+        }
+        if (listener instanceof ListFrameListener listListener) {
+            for (Http1ConnectionListener delegate : listListener.delegates) {
+                if (!isInactive(delegate)) {
+                    return false;
+                }
+            }
+            return true;
+        }
+        return false;
+    }
+
+    static Http1ConnectionListener noOpListener() {
+        return NoOpFrameListener.INSTANCE;
+    }
+
     private static final class NoOpFrameListener implements Http1ConnectionListener {
         private static final NoOpFrameListener INSTANCE = new NoOpFrameListener();
     }

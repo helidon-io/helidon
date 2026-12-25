@@ -20,6 +20,8 @@ import java.io.InputStream;
 import java.io.OutputStream;
 import java.nio.ByteBuffer;
 import java.nio.charset.Charset;
+import java.util.ArrayList;
+import java.util.List;
 
 class CompositeArrayBufferData extends ReadOnlyBufferData implements CompositeBufferData {
     private final BufferData[] data;
@@ -133,6 +135,27 @@ class CompositeArrayBufferData extends ReadOnlyBufferData implements CompositeBu
         }
 
         return consumed;
+    }
+
+    @Override
+    public ByteBuffer[] readOnlyBuffers() {
+        if (data.length == 1) {
+            return data[0].readOnlyBuffers();
+        }
+        List<ByteBuffer> buffers = new ArrayList<>(data.length);
+        for (BufferData datum : data) {
+            if (datum.available() == 0) {
+                continue;
+            }
+            ByteBuffer[] childBuffers = datum.readOnlyBuffers();
+            if (childBuffers == null) {
+                return null;
+            }
+            for (ByteBuffer childBuffer : childBuffers) {
+                buffers.add(childBuffer);
+            }
+        }
+        return buffers.toArray(new ByteBuffer[0]);
     }
 
     @Override

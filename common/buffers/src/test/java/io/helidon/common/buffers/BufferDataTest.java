@@ -18,6 +18,7 @@ package io.helidon.common.buffers;
 
 import java.io.ByteArrayOutputStream;
 import java.io.InputStream;
+import java.nio.ByteBuffer;
 import java.util.Arrays;
 import java.util.HexFormat;
 import java.util.concurrent.atomic.AtomicReference;
@@ -546,6 +547,35 @@ class BufferDataTest {
             }
         });
         assertThat(b.available(), is(0));
+    }
+
+    @ParameterizedTest
+    @MethodSource("initParams")
+    void readOnlyBuffersCoverUnreadBytesWithoutChangingPosition(TestContext context) {
+        byte[] data = {1, 2, 3, 4, 5, 6, 7, 8, 9, 10};
+        BufferData buffer = context.bufferData();
+        buffer.write(data, 0, data.length);
+        buffer.skip(3);
+
+        ByteBuffer[] buffers = buffer.readOnlyBuffers();
+        assertThat(buffers != null, is(true));
+        int remaining = 0;
+        for (ByteBuffer view : buffers) {
+            assertThat(view.isReadOnly(), is(true));
+            remaining += view.remaining();
+        }
+        assertThat(remaining, is(7));
+        assertThat(buffer.available(), is(7));
+
+        byte[] actual = new byte[7];
+        int offset = 0;
+        for (ByteBuffer view : buffers) {
+            int length = view.remaining();
+            view.get(actual, offset, length);
+            offset += length;
+        }
+        assertArrayEquals(new byte[] {4, 5, 6, 7, 8, 9, 10}, actual);
+        assertThat(buffer.available(), is(7));
     }
 
     @ParameterizedTest

@@ -21,6 +21,7 @@ import java.io.IOException;
 import java.io.InputStream;
 import java.io.OutputStream;
 import java.nio.ByteBuffer;
+import java.nio.channels.FileChannel;
 import java.nio.channels.SeekableByteChannel;
 import java.util.Optional;
 
@@ -71,8 +72,16 @@ record PreparedContent(StaticContentMetadata metadata,
     interface Body extends AutoCloseable {
         void writeTo(OutputStream outputStream, long offset, long length) throws IOException;
 
+        default void writeTo(OutputStream outputStream, long offset, long length, ByteBuffer scratch) throws IOException {
+            writeTo(outputStream, offset, length);
+        }
+
         default boolean rangeSupported() {
             return false;
+        }
+
+        default FileChannel fileChannel() {
+            return null;
         }
 
         @Override
@@ -87,8 +96,16 @@ record PreparedContent(StaticContentMetadata metadata,
     private record ChannelBody(SeekableByteChannel channel) implements Body {
         @Override
         public void writeTo(OutputStream outputStream, long offset, long length) throws IOException {
+            writeTo(outputStream, offset, length, null);
+        }
+
+        @Override
+        public void writeTo(OutputStream outputStream, long offset, long length, ByteBuffer scratch) throws IOException {
             channel.position(offset);
-            ByteBuffer buffer = ByteBuffer.allocate(length < 0 ? 8192 : (int) Math.min(length, 8192));
+            ByteBuffer buffer = scratch;
+            if (buffer == null || buffer.capacity() == 0) {
+                buffer = ByteBuffer.allocate(length < 0 ? 8192 : (int) Math.min(length, 8192));
+            }
             long remaining = length;
             while (remaining != 0) {
                 buffer.clear();
@@ -102,7 +119,17 @@ record PreparedContent(StaticContentMetadata metadata,
                     }
                     break;
                 }
-                outputStream.write(buffer.array(), 0, read);
+                if (read == 0) {
+                    continue;
+                }
+                if (buffer.hasArray()) {
+                    outputStream.write(buffer.array(), buffer.arrayOffset(), read);
+                } else {
+                    buffer.flip();
+                    byte[] bytes = new byte[read];
+                    buffer.get(bytes);
+                    outputStream.write(bytes);
+                }
                 if (remaining > 0) {
                     remaining -= read;
                 }
@@ -112,6 +139,11 @@ record PreparedContent(StaticContentMetadata metadata,
         @Override
         public boolean rangeSupported() {
             return true;
+        }
+
+        @Override
+        public FileChannel fileChannel() {
+            return channel instanceof FileChannel fileChannel ? fileChannel : null;
         }
 
         @Override

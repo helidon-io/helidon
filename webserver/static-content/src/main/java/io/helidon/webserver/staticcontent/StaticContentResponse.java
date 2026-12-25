@@ -18,6 +18,7 @@ package io.helidon.webserver.staticcontent;
 
 import java.io.IOException;
 import java.io.OutputStream;
+import java.nio.ByteBuffer;
 import java.util.Arrays;
 import java.util.List;
 import java.util.Optional;
@@ -29,6 +30,8 @@ import io.helidon.http.HttpException;
 import io.helidon.http.Method;
 import io.helidon.http.ServerResponseHeaders;
 import io.helidon.http.Status;
+import io.helidon.webserver.TransferBufferProvider;
+import io.helidon.webserver.http.DirectFileResponse;
 import io.helidon.webserver.http.ServerRequest;
 import io.helidon.webserver.http.ServerResponse;
 
@@ -135,11 +138,24 @@ final class StaticContentResponse {
 
             long offset = range == null ? 0 : range.offset();
             long length = range == null ? -1 : range.length();
+            if (!representation.runtimeEncoded() && openBody != null && response instanceof DirectFileResponse directFileResponse) {
+                long directLength = length >= 0 ? length : contentLength;
+                if (directLength >= 0) {
+                    var fileChannel = openBody.fileChannel();
+                    if (fileChannel != null && directFileResponse.sendFile(fileChannel, offset, directLength)) {
+                        return true;
+                    }
+                }
+            }
+            ByteBuffer transferBuffer = null;
+            if (request instanceof TransferBufferProvider provider) {
+                transferBuffer = provider.transferBuffer();
+            }
             try (OutputStream output = response.outputStream()) {
                 if (content.bytes() != null) {
                     output.write(content.bytes());
                 } else {
-                    openBody.writeTo(output, offset, length);
+                    openBody.writeTo(output, offset, length, transferBuffer);
                 }
             }
             return true;

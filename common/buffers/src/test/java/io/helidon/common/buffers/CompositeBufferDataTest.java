@@ -16,6 +16,7 @@
 
 package io.helidon.common.buffers;
 
+import java.nio.ByteBuffer;
 import java.util.List;
 import java.util.stream.Stream;
 
@@ -32,6 +33,31 @@ class CompositeBufferDataTest {
 
         return Stream.of(new TestContext("array", array),
                          new TestContext("list", list));
+    }
+
+    @ParameterizedTest
+    @MethodSource("initParams")
+    void readOnlyBuffersExposeConsumedPartsOfEachDelegate(TestContext context) {
+        BufferData combined = context.bufferData();
+        combined.skip(2);
+
+        ByteBuffer[] buffers = combined.readOnlyBuffers();
+        assertThat(buffers != null, is(true));
+        int remaining = 0;
+        for (ByteBuffer buffer : buffers) {
+            remaining += buffer.remaining();
+        }
+        assertThat(remaining, is(combined.available()));
+
+        byte[] actual = new byte[remaining];
+        int offset = 0;
+        for (ByteBuffer buffer : buffers) {
+            int length = buffer.remaining();
+            buffer.get(actual, offset, length);
+            offset += length;
+        }
+        assertThat(new String(actual, java.nio.charset.StandardCharsets.US_ASCII), is("234567890"));
+        assertThat(combined.available(), is(9));
     }
 
     @ParameterizedTest

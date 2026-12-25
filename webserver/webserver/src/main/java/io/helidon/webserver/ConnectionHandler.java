@@ -77,7 +77,8 @@ import static java.lang.System.Logger.Level.WARNING;
  * Representation of a single channel between client and server.
  * Everything in this class runs in the channel reader virtual thread
  */
-class ConnectionHandler implements InterruptableTask<Void>, ConnectionContext, ConnectionObservationContext {
+class ConnectionHandler implements InterruptableTask<Void>, ConnectionContext, ConnectionObservationContext,
+        TransferBufferProvider {
     private static final System.Logger LOGGER = System.getLogger(ConnectionHandler.class.getName());
     private static final String HTTP_1_0 = "HTTP/1.0\r";
     private static final byte TLS_ALERT_CONTENT_TYPE = 21;
@@ -112,6 +113,7 @@ class ConnectionHandler implements InterruptableTask<Void>, ConnectionContext, C
     private final ConnectionObservation httpTransportObservation;
     private final boolean httpTransportObserved;
     private final ReentrantLock closeLock = new ReentrantLock();
+    private ByteBuffer transferBuffer;
 
     private String socketIds;
     private boolean closeRequested;
@@ -271,6 +273,16 @@ class ConnectionHandler implements InterruptableTask<Void>, ConnectionContext, C
     @Override
     public HelidonSocket serverSocket() {
         return helidonSocket;
+    }
+
+    @Override
+    public ByteBuffer transferBuffer() {
+        ByteBuffer buffer = transferBuffer;
+        if (buffer == null) {
+            buffer = ByteBuffer.allocate(8192);
+            transferBuffer = buffer;
+        }
+        return buffer;
     }
 
     @Override

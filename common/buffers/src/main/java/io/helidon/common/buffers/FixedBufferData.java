@@ -205,6 +205,15 @@ class FixedBufferData implements BufferData {
     }
 
     @Override
+    public ByteBuffer[] readOnlyBuffers() {
+        int available = writePosition - readPosition;
+        if (available == 0) {
+            return new ByteBuffer[0];
+        }
+        return new ByteBuffer[] {ByteBuffer.wrap(bytes, readPosition, available).asReadOnlyBuffer()};
+    }
+
+    @Override
     public int indexOf(byte aByte) {
         for (int i = readPosition; i < (readPosition + available()); i++) {
             if (aByte == bytes[i]) {

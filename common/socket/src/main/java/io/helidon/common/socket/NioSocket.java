@@ -16,12 +16,14 @@
 
 package io.helidon.common.socket;
 
+import java.io.EOFException;
 import java.io.IOException;
 import java.io.UncheckedIOException;
 import java.net.InetSocketAddress;
 import java.net.SocketAddress;
 import java.net.UnixDomainSocketAddress;
 import java.nio.ByteBuffer;
+import java.nio.channels.FileChannel;
 import java.nio.channels.SocketChannel;
 
 import io.helidon.common.Api;
@@ -126,6 +128,17 @@ public sealed class NioSocket implements HelidonSocket permits TlsNioSocket {
 
     @Override
     public void write(BufferData buffer) {
+        int expected = buffer.available();
+        if (expected == 0) {
+            return;
+        }
+        if (expected > writeBuffer.capacity()) {
+            ByteBuffer[] readOnlyBuffers = buffer.readOnlyBuffers();
+            if (readOnlyBuffers != null && totalRemaining(readOnlyBuffers) == expected) {
+                writeGathering(buffer, readOnlyBuffers, expected);
+                return;
+            }
+        }
         try {
             while (!buffer.consumed()) {
                 writeBuffer.clear();
@@ -139,6 +152,110 @@ public sealed class NioSocket implements HelidonSocket permits TlsNioSocket {
             }
         } catch (IOException e) {
             throw new UncheckedIOException(e);
+        }
+    }
+
+    private void writeGathering(BufferData buffer, ByteBuffer[] buffers, int expected) {
+        int written = 0;
+        try {
+            while (written < expected) {
+                long now = delegate.write(buffers, 0, buffers.length);
+                if (now < 0) {
+                    throw new IOException("Negative write count: " + now);
+                }
+                if (now == 0) {
+                    if (buffers.length == 0 || allConsumed(buffers)) {
+                        break;
+                    }
+                    continue;
+                }
+                written += (int) now;
+            }
+            if (written < expected) {
+                throw new IOException("Unable to write response data");
+            }
+        } catch (IOException e) {
+            if (written > 0) {
+                buffer.skip(written);
+            }
+            throw new UncheckedIOException(e);
+        }
+        buffer.skip(written);
+    }
+
+    private static long totalRemaining(ByteBuffer[] buffers) {
+        long remaining = 0;
+        for (ByteBuffer buffer : buffers) {
+            remaining += buffer.remaining();
+        }
+        return remaining;
+    }
+
+    private static boolean allConsumed(ByteBuffer[] buffers) {
+        for (ByteBuffer buffer : buffers) {
+            if (buffer.hasRemaining()) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    /**
+     * Whether this socket can transfer file content directly to the underlying channel.
+     *
+     * @return whether direct file transfer is supported
+     */
+    @Api.Internal
+    public boolean supportsFileTransfer() {
+        return true;
+    }
+
+    /**
+     * Transfer bytes from a file channel to the underlying socket channel.
+     * Implementations may use zero-copy or a bounded fallback buffer.
+     *
+     * @param source   source file channel
+     * @param position file position to start at
+     * @param length   number of bytes to transfer
+     * @throws IOException in case of I/O failure or premature end of file
+     */
+    @Api.Internal
+    public void write(FileChannel source, long position, long length) throws IOException {
+        long offset = position;
+        long remaining = length;
+        while (remaining > 0) {
+            long transferred = source.transferTo(offset, remaining, delegate);
+            if (transferred > 0) {
+                offset += transferred;
+                remaining -= transferred;
+                continue;
+            }
+            transferFallback(source, offset, remaining);
+            return;
+        }
+    }
+
+    private void transferFallback(FileChannel source, long position, long length) throws IOException {
+        long offset = position;
+        long remaining = length;
+        while (remaining > 0) {
+            writeBuffer.clear();
+            if (remaining < writeBuffer.capacity()) {
+                writeBuffer.limit((int) remaining);
+            }
+            int read = source.read(writeBuffer, offset);
+            if (read < 0) {
+                throw new EOFException("Source ended before the requested transfer length");
+            }
+            if (read == 0) {
+                continue;
+            }
+            writeBuffer.flip();
+            while (writeBuffer.hasRemaining()) {
+                delegate.write(writeBuffer);
+            }
+            offset += read;
+            remaining -= read;
         }
     }
 

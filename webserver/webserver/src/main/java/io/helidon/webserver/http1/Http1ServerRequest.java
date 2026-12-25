@@ -16,6 +16,7 @@
 
 package io.helidon.webserver.http1;
 
+import java.nio.ByteBuffer;
 import java.net.URI;
 import java.util.Objects;
 import java.util.Optional;
@@ -43,6 +44,7 @@ import io.helidon.http.ServerRequestHeaders;
 import io.helidon.http.WritableHeaders;
 import io.helidon.http.encoding.ContentDecoder;
 import io.helidon.webserver.ConnectionContext;
+import io.helidon.webserver.TransferBufferProvider;
 import io.helidon.webserver.ListenerContext;
 import io.helidon.webserver.ProxyProtocolData;
 import io.helidon.webserver.SniContext;
@@ -52,7 +54,7 @@ import io.helidon.webserver.http.RoutingRequest;
 /**
  * Http 1 server request base.
  */
-abstract class Http1ServerRequest implements RoutingRequest {
+abstract class Http1ServerRequest implements RoutingRequest, TransferBufferProvider {
 
     private static final RequestedUriDiscoveryContext DEFAULT_REQUESTED_URI_DISCOVERY_CONTEXT =
             RequestedUriDiscoveryContext.builder()
@@ -159,6 +161,11 @@ abstract class Http1ServerRequest implements RoutingRequest {
             context.register(limitOutcome);
         }
         return context;
+    }
+
+    @Override
+    public ByteBuffer transferBuffer() {
+        return ctx instanceof TransferBufferProvider provider ? provider.transferBuffer() : null;
     }
 
     @Override

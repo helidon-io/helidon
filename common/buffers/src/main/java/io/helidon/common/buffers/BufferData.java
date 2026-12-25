@@ -529,6 +529,20 @@ public interface BufferData {
     int writeTo(ByteBuffer writeBuffer, int length);
 
     /**
+     * Read-only views of the unread bytes in this buffer.
+     * <p>
+     * The returned views cover exactly {@link #available()} bytes and share this buffer's storage. The caller must not
+     * modify the storage while the views are in use. This method does not change read position; the caller must
+     * {@link #skip(int)} the transferred byte count after writing the views.
+     *
+     * @return read-only views, or {@code null} if this buffer implementation does not provide views
+     */
+    @Api.Internal
+    default ByteBuffer[] readOnlyBuffers() {
+        return null;
+    }
+
+    /**
      * Write the byte array to this buffer.
      *
      * @param bytes byte to write
