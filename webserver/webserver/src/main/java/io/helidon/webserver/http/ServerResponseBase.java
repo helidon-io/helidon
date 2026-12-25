@@ -19,6 +19,11 @@ package io.helidon.webserver.http;
 import java.io.ByteArrayOutputStream;
 import java.io.IOException;
 import java.io.OutputStream;
+import java.io.UncheckedIOException;
+import java.nio.channels.FileChannel;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.nio.file.StandardOpenOption;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Objects;
@@ -47,6 +52,7 @@ import io.helidon.http.Status;
 import io.helidon.http.encoding.ContentEncoder;
 import io.helidon.http.encoding.ContentEncodingContext;
 import io.helidon.http.media.EntityWriter;
+import io.helidon.http.media.FileInstanceWriter;
 import io.helidon.http.media.InstanceWriter;
 import io.helidon.http.media.MediaContext;
 import io.helidon.http.media.UnsupportedTypeException;
@@ -704,6 +710,9 @@ public abstract class ServerResponseBase<T extends ServerResponseBase<T>> implem
                 return;
             }
             long contentLength = instanceWriter.contentLength().orElse(configuredContentLength);
+            if (sendFileDirectly(instanceWriter, contentLength)) {
+                return;
+            }
             if (contentLength != -1 && contentLength < maxInMemory) {
                 send(instanceWriter.instanceBytes());
                 return;
@@ -723,6 +732,32 @@ public abstract class ServerResponseBase<T extends ServerResponseBase<T>> implem
         ByteArrayOutputStream baos = new ByteArrayOutputStream((int) configuredContentLength);
         writer.write(type, entity, baos, requestHeaders, headers());
         send(baos.toByteArray());
+    }
+
+    private boolean sendFileDirectly(InstanceWriter instanceWriter, long contentLength) {
+        if (!(instanceWriter instanceof FileInstanceWriter fileWriter)
+                || contentLength < 0
+                || !(this instanceof DirectFileResponse directFileResponse)) {
+            return false;
+        }
+        Path path = fileWriter.path();
+        if (!Files.isRegularFile(path)) {
+            return false;
+        }
+        FileChannel fileChannel;
+        try {
+            fileChannel = FileChannel.open(path, StandardOpenOption.READ);
+        } catch (IOException _) {
+            return false;
+        }
+        try (fileChannel) {
+            if (fileChannel.size() != contentLength) {
+                return false;
+            }
+            return directFileResponse.sendFile(fileChannel, 0, contentLength);
+        } catch (IOException e) {
+            throw new UncheckedIOException(e);
+        }
     }
 
     private static final class DeferredContentEncoderOutputStream extends OutputStream {

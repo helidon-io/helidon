@@ -169,7 +169,7 @@ public class PathSupport implements MediaSupport {
         }
     }
 
-    private static class PathInstanceWriter implements InstanceWriter {
+    private static class PathInstanceWriter implements FileInstanceWriter {
         private final OptionalLong contentLength;
         private final Path path;
 
@@ -190,6 +190,11 @@ public class PathSupport implements MediaSupport {
         @Override
         public OptionalLong contentLength() {
             return contentLength;
+        }
+
+        @Override
+        public Path path() {
+            return path;
         }
 
         @Override

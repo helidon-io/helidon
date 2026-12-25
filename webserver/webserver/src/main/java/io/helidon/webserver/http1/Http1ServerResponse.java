@@ -260,6 +260,9 @@ class Http1ServerResponse extends ServerResponseBase<Http1ServerResponse>
             writeFileThroughOutputStream(fileChannel, offset, length);
             return true;
         }
+        if (headers.contentLength().isEmpty()) {
+            headers.contentLength(length);
+        }
 
         Status usedStatus = status();
         sendListener.status(ctx, usedStatus);
@@ -282,6 +285,11 @@ class Http1ServerResponse extends ServerResponseBase<Http1ServerResponse>
         return true;
     }
 
+    private boolean canSendFileLength(long length) {
+        long configuredLength = headers.contentLength().orElse(-1);
+        return configuredLength == -1 || configuredLength == length;
+    }
+
     private boolean canSendFileBeforeBeforeSend(long length) {
         return request.prologue().method() == Method.GET
                 && !isSent
@@ -290,7 +298,7 @@ class Http1ServerResponse extends ServerResponseBase<Http1ServerResponse>
                 && !hasStreamFilter()
                 && !headers.contains(HeaderNames.TRAILER)
                 && !headers.contains(HeaderNames.TRANSFER_ENCODING)
-                && headers.contentLength().orElse(-1) == length
+                && canSendFileLength(length)
                 && canTransferFileDirectly();
     }
 
@@ -301,7 +309,7 @@ class Http1ServerResponse extends ServerResponseBase<Http1ServerResponse>
                 && !hasStreamFilter()
                 && !headers.contains(HeaderNames.TRAILER)
                 && !headers.contains(HeaderNames.TRANSFER_ENCODING)
-                && headers.contentLength().orElse(-1) == length
+                && canSendFileLength(length)
                 && canTransferFileDirectly();
     }
 
