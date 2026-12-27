@@ -89,7 +89,8 @@ public class GrpcProtocolSelector implements Http2SubProtocolSelector {
                                                                        flowControl,
                                                                        currentStreamState,
                                                                        route,
-                                                                       grpcConfig));
+                                                                       grpcConfig,
+                                                                       routing.cancellableWrites(route)));
             }
         }
         return NOT_SUPPORTED;

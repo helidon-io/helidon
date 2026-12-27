@@ -56,13 +56,16 @@ public class GrpcRouting implements Routing {
     private final ArrayList<GrpcRoute> routes;
     private final WeightedBag<ServerInterceptor> interceptors;
     private final ArrayList<GrpcServiceDescriptor> services;
+    private final Set<String> cancellableWriteMethods;
 
     private GrpcRouting(List<GrpcRoute> routes,
                         WeightedBag<ServerInterceptor> interceptors,
-                        Map<String, GrpcServiceDescriptor> services) {
+                        Map<String, GrpcServiceDescriptor> services,
+                        Set<String> cancellableWriteMethods) {
         this.routes = new ArrayList<>(routes);
         this.interceptors = interceptors;
         this.services = new ArrayList<>(services.values());
+        this.cancellableWriteMethods = Set.copyOf(cancellableWriteMethods);
     }
 
     @Override
@@ -122,6 +125,10 @@ public class GrpcRouting implements Routing {
         return services;
     }
 
+    boolean cancellableWrites(GrpcRouteHandler<?, ?> route) {
+        return cancellableWriteMethods.contains(route.method().getFullMethodName());
+    }
+
     GrpcRouteHandler<?, ?> findRoute(HttpPrologue prologue) {
         for (GrpcRoute route : routes) {
             PathMatchers.MatchResult accepts = route.accepts(prologue);
@@ -147,6 +154,8 @@ public class GrpcRouting implements Routing {
         private final Set<String> excludedServiceNames = new LinkedHashSet<>();
 
         private Config config;
+
+        private final Set<String> cancellableWriteMethods = new LinkedHashSet<>();
 
         private Builder() {
         }
@@ -192,7 +201,7 @@ public class GrpcRouting implements Routing {
             WeightedBag<ServerInterceptor> routingInterceptors = configuredInterceptors.copyMe();
             routingInterceptors.merge(interceptors);
             routeRegistrations.forEach(registration -> registration.register(routes, routingInterceptors));
-            return new GrpcRouting(routes, routingInterceptors, services);
+            return new GrpcRouting(routes, routingInterceptors, services, cancellableWriteMethods);
         }
 
         private static void addGrpcConfigServices(Config config,
@@ -222,6 +231,17 @@ public class GrpcRouting implements Routing {
             public WeightedBag<ServerInterceptor> interceptors() {
                 return WeightedBag.create();
             }
+        }
+
+        /**
+         * Opt in to stream-only response cancellation for a bidirectional method.
+         *
+         * @param fullMethodName full gRPC method name without the leading slash
+         * @return updated builder
+         */
+        public Builder enableCancellableWrites(String fullMethodName) {
+            cancellableWriteMethods.add(Objects.requireNonNull(fullMethodName));
+            return this;
         }
 
         /**

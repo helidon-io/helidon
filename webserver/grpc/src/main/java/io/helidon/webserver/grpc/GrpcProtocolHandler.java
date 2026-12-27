@@ -26,6 +26,8 @@ import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.CancellationException;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.CompletionStage;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutionException;
@@ -37,6 +39,7 @@ import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.concurrent.locks.ReentrantLock;
+import java.util.function.Supplier;
 
 import io.helidon.common.LazyValue;
 import io.helidon.common.buffers.BufferData;
@@ -66,6 +69,7 @@ import io.helidon.metrics.api.Timer;
 import io.helidon.webserver.CloseConnectionException;
 import io.helidon.webserver.ConnectionContext;
 import io.helidon.webserver.ServerConnectionException;
+import io.helidon.webserver.http2.spi.Http2ResetTask;
 import io.helidon.webserver.http2.spi.Http2SubProtocolSelector;
 
 import io.grpc.Attributes;
@@ -129,16 +133,19 @@ class GrpcProtocolHandler<REQ, RES> implements Http2SubProtocolSelector.SubProto
 
     private final ConnectionContext connectionContext;
     private final Http2Headers headers;
-    private final Http2StreamWriter streamWriter;
+    private volatile Http2StreamWriter streamWriter;
     private final int streamId;
     private final GrpcRouteHandler<REQ, RES> route;
     private final AtomicInteger numMessages = new AtomicInteger();
     private final LinkedBlockingQueue<REQ> listenerQueue = new LinkedBlockingQueue<>();
     private final StreamFlowControl flowControl;
     private final GrpcConfig grpcConfig;
+    private final boolean cancellableWrites;
     private final AtomicReference<CallState> callState = new AtomicReference<>(CallState.OPEN);
     private final ReentrantLock responseLock = new ReentrantLock();
     private final ReentrantLock listenerLock = new ReentrantLock();
+    private final AtomicReference<CompletableFuture<Boolean>> applicationAbort = new AtomicReference<>();
+    private volatile Supplier<CompletionStage<Boolean>> transportReset;
     private final AtomicReference<CancellableOutbound> pendingWrite = new AtomicReference<>();
     private final AtomicReference<Http2StreamState> currentStreamState = new AtomicReference<>();
 
@@ -168,6 +175,18 @@ class GrpcProtocolHandler<REQ, RES> implements Http2SubProtocolSelector.SubProto
                         Http2StreamState currentStreamState,
                         GrpcRouteHandler<REQ, RES> route,
                         GrpcConfig grpcConfig) {
+        this(connectionContext, headers, streamWriter, streamId, flowControl, currentStreamState, route, grpcConfig, false);
+    }
+
+    GrpcProtocolHandler(ConnectionContext connectionContext,
+                        Http2Headers headers,
+                        Http2StreamWriter streamWriter,
+                        int streamId,
+                        StreamFlowControl flowControl,
+                        Http2StreamState currentStreamState,
+                        GrpcRouteHandler<REQ, RES> route,
+                        GrpcConfig grpcConfig,
+                        boolean cancellableWrites) {
         this.connectionContext = connectionContext;
         this.headers = headers;
         this.streamWriter = streamWriter;
@@ -176,6 +195,7 @@ class GrpcProtocolHandler<REQ, RES> implements Http2SubProtocolSelector.SubProto
         this.currentStreamState.set(currentStreamState);
         this.route = route;
         this.grpcConfig = grpcConfig;
+        this.cancellableWrites = cancellableWrites;
     }
 
     /**
@@ -204,6 +224,60 @@ class GrpcProtocolHandler<REQ, RES> implements Http2SubProtocolSelector.SubProto
     }
 
     @Override
+    public boolean wantsCancellableWrites() {
+        // The deadline path currently passes a different outbound flow controller.
+        return cancellableWrites
+                && route.method().getType() == MethodDescriptor.MethodType.BIDI_STREAMING
+                && Context.current().getDeadline() == null
+                && !headers.httpHeaders().contains(GRPC_TIMEOUT);
+    }
+
+    @Override
+    public void configureCancellableWrites(Http2StreamWriter writer, Supplier<CompletionStage<Boolean>> reset) {
+        streamWriter = writer;
+        transportReset = reset;
+    }
+
+    private CompletionStage<Boolean> abortTransport(Status cause) {
+        CompletableFuture<Boolean> signal = new CompletableFuture<>();
+        if (!applicationAbort.compareAndSet(null, signal)) {
+            return applicationAbort.get().minimalCompletionStage();
+        }
+
+        CallState previous = callState.getAndUpdate(state -> state == CallState.COMPLETED ? state : CallState.CANCELLED);
+        if (previous == CallState.COMPLETED) {
+            signal.complete(false);
+            return signal.minimalCompletionStage();
+        }
+
+        callCancelled = true;
+        CompletionStage<Boolean> retired;
+        try {
+            retired = transportReset.get();
+            currentStreamState.updateAndGet(current -> nextStreamState(current, CLOSED));
+        } catch (RuntimeException | Error failure) {
+            signal.completeExceptionally(failure);
+            return signal.minimalCompletionStage();
+        }
+        Http2ResetTask.run(retired,
+                           cleanup -> Thread.ofVirtual().inheritInheritableThreadLocals(false).start(cleanup),
+                           () -> {
+                               cancelContext(cause.asRuntimeException());
+                               listenerNotificationReady = true;
+                               notifyListener();
+                           },
+                           failure -> LOGGER.log(ERROR, "Failed to notify gRPC transport cancellation", failure))
+                .whenComplete((written, failure) -> {
+                    if (failure == null) {
+                        signal.complete(written);
+                    } else {
+                        signal.completeExceptionally(failure);
+                    }
+                });
+        return signal.minimalCompletionStage();
+    }
+
+    @Override
     public void init() {
         try {
             if (callClosed()) {
@@ -213,7 +287,8 @@ class GrpcProtocolHandler<REQ, RES> implements Http2SubProtocolSelector.SubProto
             Headers httpHeaders = headers.httpHeaders();
 
             Context context = Context.current()
-                    .withValue(ServerContextKeys.CONNECTION_CONTEXT, new GrpcConnectionContextImpl(connectionContext));
+                    .withValue(ServerContextKeys.CONNECTION_CONTEXT, new GrpcConnectionContextImpl(connectionContext))
+                    .withValue(GrpcCallControl.KEY, transportReset == null ? null : new GrpcCallControl(this::abortTransport));
             if (httpHeaders.contains(GRPC_TIMEOUT)) {
                 long timeoutNanos;
                 try {
@@ -689,6 +764,7 @@ class GrpcProtocolHandler<REQ, RES> implements Http2SubProtocolSelector.SubProto
 
     private enum CallState {
         OPEN,
+        CLOSING,
         COMPLETED,
         CANCELLED
     }
@@ -926,7 +1002,8 @@ class GrpcProtocolHandler<REQ, RES> implements Http2SubProtocolSelector.SubProto
             responseLock.lock();
             try {
                 boolean cancelled = callContext != null && callContext.isCancelled();
-                if (!callState.compareAndSet(CallState.OPEN, cancelled ? CallState.CANCELLED : CallState.COMPLETED)) {
+                CallState success = transportReset == null ? CallState.COMPLETED : CallState.CLOSING;
+                if (!callState.compareAndSet(CallState.OPEN, cancelled ? CallState.CANCELLED : success)) {
                     return;
                 }
                 closed = true;
@@ -954,6 +1031,7 @@ class GrpcProtocolHandler<REQ, RES> implements Http2SubProtocolSelector.SubProto
                 }
                 try {
                     writeHeaders(http2Headers, HeaderFlags.create(END_OF_HEADERS | END_OF_STREAM));
+                    callState.compareAndSet(CallState.CLOSING, CallState.COMPLETED);
                 } catch (CloseConnectionException e) {
                     callCancelled = true;
                     callState.set(CallState.CANCELLED);
@@ -967,6 +1045,9 @@ class GrpcProtocolHandler<REQ, RES> implements Http2SubProtocolSelector.SubProto
             } finally {
                 responseLock.unlock();
                 if (closed) {
+                    if (callState.compareAndSet(CallState.CLOSING, CallState.CANCELLED)) {
+                        callCancelled = true;
+                    }
                     cancelContext(null);
                     listenerNotificationReady = true;
                     notifyListener();

@@ -100,6 +100,20 @@ class Http2BoundStreamWriterTest {
     }
 
     @Test
+    void publishedResetNotifiesBoundObserverOnce() throws Exception {
+        Fixture fixture = new Fixture();
+        Publication publication = fixture.publication(() -> { });
+
+        assertThat(fixture.writer.resetWritten, is(List.of()));
+        assertThat(publication.resetAsync(Http2ErrorCode.CANCEL, false).toCompletableFuture().get(5, TimeUnit.SECONDS),
+                   is(true));
+        assertThat(fixture.writer.resetWritten, is(List.of(1)));
+        assertThat(publication.resetAsync(Http2ErrorCode.CANCEL, false).toCompletableFuture().get(5, TimeUnit.SECONDS),
+                   is(true));
+        assertThat(fixture.writer.resetWritten, is(List.of(1)));
+    }
+
+    @Test
     void conditionalResetClaimsIntentBeforeItReturns() throws Exception {
         Fixture fixture = new Fixture();
         fixture.outbound.resetStreamWindowSize(0);
@@ -1304,6 +1318,7 @@ class Http2BoundStreamWriterTest {
 
     private static final class ObservedWriter extends Http2ConnectionWriter {
         private final AtomicBoolean interruptedWait = new AtomicBoolean();
+        private final List<Integer> resetWritten = new CopyOnWriteArrayList<>();
         private volatile Runnable beforeReset = () -> { };
 
         private ObservedWriter(DataWriter transport, List<Http2FrameListener> listeners) {
@@ -1321,6 +1336,11 @@ class Http2BoundStreamWriterTest {
                 }
                 throw failure;
             }
+        }
+
+        @Override
+        protected void boundResetWritten(int streamId) {
+            resetWritten.add(streamId);
         }
     }
 }

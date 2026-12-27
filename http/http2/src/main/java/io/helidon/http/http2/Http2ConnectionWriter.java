@@ -198,7 +198,7 @@ public class Http2ConnectionWriter implements Http2StreamWriter {
             throw new IllegalArgumentException("Expected a RST_STREAM frame for a positive stream ID with four bytes of data");
         }
         lock();
-        writeAndUnlock(frame, true, beforeWrite, NO_OP);
+        writeAndUnlock(frame, true, beforeWrite, () -> boundResetWritten(header.streamId()));
     }
 
     /**
@@ -236,6 +236,31 @@ public class Http2ConnectionWriter implements Http2StreamWriter {
      */
     @Api.Internal
     public Http2StreamWriter streamWriter(int streamId, StreamFlowControl flowControl, Runnable onEndStreamWritten) {
+        return bindStreamWriter(streamId, flowControl, onEndStreamWritten, null);
+    }
+
+    /**
+     * Bind a stream with transport-owned cancellation when its DATA credit expires.
+     * The callback must only request stream retirement and must not wait for I/O.
+     *
+     * @param streamId positive stream ID
+     * @param flowControl stream's outbound controller owner
+     * @param onEndStreamWritten successful final-write notification
+     * @param onStreamTimeout stream-only abort signal
+     * @return bound stream writer
+     */
+    @Api.Internal
+    public Http2StreamWriter streamWriter(int streamId,
+                                         StreamFlowControl flowControl,
+                                         Runnable onEndStreamWritten,
+                                         Consumer<Http2Exception> onStreamTimeout) {
+        return bindStreamWriter(streamId, flowControl, onEndStreamWritten, Objects.requireNonNull(onStreamTimeout));
+    }
+
+    private Http2StreamWriter bindStreamWriter(int streamId,
+                                              StreamFlowControl flowControl,
+                                              Runnable onEndStreamWritten,
+                                              Consumer<Http2Exception> onStreamTimeout) {
         requireStreamId(streamId);
         Objects.requireNonNull(flowControl);
         Objects.requireNonNull(onEndStreamWritten);
@@ -246,7 +271,7 @@ public class Http2ConnectionWriter implements Http2StreamWriter {
                 registry = streams;
             }
         }
-        BoundStream stream = new BoundStream(streamId, flowControl, onEndStreamWritten);
+        BoundStream stream = new BoundStream(streamId, flowControl, onEndStreamWritten, onStreamTimeout);
         if (registry.putIfAbsent(streamId, stream) != null) {
             throw new IllegalStateException("Stream is already bound: " + streamId);
         }
@@ -533,6 +558,24 @@ public class Http2ConnectionWriter implements Http2StreamWriter {
             connectionFlowControl.connectionClosed();
             watchdog.awaitExpired();
         }
+    }
+
+    /**
+     * Observe the lifetime of a bound stream DATA write.
+     *
+     * @param streamId bound stream
+     * @return action to call when the write returns, including on failure
+     */
+    protected Runnable boundDataWriteStarted(int streamId) {
+        return NO_OP;
+    }
+
+    /**
+     * Observe successful publication of a bound reset under shared writer serialization.
+     *
+     * @param streamId reset stream
+     */
+    protected void boundResetWritten(int streamId) {
     }
 
     private static void requireStreamId(int streamId) {
@@ -1006,7 +1049,12 @@ public class Http2ConnectionWriter implements Http2StreamWriter {
                         stallStartedNanos = System.nanoTime();
                         if (watchdog != null) {
                             try {
-                                fragment = watchdog.start(frame.header().streamId(), terminalFailure, this::expireFlowControl);
+                                if (context instanceof BoundStream bound && bound.onStreamTimeout != null) {
+                                    fragment = watchdog.start(bound.streamId, bound.streamFailure, bound::expireStream);
+                                } else {
+                                    fragment = watchdog.start(frame.header().streamId(), terminalFailure,
+                                                              this::expireFlowControl);
+                                }
                                 stallStartedNanos = fragment.startedNanos();
                             } catch (Http2Exception e) {
                                 // Preserve native typed cancellation if closure won between cut and registration.
@@ -1183,16 +1231,27 @@ public class Http2ConnectionWriter implements Http2StreamWriter {
         private final StreamFlowControl flowControl;
         private final FlowControl.Outbound outbound;
         private final Runnable onEnd;
+        private final Consumer<Http2Exception> onStreamTimeout;
+        private final AtomicReference<Throwable> streamFailure = new AtomicReference<>();
         private volatile int state;
         private volatile Thread endWriter;
         private volatile CompletableFuture<Void> endCompletion;
         private volatile Reset reset;
 
-        private BoundStream(int streamId, StreamFlowControl flowControl, Runnable onEnd) {
+        private BoundStream(int streamId,
+                            StreamFlowControl flowControl,
+                            Runnable onEnd,
+                            Consumer<Http2Exception> onStreamTimeout) {
             this.streamId = streamId;
             this.flowControl = flowControl;
             this.outbound = Objects.requireNonNull(flowControl.outbound());
             this.onEnd = onEnd;
+            this.onStreamTimeout = onStreamTimeout;
+        }
+
+        private void expireStream(Http2Exception failure) {
+            flowControl.cancelOutbound(failure);
+            onStreamTimeout.accept(failure);
         }
 
         @Override
@@ -1276,6 +1335,7 @@ public class Http2ConnectionWriter implements Http2StreamWriter {
             validateController(frame.header().streamId(), flowControl);
             boolean mayFinish = endWriter != Thread.currentThread();
             boolean success = false;
+            Runnable writeFinished = boundDataWriteStarted(streamId);
             try {
                 int written = 0;
                 throwIfTerminalFailure();
@@ -1286,8 +1346,12 @@ public class Http2ConnectionWriter implements Http2StreamWriter {
                 success = true;
                 return written;
             } finally {
-                if (mayFinish) {
-                    finishEnd(success);
+                try {
+                    if (mayFinish) {
+                        finishEnd(success);
+                    }
+                } finally {
+                    writeFinished.run();
                 }
             }
         }
@@ -1331,6 +1395,9 @@ public class Http2ConnectionWriter implements Http2StreamWriter {
         }
 
         private void checkWritable() {
+            if (streamFailure.get() instanceof Http2Exception failure) {
+                throw failure;
+            }
             if (state != OPEN) {
                 throw rejected();
             }
