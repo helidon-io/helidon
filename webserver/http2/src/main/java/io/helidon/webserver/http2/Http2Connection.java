@@ -1667,16 +1667,27 @@ public class Http2Connection implements ServerConnection, InterruptableTask<Void
 
         @Override
         public void writeData(Http2FrameData frame, FlowControl.Outbound outbound) {
-            FlowControlStreamState streamState = flowControlStreamStates.get(frame.header().streamId());
+            Runnable writeFinished = boundDataWriteStarted(frame.header().streamId());
+            try {
+                super.writeData(frame, outbound);
+            } finally {
+                writeFinished.run();
+            }
+        }
+
+        @Override
+        protected Runnable boundDataWriteStarted(int streamId) {
+            FlowControlStreamState streamState = flowControlStreamStates.get(streamId);
             if (streamState == null) {
                 throw new Http2Exception(Http2ErrorCode.STREAM_CLOSED, "Flow-control state is closed");
             }
             streamState.writerStarted();
-            try {
-                super.writeData(frame, outbound);
-            } finally {
-                streamState.writerFinished();
-            }
+            return streamState::writerFinished;
+        }
+
+        @Override
+        protected void boundResetWritten(int streamId) {
+            locallyResetStreams.resetSent(streamId);
         }
 
         @Override

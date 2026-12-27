@@ -16,6 +16,9 @@
 
 package io.helidon.webserver.http2.spi;
 
+import java.util.concurrent.CompletionStage;
+import java.util.function.Supplier;
+
 import io.helidon.common.buffers.BufferData;
 import io.helidon.http.HttpPrologue;
 import io.helidon.http.http2.Http2FrameHeader;
@@ -69,6 +72,25 @@ public interface Http2SubProtocolSelector {
      * Handler of a sub-protocol.
      */
     interface SubProtocolHandler {
+        /**
+         * Whether this handler can use a stream-bound writer and its original
+         * outbound flow controller, with no replacement controller.
+         *
+         * @return true to request stream cancellation support
+         */
+        default boolean wantsCancellableWrites() {
+            return false;
+        }
+
+        /**
+         * Supply a stream-bound writer before initialization.
+         *
+         * @param writer the writer for this stream only
+         * @param reset a nonblocking reset signal, completed when reset and retirement settle
+         */
+        default void configureCancellableWrites(Http2StreamWriter writer, Supplier<CompletionStage<Boolean>> reset) {
+        }
+
         /**
          * Called once the sub-protocol handler is available. Always dispatched on the
          * HTTP/2 stream thread.

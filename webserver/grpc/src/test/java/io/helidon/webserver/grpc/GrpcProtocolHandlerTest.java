@@ -88,6 +88,61 @@ class GrpcProtocolHandlerTest {
     private static final HeaderName GRPC_ENCODING = HeaderNames.create("grpc-encoding");
 
     @Test
+    void testCancellableWritesRequireOptedInBidiCallWithoutHeaderDeadline() {
+        GrpcProtocolHandler<String, String> selected = cancellableHandler(null, MethodDescriptor.MethodType.BIDI_STREAMING);
+        GrpcProtocolHandler<String, String> unary = cancellableHandler(null, MethodDescriptor.MethodType.UNARY);
+        GrpcProtocolHandler<String, String> deadline = cancellableHandler("30S", MethodDescriptor.MethodType.BIDI_STREAMING);
+
+        assertThat(selected.wantsCancellableWrites(), is(true));
+        assertThat(unary.wantsCancellableWrites(), is(false));
+        assertThat(deadline.wantsCancellableWrites(), is(false));
+    }
+
+    @Test
+    @Timeout(10)
+    void testPerCallControlIsPublishedOnlyAfterWriterBindingAndAbortCompletesAfterReset() throws Exception {
+        var unboundControl = new AtomicReference<GrpcCallControl>();
+        var unbound = cancellableHandler(null, MethodDescriptor.MethodType.BIDI_STREAMING, (call, metadata) -> {
+            unboundControl.set(GrpcCallControl.current().orElse(null));
+            return new ServerCall.Listener<>() { };
+        });
+        unbound.init();
+        assertThat(unboundControl.get(), nullValue());
+        unbound.close();
+
+        var nativeReset = new CompletableFuture<Boolean>();
+        var resetRequests = new AtomicInteger();
+        var control = new AtomicReference<GrpcCallControl>();
+        var cancelled = new CountDownLatch(1);
+        var writer = noOpWriter();
+        var handler = cancellableHandler(null, MethodDescriptor.MethodType.BIDI_STREAMING, (call, metadata) -> {
+            control.set(GrpcCallControl.current().orElse(null));
+            return new ServerCall.Listener<>() {
+                @Override
+                public void onCancel() {
+                    cancelled.countDown();
+                }
+            };
+        });
+        handler.configureCancellableWrites(writer, () -> {
+            resetRequests.incrementAndGet();
+            return nativeReset;
+        });
+        handler.init();
+
+        assertThat(control.get(), notNullValue());
+        var abort = control.get().abort(Status.CANCELLED).toCompletableFuture();
+        assertThat(resetRequests.get(), is(1));
+        assertThat(abort.isDone(), is(false));
+        assertThat(cancelled.await(5, TimeUnit.SECONDS), is(true));
+        nativeReset.complete(true);
+        assertThat(abort.get(5, TimeUnit.SECONDS), is(true));
+        assertThat(control.get().abort(Status.CANCELLED).toCompletableFuture().get(5, TimeUnit.SECONDS), is(true));
+        assertThat(resetRequests.get(), is(1));
+        handler.close();
+    }
+
+    @Test
     void testDeadlineContextIsVisibleInEveryCallback() {
         var contexts = new ArrayList<Context>();
         var writer = new RecordingWriter();
@@ -1278,6 +1333,32 @@ class GrpcProtocolHandlerTest {
                                          GrpcConfig.create());
     }
 
+    private static GrpcProtocolHandler<String, String> cancellableHandler(String timeout,
+                                                                           MethodDescriptor.MethodType type) {
+        return cancellableHandler(timeout, type, (call, metadata) -> new ServerCall.Listener<>() { });
+    }
+
+    private static GrpcProtocolHandler<String, String> cancellableHandler(String timeout,
+                                                                           MethodDescriptor.MethodType type,
+                                                                           ServerCallHandler<String, String> callHandler) {
+        WritableHeaders<?> headers = WritableHeaders.create();
+        if (timeout != null) {
+            headers.add(HeaderNames.create("grpc-timeout"), timeout);
+        }
+        MethodDescriptor<String, String> descriptor = stringMethodDescriptor(type);
+        GrpcRouteHandler<String, String> route = GrpcRouteHandler.methodDefinition(
+                ServerMethodDefinition.create(descriptor, callHandler), null, WeightedBag.create());
+        return new GrpcProtocolHandler<>(new UnimplementedGrpcConnectionContext(),
+                                         Http2Headers.create(headers),
+                                         noOpWriter(),
+                                         1,
+                                         null,
+                                         Http2StreamState.OPEN,
+                                         route,
+                                         GrpcConfig.create(),
+                                         true);
+    }
+
     private static void assertDeadlineCancelsFlowControlWait(boolean connectionWindow) throws Exception {
         var waiting = new CountDownLatch(1);
         var writerInterrupted = new CompletableFuture<Boolean>();
@@ -1386,6 +1467,10 @@ class GrpcProtocolHandlerTest {
     }
 
     private static MethodDescriptor<String, String> stringMethodDescriptor() {
+        return stringMethodDescriptor(MethodDescriptor.MethodType.UNARY);
+    }
+
+    private static MethodDescriptor<String, String> stringMethodDescriptor(MethodDescriptor.MethodType type) {
         MethodDescriptor.Marshaller<String> marshaller = new MethodDescriptor.Marshaller<>() {
             @Override
             public InputStream stream(String value) {
@@ -1402,7 +1487,7 @@ class GrpcProtocolHandlerTest {
             }
         };
         return MethodDescriptor.<String, String>newBuilder()
-                .setType(MethodDescriptor.MethodType.UNARY)
+                .setType(type)
                 .setFullMethodName("test.Test/Call")
                 .setRequestMarshaller(marshaller)
                 .setResponseMarshaller(marshaller)
