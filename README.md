@@ -2,12 +2,8 @@
     <img src="./etc/images/Primary_logo_blue.png">
 </p>
 <p align="center">
-    <a href="https://github.com/heldon-io/helidon/tags">
-        <img src="https://img.shields.io/github/tag/helidon-io/helidon.svg" alt="latest version">
-    </a>
-    <a href="https://github.com/helidon-io/helidon/issues">
-        <img src="https://img.shields.io/github/issues/helidon-io/helidon.svg" alt="latest version">
-    </a>
+            <img src="https://img.shields.io/github/tag/helidon-io/helidon.svg" alt="latest version">
+            <img src="https://img.shields.io/github/issues/helidon-io/helidon.svg" alt="latest version">
     <a href="https://twitter.com/intent/follow?screen_name=helidon_project">
         <img src="https://img.shields.io/twitter/follow/helidon_project.svg?style=social&logo=twitter" alt="follow on Twitter">
     </a>
