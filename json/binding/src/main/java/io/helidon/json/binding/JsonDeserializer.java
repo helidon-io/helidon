@@ -16,6 +16,8 @@
 
 package io.helidon.json.binding;
 
+import java.util.Objects;
+
 import io.helidon.common.Api;
 import io.helidon.json.JsonParser;
 
@@ -36,6 +38,17 @@ public interface JsonDeserializer<T> extends JsonComponent<T> {
      * @return the deserialized object
      */
     T deserialize(JsonParser parser);
+
+    /**
+     * Reads an object member name as a map key. By default, keys use the same conversion as values.
+     * Implementations can override this method when value conversion would lose information in a key.
+     *
+     * @param parser parser positioned on the opening quote of the member name
+     * @return the deserialized key
+     */
+    default T deserializeMapKey(JsonParser parser) {
+        return deserialize(Objects.requireNonNull(parser));
+    }
 
     /**
      * Return the default value when deserializing a null JSON value.

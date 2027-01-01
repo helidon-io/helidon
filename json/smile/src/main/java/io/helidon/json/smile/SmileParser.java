@@ -806,10 +806,9 @@ public final class SmileParser extends JsonParserBase {
             toReturn = BigInteger.valueOf(zigzagDecodeInt(b & 0x1F));
         } else if (b == SmileConstants.TOKEN_BIG_DEC) {
             toReturn = toBigInteger(this, decodeBigDecimal());
-        } else if (b == SmileConstants.TOKEN_FLOAT64) {
-            toReturn = BigInteger.valueOf((long) decodeDouble());
-        } else if (b == SmileConstants.TOKEN_FLOAT32) {
-            toReturn = BigInteger.valueOf((long) decodeFloat());
+        } else if (b == SmileConstants.TOKEN_FLOAT64 || b == SmileConstants.TOKEN_FLOAT32) {
+            double value = b == SmileConstants.TOKEN_FLOAT64 ? decodeDouble() : decodeFloat();
+            toReturn = toBigInteger(this, value);
         } else {
             throw createException("Unsupported numeric value");
         }
@@ -1190,51 +1189,22 @@ public final class SmileParser extends JsonParserBase {
         return (n >>> 1) ^ -(n & 1L);
     }
 
-    /**
-     * Reads a 32-bit IEEE 754 float from 5 seven-bit bytes (big-endian).
-     *
-     * <p>Encoder split 32 bits as [4][7][7][7][7]. Reassembly:
-     * <pre>
-     *   bits = (b0 << 28) | (b1 << 21) | (b2 << 14) | (b3 << 7) | b4
-     * </pre>
-     * where {@code b0} carries the top 4 bits (mask {@code 0x0F}) and
-     * {@code b1}-{@code b4} each carry 7 bits (mask {@code 0x7F}).
-     */
     private float decodeFloat() {
-        int b0 = readNextByte() & 0x0F;
-        int b1 = readNextByte() & 0x7F;
-        int b2 = readNextByte() & 0x7F;
-        int b3 = readNextByte() & 0x7F;
-        int b4 = readNextByte() & 0x7F;
-        int bits = (b0 << 28) | (b1 << 21) | (b2 << 14) | (b3 << 7) | b4;
-        return Float.intBitsToFloat(bits);
+        int offset = currentIndex + 1;
+        if (bufferLength - offset < 5) {
+            throw createException("Unexpected end of the binary JSON found");
+        }
+        currentIndex += 5;
+        return SmileNumbers.decodeFloat(buffer, offset);
     }
 
-    /**
-     * Reads a 64-bit IEEE 754 double from 10 seven-bit bytes (big-endian).
-     *
-     * <p>Encoder split 64 bits as [1][7][7]...[7]. Reassembly:
-     * <pre>
-     *   bits = (b0 << 63) | (b1 << 56) | ... | b9
-     * </pre>
-     * where {@code b0} is the single sign bit (mask {@code 0x01}) and
-     * {@code b1}-{@code b9} each carry 7 bits (mask {@code 0x7F}).
-     */
     private double decodeDouble() {
-        long b0 = readNextByte() & 0x01L;
-        long b1 = readNextByte() & 0x7FL;
-        long b2 = readNextByte() & 0x7FL;
-        long b3 = readNextByte() & 0x7FL;
-        long b4 = readNextByte() & 0x7FL;
-        long b5 = readNextByte() & 0x7FL;
-        long b6 = readNextByte() & 0x7FL;
-        long b7 = readNextByte() & 0x7FL;
-        long b8 = readNextByte() & 0x7FL;
-        long b9 = readNextByte() & 0x7FL;
-        long bits = (b0 << 63) | (b1 << 56) | (b2 << 49) | (b3 << 42)
-                | (b4 << 35) | (b5 << 28) | (b6 << 21) | (b7 << 14)
-                | (b8 << 7) | b9;
-        return Double.longBitsToDouble(bits);
+        int offset = currentIndex + 1;
+        if (bufferLength - offset < 10) {
+            throw createException("Unexpected end of the binary JSON found");
+        }
+        currentIndex += 10;
+        return SmileNumbers.decodeDouble(buffer, offset);
     }
 
     private void checkNextAfterValue() {

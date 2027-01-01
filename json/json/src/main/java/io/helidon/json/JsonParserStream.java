@@ -858,6 +858,9 @@ final class JsonParserStream extends JsonParserBase {
                 b = this.buffer[index];
                 //we do not need to validate whether this is a valid number since we are not processing it.
                 //simply skip until you find any non-numeric bound character
+                if (b < 0) {
+                    throw createException("Unexpected character in number", b);
+                }
                 if (!VALID_NUMBER_PARTS[b]) {
                     this.currentIndex = index - 1;
                     return;
@@ -1196,8 +1199,13 @@ final class JsonParserStream extends JsonParserBase {
         if (currentIndex < bufferLength) {
             length++;
         }
+        if (!inString && hasNext()) {
+            JsonParserSupport.checkNumberEnd(this, buffer[currentIndex + 1]);
+        }
         try {
-            BigInteger bigInteger = new BigInteger(new String(buffer, jsonValueStart, length, StandardCharsets.US_ASCII));
+            BigInteger bigInteger = JsonParserSupport.toBigInteger(this,
+                                                                  new String(buffer, jsonValueStart, length,
+                                                                             StandardCharsets.US_ASCII));
             bufferingJsonValue = false;
             if (inString) {
                 ensure(1);

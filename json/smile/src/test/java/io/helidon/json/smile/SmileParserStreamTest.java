@@ -16,8 +16,10 @@
 
 package io.helidon.json.smile;
 
+import java.io.ByteArrayInputStream;
 import java.io.InputStream;
 import java.math.BigDecimal;
+import java.math.BigInteger;
 
 import io.helidon.json.JsonException;
 import io.helidon.json.JsonParser;
@@ -25,6 +27,7 @@ import io.helidon.json.JsonParser;
 import org.junit.jupiter.api.Test;
 
 import static org.hamcrest.CoreMatchers.containsString;
+import static org.hamcrest.CoreMatchers.is;
 import static org.hamcrest.MatcherAssert.assertThat;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 
@@ -35,6 +38,27 @@ class SmileParserStreamTest extends SmileParserTestBase {
     @Override
     JsonParser createParser(byte[] smileData) {
         return SmileParser.create(new OneByteAtATimeInputStream(smileData), 5);
+    }
+
+    @Test
+    void readsBufferedFloatingPointValuesAndFollowingToken() throws Exception {
+        byte[] bytes = generateSmileBytes(gen -> gen.writeArrayStart()
+                .write(1.9f)
+                .write(-1e10)
+                .write(true)
+                .writeArrayEnd());
+        JsonParser parser = SmileParser.create(new ByteArrayInputStream(bytes));
+
+        assertThat(parser.nextToken(), is((byte) '1'));
+        assertThat(parser.readBigInteger(), is(BigInteger.ONE));
+        assertThat(parser.nextToken(), is((byte) ','));
+        assertThat(parser.nextToken(), is((byte) '1'));
+        assertThat(parser.readBigInteger(), is(BigInteger.valueOf(-10_000_000_000L)));
+        assertThat(parser.nextToken(), is((byte) ','));
+        assertThat(parser.nextToken(), is((byte) 't'));
+        assertThat(parser.readBoolean(), is(true));
+        assertThat(parser.nextToken(), is((byte) ']'));
+        assertThat(parser.hasNext(), is(false));
     }
 
     @Test

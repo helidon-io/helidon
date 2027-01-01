@@ -570,8 +570,12 @@ class JsonParserArray extends JsonParserBase {
         }
         skipNumber();
         int length = currentIndex - start + 1;
+        if (!inString && hasNext()) {
+            JsonParserSupport.checkNumberEnd(this, buffer[currentIndex + 1]);
+        }
         try {
-            BigInteger bigInteger = new BigInteger(new String(buffer, start, length, StandardCharsets.US_ASCII));
+            BigInteger bigInteger = JsonParserSupport.toBigInteger(this,
+                                                                  new String(buffer, start, length, StandardCharsets.US_ASCII));
             if (inString) {
                 ensure(1);
                 if (buffer[++currentIndex] != '"') {
@@ -1100,6 +1104,9 @@ class JsonParserArray extends JsonParserBase {
             b = this.buffer[index];
             //we do not need to validate whether this is a valid number since we are not processing it.
             //simply skip until you find any non-numeric bound character
+            if (b < 0) {
+                throw createException("Unexpected character in number", b);
+            }
             if (!VALID_NUMBER_PARTS[b]) {
                 this.currentIndex = index - 1;
                 return;

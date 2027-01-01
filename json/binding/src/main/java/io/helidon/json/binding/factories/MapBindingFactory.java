@@ -114,11 +114,14 @@ class MapBindingFactory implements JsonBindingFactory<Map<?, ?>> {
                 throw parser.createException("Expected '{' to start a map", lastByte);
             }
             lastByte = parser.nextToken();
-            if (lastByte != '}') {
+            if (lastByte == '}') {
+                return map;
+            }
+            while (true) {
                 if (lastByte != '"') {
                     throw parser.createException("Expected a map key", lastByte);
                 }
-                Object key = Deserializers.deserialize(parser, keyDeserializer);
+                Object key = keyDeserializer.deserializeMapKey(parser);
                 lastByte = parser.nextToken();
                 if (lastByte != ':') {
                     throw parser.createException("Expected ':' to separate key and value", lastByte);
@@ -127,23 +130,14 @@ class MapBindingFactory implements JsonBindingFactory<Map<?, ?>> {
                 Object value = Deserializers.deserialize(parser, valueDeserializer);
                 map.put(key, value);
                 lastByte = parser.nextToken();
-                while (lastByte == ',') {
-                    parser.nextToken();
-                    key = Deserializers.deserialize(parser, keyDeserializer);
-                    lastByte = parser.nextToken();
-                    if (lastByte != ':') {
-                        throw parser.createException("Expected ':' to separate key and value", lastByte);
-                    }
-                    parser.nextToken();
-                    value = Deserializers.deserialize(parser, valueDeserializer);
-                    map.put(key, value);
-                    lastByte = parser.nextToken();
+                if (lastByte == '}') {
+                    return map;
                 }
-                if (lastByte != '}') {
-                    throw parser.createException("Expected a map key", lastByte);
+                if (lastByte != ',') {
+                    throw parser.createException("Expected ',' or '}' after map value", lastByte);
                 }
+                lastByte = parser.nextToken();
             }
-            return map;
         }
 
         @Override
