@@ -65,6 +65,11 @@ class MicrometerMetricsFactory implements MetricsFactory {
     private final Collection<MetersProvider> metersProviders;
 
     private final Collection<MMeterRegistry> meterRegistries = new ConcurrentLinkedQueue<>();
+    /*
+     Publisher registries added to Micrometer's static {@code Metrics.globalRegistry}.
+     That composite retains each child for the life of the JVM, so close() must remove and close them.
+     */
+    private final Collection<io.micrometer.core.instrument.MeterRegistry> publisherRegistries = new ConcurrentLinkedQueue<>();
     private final ReentrantLock lock = new ReentrantLock();
 
     private final LazyValue<Collection<MeterRegistryLifeCycleListener>> meterRegistryLifeCycleListeners =
@@ -79,6 +84,7 @@ class MicrometerMetricsFactory implements MetricsFactory {
                     .next());
 
     private MMeterRegistry globalMeterRegistry;
+    private List<io.micrometer.core.instrument.MeterRegistry> globalPublisherRegistries = List.of();
     private MetricsConfig metricsConfig;
 
     private MicrometerMetricsFactory(MetricsConfig metricsConfig,
@@ -188,9 +194,14 @@ class MicrometerMetricsFactory implements MetricsFactory {
                 // the new settings might affect its behavior.
                 globalMeterRegistry.close();
                 meterRegistries.remove(globalMeterRegistry);
+                // Publisher registries were built from the previous settings and are held by Micrometer's
+                // static global registry. Drop them before enrolling registries for the new settings.
+                List<io.micrometer.core.instrument.MeterRegistry> previousPublishers = globalPublisherRegistries;
+                globalPublisherRegistries = List.of();
+                detachPublisherRegistries(previousPublishers);
             }
 
-            addMeterRegistriesForPublishers(Metrics.globalRegistry, metricsConfig);
+            globalPublisherRegistries = addMeterRegistriesForPublishers(Metrics.globalRegistry, metricsConfig);
 
             globalMeterRegistry = save(metricsConfig, MMeterRegistry.builder(Metrics.globalRegistry, this)
                                                .metricsConfig(metricsConfig)
@@ -217,6 +228,10 @@ class MicrometerMetricsFactory implements MetricsFactory {
         registries.forEach(MMeterRegistry::close);
         meterRegistries.clear();
         globalMeterRegistry = null;
+        // Micrometer keeps child registries in Metrics.globalRegistry until they are removed.
+        // Closing only the Helidon wrappers leaves those Prometheus registries, and their meters, live.
+        detachPublisherRegistries(List.copyOf(publisherRegistries));
+        globalPublisherRegistries = List.of();
     }
 
     @Override
@@ -364,13 +379,26 @@ class MicrometerMetricsFactory implements MetricsFactory {
         return registry;
     }
 
-    private void addMeterRegistriesForPublishers(CompositeMeterRegistry meterRegistry, MetricsConfig metricsConfig) {
-        var meterRegistries = prepareMeterRegistries(metricsConfig);
-        meterRegistries.forEach(meterRegistry::add);
+    private List<io.micrometer.core.instrument.MeterRegistry> addMeterRegistriesForPublishers(
+            CompositeMeterRegistry meterRegistry,
+            MetricsConfig metricsConfig) {
+        var prepared = prepareMeterRegistries(metricsConfig);
+        prepared.forEach(registry -> {
+            meterRegistry.add(registry);
+            publisherRegistries.add(registry);
+        });
         Contexts.globalContext().register(MetricsFactory.PULL_PUBLISHERS_PRESENT,
-                                          meterRegistries.stream()
+                                          prepared.stream()
                                                   .anyMatch(r -> r instanceof PrometheusMeterRegistry));
+        return List.copyOf(prepared);
+    }
 
+    private void detachPublisherRegistries(Collection<io.micrometer.core.instrument.MeterRegistry> registries) {
+        for (io.micrometer.core.instrument.MeterRegistry registry : registries) {
+            publisherRegistries.remove(registry);
+            Metrics.globalRegistry.remove(registry);
+            registry.close();
+        }
     }
 
     private MMeterRegistry save(MetricsConfig metricsConfig, MMeterRegistry meterRegistry) {
