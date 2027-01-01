@@ -40,22 +40,22 @@ class SetBindingFactory implements JsonBindingFactory<Set<?>> {
 
     @Override
     public JsonDeserializer<Set<?>> createDeserializer(Class<? extends Set<?>> type) {
-        return new SetConverter(type);
+        return new SetConverter(type, true);
     }
 
     @Override
     public JsonDeserializer<Set<?>> createDeserializer(GenericType<? extends Set<?>> type) {
-        return new SetConverter(type.type());
+        return new SetConverter(type.type(), true);
     }
 
     @Override
     public JsonSerializer<Set<?>> createSerializer(Class<? extends Set<?>> type) {
-        return new SetConverter(type);
+        return new SetConverter(type, false);
     }
 
     @Override
     public JsonSerializer<Set<?>> createSerializer(GenericType<? extends Set<?>> type) {
-        return new SetConverter(type.type());
+        return new SetConverter(type.type(), false);
     }
 
     @Override
@@ -65,12 +65,14 @@ class SetBindingFactory implements JsonBindingFactory<Set<?>> {
 
     private static final class SetConverter implements JsonConverter<Set<?>> {
 
+        private final boolean deserializing;
         private final GenericType<Set<?>> type;
         private final Type componentType;
         private JsonDeserializer<Object> deserializer;
         private JsonSerializer<Object> serializer;
 
-        SetConverter(Type type) {
+        SetConverter(Type type, boolean deserializing) {
+            this.deserializing = deserializing;
             this.type = GenericType.create(type);
             if (type instanceof ParameterizedType parameterizedType) {
                 componentType = parameterizedType.getActualTypeArguments()[0];
@@ -128,8 +130,11 @@ class SetBindingFactory implements JsonBindingFactory<Set<?>> {
 
         @Override
         public void configure(JsonBindingConfigurator jsonBindingConfigurator) {
-            deserializer = jsonBindingConfigurator.deserializer(componentType);
-            serializer = jsonBindingConfigurator.serializer(componentType);
+            if (deserializing) {
+                deserializer = jsonBindingConfigurator.deserializer(componentType);
+            } else {
+                serializer = jsonBindingConfigurator.serializer(componentType);
+            }
         }
     }
 

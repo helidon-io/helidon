@@ -58,9 +58,19 @@ class JsonBindingFactoryGenerator {
                 .isFinal(true)
                 .isStatic(true)
                 .addField(builder -> builder.isFinal(true).type(Type.class).name("type"))
+                .addField(builder -> builder.isFinal(true).type(boolean.class).name("deserializing"))
                 .addConstructor(builder -> builder.accessModifier(AccessModifier.PACKAGE_PRIVATE)
                         .addParameter(param -> param.type(Type.class).name("type"))
-                        .addContent("this.type = type;"));
+                        .addParameter(param -> param.type(boolean.class).name("deserializing"))
+                        .addContentLine("this.type = type;")
+                        .addContentLine("this.deserializing = deserializing;"));
+        for (TypeName argument : annotatedType.declaredType().typeArguments()) {
+            var parameter = TypeArgument.builder().token(convertedTypeInfo.typeUse(argument).className());
+            for (TypeName bound : argument.upperBounds()) {
+                parameter.bound(convertedTypeInfo.typeUse(bound));
+            }
+            converterClassBuilder.addGenericArgument(parameter.build());
+        }
         JsonConverterGenerator.generateConverter(converterClassBuilder, convertedTypeInfo, true);
         classBuilder.addInnerClass(converterClassBuilder)
                 .addMethod(method -> addCreateDeserializerMethodClass(method, convertedTypeInfo))
@@ -99,7 +109,7 @@ class JsonBindingFactoryGenerator {
                 .addParameter(builder -> builder.type(parameter).name("type"))
                 .addContent("return new ")
                 .addContent(convertedTypeInfo.converterType())
-                .addContentLine(genericType ? "(type.type());" : "(type);");
+                .addContentLine(genericType ? "<>(type.type(), true);" : "<>(type, true);");
     }
 
     private static void addCreateSerializerMethodClass(Method.Builder method, ConvertedTypeInfo convertedTypeInfo) {
@@ -131,7 +141,7 @@ class JsonBindingFactoryGenerator {
                 .addParameter(builder -> builder.type(parameter).name("type"))
                 .addContent("return new ")
                 .addContent(convertedTypeInfo.converterType())
-                .addContentLine(genericType ? "(type.type());" : "(type);");
+                .addContentLine(genericType ? "<>(type.type(), false);" : "<>(type, false);");
     }
 
     private static void addTypeMethod(Method.Builder method, ConvertedTypeInfo convertedTypeInfo) {

@@ -39,22 +39,22 @@ class OptionalBindingFactory implements JsonBindingFactory<Optional<?>> {
 
     @Override
     public JsonDeserializer<Optional<?>> createDeserializer(Class<? extends Optional<?>> type) {
-        return new OptionalConverter(type);
+        return new OptionalConverter(type, true);
     }
 
     @Override
     public JsonDeserializer<Optional<?>> createDeserializer(GenericType<? extends Optional<?>> type) {
-        return new OptionalConverter(type.type());
+        return new OptionalConverter(type.type(), true);
     }
 
     @Override
     public JsonSerializer<Optional<?>> createSerializer(Class<? extends Optional<?>> type) {
-        return new OptionalConverter(type);
+        return new OptionalConverter(type, false);
     }
 
     @Override
     public JsonSerializer<Optional<?>> createSerializer(GenericType<? extends Optional<?>> type) {
-        return new OptionalConverter(type.type());
+        return new OptionalConverter(type.type(), false);
     }
 
     @Override
@@ -64,12 +64,14 @@ class OptionalBindingFactory implements JsonBindingFactory<Optional<?>> {
 
     private static final class OptionalConverter implements JsonConverter<Optional<?>> {
 
+        private final boolean deserializing;
         private final GenericType<Optional<?>> type;
         private final Type componentType;
         private JsonDeserializer<Object> deserializer;
         private JsonSerializer<Object> serializer;
 
-        OptionalConverter(Type type) {
+        OptionalConverter(Type type, boolean deserializing) {
+            this.deserializing = deserializing;
             this.type = GenericType.create(type);
             if (type instanceof ParameterizedType parameterizedType) {
                 componentType = parameterizedType.getActualTypeArguments()[0];
@@ -104,8 +106,11 @@ class OptionalBindingFactory implements JsonBindingFactory<Optional<?>> {
 
         @Override
         public void configure(JsonBindingConfigurator jsonBindingConfigurator) {
-            deserializer = jsonBindingConfigurator.deserializer(componentType);
-            serializer = jsonBindingConfigurator.serializer(componentType);
+            if (deserializing) {
+                deserializer = jsonBindingConfigurator.deserializer(componentType);
+            } else {
+                serializer = jsonBindingConfigurator.serializer(componentType);
+            }
         }
     }
 

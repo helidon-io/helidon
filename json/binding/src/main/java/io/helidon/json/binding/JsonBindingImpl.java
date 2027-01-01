@@ -332,6 +332,10 @@ final class JsonBindingImpl implements JsonBinding, JsonBindingConfigurator {
         }
         try {
             deserializerLock.writeLock().lock();
+            deserializer = (JsonDeserializer<T>) runtimeIdentityDeserializers.get(type);
+            if (deserializer != null) {
+                return deserializer;
+            }
             JsonBindingFactory<T> factory = (JsonBindingFactory<T>) bindingFactories.get(type);
             if (factory == null) {
                 if (type.isArray()) {
@@ -345,9 +349,16 @@ final class JsonBindingImpl implements JsonBinding, JsonBindingConfigurator {
                 }
             }
             JsonDeserializer<T> factoryDeserializer = factory.createDeserializer(type);
+            // Register before configuration for recursive types, but never reuse a failed configuration.
             runtimeDeserializers.putIfAbsent(type, factoryDeserializer);
             runtimeIdentityDeserializers.putIfAbsent(type, factoryDeserializer);
-            factoryDeserializer.configure(this);
+            try {
+                factoryDeserializer.configure(this);
+            } catch (RuntimeException | Error e) {
+                runtimeDeserializers.remove(type, factoryDeserializer);
+                runtimeIdentityDeserializers.remove(type, factoryDeserializer);
+                throw e;
+            }
             return factoryDeserializer;
         } finally {
             deserializerLock.writeLock().unlock();
@@ -372,6 +383,10 @@ final class JsonBindingImpl implements JsonBinding, JsonBindingConfigurator {
         }
         try {
             deserializerLock.writeLock().lock();
+            deserializer = (JsonDeserializer<T>) runtimeDeserializers.get(type);
+            if (deserializer != null) {
+                return deserializer;
+            }
             Class<?> rawType = type.rawType();
             JsonBindingFactory<T> factory = (JsonBindingFactory<T>) bindingFactories.get(rawType);
             if (factory == null) {
@@ -386,9 +401,16 @@ final class JsonBindingImpl implements JsonBinding, JsonBindingConfigurator {
                 }
             }
             JsonDeserializer<T> factoryDeserializer = factory.createDeserializer(type);
+            // Register before configuration for recursive types, but never reuse a failed configuration.
             runtimeDeserializers.putIfAbsent(type, factoryDeserializer);
             runtimeDeserializers.putIfAbsent(type.type(), factoryDeserializer);
-            factoryDeserializer.configure(this);
+            try {
+                factoryDeserializer.configure(this);
+            } catch (RuntimeException | Error e) {
+                runtimeDeserializers.remove(type, factoryDeserializer);
+                runtimeDeserializers.remove(type.type(), factoryDeserializer);
+                throw e;
+            }
             if (type.isClass()) {
                 runtimeIdentityDeserializers.putIfAbsent(rawType, factoryDeserializer);
             }

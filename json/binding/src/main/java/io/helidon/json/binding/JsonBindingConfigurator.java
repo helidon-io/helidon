@@ -17,6 +17,8 @@
 package io.helidon.json.binding;
 
 import java.lang.reflect.Type;
+import java.util.List;
+import java.util.Objects;
 
 import io.helidon.common.Api;
 import io.helidon.common.GenericType;
@@ -29,6 +31,60 @@ public interface JsonBindingConfigurator {
     /*
      * This type is used from generated code
      */
+
+    /**
+     * Resolve an array type for a component supplied to a generated converter.
+     *
+     * @param componentType the resolved component type
+     * @return the array class or generic array type
+     */
+    @Api.Internal
+    static Type arrayType(Type componentType) {
+        Objects.requireNonNull(componentType);
+        return componentType instanceof Class<?> clazz ? clazz.arrayType() : new JsonBindingTypes.ArrayType(componentType);
+    }
+
+    /**
+     * Preserves wildcard bounds when a generated converter checks a declared property type.
+     *
+     * @param upper upper bounds, including any bounds declared on the type parameter
+     * @param lower lower bounds
+     * @return the bounded wildcard
+     */
+    @Api.Internal
+    static Type wildcardType(List<Type> upper, List<Type> lower) {
+        Objects.requireNonNull(upper);
+        Objects.requireNonNull(lower);
+        if (upper.isEmpty() || lower.size() > 1) {
+            throw new IllegalArgumentException("Expected at least one upper bound and at most one lower bound");
+        }
+        return new JsonBindingTypes.Wildcard(List.copyOf(upper), List.copyOf(lower));
+    }
+
+    /**
+     * Checks an annotated deserializer against a property type resolved by a generated converter.
+     *
+     * @param expected resolved property type
+     * @param deserializer annotated deserializer
+     * @param property JSON property name
+     * @param <T> resolved property type
+     * @return the checked deserializer
+     * @throws JsonBindingException if the deserializer cannot supply values of the resolved type
+     */
+    @Api.Internal
+    @SuppressWarnings("unchecked")
+    static <T> JsonDeserializer<T> checkedDeserializer(Type expected, JsonDeserializer<?> deserializer, String property) {
+        Objects.requireNonNull(expected);
+        Objects.requireNonNull(deserializer);
+        Objects.requireNonNull(property);
+        Type actual = deserializer.type().type();
+        if (!JsonBindingTypes.isAssignable(expected, actual)) {
+            throw new JsonBindingException("Deserializer " + deserializer.getClass().getName() + " for property '" + property
+                                                   + "' produces " + actual.getTypeName()
+                                                   + ", expected " + expected.getTypeName());
+        }
+        return (JsonDeserializer<T>) deserializer;
+    }
 
     /**
      * Return a deserializer for the specified type.

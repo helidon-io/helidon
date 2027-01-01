@@ -85,6 +85,39 @@ class TypeNameGenerationTest {
     }
 
     @Test
+    void converterParameterDoesNotShadowBuilder(@TempDir Path tempDir) throws IOException {
+        var result = TestCompiler.builder()
+                .currentRelease()
+                .workDir(tempDir)
+                .addClasspath(CLASSPATH)
+                .addProcessor(AptProcessor::new)
+                .addSource("Built.java", """
+                        package io.helidon.json.tests.generated;
+
+                        import io.helidon.json.binding.Json;
+
+                        @Json.Entity
+                        @Json.BuilderInfo(T0.class)
+                        public class Built<T> {
+                            int value;
+                        }
+                        """)
+                .addSource("T0.java", """
+                        package io.helidon.json.tests.generated;
+
+                        public class T0 {
+                            Built<Object> build() {
+                                return new Built<>();
+                            }
+                        }
+                        """)
+                .build()
+                .compile();
+
+        assertThat(String.join(System.lineSeparator(), result.diagnostics()), result.success(), is(true));
+    }
+
+    @Test
     void nestedTypesAndArrayDimensionsCompile(@TempDir Path tempDir) throws IOException {
         var result = TestCompiler.builder()
                 .currentRelease()
