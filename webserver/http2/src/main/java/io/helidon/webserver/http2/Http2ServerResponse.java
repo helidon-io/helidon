@@ -534,11 +534,37 @@ class Http2ServerResponse extends ServerResponseBase<Http2ServerResponse> {
             }
             if (discardWrites) {
                 if (writeFailure != null) {
-                    throw writeFailure;
+                    throw resetByClient(writeFailure);
                 }
                 return;
             }
             this.closed = true;
+            try {
+                sendRemaining();
+            } catch (IllegalStateException e) {
+                throw resetByClient(e);
+            }
+            responseCloseRunnable.run();
+            try {
+                super.close();
+            } catch (IOException e) {
+                throw new UncheckedIOException(e);
+            }
+        }
+
+        /**
+         * A write refused because the client reset the stream is not a server error: nothing can be sent any more,
+         * and nothing failed on the server. It is reported as {@link CloseConnectionException}, which routing passes
+         * on without logging and the stream ends without answering the reset. Any other failure is returned as is.
+         */
+        private RuntimeException resetByClient(RuntimeException failure) {
+            if (failure instanceof IllegalStateException && stream.remoteResetReceived()) {
+                return new CloseConnectionException("Stream " + stream.streamId() + " was reset by the client", failure);
+            }
+            return failure;
+        }
+
+        private void sendRemaining() {
             if (noEntityResponse) {
                 normalizeNoEntityHeaders(headers, status);
             }
@@ -574,12 +600,6 @@ class Http2ServerResponse extends ServerResponseBase<Http2ServerResponse> {
             } else {
                 // just send end-of-stream
                 bytesWritten += stream.writeData(BufferData.empty(), true);
-            }
-            responseCloseRunnable.run();
-            try {
-                super.close();
-            } catch (IOException e) {
-                throw new UncheckedIOException(e);
             }
         }
 

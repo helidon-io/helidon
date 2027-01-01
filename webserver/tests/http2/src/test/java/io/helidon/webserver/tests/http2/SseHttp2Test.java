@@ -28,13 +28,19 @@ import java.nio.charset.StandardCharsets;
 import java.time.Duration;
 import java.util.ArrayDeque;
 import java.util.HashMap;
+import java.util.List;
 import java.util.Map;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ConcurrentMap;
+import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
+import java.util.logging.Handler;
+import java.util.logging.Level;
+import java.util.logging.LogRecord;
+import java.util.logging.Logger;
 import java.util.zip.GZIPInputStream;
 
 import io.helidon.common.buffers.BufferData;
@@ -81,6 +87,7 @@ import io.helidon.webserver.testing.junit5.http2.Http2TestConnection;
 import org.junit.jupiter.api.Test;
 
 import static org.hamcrest.MatcherAssert.assertThat;
+import static org.hamcrest.Matchers.empty;
 import static org.hamcrest.Matchers.instanceOf;
 import static org.hamcrest.Matchers.is;
 import static org.hamcrest.Matchers.notNullValue;
@@ -320,6 +327,51 @@ class SseHttp2Test {
             sibling.release.countDown();
             STREAM_CONTROLS.remove("cancel");
             STREAM_CONTROLS.remove("sibling");
+        }
+    }
+
+    @Test
+    void clientResetIsNotLoggedAsServerError(Http2TestClient client) throws InterruptedException {
+        StreamControl canceled = new StreamControl("open-reset", "late-reset", false);
+        STREAM_CONTROLS.put("reset", canceled);
+        Logger errorHandlers = Logger.getLogger("io.helidon.webserver.http.ErrorHandlers");
+        List<String> warnings = new CopyOnWriteArrayList<>();
+        Handler capture = new Handler() {
+            @Override
+            public void publish(LogRecord record) {
+                if (record.getLevel().intValue() >= Level.WARNING.intValue()) {
+                    warnings.add(record.getMessage());
+                }
+            }
+
+            @Override
+            public void flush() {
+            }
+
+            @Override
+            public void close() {
+            }
+        };
+        errorHandlers.addHandler(capture);
+        try (Http2TestConnection connection = client.createConnection()) {
+            connection.completeHandshake(TIMEOUT);
+            FrameDemultiplexer frames = new FrameDemultiplexer(connection);
+            request(connection, 1, "/controlled?id=reset", sseHeaders());
+            new StreamCapture().readUntilBytes(frames, 1, sseBytes("open-reset").length);
+
+            connection.writer().write(new Http2RstStream(Http2ErrorCode.CANCEL)
+                                              .toFrameData(null, 1, Http2Flag.NoFlags.create()));
+            connection.writer().write(Http2Ping.create().toFrameData());
+            frames.next(0, "peer-reset processing barrier");
+            canceled.release.countDown();
+
+            await("Reset stream routing completion", canceled.routed);
+            assertThat("The handler's write must fail after the client reset", canceled.failure.get(), notNullValue());
+            assertThat("A client reset is not a server error", warnings, is(empty()));
+        } finally {
+            errorHandlers.removeHandler(capture);
+            canceled.release.countDown();
+            STREAM_CONTROLS.remove("reset");
         }
     }
 
@@ -578,6 +630,19 @@ class SseHttp2Test {
     }
 
     private static void configureRoutes(HttpRouting.Builder router) {
+        router.addFilter((chain, req, res) -> {
+            try {
+                chain.proceed();
+            } finally {
+                // Runs after the route and the response commit, including a commit that fails
+                StreamControl control = req.path().path().equals("/controlled")
+                        ? STREAM_CONTROLS.get(req.query().first("id").orElse(""))
+                        : null;
+                if (control != null) {
+                    control.routed.countDown();
+                }
+            }
+        });
         router.route(Http2Route.route(Method.GET, "/sse", (req, res) -> {
                     res.header(SOCKET_ID, req.socketId());
                     try (SseSink sink = res.sink(SseSink.TYPE)) {
@@ -801,6 +866,7 @@ class SseHttp2Test {
         private final CountDownLatch sinkCreated = new CountDownLatch(1);
         private final CountDownLatch release;
         private final CountDownLatch completed = new CountDownLatch(1);
+        private final CountDownLatch routed = new CountDownLatch(1);
         private final AtomicReference<Throwable> failure = new AtomicReference<>();
 
         private StreamControl(String firstEvent, String lastEvent, boolean initiallyReleased) {
