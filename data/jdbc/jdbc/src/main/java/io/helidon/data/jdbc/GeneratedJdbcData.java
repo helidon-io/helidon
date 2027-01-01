@@ -72,6 +72,20 @@ public final class GeneratedJdbcData {
     }
 
     /**
+     * Validates the callback of a generated streaming query before SQL staging.
+     * <p>
+     * Build and run repositories that call this method with a JDBC runtime from the same
+     * release or snapshot build as the annotation processor.
+     *
+     * @param callback The application supplies this callback to process the query stream.
+     * @throws NullPointerException The callback is null.
+     */
+    @Api.Since("28.0.0")
+    public static void requireStreamCallback(Object callback) {
+        Objects.requireNonNull(callback, "The stream callback must not be null.");
+    }
+
+    /**
      * Prepares named SQL for a generated repository with effective parameter aliases.
      * The native provider validates the complete input contract and scans SQL once
      * without acquiring JDBC resources. The returned supplier creates fresh stages

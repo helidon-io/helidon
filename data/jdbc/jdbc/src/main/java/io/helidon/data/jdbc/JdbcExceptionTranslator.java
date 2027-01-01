@@ -18,6 +18,7 @@ package io.helidon.data.jdbc;
 import java.sql.SQLException;
 import java.util.ArrayDeque;
 import java.util.ArrayList;
+import java.util.Collections;
 import java.util.IdentityHashMap;
 import java.util.List;
 import java.util.Map;
@@ -248,6 +249,21 @@ final class JdbcExceptionTranslator {
         return suppress(primary, operation, failure);
     }
 
+    static Throwable mergeManaged(Throwable first, Throwable later) {
+        if (later instanceof Error && !(first instanceof Error)) {
+            suppressIfUnlinked(later, first);
+            return later;
+        }
+        suppressIfUnlinked(first, later);
+        return first;
+    }
+
+    static void suppressIfUnlinked(Throwable primary, Throwable secondary) {
+        if (primary != secondary && !contains(primary, secondary) && !contains(secondary, primary)) {
+            primary.addSuppressed(secondary);
+        }
+    }
+
     /**
      * Creates a provider-owned SQLException whose message contains no SQL or
      * connection configuration and may therefore remain visible.
@@ -257,6 +273,27 @@ final class JdbcExceptionTranslator {
      */
     static SQLException safeException(String message) {
         return new SafeSQLException(message);
+    }
+
+    private static boolean contains(Throwable graph, Throwable candidate) {
+        var pending = new ArrayDeque<Throwable>();
+        var visited = Collections.newSetFromMap(new IdentityHashMap<Throwable, Boolean>());
+        pending.add(graph);
+        while (!pending.isEmpty()) {
+            Throwable current = pending.removeFirst();
+            if (current == candidate) {
+                return true;
+            }
+            if (!visited.add(current)) {
+                continue;
+            }
+            Throwable cause = current.getCause();
+            if (cause != null) {
+                pending.add(cause);
+            }
+            Collections.addAll(pending, current.getSuppressed());
+        }
+        return false;
     }
 
     /**

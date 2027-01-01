@@ -10,4 +10,5 @@ index:
 - [Overview](data-jdbc.md)
 - [Declarative Programming Model](declarative.md)
 - [Imperative Programming Model](imperative.md)
+- [Streaming Query Results](streaming.md)
 - [SQL In Configuration](configured-statements.md)

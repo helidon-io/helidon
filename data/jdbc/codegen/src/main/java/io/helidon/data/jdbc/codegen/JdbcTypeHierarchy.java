@@ -55,7 +55,7 @@ final class JdbcTypeHierarchy {
         for (TypeHierarchyResolver.ResolvedMethod resolved : methods) {
             TypedElementInfo method = resolved.method();
             if (!method.elementModifiers().contains(Modifier.ABSTRACT)) {
-                validate(method, resolved.declarations());
+                validate(method, resolved.declarations(), context);
                 continue;
             }
             List<Annotation> parameterAliases = new ArrayList<>();
@@ -86,7 +86,7 @@ final class JdbcTypeHierarchy {
                     .map(declaration -> withAliases(declaration, parameterAliases))
                     .toList();
             method = withAliases(method, parameterAliases);
-            validate(method, declarations);
+            validate(method, declarations, context);
             result.add(method);
         }
         return List.copyOf(result);
@@ -111,7 +111,7 @@ final class JdbcTypeHierarchy {
         return TypedElementInfo.builder(method).parameterArguments(parameters).build();
     }
 
-    private static void validate(TypedElementInfo method, List<TypedElementInfo> declarations) {
+    private static void validate(TypedElementInfo method, List<TypedElementInfo> declarations, RoundContext context) {
         ElementSignature signature = TypeHierarchy.methodSignature(method);
         TypedElementInfo first = declarations.getFirst();
         for (int index = 1; index < declarations.size(); index++) {
@@ -126,20 +126,21 @@ final class JdbcTypeHierarchy {
             }
         }
         if (method.elementModifiers().contains(Modifier.ABSTRACT)) {
-            validateParameterBindings(signature, declarations);
+            validateParameterBindings(signature, declarations, context);
         }
     }
 
-    private static void validateParameterBindings(ElementSignature signature, List<TypedElementInfo> declarations) {
+    private static void validateParameterBindings(ElementSignature signature, List<TypedElementInfo> declarations,
+                                                  RoundContext context) {
         if (declarations.size() < 2) {
             return;
         }
         Optional<String> value = declarations.getFirst()
                 .findAnnotation(JdbcCodegenTypes.JDBC_STATEMENT).flatMap(Annotation::stringValue);
         if (value.isPresent() && JdbcSqlReference.parse(value.get(), declarations.getFirst()) != null) {
-            List<ConfiguredParameterBinding> bindings = configuredParameterBindings(declarations.getFirst());
+            List<ConfiguredParameterBinding> bindings = configuredParameterBindings(declarations.getFirst(), context);
             for (TypedElementInfo declaration : declarations) {
-                if (!bindings.equals(configuredParameterBindings(declaration))) {
+                if (!bindings.equals(configuredParameterBindings(declaration, context))) {
                     throw new CodegenException("Inherited configured statements have incompatible parameter names or types.",
                                                declaration.originatingElementValue());
                 }
@@ -154,10 +155,10 @@ final class JdbcTypeHierarchy {
         }
 
         TypedElementInfo first = declarations.getFirst();
-        ParameterBindingContract firstContract = parameterBindingContract(first, sql.get());
+        ParameterBindingContract firstContract = parameterBindingContract(first, sql.get(), context);
         for (int index = 1; index < declarations.size(); index++) {
             TypedElementInfo declaration = declarations.get(index);
-            ParameterBindingContract declarationContract = parameterBindingContract(declaration, sql.get());
+            ParameterBindingContract declarationContract = parameterBindingContract(declaration, sql.get(), context);
             // The same named SQL must bind the same logical parameter positions across inherited declarations.
             if (!firstContract.equals(declarationContract)) {
                 throw new CodegenException("Inherited repository method '" + signature.text()
@@ -168,16 +169,16 @@ final class JdbcTypeHierarchy {
         }
     }
 
-    private static List<ConfiguredParameterBinding> configuredParameterBindings(TypedElementInfo method) {
-        return method.parameterArguments().stream()
+    private static List<ConfiguredParameterBinding> configuredParameterBindings(TypedElementInfo method, RoundContext context) {
+        return JdbcMethodPlan.ordinaryParameters(method, context).stream()
                 .map(parameter -> new ConfiguredParameterBinding(JdbcSqlParameterPlan.effectiveName(parameter),
                                                                   parameter.typeName()))
                 .toList();
     }
 
-    private static ParameterBindingContract parameterBindingContract(TypedElementInfo method, String sql) {
+    private static ParameterBindingContract parameterBindingContract(TypedElementInfo method, String sql, RoundContext context) {
         List<TypedElementInfo> parameters = method.parameterArguments();
-        JdbcSqlParameterPlan plan = JdbcSqlParameterPlan.create(sql, parameters, method);
+        JdbcSqlParameterPlan plan = JdbcSqlParameterPlan.create(sql, JdbcMethodPlan.ordinaryParameters(method, context), method);
         List<ParameterBinding> bindings = plan.binds()
                 .stream()
                 .map(bind -> new ParameterBinding(parameterIndex(parameters, bind.parameter()),

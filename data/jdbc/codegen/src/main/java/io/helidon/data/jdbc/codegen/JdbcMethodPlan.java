@@ -15,6 +15,7 @@
  */
 package io.helidon.data.jdbc.codegen;
 
+import java.util.ArrayList;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Locale;
@@ -36,7 +37,7 @@ import io.helidon.common.types.TypedElementInfo;
 /**
  * Validated compile-time plan for one JDBC repository method.
  * <p>
- * Planning resolves execution, materialized cardinality, mapping, generated
+ * Planning resolves execution, result shape, mapping, generated
  * keys, and SQL bindings before source emission. No generated method needs to
  * interpret annotations or SQL structure at runtime.
  */
@@ -113,7 +114,52 @@ final class JdbcMethodPlan {
         }
         JdbcSqlReference reference = JdbcSqlReference.parse(sql, method);
 
-        Return result = returnPlan(method);
+        List<TypedElementInfo> inputs = ordinaryParameters(method, roundContext);
+        List<TypedElementInfo> controls = method.parameterArguments().stream()
+                .filter(parameter -> !inputs.contains(parameter))
+                .toList();
+        Return result;
+        if (controls.isEmpty()) {
+            result = returnPlan(method);
+        } else {
+            if (reference != null) {
+                throw failure(method, "Configured SQL queries do not support streaming controls.");
+            }
+            if (controls.size() != 1
+                    || method.hasAnnotation(JdbcCodegenTypes.JDBC_GENERATED_KEYS)
+                    || JdbcExecutionSelection.create(method) == JdbcExecutionSelection.UPDATE) {
+                throw failure(method, "A streaming query must declare exactly one Function<Stream<T>, R> or "
+                        + "Consumer<Stream<T>> control and request neither UPDATE execution nor generated keys.");
+            }
+            TypeName control = controls.getFirst().typeName();
+            boolean calculation = control.equals(JdbcCodegenTypes.FUNCTION);
+            if (!calculation && !control.equals(TypeNames.CONSUMER)) {
+                throw failure(method, "A streaming control must declare Function<Stream<T>, R> or Consumer<Stream<T>> directly.");
+            }
+            int argumentCount = calculation ? 2 : 1;
+            if (control.typeArguments().size() != argumentCount
+                    || control.typeArguments().stream().anyMatch(TypeName::wildcard)) {
+                throw failure(method, "A streaming control must declare its stream type and any calculation result type "
+                        + "without wildcards.");
+            }
+            if (calculation == method.typeName().equals(TypeNames.PRIMITIVE_VOID)) {
+                throw failure(method, "A Function streaming query must return a compatible value, and a Consumer streaming query "
+                        + "must return void.");
+            }
+            TypeName stream = control.typeArguments().getFirst();
+            if (!stream.equals(JdbcCodegenTypes.STREAM)) {
+                throw failure(method, "A streaming control must consume Stream<T>.");
+            }
+            if (calculation && !calculationAssignable(control.typeArguments().get(1), method.typeName(),
+                                                      method, roundContext.typeHierarchyResolver(), false)) {
+                throw failure(method, "The Function callback result type '"
+                        + control.typeArguments().get(1).resolvedName()
+                        + "' is incompatible with the repository method return type '"
+                        + method.typeName().resolvedName() + "'.");
+            }
+            result = new Return(calculation ? ReturnShape.STREAM_HANDLE : ReturnShape.STREAM,
+                                singleTypeArgument(method, stream));
+        }
         boolean generatedKeys = method.hasAnnotation(JdbcCodegenTypes.JDBC_GENERATED_KEYS);
         Annotation rowMapperAnnotation = method.findAnnotation(JdbcCodegenTypes.JDBC_ROW_MAPPER).orElse(null);
         boolean rowMapperRequested = rowMapperAnnotation != null;
@@ -141,13 +187,13 @@ final class JdbcMethodPlan {
                                   rowMapperRequested,
                                   explicitMapper);
         JdbcSqlParameterPlan parameters = reference == null
-                ? JdbcSqlParameterPlan.create(sql, method.parameterArguments(), method)
+                ? JdbcSqlParameterPlan.create(sql, inputs, method)
                 : JdbcSqlParameterPlan.configured(sql,
-                                                  method.parameterArguments(),
+                                                  inputs,
                                                   method,
                                                   roundContext.typeHierarchyResolver());
         if (reference != null && reference.defaultSql() != null) {
-            JdbcSqlParameterPlan.create(reference.defaultSql(), method.parameterArguments(), method);
+            JdbcSqlParameterPlan.create(reference.defaultSql(), inputs, method);
         }
         return new JdbcMethodPlan(method,
                                   operation,
@@ -159,6 +205,31 @@ final class JdbcMethodPlan {
                                   generatedColumns,
                                   explicitMapper,
                                   mapping.recordComponents());
+    }
+
+    /**
+     * Selects SQL inputs without changing their original parameter identities.
+     * Both method generation and inherited binding comparison exclude streaming controls.
+     *
+     * @param method The repository method supplies the original parameters.
+     * @param context The generation round resolves callback supertypes.
+     * @return The SQL inputs retain their declaration order.
+     */
+    static List<TypedElementInfo> ordinaryParameters(TypedElementInfo method, RoundContext context) {
+        List<TypedElementInfo> inputs = new ArrayList<>();
+        for (TypedElementInfo parameter : method.parameterArguments()) {
+            if (context.typeHierarchyResolver().resolveSupertype(parameter.typeName(), TypeNames.CONSUMER).isPresent()
+                    || context.typeHierarchyResolver().resolveSupertype(parameter.typeName(), JdbcCodegenTypes.FUNCTION)
+                            .isPresent()) {
+                if (parameter.hasAnnotation(JdbcCodegenTypes.DATA_PARAM)) {
+                    throw new CodegenException("@Data.Param is not supported on a streaming control parameter.",
+                                               parameter.originatingElementValue());
+                }
+            } else {
+                inputs.add(parameter);
+            }
+        }
+        return List.copyOf(inputs);
     }
 
     /**
@@ -174,6 +245,13 @@ final class JdbcMethodPlan {
 
     TypedElementInfo method() {
         return method;
+    }
+
+    String streamControl() {
+        return method.parameterArguments().stream()
+                .filter(parameter -> parameter.typeName().equals(TypeNames.CONSUMER)
+                        || parameter.typeName().equals(JdbcCodegenTypes.FUNCTION))
+                .findFirst().orElseThrow().elementName();
     }
 
     Operation operation() {
@@ -269,6 +347,9 @@ final class JdbcMethodPlan {
         if (generatedKeys) {
             return Operation.UPDATE;
         }
+        if (result.shape().streaming()) {
+            return Operation.QUERY;
+        }
         // AUTO inference uses only the Java method shape because the provider must not parse SQL to guess intent.
         if (rowMapper || result.shape() == ReturnShape.OPTIONAL || result.shape() == ReturnShape.LIST) {
             return Operation.QUERY;
@@ -317,6 +398,93 @@ final class JdbcMethodPlan {
         return type.typeArguments().getFirst();
     }
 
+    private static boolean calculationAssignable(TypeName source, TypeName target, TypedElementInfo method,
+                                                   TypeHierarchyResolver resolver, boolean argument) {
+        if (ResolvedType.create(source).equals(ResolvedType.create(target))) {
+            return true;
+        }
+        if (argument) {
+            if (!target.wildcard()) {
+                return false;
+            }
+            if (target.upperBounds().isEmpty() && target.lowerBounds().isEmpty()) {
+                return true;
+            }
+            if (!target.upperBounds().isEmpty()) {
+                if (source.wildcard() && !source.lowerBounds().isEmpty()) {
+                    return false;
+                }
+                List<TypeName> bounds = source.wildcard() ? source.upperBounds() : List.of(source);
+                if (bounds.isEmpty()) {
+                    bounds = List.of(TypeNames.OBJECT);
+                }
+                List<TypeName> sourceBounds = bounds;
+                return target.upperBounds().stream().allMatch(bound -> sourceBounds.stream()
+                        .anyMatch(value -> calculationAssignable(value, bound, method, resolver, false)));
+            }
+            if (source.wildcard() && source.lowerBounds().isEmpty()) {
+                return false;
+            }
+            List<TypeName> bounds = source.wildcard() ? source.lowerBounds() : List.of(source);
+            return target.lowerBounds().stream().allMatch(bound -> bounds.stream()
+                    .anyMatch(value -> calculationAssignable(bound, value, method, resolver, false)));
+        }
+        if (target.equals(TypeNames.OBJECT)) {
+            return true;
+        }
+        if (source.array() && !target.array()) {
+            return target.equals(JdbcCodegenTypes.CLONEABLE) || target.equals(JdbcCodegenTypes.SERIALIZABLE);
+        }
+        if (source.array() && target.array()) {
+            TypeName component = source.componentType().orElseThrow();
+            TypeName targetComponent = target.componentType().orElseThrow();
+            if (component.primitive() || targetComponent.primitive()) {
+                return component.equals(targetComponent);
+            }
+            return calculationAssignable(component, targetComponent, method, resolver, false);
+        }
+        if (source.generic() && !source.array() && source.typeArguments().isEmpty()) {
+            TypeName variable = method.typeParameters().stream().filter(type -> type.name().equals(source.name()))
+                    .findFirst().orElse(source);
+            List<TypeName> bounds = variable.upperBounds().isEmpty() ? List.of(TypeNames.OBJECT) : variable.upperBounds();
+            return bounds.stream().anyMatch(bound -> calculationAssignable(bound, target, method, resolver, false));
+        }
+        if (target.generic() && !target.array() && target.typeArguments().isEmpty()) {
+            return false;
+        }
+        if (target.primitive()) {
+            TypeName primitive = source.unboxed();
+            if (primitive.equals(target)) {
+                return true;
+            }
+            return primitive.primitive() && switch (primitive.name()) {
+            case "byte" -> Set.of("short", "int", "long", "float", "double").contains(target.name());
+            case "short", "char" -> Set.of("int", "long", "float", "double").contains(target.name());
+            case "int" -> Set.of("long", "float", "double").contains(target.name());
+            case "long" -> Set.of("float", "double").contains(target.name());
+            case "float" -> target.name().equals("double");
+            default -> false;
+            };
+        }
+        if (target.array()) {
+            return false;
+        }
+        TypeName resolved = resolver.resolveSupertype(source.boxed(), target.genericTypeName()).orElse(null);
+        if (resolved == null) {
+            return false;
+        }
+        if (target.typeArguments().isEmpty() || resolved.typeArguments().isEmpty()) {
+            return true;
+        }
+        for (int index = 0; index < target.typeArguments().size(); index++) {
+            if (!calculationAssignable(resolved.typeArguments().get(index), target.typeArguments().get(index),
+                                       method, resolver, true)) {
+                return false;
+            }
+        }
+        return true;
+    }
+
     /**
      * Validates operation-specific return rules.
      *
@@ -338,7 +506,7 @@ final class JdbcMethodPlan {
             }
             return;
         }
-        if (method.typeName().equals(TypeNames.PRIMITIVE_VOID)) {
+        if (method.typeName().equals(TypeNames.PRIMITIVE_VOID) && !result.shape().streaming()) {
             throw failure(method, "QUERY and generated keys operations must return a materialized result.");
         }
         TypeName mappedType = result.mappedType();
@@ -564,12 +732,18 @@ final class JdbcMethodPlan {
     }
 
     /**
-     * Supported materialized cardinalities.
+     * Identifies the supported repository result shapes.
      */
     enum ReturnShape {
         ITEM,
         OPTIONAL,
-        LIST
+        LIST,
+        STREAM,
+        STREAM_HANDLE;
+
+        boolean streaming() {
+            return this == STREAM || this == STREAM_HANDLE;
+        }
     }
 
     /**

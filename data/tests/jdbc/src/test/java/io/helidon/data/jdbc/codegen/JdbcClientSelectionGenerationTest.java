@@ -286,20 +286,29 @@ class JdbcClientSelectionGenerationTest {
 
     @Test
     void rejectsAvailableUnsupportedResultAndControlShapes() {
-        for (String declaration : List.of("java.util.stream.Stream<String> find();",
-                "void find(java.util.function.Consumer<java.util.stream.Stream<String>> callback);",
-                "String find(java.util.Iterator<String> values);")) {
-            TestCompiler.Result result = compile("Invalid.java", """
-                    package example;
-                    import io.helidon.data.Data;
-                    import io.helidon.data.jdbc.Jdbc;
-                    @Data.Repository @Data.Provider("jdbc")
-                    interface Invalid {
-                        @Jdbc.Statement("${application.sql.configured}")
-                        %s
-                    }
-                    """.formatted(declaration));
-            assertThat(String.join("\n", result.diagnostics()), result.success(), is(false));
+        for (String reference : List.of("${application.sql.configured}", "${application.sql.configured:select 'value'}")) {
+            for (String declaration : List.of("java.util.stream.Stream<String> find();",
+                    "void find(java.util.function.Consumer<java.util.stream.Stream<String>> callback);",
+                    "long find(java.util.function.Function<java.util.stream.Stream<String>, Long> callback);",
+                    "String find(java.util.Iterator<String> values);")) {
+                TestCompiler.Result result = compile("Invalid.java", """
+                        package example;
+                        import io.helidon.data.Data;
+                        import io.helidon.data.jdbc.Jdbc;
+                        @Data.Repository @Data.Provider("jdbc")
+                        interface Invalid {
+                            @Jdbc.Statement("%s")
+                            %s
+                        }
+                        """.formatted(reference, declaration));
+                String description = "SQL reference " + reference + " with declaration " + declaration;
+                String diagnostics = String.join("\n", result.diagnostics());
+                assertThat(description + "\n" + diagnostics, result.success(), is(false));
+                if (declaration.contains("callback")) {
+                    assertThat(description, diagnostics,
+                               containsString("Configured SQL queries do not support streaming controls."));
+                }
+            }
         }
     }
 
