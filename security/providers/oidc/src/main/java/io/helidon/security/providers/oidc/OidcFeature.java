@@ -263,15 +263,14 @@ public final class OidcFeature implements HttpFeature {
 
     private String findTenantName(ServerRequest request) {
         List<String> missingLocations = new LinkedList<>();
-        OptionalValue<String> tenantId = null;
         if (oidcConfig.useParam()) {
-            tenantId = request.query().first(oidcConfig.tenantParamName());
-
-            if (tenantId.isEmpty()) {
-                missingLocations.add("query-param");
+            OptionalValue<String> tenantId = request.query().first(oidcConfig.tenantParamName());
+            if (tenantId.isPresent()) {
+                return tenantId.get();
             }
+            missingLocations.add("query-param");
         }
-        if (oidcConfig.useCookie() && tenantId == null) {
+        if (oidcConfig.useCookie()) {
             Optional<String> cookie = oidcConfig.tenantCookieHandler()
                     .findCookie(request.headers().toMap());
 
@@ -280,15 +279,11 @@ public final class OidcFeature implements HttpFeature {
             }
             missingLocations.add("cookie");
         }
-        if (tenantId != null) {
-            return tenantId.get();
-        } else {
-            if (LOGGER.isLoggable(Level.TRACE)) {
-                LOGGER.log(Level.TRACE, "Missing tenant id, could not find in either of: " + missingLocations
-                                      + "Falling back to the default tenant id: " + DEFAULT_TENANT_ID);
-            }
-            return DEFAULT_TENANT_ID;
+        if (LOGGER.isLoggable(Level.TRACE)) {
+            LOGGER.log(Level.TRACE, "Missing tenant id, could not find in either of: " + missingLocations
+                                  + ". Falling back to the default tenant id: " + DEFAULT_TENANT_ID);
         }
+        return DEFAULT_TENANT_ID;
     }
 
     private void processTenantLogout(ServerRequest req, ServerResponse res, String tenantName) {
