@@ -1,5 +1,5 @@
 /*
- * Copyright (c) 2024, 2026 Oracle and/or its affiliates.
+ * Copyright (c) 2024, 2027 Oracle and/or its affiliates.
  *
  * Licensed under the Apache License, Version 2.0 (the "License");
  * you may not use this file except in compliance with the License.
@@ -16,6 +16,7 @@
 
 package io.helidon.common.buffers;
 
+import java.lang.reflect.Field;
 import java.nio.charset.StandardCharsets;
 import java.util.Iterator;
 import java.util.List;
@@ -26,6 +27,7 @@ import org.junit.jupiter.api.Test;
 
 import static org.hamcrest.MatcherAssert.assertThat;
 import static org.hamcrest.Matchers.is;
+import static org.hamcrest.Matchers.nullValue;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 
 class DataReaderTest {
@@ -117,5 +119,36 @@ class DataReaderTest {
         assertThat(dataReader.findNewLine(n), is(n));
         dataReader.skip(n);
         assertThat(dataReader.findNewLine(n), is(1));
+    }
+
+    @Test
+    void testConsumedNodeIsUnlinked() throws Exception {
+        Iterator<byte[]> chunks = List.of(new byte[] {1, 2}, new byte[] {3, 4}, new byte[] {5, 6}).iterator();
+        DataReader dataReader = DataReader.create(() -> chunks.hasNext() ? chunks.next() : null);
+
+        assertThat(dataReader.read(), is((byte) 1));
+        Object consumed = field(DataReader.class, "head").get(dataReader);
+        // spans two chunks, so the second one is linked as a new node instead of reusing the first
+        dataReader.readBuffer(2);
+        assertThat(dataReader.read(), is((byte) 4));
+
+        // a consumed node must not keep the rest of the stream reachable (GC nepotism once it is promoted)
+        assertThat(field(consumed.getClass(), "next").get(consumed), is(nullValue()));
+    }
+
+    @Test
+    void testReadAcrossBufferedEmptyChunk() {
+        Iterator<byte[]> chunks = List.of("ab".getBytes(StandardCharsets.US_ASCII), new byte[0],
+                                          "cd\r\n".getBytes(StandardCharsets.US_ASCII)).iterator();
+        DataReader dataReader = DataReader.create(() -> chunks.hasNext() ? chunks.next() : null);
+
+        // finding the new line buffers all three chunks before the line is read
+        assertThat(dataReader.readLine(), is("abcd"));
+    }
+
+    private static Field field(Class<?> type, String name) throws NoSuchFieldException {
+        Field field = type.getDeclaredField(name);
+        field.setAccessible(true);
+        return field;
     }
 }

@@ -1,5 +1,5 @@
 /*
- * Copyright (c) 2022, 2026 Oracle and/or its affiliates.
+ * Copyright (c) 2022, 2027 Oracle and/or its affiliates.
  *
  * Licensed under the Apache License, Version 2.0 (the "License");
  * you may not use this file except in compliance with the License.
@@ -113,7 +113,11 @@ public class DataReader {
                 head.reuse(pullBytes());
                 tail = head;
             } else {
+                Node consumed = head;
                 head = head.next;
+                // unlink the consumed node: if it was promoted to the old generation before it died, its next
+                // reference would keep the later nodes of this reader reachable for young collections
+                consumed.next = null;
             }
         }
     }
@@ -253,6 +257,7 @@ public class DataReader {
             int remaining = len;
             for (Node n = head; remaining > 0; n = n.next) {
                 ensureAvailable();
+                n = head;   // ensureAvailable moved head past consumed (unlinked) nodes
                 int toAdd = Math.min(remaining, n.available());
                 System.arraycopy(n.bytes, n.position, b, len - remaining, toAdd);
                 remaining -= toAdd;
@@ -289,6 +294,7 @@ public class DataReader {
             int remaining = len;
             for (Node n = head; remaining > 0; n = n.next) {
                 ensureAvailable();
+                n = head;   // ensureAvailable moved head past consumed (unlinked) nodes
                 int toAdd = Math.min(remaining, n.available());
                 System.arraycopy(n.bytes, n.position, b, len - remaining, toAdd);
                 remaining -= toAdd;
@@ -339,6 +345,7 @@ public class DataReader {
             int remaining = len;
             for (Node n = head; remaining > 0; n = n.next) {
                 ensureAvailable();
+                n = head;   // ensureAvailable moved head past consumed (unlinked) nodes
                 int toAdd = Math.min(remaining, n.available());
                 System.arraycopy(n.bytes, n.position, b, len - remaining, toAdd);
                 remaining -= toAdd;
